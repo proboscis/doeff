@@ -84,6 +84,10 @@ worker), one build's intermediates are not left behind.
 The temporary dir's name includes the build process's pid (doeff-cargo-target-<pid>-<random chars>). A build stopped by SIGTERM or SIGKILL does no cleanup,
 so the next build, at the entry, removes dirs whose owner process is gone.
 
+lock check (require_current_lock, ADR-DOE-BUILD-001 R8): cargo rewrites a Cargo.lock that does not match Cargo.toml (or is missing) and carries on, so a forgotten lock update passed
+CI and changed the checkout of whoever built next. Every function here that starts cargo or maturin (the compile of a wheel, the two metadata hooks, the sdist) first asks
+`cargo metadata --locked` and fails with cargo's reason, leaving the file as it is; it never updates the lock itself. A wheel found in a store starts no cargo, so nothing is checked.
+
 The canonical source is tools/doeff_cargo_backend.py. Each package's doeff_cargo_backend.py is a symlink to this file (backend-path can only point inside the package's
 dir -- PEP 517). A package whose build is not maturin alone (doeff-indexer -- bundles a CLI binary into the wheel) passes its own build
 (Compile) to wheel_from_store and editable_from_store and goes through the same store. sdist does not consult the store (no Rust is built).
@@ -301,8 +305,29 @@ def cargo_target_dir(package: Path | None = None) -> Iterator[Path]:
                     os.environ[BUILD_DIR_ENV] = build_dir
 
 
+def require_current_lock() -> None:
+    """Fail when the Cargo.lock of the package in the current dir (the hooks run in the source tree) is missing or does not match Cargo.toml, before cargo or maturin can
+    rewrite it (the lock check from the header note). Called first by every function that starts them; the lock is never updated here. cargo = env CARGO, else `cargo` on PATH."""
+    package = Path.cwd()
+    cargo = os.environ.get("CARGO") or "cargo"
+    try:
+        done = subprocess.run(
+            [cargo, "metadata", "--locked", "--format-version", "1"],
+            cwd=package, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=False,
+        )
+    except OSError as error:
+        raise RuntimeError(f"doeff_cargo_backend: cannot start {cargo} to check {package / 'Cargo.lock'} ({error}); not building") from None
+    if done.returncode != 0:
+        raise RuntimeError(
+            f"doeff_cargo_backend: `cargo metadata --locked` failed in {package} (code {done.returncode}); not building, Cargo.lock is left as it is.\n"
+            f"{done.stderr.strip()}\n"
+            f"If Cargo.lock is missing or does not match Cargo.toml, run `cargo update --workspace` in {package} and commit Cargo.lock."
+        )
+
+
 def _maturin_wheel(target: Path, wheel_directory: str, config_settings: ConfigSettings | None) -> str:
     """Build for packages built by maturin alone (the target was already passed via env by cargo_target_dir)."""
+    require_current_lock()
     return maturin.build_wheel(wheel_directory, config_settings, None)
 
 
@@ -958,12 +983,23 @@ def _write_wheel(path: Path, dist_info: str, entries: tuple[WheelEntry, ...]) ->
 
 def build_sdist(sdist_directory: str, config_settings: ConfigSettings | None = None) -> str:
     """When building an sdist too, keep the target that maturin has cargo create outside the working tree (no Rust is built, so the store is not consulted)."""
+    require_current_lock()
     with cargo_target_dir():
         return maturin.build_sdist(sdist_directory, config_settings)
+
+
+def prepare_metadata_for_build_wheel(metadata_directory: str, config_settings: ConfigSettings | None = None) -> str:
+    """Have maturin write the wheel's dist-info, after the lock check (maturin has cargo read the manifest, which rewrites a stale Cargo.lock)."""
+    require_current_lock()
+    return maturin.prepare_metadata_for_build_wheel(metadata_directory, config_settings)
+
+
+def prepare_metadata_for_build_editable(metadata_directory: str, config_settings: ConfigSettings | None = None) -> str:
+    """Have maturin write the editable wheel's dist-info, after the lock check (same as prepare_metadata_for_build_wheel)."""
+    require_current_lock()
+    return maturin.prepare_metadata_for_build_editable(metadata_directory, config_settings)
 
 
 get_requires_for_build_wheel = maturin.get_requires_for_build_wheel
 get_requires_for_build_editable = maturin.get_requires_for_build_editable
 get_requires_for_build_sdist = maturin.get_requires_for_build_sdist
-prepare_metadata_for_build_wheel = maturin.prepare_metadata_for_build_wheel
-prepare_metadata_for_build_editable = maturin.prepare_metadata_for_build_editable

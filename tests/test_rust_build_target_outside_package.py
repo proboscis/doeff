@@ -27,10 +27,12 @@ BACKEND = REPO / "tools" / "doeff_cargo_backend.py"
 BUILD_TIMEOUT_SECONDS = 300
 TEMP_PREFIX = "doeff-cargo-target-"
 
-# Like a PEP 517 frontend, call the build entry point's hook (argv[1]) in the package dir and print the name of the produced file on the last line.
+# Like a PEP 517 frontend, call the hook (argv[1]) of the build backend (argv[3]) in the package dir and print the name of the produced file on the last line.
 _CALL_HOOK = (
-    "import sys; sys.path.insert(0, '.'); import doeff_cargo_backend as b; "
-    "hooks = {'build_wheel': b.build_wheel, 'build_editable': b.build_editable, 'build_sdist': b.build_sdist}; "
+    "import importlib, sys; sys.path.insert(0, '.'); b = importlib.import_module(sys.argv[3]); "
+    "hooks = {'build_wheel': b.build_wheel, 'build_editable': b.build_editable, 'build_sdist': b.build_sdist, "
+    "'prepare_metadata_for_build_wheel': b.prepare_metadata_for_build_wheel, "
+    "'prepare_metadata_for_build_editable': b.prepare_metadata_for_build_editable}; "
     "print(hooks[sys.argv[1]](sys.argv[2]))"
 )
 
@@ -61,6 +63,8 @@ def _write_checkout(root: Path, greeting: str, *, body: str | None = None) -> Pa
         '[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\n\n'
         '[[bin]]\nname = "probe"\npath = "src/main.rs"\n'
     )
+    # The entry point refuses a package whose lock is missing or does not match Cargo.toml.
+    (root / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "probe"\nversion = "0.1.0"\n')
     match body:
         case None:
             (root / "src" / "main.rs").write_text(f'fn main() {{ println!("{greeting}"); }}\n')
@@ -109,12 +113,12 @@ def _build_env(temp_root: Path, target_dir: Path | None) -> list[str]:
 
 
 def _start_build(
-    package: Path, wheel_dir: Path, env: list[str], hook: str = "build_wheel"
+    package: Path, wheel_dir: Path, env: list[str], hook: str = "build_wheel", backend: str = "doeff_cargo_backend"
 ) -> subprocess.Popen[str]:
     """Start calling the build hook in a separate process as a frontend does (to try concurrent builds, it returns without waiting)."""
     wheel_dir.mkdir(parents=True, exist_ok=True)
     return subprocess.Popen(
-        [*env, sys.executable, "-c", _CALL_HOOK, hook, str(wheel_dir)],
+        [*env, sys.executable, "-c", _CALL_HOOK, hook, str(wheel_dir), backend],
         cwd=package,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -388,7 +392,7 @@ def test_every_maturin_package_builds_through_the_backend() -> None:
     }
     # doeff-indexer's entry point also goes through the store entrances (wheel_from_store, editable_from_store) -- do not create a second entrance that fires maturin on its own
     # (ADR-DOE-BUILD-001)。
-    assert {"cargo_target_dir", "wheel_from_store", "editable_from_store"} <= imported
+    assert {"wheel_from_store", "editable_from_store", "require_current_lock", "build_sdist"} <= imported
 
 
 def test_a_failed_build_leaves_no_target(tmp_path: Path) -> None:
@@ -565,3 +569,135 @@ def test_the_wheel_hook_fills_the_store_the_editable_hook_reads(tmp_path: Path) 
     assert process.returncode == 0, log
     assert "reusing wheel for identical source (no build)" in log, log
     assert "wheel built" not in log, log
+
+
+LOCK_CHECK = "metadata --locked --format-version 1"
+HOOKS = ("build_wheel", "build_editable", "prepare_metadata_for_build_wheel", "prepare_metadata_for_build_editable", "build_sdist")
+
+
+@dataclass(frozen=True)
+class CargoLog:
+    """A cargo that notes the arguments of every call and hands it to the real one: bin_dir = the dir to put first on PATH; calls = the file with one line per call."""
+
+    bin_dir: Path
+    calls: Path
+
+    def lines(self) -> list[str]:
+        """The arguments of the calls so far, one entry per call."""
+        return self.calls.read_text().splitlines() if self.calls.exists() else []
+
+
+def _logged_cargo(root: Path) -> CargoLog:
+    """Write the noting cargo under root."""
+    real = shutil.which("cargo")
+    assert real is not None, "cargo is not on PATH"
+    log = CargoLog(bin_dir=root / "bin", calls=root / "cargo-calls")
+    log.bin_dir.mkdir(parents=True)
+    shim = log.bin_dir / "cargo"
+    shim.write_text(f'#!/bin/sh\necho "$*" >> "{log.calls}"\nexec "{real}" "$@"\n')
+    shim.chmod(0o755)
+    return log
+
+
+def _lock_env(tmp_path: Path, cargo: CargoLog) -> list[str]:
+    """The build env of _build_env with the noting cargo first on PATH and env CARGO unset (the entry's default cargo)."""
+    temp_root = tmp_path / "tmp"
+    temp_root.mkdir()
+    prefix = _build_env(temp_root, None)
+    return ["env", "-u", "CARGO", "-u", "DOEFF_INDEXER_SKIP_CLI_BUILD", *prefix[1:], f"PATH={cargo.bin_dir}{os.pathsep}{os.environ['PATH']}"]
+
+
+def _as_indexer(package: Path) -> Path:
+    """Give the package doeff-indexer's backend and the bin that backend builds. The backend is copied, not linked: it finds its package by its own real path."""
+    shutil.copy2(REPO / "packages" / "doeff-indexer" / "doeff_indexer_build_backend.py", package)
+    manifest = package / "Cargo.toml"
+    manifest.write_text(manifest.read_text().replace('[[bin]]\nname = "probe"', '[[bin]]\nname = "doeff-indexer"'))
+    return package
+
+
+def _forget_the_lock(package: Path) -> None:
+    """Add a dependency (a crate next to the package, so no network is needed) to Cargo.toml only."""
+    helper = package.parent / "helper"
+    (helper / "src").mkdir(parents=True)
+    (helper / "Cargo.toml").write_text('[package]\nname = "helper"\nversion = "0.1.0"\nedition = "2021"\n')
+    (helper / "src" / "lib.rs").write_text("")
+    with (package / "Cargo.toml").open("a") as manifest:
+        manifest.write('\n[dependencies]\nhelper = { path = "../helper" }\n')
+
+
+def _assert_the_lock_stops_the_hook(tmp_path: Path, package: Path, hook: str, backend: str, settings: list[str]) -> None:
+    """The hook fails naming the reason and the fix, starts cargo for nothing but the lock check, and leaves Cargo.lock (its bytes, or its absence) as it was."""
+    lock = package / "Cargo.lock"
+    before = lock.read_bytes() if lock.exists() else None
+    cargo = _logged_cargo(tmp_path / "cargo")
+
+    process = _start_build(package, tmp_path / "out", [*_lock_env(tmp_path, cargo), *settings], hook, backend)
+    _, err = process.communicate(timeout=BUILD_TIMEOUT_SECONDS)
+
+    assert (lock.read_bytes() if lock.exists() else None) == before
+    assert process.returncode != 0, err
+    assert "because --locked was passed" in err, err  # cargo's own reason
+    assert "commit Cargo.lock" in err, err
+    assert cargo.lines() == [LOCK_CHECK]
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+@pytest.mark.parametrize("lock", ["stale", "missing"])
+@pytest.mark.parametrize("hook", HOOKS)
+def test_a_stale_or_missing_lock_fails_every_hook_and_is_left_as_it_is(tmp_path: Path, hook: str, lock: str) -> None:
+    """Failure case (a downstream daily verification, 2026-12-22): a dependency was added to doeff-job's Cargo.toml without updating Cargo.lock. cargo rewrote the lock and
+    carried on, so CI passed and the build changed the checkout it ran in."""
+    package = _write_checkout(tmp_path / "wt", "unused")
+    match lock:
+        case "stale":
+            _forget_the_lock(package)
+        case _:
+            (package / "Cargo.lock").unlink()
+
+    _assert_the_lock_stops_the_hook(tmp_path, package, hook, "doeff_cargo_backend", [])
+
+
+@pytest.mark.parametrize("settings", [[], ["DOEFF_INDEXER_SKIP_CLI_BUILD=1"]], ids=["cli-build", "skip-cli-build"])
+@pytest.mark.parametrize("hook", HOOKS)
+def test_a_stale_lock_fails_the_indexer_with_and_without_its_cli_build(tmp_path: Path, hook: str, settings: list[str]) -> None:
+    """doeff-indexer starts cargo itself for its CLI binary and then maturin; with DOEFF_INDEXER_SKIP_CLI_BUILD=1 only maturin. Neither gets to rewrite the lock."""
+    package = _as_indexer(_write_checkout(tmp_path / "wt", "unused"))
+    _forget_the_lock(package)
+
+    _assert_the_lock_stops_the_hook(tmp_path, package, hook, "doeff_indexer_build_backend", settings)
+
+
+@pytest.mark.parametrize("hook", HOOKS)
+def test_a_cargo_that_cannot_start_fails_the_hook_naming_it(tmp_path: Path, hook: str) -> None:
+    """env CARGO names a file that does not exist: the hook fails naming it -- it neither skips the lock check nor falls back to the cargo on PATH."""
+    package = _write_checkout(tmp_path / "wt", "unused")
+    cargo = _logged_cargo(tmp_path / "cargo")
+    absent = tmp_path / "no-such-cargo"
+
+    process = _start_build(package, tmp_path / "out", [*_lock_env(tmp_path, cargo), f"CARGO={absent}"], hook)
+    _, err = process.communicate(timeout=BUILD_TIMEOUT_SECONDS)
+
+    assert process.returncode != 0, err
+    assert f"cannot start {absent}" in err, err
+    assert cargo.lines() == []
+
+
+@pytest.mark.parametrize("backend", ["doeff_cargo_backend", "doeff_indexer_build_backend"])
+def test_a_build_checks_the_lock_once_and_a_stored_wheel_starts_no_cargo(tmp_path: Path, backend: str) -> None:
+    """One build asks for the lock check once, before anything else (also doeff-indexer, which runs cargo and then maturin); the same source again starts no cargo at all."""
+    package = _write_checkout(tmp_path / "wt", "unused")
+    if backend == "doeff_indexer_build_backend":
+        _as_indexer(package)
+    cargo = _logged_cargo(tmp_path / "cargo")
+    env = [*_lock_env(tmp_path, cargo), f"CARGO={cargo.bin_dir / 'cargo'}"]
+    lock = (package / "Cargo.lock").read_bytes()
+
+    _finish_build(_start_build(package, tmp_path / "first", env, "build_wheel", backend), tmp_path / "first")
+    built = cargo.lines()
+    _finish_build(_start_build(package, tmp_path / "again", env, "build_wheel", backend), tmp_path / "again")
+
+    assert built[0] == LOCK_CHECK
+    assert built.count(LOCK_CHECK) == 1
+    assert len(built) > 1, built
+    assert cargo.lines() == built
+    assert (package / "Cargo.lock").read_bytes() == lock
