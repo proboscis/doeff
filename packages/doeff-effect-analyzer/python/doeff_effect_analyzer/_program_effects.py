@@ -1464,13 +1464,27 @@ def _applied_value(argument: ast.expr, scope: "_Scope") -> Imported:
     value = _argument_value(argument, scope)
     if value is not UNBOUND:
         return value
+    written = _written_argument(argument, scope)
+    return UNBOUND if written is None else written
+
+
+def _written_argument(argument: ast.expr, scope: "_Scope") -> "_WrittenArgument | None":
+    """``argument`` kept as the expression it is, to be read where it was written — when the body
+    that wrote it can read it: a call of a function it can name, or a local it binds.  None for
+    anything else (a parameter of that body, an attribute of one)."""
     match argument:
-        case ast.Call(func=func) if scope.resolve(func) is not UNBOUND:
+        case ast.Call(func=func) if not _unknown(scope.resolve(func)):
             return _WrittenArgument(argument, scope)
         case ast.Name(id=name) if name in scope.local_values:
             return _WrittenArgument(argument, scope)
         case _:
-            return UNBOUND
+            return None
+
+
+def _unknown(value: "Imported") -> bool:
+    """Whether a name's value is not known here: not bound, or bound only to the expression a
+    caller wrote (``_WrittenArgument`` — read as a handler where it is placed, never as a value)."""
+    return value is UNBOUND or isinstance(value, _WrittenArgument)
 
 
 @dataclass(frozen=True)
@@ -1520,7 +1534,7 @@ class _IdentityKind(Enum):
     PROGRAM_SEQUENCE = "program-sequence"  # a tuple / list of Program arguments
     PROGRAM_ELEMENT = "program-element"  # one element of such a sequence, not known which
     LOCAL_FUNCTION = "local-function"  # a lambda / nested def, read where it was written
-    WRITTEN_ARGUMENT = "written-argument"  # a builder argument, read as a handler where written
+    WRITTEN_ARGUMENT = "written-argument"  # an argument kept as written, read as a handler where placed
     RECEIVED_FIELD = "received-field"  # a field of a clause's received effect
     BUILT_FIELD = "built-field"  # a field of a value taken apart where its builder is read
     INSTANCE = "instance"  # an instance of a class, by its class
@@ -1745,6 +1759,7 @@ _WRITTEN_KINDS = frozenset(
         _IdentityKind.PROGRAM_ELEMENT,
         _IdentityKind.LOCAL_FUNCTION,
         _IdentityKind.CONSTRUCTED_INSTANCE,
+        _IdentityKind.WRITTEN_ARGUMENT,
     }
 )
 
@@ -1861,11 +1876,12 @@ class _LocalFunction:
 
 @dataclass(frozen=True, eq=False)
 class _WrittenArgument:
-    """A handler-list builder's parameter bound to the expression the caller wrote for it
-    when the reader cannot bind it to an object (``(managed-launch [] adapter)`` — a list
-    literal, a name the caller unpacked).  Where the builder places the parameter in its list
-    (``[mark #* around adapter]``), the expression is read as a handler (list) in the
-    caller's ``scope``."""
+    """A parameter bound to the expression the caller wrote for it, when the reader cannot bind
+    it to an object: a handler-list builder's (``(managed-launch [] adapter)`` — a list literal,
+    a name the caller unpacked), a ``partial``'s argument, or a Program function's parameter
+    annotated as something to call (``(host-turn (subscribed-event-handler bus …) …)``).  Where
+    the parameter is placed in a handler list, the expression is read as a handler (list) in the
+    caller's ``scope``; everywhere else its value is unknown (``_unknown``)."""
 
     expr: ast.expr
     scope: "_Scope"
@@ -1874,6 +1890,16 @@ class _WrittenArgument:
     def filename(self) -> str:
         """The file the expression was written in."""
         return _module_source(self.scope.module).filename
+
+    @property
+    def place(self) -> ast.AST:
+        """Where the caller wrote it."""
+        return self.expr
+
+    @functools.cached_property
+    def written(self) -> "frozenset[int | _Place]":
+        """Its place and the places its scope was bound from."""
+        return self.scope.bound.written | {_written_at(self.place, self.scope)}
 
 
 @dataclass(frozen=True, eq=False)
@@ -1907,8 +1933,9 @@ def _distinct(values: Iterable[Any]) -> tuple[Any, ...]:
 
 
 _PROGRAM_VALUES =(_ProgramArg, _ProgramSeq, _ProgramAnyOf, _LocalFunction)
-# The values ``_Bound.written`` follows: those, and an instance whose construction is kept.
-_WRITTEN_VALUES = (*_PROGRAM_VALUES, _ConstructedInstance)
+# The values ``_Bound.written`` follows: those, an instance whose construction is kept, and an
+# argument kept as written.
+_WRITTEN_VALUES = (*_PROGRAM_VALUES, _ConstructedInstance, _WrittenArgument)
 
 
 def _programs_of(value: "_ProgramArg | _ProgramAnyOf") -> tuple[_ProgramArg, ...]:
@@ -2301,7 +2328,7 @@ class _Scope:
                 return _instance_attribute(base, expr.attr)
             if isinstance(base, _Candidates):
                 return base.attribute(expr.attr)
-            if base is not UNBOUND and hasattr(base, expr.attr):
+            if not _unknown(base) and hasattr(base, expr.attr):
                 return getattr(base, expr.attr)
         if isinstance(expr, ast.Call):
             return self._imported_module(expr)
@@ -2391,7 +2418,7 @@ class _Scope:
             return UNBOUND
         call = operand.operand
         target = self.resolve(call.func)
-        function = None if target is UNBOUND or isinstance(target, type) else _function_of(target)
+        function = None if _unknown(target) or isinstance(target, type) else _function_of(target)
         return UNBOUND if function is None else _returned_values(function, call, self)
 
     def _chosen_program(self, name: str) -> Imported:
@@ -2987,7 +3014,7 @@ def declared_builders(expr: ast.expr, scope: "_Scope") -> tuple[Any, ...]:
     match expr:
         case ast.Call(func=func, args=[inner], keywords=[]) if scope.resolve(func) in (list, tuple):
             return declared_builders(inner, scope)
-        case ast.Call(func=func) if scope.resolve(func) is UNBOUND:
+        case ast.Call(func=func) if _unknown(scope.resolve(func)):
             called = _declared_hint(func, scope)
             return () if called is None else _builders_of_hint(_returned_hint(called))
         case ast.Name(id=name) if scope.resolve(expr) is UNBOUND and name in scope.local_choices:
@@ -3283,10 +3310,45 @@ class _Passed:
 def _call_bindings(function: types.FunctionType | type, call: ast.Call, scope: _Scope) -> _Bound:
     """``function``'s parameters bound to the arguments of ``call`` that are known here."""
     passed = _passed_arguments(function, call, scope)
-    known = (Binding(p.name, _argument_value(p.argument, scope)) for p in passed)
+    known = tuple(Binding(p.name, _argument_value(p.argument, scope)) for p in passed)
+    unread = tuple(p for p, b in zip(passed, known, strict=True) if b.value is UNBOUND)
     return _Bound(
         tuple(b for b in known if b.value is not UNBOUND)
+        + _written_callables(function, unread, scope)
         + _defaulted(function, call, frozenset(p.name for p in passed))
+    )
+
+
+def _written_callables(
+    function: types.FunctionType | type, unread: "tuple[_Passed, ...]", scope: _Scope
+) -> tuple[Binding, ...]:
+    """The parameters of ``function`` annotated as something to call, given an argument whose value
+    is not known but whose expression the caller can read (``_written_argument``): bound to that
+    expression.  An argument written at a place its own scope was already bound from stays unbound
+    (``_recurs``) — a function handing its parameter on to itself again ends."""
+    written = tuple(
+        (p.name, kept) for p in unread if (kept := _written_argument(p.argument, scope)) is not None
+    )
+    if not written or not isinstance(function, types.FunctionType):
+        return ()
+    located = _locate(function)
+    if isinstance(located, Unresolved):
+        return ()
+    return tuple(
+        Binding(name, kept)
+        for name, kept in written
+        if _is_callable_hint(_declared_hint(ast.Name(id=name, ctx=ast.Load()), located.scope))
+        and not _recurs(kept)
+    )
+
+
+def _is_callable_hint(hint: Any) -> bool:
+    """Whether an annotation says a value to call: ``Callable``, ``Callable[…]``, or either one
+    ``Annotated``."""
+    if typing.get_origin(hint) is typing.Annotated:
+        hint = typing.get_args(hint)[0]
+    return hint in (collections.abc.Callable, typing.Callable) or (
+        typing.get_origin(hint) is collections.abc.Callable
     )
 
 
@@ -3418,7 +3480,7 @@ def _partial_held(argument: ast.expr, scope: _Scope) -> _Held | None:
     return _held(argument, scope)
 
 
-def _recurs(value: "_ProgramArg | _ProgramSeq | _LocalFunction") -> bool:
+def _recurs(value: "_ProgramArg | _ProgramSeq | _LocalFunction | _WrittenArgument") -> bool:
     """Whether ``value`` is written at a place its own scope was already bound from — a function
     handing its parameter on to itself again (``f(body)`` calling ``f(wrap(body))``), whose reading
     would never end. A chain of callers through distinct places is followed to its end however long
@@ -4141,7 +4203,7 @@ class _Reader:
                 for value in choices:
                     self._performed(value, scope, filename, facts)
                 return
-            declared = scope.declared_effects(expr.id) if argument is UNBOUND else ()
+            declared = scope.declared_effects(expr.id) if _unknown(argument) else ()
             if declared:
                 # A value the contract types as an effect (``:pre [(: ask (| A B))]``): it performs
                 # one of the declared classes.
@@ -4191,7 +4253,7 @@ class _Reader:
             self.collect(_body_nodes(block), inner, filename, facts, generator=True)
             return
         target = scope.resolve(call.func)
-        entries = scope.table_entries(call.func) if target is UNBOUND else ()
+        entries = scope.table_entries(call.func) if _unknown(target) else ()
         if isinstance(target, _Candidates) and not target.sequence:
             self._candidate_call(target, call, scope, filename, facts, location)
         elif isinstance(target, _LocalFunction):
@@ -4217,13 +4279,13 @@ class _Reader:
             # A parameter left at its default None (``_defaulted``): the call raises TypeError
             # where it runs and performs nothing — the body calls it only on a path where it is set.
             pass
-        elif target is UNBOUND and (field := self.port_field(call, scope)) is not None:
+        elif _unknown(target) and (field := self.port_field(call, scope)) is not None:
             # ``x.f(…)`` of a record whose type's builder the repo declares (``_port_builders``):
             # the call of the function the field holds there.
             self._program_call(
                 field.target, field.function, field.call, field.scope, filename, facts, location
             )
-        elif target is UNBOUND:
+        elif _unknown(target):
             facts.unresolved.append(
                 (
                     "yielded a call whose target is not a module-level name",
