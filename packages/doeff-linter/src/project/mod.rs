@@ -23,6 +23,7 @@ pub mod git_index;
 pub mod facts;
 pub mod deferred;
 pub mod hy_files;
+mod source_files;
 pub mod macro_reach;
 mod module_index;
 pub mod module_probe;
@@ -1657,11 +1658,7 @@ fn cached_hy_files(root: &Path, paths: &[PathBuf], catalog: &hy_index::RawCatalo
 
 /// Decides the language from the path's extension (None if neither Hy nor Python).
 fn language_of(path: &Path) -> Option<Language> {
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("py") => Some(Language::Python),
-        Some("hy" | "hyk" | "hyp") => Some(Language::Hy),
-        _ => None,
-    }
+    path.extension().and_then(|e| e.to_str()).and_then(source_files::language_of_extension)
 }
 
 /// Whether rel is under dir (or is dir itself).
@@ -1734,7 +1731,7 @@ fn collect_layer_files(root: &Path, layers: &LayerSettings) -> Vec<LayerFile> {
     let mut found: BTreeMap<String, LayerFile> = BTreeMap::new();
     let bases: BTreeSet<String> = layers.layers.iter().flat_map(|layer| layer.places.iter().map(|place| place.base())).collect();
     for base in bases {
-        for path in walk_files(&root.join(&base)) {
+        for path in source_files::under(&root.join(&base)) {
             let Some(rel) = relative_path(root, &path) else { continue };
             if found.contains_key(&rel) {
                 continue;
@@ -1746,15 +1743,14 @@ fn collect_layer_files(root: &Path, layers: &LayerSettings) -> Vec<LayerFile> {
     }
     // Modules outside the declared locations are put into the population with their layer inferred from the tag's role (location violations are emitted separately by DOEFF114, 115).
     if let Some(infer_root) = &layers.infer_root {
-        for path in walk_files(&root.join(infer_root)) {
-            let Some(rel) = relative_path(root, &path) else { continue };
-            if found.contains_key(&rel) || language_of(&path).is_none() {
-                continue;
-            }
-            let Ok(source) = std::fs::read_to_string(&path) else { continue };
-            if let Some((site, language)) = infer_layer_site(&rel, &source, layers) {
-                found.insert(rel.clone(), LayerFile { module: module_of(&rel), site, file: SourceFile { rel, path, language } });
-            }
+        let inferred = source_files::under_reading(&root.join(infer_root), |path| {
+            let rel = relative_path(root, path).filter(|rel| !found.contains_key(rel))?;
+            let source = std::fs::read_to_string(path).ok()?;
+            infer_layer_site(&rel, &source, layers).map(|(site, language)| (rel, site, language))
+        });
+        for (path, inferred) in inferred {
+            let Some((rel, site, language)) = inferred else { continue };
+            found.insert(rel.clone(), LayerFile { module: module_of(&rel), site, file: SourceFile { rel, path, language } });
         }
     }
     let mut out: Vec<LayerFile> = found.into_values().collect();
@@ -1776,7 +1772,7 @@ fn collect_world_handler_place_files(
     let bases: BTreeSet<String> = patterns.iter().map(|p| p.base()).collect();
     let mut found: BTreeMap<String, (String, SourceFile)> = BTreeMap::new();
     for base in bases {
-        for path in walk_files(&root.join(&base)) {
+        for path in source_files::under(&root.join(&base)) {
             let Some(rel) = relative_path(root, &path) else { continue };
             if found.contains_key(&rel) {
                 continue;
@@ -1815,11 +1811,6 @@ fn named_site_index<'a>(root: &'a Path, layers: &'a LayerSettings, own: &LayerFi
             site.map(|site| (site.layer, site))
         }),
     )
-}
-
-/// Collects all files under a dir (skipping unreadable branches; symlinks are not followed).
-fn walk_files(dir: &Path) -> Vec<PathBuf> {
-    WalkDir::new(dir).follow_links(false).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_file()).map(|e| e.into_path()).collect()
 }
 
 /// The result of judging one layer module (draft violations, one row of the map, the reason it could not be read, and the pairs that read another service).
@@ -2772,7 +2763,7 @@ fn is_architecture_file(rel: &str, architecture: &architecture::Architecture, la
 
 /// Collects all modules under root (in path order).
 fn collect_architecture_files(root: &Path, architecture: &architecture::Architecture, layers: &LayerSettings) -> Vec<SourceFile> {
-    let mut files: Vec<SourceFile> = walk_files(&root.join(layers::normalize_dir(&architecture.root)))
+    let mut files: Vec<SourceFile> = source_files::under(&root.join(layers::normalize_dir(&architecture.root)))
         .into_iter()
         .filter_map(|path| {
             let rel = relative_path(root, &path)?;
@@ -6322,8 +6313,6 @@ const JSON_VALUE_NAMES: &[&str] = &["JsonValue", "JSONValue", "JsonObject", "JSO
 const BUILTIN_WIRE_MODULES: &[&str] = &["doeff_hy._wire", "doeff_records._wire"];
 
 /// Dirs not descended into in the DOEFF120 population (hidden dirs starting with `.` are also not descended into — `.venv`, `.git`, `.worktrees` ...).
-const JSON_VALUE_SKIPPED_DIRS: &[&str] = &["node_modules", "target", "__pycache__", "venv", "site-packages"];
-
 /// The allowance verdict of DOEFF120 (a closed set).
 enum JsonValueAllowance {
     /// JsonValue may be used.
@@ -6368,24 +6357,18 @@ fn module_pattern_matches(pattern: &str, module: &str) -> bool {
     segments_match(&pattern, &module)
 }
 
-/// Whether a file is in the DOEFF120 population — a Hy or Python file not under a hidden dir or `JSON_VALUE_SKIPPED_DIRS`.
+/// Whether a file is in the DOEFF120 population — a Hy or Python file not under a hidden dir or `source_files::GENERATED_DIRS`.
 fn is_json_value_file(rel: &str) -> bool {
     let parts: Vec<&str> = rel.split('/').collect();
     let dirs = &parts[..parts.len().saturating_sub(1)];
-    language_of(Path::new(rel)).is_some() && !dirs.iter().any(|dir| dir.starts_with('.') || JSON_VALUE_SKIPPED_DIRS.contains(dir))
+    language_of(Path::new(rel)).is_some() && !dirs.iter().any(|dir| dir.starts_with('.') || source_files::GENERATED_DIRS.contains(dir))
 }
 
 /// The DOEFF120 population (all the repo's Hy and Python files — in path order).
 fn collect_json_value_files(root: &Path) -> Vec<SourceFile> {
-    let walker = WalkDir::new(root).follow_links(false).into_iter().filter_entry(|entry| {
-        let name = entry.file_name().to_string_lossy();
-        entry.depth() == 0 || !entry.file_type().is_dir() || !(name.starts_with('.') || JSON_VALUE_SKIPPED_DIRS.contains(&name.as_ref()))
-    });
-    let mut files: Vec<SourceFile> = walker
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file())
-        .filter_map(|entry| {
-            let path = entry.into_path();
+    let mut files: Vec<SourceFile> = source_files::outside_hidden_and_generated(root)
+        .into_iter()
+        .filter_map(|path| {
             let rel = relative_path(root, &path)?;
             let language = language_of(&path)?;
             is_json_value_file(&rel).then_some(SourceFile { rel, path, language })
@@ -6560,7 +6543,7 @@ fn collect_environment_files(root: &Path, env: &EnvironmentSettings) -> Vec<Sour
             Some(prefix) => prefix.rsplit_once('/').map(|(dir, _)| dir.to_string()).unwrap_or_default(),
             None => place.clone(),
         };
-        for path in walk_files(&root.join(&base)) {
+        for path in source_files::under(&root.join(&base)) {
             let Some(rel) = relative_path(root, &path) else { continue };
             if !is_environment_file(&rel, env) {
                 continue;

@@ -40,9 +40,14 @@ const SERIAL_BELOW: usize = 4;
 /// stays at 0, while reads of a cold dir, inode, or contents increase it (measured 2026-10-23: 8-544 for one read of a cold dir; stat is 0 after the inode readahead has taken effect). It used to be judged by the time of one item
 /// (`SLOW_ITEM` or more, `SLOW_IN_ROW` times in a row), but in a Pod with load over 100, waiting for a CPU turn alone made one item exceed 500 microseconds, and even on a warmed working tree
 /// it grew to 128 threads, and the stage that collects the repo's Hy used 0.6-4.9 seconds of sys CPU. Only machines where the count cannot be read judge by time.
+///
+/// A file system served by another process (FUSE) reads the disk or the network in that process, so the count of the waiting thread stays at 0 however long it waits: walks of about 5,600 dirs kept
+/// `WARM_READERS` threads on such a working tree. So work also counts as slow when the thread slept through `SLEPT` or more of it: the time that passed without the CPU and without waiting for a CPU turn
+/// (`thread_scheduled`), which a busy machine does not lengthen.
 const WARM_READERS: usize = 4;
 const SLOW_ITEM: Duration = Duration::from_micros(500);
 const SLOW_IN_ROW: usize = 3;
+const SLEPT: Duration = Duration::from_millis(5);
 
 /// Number of block reads this thread has requested so far (in 512-byte units; ru_inblock of `getrusage(RUSAGE_THREAD)`). None on machines where it cannot be read.
 #[cfg(target_os = "linux")]
@@ -59,6 +64,30 @@ fn thread_reads() -> Option<u64> {
     None
 }
 
+/// The time this thread has been on the CPU or waiting for a CPU turn so far (the first two fields of `/proc/thread-self/schedstat`, in ns). None on machines where it cannot be read.
+fn thread_scheduled() -> Option<Duration> {
+    let text = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+    let mut fields = text.split_whitespace().map(|field| field.parse::<u64>().ok());
+    Some(Duration::from_nanos(fields.next()??.checked_add(fields.next()??)?))
+}
+
+thread_local! {
+    /// `thread_scheduled` when this thread was last asked whether it slept (None before the first work).
+    static SCHEDULED: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether this thread slept through `SLEPT` or more of the work that took `took` and has just finished.
+///
+/// All the time scheduled since the last ask is taken off, also that of work between: `/proc` is read only for work long enough to matter, and a sleep is never told where there was none.
+fn slept(took: Duration) -> bool {
+    if took < SLEPT {
+        return false;
+    }
+    let Some(now) = thread_scheduled() else { return false };
+    let before = SCHEDULED.replace(Some(now)).unwrap_or_default();
+    took.saturating_sub(now.saturating_sub(before)) >= SLEPT
+}
+
 /// The marker taken when one piece of work starts (the time, and that thread's number of block reads).
 struct Began {
     at: Instant,
@@ -67,7 +96,7 @@ struct Began {
 
 /// The verdict when one piece of work finishes.
 struct Ended {
-    /// That work was slow (it read the disk; when judging by time, it took `slow_item` or more).
+    /// That work was slow (it read the disk or slept; when judging by time, it took `slow_item` or more).
     slow: bool,
     /// The first time, when growing the threads.
     widen: bool,
@@ -111,7 +140,10 @@ impl Widen {
     /// The work started with `began` has finished. Whether that work was slow (read the disk, or took `slow_item` or more), and whether this is the first time, when growing.
     fn end(&self, began: Began) -> Ended {
         match began.reads.zip(thread_reads()) {
-            Some((before, after)) if self.by_disk => Ended { slow: after > before, widen: self.observe_reading(after > before) },
+            Some((before, after)) if self.by_disk => {
+                let slow = after > before || slept(began.at.elapsed());
+                Ended { slow, widen: self.observe_reading(slow) }
+            }
             _ => {
                 let took = began.at.elapsed();
                 Ended { slow: took >= self.slow_item, widen: self.observe(took) }
@@ -131,7 +163,7 @@ impl Widen {
         !self.widened.swap(true, Ordering::Relaxed)
     }
 
-    /// Whether one piece of work read the disk (`read`). true only the first time the pieces that read the disk reach `slow_in_row`. Whether they continue does not matter: the read count
+    /// Whether one piece of work read the disk (`read`). true only the first time the pieces that read the disk (or slept) reach `slow_in_row`. Whether they continue does not matter: the read count
     /// does not grow from waiting for a CPU turn, so there is no need to filter out a single delay (a stat after a cold dir does not read because of inode readahead, so counting consecutively would break even on a cold walk).
     fn observe_reading(&self, read: bool) -> bool {
         if !read || self.seen_reading.fetch_add(1, Ordering::Relaxed) + 1 < self.slow_in_row {
@@ -574,7 +606,7 @@ mod tests {
         assert!(!widen.observe(Duration::from_millis(5)), "grow only once");
     }
 
-    /// With the standard way of telling, work that does not read the disk does not grow the threads even if one item is slow (waiting for a CPU turn, waiting on a lock): in a Pod with load over 100, the warmed working tree's
+    /// With the standard way of telling, work that does not read the disk does not grow the threads even if one item is slow (waiting for a CPU turn, a sleep shorter than `SLEPT`): in a Pod with load over 100, the warmed working tree's
     /// reading of the repo's Hy grew to 128 threads and used 0.6-4.9 seconds of sys CPU. Not checked on machines that cannot read the thread's read count.
     #[test]
     fn slow_items_that_read_nothing_from_disk_stay_within_the_warm_readers() {
@@ -592,6 +624,26 @@ mod tests {
         });
         let used = seen.into_inner().unwrap().len();
         assert!(used <= WARM_READERS, "{used} threads ran on a slow walk that does not read the disk (upper bound {WARM_READERS})");
+    }
+
+    /// Work that waits for another process (a file system served by FUSE) reads no block of its own, yet its waits are worth overlapping: the standard way of telling grows the threads for it, but not for
+    /// work as long that never leaves the CPU. Not checked on machines that do not count the time a thread is scheduled.
+    #[test]
+    fn long_sleeps_widen_and_long_computing_does_not() {
+        if thread_reads().is_none() || thread_scheduled().is_none() {
+            return;
+        }
+        let items: Vec<usize> = (0..200).collect();
+        let used = threads_used(&items, Widen::standard(), 4 * SLEPT);
+        assert!(used > WARM_READERS, "{used} threads ran on work that sleeps");
+        let widen = Widen::standard();
+        for _ in 0..2 * SLOW_IN_ROW {
+            let began = widen.begin();
+            while began.at.elapsed() < 2 * SLEPT {
+                std::hint::spin_loop();
+            }
+            assert!(!widen.end(began).slow, "computing is not a wait");
+        }
     }
 
     /// Grows only once when work that read the disk reaches `slow_in_row` items: it does not start over even if work that does not read the disk is interleaved (a stat after a cold dir does not read the disk because of
