@@ -487,7 +487,8 @@ fn prepare(args: &Args) -> Result<Setup, String> {
 enum Strictness {
     /// Every config error stops the run (exit 2).
     Whole,
-    /// The world-catalog checks of the architecture declaration (a catalog file that is not checked out, a `:wraps` outside the catalog) are said on stderr and skipped; every other config error still stops the run.
+    /// Every error of the architecture declaration is said on stderr and skipped: the world-catalog checks (a catalog file that is not checked out, a `:wraps` outside the catalog) are left out
+    /// of the declaration, and a declaration that cannot be read or built gives way to the config alone when the config alone is sound and stops the run (exit 2) when it is not.
     DefkCalls,
 }
 
@@ -641,18 +642,20 @@ fn declared_settings(reading: DeclarationReading<'_>) -> Result<Option<Resolved>
     Ok(Some(resolved_with(&architecture, reading.root, settings)))
 }
 
-/// Returns the settings built with the architecture declaration for `defk-calls` (`None` without one) or the `DeclarationError` of an unreadable declaration or another config error, writing each skipped world-catalog check to stderr.
-/// The command judges no rule of the declaration, so a world catalog that cannot be read and a `:wraps` outside the catalog are skipped where the other commands stop on them.
+/// Returns the settings built with the architecture declaration for `defk-calls` (`None` without one) or the `DeclarationError` of an unreadable declaration or another config error, writing each skipped world-catalog check to stderr and remembering nothing for the population query.
+/// The command judges no rule of the declaration, so a world catalog that cannot be read and a `:wraps` outside the catalog are skipped where the other commands stop on them; the declaration
+/// it keeps is not the one the population query reads (its `:wraps` outside the catalog are dropped), so it is not passed to the query.
 fn declared_settings_for_defk_calls(reading: DeclarationReading<'_>) -> Result<Option<Resolved>, DeclarationError> {
     if reading.files.is_empty() {
         return Ok(None);
     }
     let (architecture, catalog_problems) = read_declaration(&reading)?;
     let (architecture, wraps_outside) = architecture.without_wraps_outside_catalog();
-    let settings = reading.config.project_settings_with(Some(architecture.clone())).map_err(DeclarationError::Settings)?;
+    let notices = architecture.notices.clone();
+    let settings = reading.config.project_settings_with(Some(architecture)).map_err(DeclarationError::Settings)?;
     skipped_for_defk_calls(&catalog_problems);
     skipped_for_defk_calls(&wraps_outside);
-    Ok(Some(resolved_with(&architecture, reading.root, settings)))
+    Ok(Some(Resolved { settings, notices }))
 }
 
 /// Returns the settings of `Strictness::Whole` — built with the architecture declaration, or the `plain` settings of the config alone when the repo declares none — or
@@ -680,7 +683,8 @@ fn settings_for_defk_calls(plain: Result<ProjectSettings, String>, reading: Decl
     }
 }
 
-/// Says on stderr which world-catalog checks of the architecture declaration `defk-calls` went on without (it never hides them from the other commands, which stop on them).
+/// Says on stderr each error of the architecture declaration `defk-calls` went on without — a world-catalog check or why the declaration could not be read or built (it never hides them
+/// from the other commands, which stop on them).
 fn skipped_for_defk_calls(problems: &[String]) {
     for problem in problems {
         eprintln!("doeff-linter defk-calls: not judged here, DOEFF126 does not read the architecture declaration — {problem}");
