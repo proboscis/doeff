@@ -955,7 +955,12 @@ fn acquire_lock(path: &Path, wait: Duration) -> Result<Option<std::fs::File>, St
 /// wait, a temporary tree is written out under scratch. Every whole write names itself and its reason on stderr before it starts, and every run names how the tree was
 /// prepared after (tree_update_line). None if there is no HEAD (the first commit).
 pub fn head_tree(root: &Path, overlay: &[String], home: &Path, scratch: &Path, wait: Duration) -> Result<Option<HeadTree>, String> {
-    let Ok(head) = git(root, &["rev-parse", "--verify", "-q", "HEAD^{commit}"]) else { return Ok(None) };
+    tree_at(root, "HEAD", overlay, home, scratch, wait)
+}
+
+/// The same as head_tree for the commit `rev` the staged change is compared from (the baseline's rev -- HEAD, or the merged commit of a merge commit).
+pub fn tree_at(root: &Path, rev: &str, overlay: &[String], home: &Path, scratch: &Path, wait: Duration) -> Result<Option<HeadTree>, String> {
+    let Ok(head) = git(root, &["rev-parse", "--verify", "-q", &format!("{}^{{commit}}", rev)]) else { return Ok(None) };
     let head = String::from_utf8_lossy(&head).trim().to_string();
     std::fs::create_dir_all(home).map_err(|e| format!("cannot create {}: {}", home.display(), e))?;
     let home = home.canonicalize().map_err(|e| format!("cannot read {}: {}", home.display(), e))?;
@@ -1239,16 +1244,87 @@ fn root_prefix(root: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out).trim().to_string())
 }
 
-/// Staged paths (`git diff --cached --name-only --relative --diff-filter=ACMRD -z` -- relative to the root; paths outside the root are not included).
-fn staged_paths(root: &Path) -> Result<Vec<String>, String> {
-    let out = git(root, &["diff", "--cached", "--name-only", "--relative", "--diff-filter=ACMRD", "-z"])?;
+/// What the staged change is compared from -- the single place that decides it (the staged paths, the version measured as the baseline, the kept answers and the whole-repo
+/// comparison all read this and nothing else). A merge commit of main into a branch (MERGE_HEAD is one commit that is an ancestor of origin/main) is compared from
+/// that commit, so what main already has is not counted as new; everything else (a plain commit, a merge of another branch, an octopus merge, an unreadable MERGE_HEAD, no
+/// origin/main) is compared from HEAD as before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitBaseline {
+    Head,
+    MainMerge(String),
+}
+
+impl CommitBaseline {
+    /// The rev the baseline tree is made from (`HEAD`, or the merged commit's sha).
+    pub fn rev(&self) -> &str {
+        match self {
+            CommitBaseline::Head => "HEAD",
+            CommitBaseline::MainMerge(sha) => sha,
+        }
+    }
+
+    /// The rev to add to `git diff --cached` (None = git's own default, HEAD -- which also works for the first commit, where HEAD does not exist).
+    fn diff_rev(&self) -> Option<&str> {
+        match self {
+            CommitBaseline::Head => None,
+            CommitBaseline::MainMerge(sha) => Some(sha),
+        }
+    }
+}
+
+/// Pure: decides the baseline from the commits MERGE_HEAD names (the lines of its file) and whether the one commit is an ancestor of origin/main (None = could not be told). The second
+/// of the pair is the one line saying why a merge in progress is still compared from HEAD (None when nothing is merging, or the merge is the one compared from its merged commit).
+pub fn classify_baseline(merge_heads: &[String], on_main: Option<bool>) -> (CommitBaseline, Option<String>) {
+    match (merge_heads, on_main) {
+        ([], _) => (CommitBaseline::Head, None),
+        ([one], Some(true)) => (CommitBaseline::MainMerge(one.clone()), None),
+        ([_], Some(false)) => (CommitBaseline::Head, Some("the merged commit is not on origin/main — comparing from HEAD".to_string())),
+        ([_], None) => (CommitBaseline::Head, Some("cannot tell whether the merged commit is on origin/main (no origin/main?) — comparing from HEAD".to_string())),
+        (many, _) => (CommitBaseline::Head, Some(format!("MERGE_HEAD names {} commits (an octopus merge) — comparing from HEAD", many.len()))),
+    }
+}
+
+/// Reads the baseline of the commit in progress: the lines of the MERGE_HEAD file (`git rev-parse --git-path MERGE_HEAD`) and `git merge-base --is-ancestor <sha> origin/main`.
+pub fn baseline_of(root: &Path) -> (CommitBaseline, Option<String>) {
+    let merge_heads = git(root, &["rev-parse", "--git-path", "MERGE_HEAD"])
+        .ok()
+        .map(|out| root.join(String::from_utf8_lossy(&out).trim()))
+        .and_then(|file| std::fs::read_to_string(file).ok())
+        .map(|text| text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect::<Vec<String>>())
+        .unwrap_or_default();
+    let on_main = match merge_heads.as_slice() {
+        [one] => Command::new("git")
+            .args(["merge-base", "--is-ancestor", one, "origin/main"])
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .ok()
+            .and_then(|status| status.code())
+            .and_then(|code| match code {
+                0 => Some(true),
+                1 => Some(false),
+                _ => None,
+            }),
+        _ => None,
+    };
+    classify_baseline(&merge_heads, on_main)
+}
+
+/// Staged paths (`git diff --cached --name-only --relative --diff-filter=ACMRD -z` from the baseline -- relative to the root; paths outside the root are not included).
+fn staged_paths(root: &Path, baseline: &CommitBaseline) -> Result<Vec<String>, String> {
+    let mut args = vec!["diff", "--cached", "--name-only", "--relative", "--diff-filter=ACMRD", "-z"];
+    args.extend(baseline.diff_rev());
+    let out = git(root, &args)?;
     Ok(out.split(|b| *b == 0).filter(|n| !n.is_empty()).map(|n| String::from_utf8_lossy(n).into_owned()).collect())
 }
 
 /// Paths deleted by the stage (including the old side of a rename -- the D of `--no-renames`). So that the HEAD side of the count of major warnings also counts the HEAD version of moved or deleted
 /// files (otherwise a move that does not increase warnings would look like an increase).
-fn removed_paths(root: &Path) -> Result<Vec<String>, String> {
-    let out = git(root, &["diff", "--cached", "--name-only", "--relative", "--no-renames", "--diff-filter=D", "-z"])?;
+fn removed_paths(root: &Path, baseline: &CommitBaseline) -> Result<Vec<String>, String> {
+    let mut args = vec!["diff", "--cached", "--name-only", "--relative", "--no-renames", "--diff-filter=D", "-z"];
+    args.extend(baseline.diff_rev());
+    let out = git(root, &args)?;
     Ok(out.split(|b| *b == 0).filter(|n| !n.is_empty()).map(|n| String::from_utf8_lossy(n).into_owned()).collect())
 }
 
@@ -1348,9 +1424,33 @@ impl Measurement {
 }
 
 /// Pure: the JSON written to the report output -- the tip's root (the root of the violations' paths), the hook's exit code, and the list of measurements. The measurements are the 2 entries HEAD and stage when judging finished,
-/// and empty when cut off by the limit or when it could not be measured (exit codes 1 and 2 -- not judged).
+/// and empty when cut off by the limit or when it could not be measured (exit codes 1 and 2 -- not judged). `baseline` says what the stage was compared from (`head`, or `main_merge` with the merged
+/// commit's sha), null when the judgment stopped before it was decided.
 pub fn report_of(root: &Path, assessment: &Assessment) -> Value {
-    serde_json::json!({ "root": root.to_string_lossy(), "code": assessment.code, "measurements": assessment.measurements })
+    serde_json::json!({ "root": root.to_string_lossy(), "code": assessment.code, "baseline": baseline_json(assessment.baseline.as_ref()), "measurements": assessment.measurements })
+}
+
+/// Pure: the baseline as the report and the read-only answer write it -- `{"kind": "head" | "main_merge", "rev": "HEAD" | <the merged commit's sha>}`, null when it was not decided.
+pub fn baseline_json(baseline: Option<&CommitBaseline>) -> Value {
+    match baseline {
+        None => Value::Null,
+        Some(CommitBaseline::Head) => serde_json::json!({ "kind": "head", "rev": "HEAD" }),
+        Some(CommitBaseline::MainMerge(sha)) => serde_json::json!({ "kind": "main_merge", "rev": sha }),
+    }
+}
+
+/// The read-only answer of `--print-commit-baseline` (nothing is measured or written): in one call, what the stage is compared from (the same baseline_of the hook reads), the staged paths
+/// from it, whether they touch a declaration, and why a merge in progress is still compared from HEAD (null if it is not). A caller that builds a copy of the stage (the commit hook on a
+/// spot) takes the rev and the paths from here instead of deciding them itself.
+pub fn baseline_answer(options: &CommitHookOptions) -> Result<Value, String> {
+    let (baseline, why) = baseline_of(&options.root);
+    let paths = staged_paths(&options.root, &baseline)?;
+    Ok(serde_json::json!({
+        "baseline": baseline_json(Some(&baseline)),
+        "paths": paths,
+        "declaration_changed": touches_declaration(&paths, &options.declarations),
+        "why": why,
+    }))
 }
 
 /// One judgment of the hook -- the exit code, the lines to print (excluding the line head `doeff-linter commit-hook: `), and the measurements (written to the report output).
@@ -1359,18 +1459,21 @@ pub struct Assessment {
     pub code: u8,
     pub lines: Vec<String>,
     pub measurements: Vec<Measurement>,
+    /// What the stage was compared from (None = the judgment stopped before it was decided).
+    pub baseline: Option<CommitBaseline>,
 }
 
 /// One judgment that finished -- the things that stop, and the two measurements of the HEAD version and the staged paths.
 struct Judged {
     blocking: Blocking,
     measurements: Vec<Measurement>,
+    baseline: CommitBaseline,
 }
 
 impl Judged {
     /// One judgment finished without firing the child (the stage is empty, there are no rules to apply, or there are no paths the linter reads).
-    fn unmeasured() -> Judged {
-        Judged { blocking: Blocking::default(), measurements: vec![Measurement::none(Side::Head), Measurement::none(Side::Tip)] }
+    fn unmeasured(baseline: CommitBaseline) -> Judged {
+        Judged { blocking: Blocking::default(), measurements: vec![Measurement::none(Side::Head), Measurement::none(Side::Tip)], baseline }
     }
 }
 
@@ -1378,7 +1481,7 @@ impl Judged {
 /// 2 = git or the linter did not run.
 pub fn assess(options: &CommitHookOptions) -> Assessment {
     match judge(options) {
-        Ok(Judged { blocking, measurements }) => {
+        Ok(Judged { blocking, measurements, baseline }) => {
             let code = u8::from(
                 !(blocking.staged.is_empty()
                     && blocking.declared.is_empty()
@@ -1398,10 +1501,10 @@ pub fn assess(options: &CommitHookOptions) -> Assessment {
                 .chain(already_on_head_lines(&blocking))
                 .chain(blocking.out_of_scope.iter().map(|path| format!("out of scope (outside the range the linter walks -- the layer rules did not measure this file): {}", path)))
                 .collect();
-            Assessment { code, lines, measurements }
+            Assessment { code, lines, measurements, baseline: Some(baseline) }
         }
-        Err(Stop::TimedOut(unmeasured)) => Assessment { code: 1, lines: cut_lines(options, &unmeasured), measurements: Vec::new() },
-        Err(Stop::Failed(reason)) => Assessment { code: 2, lines: vec![reason], measurements: Vec::new() },
+        Err(Stop::TimedOut(unmeasured)) => Assessment { code: 1, lines: cut_lines(options, &unmeasured), measurements: Vec::new(), baseline: None },
+        Err(Stop::Failed(reason)) => Assessment { code: 2, lines: vec![reason], measurements: Vec::new(), baseline: None },
     }
 }
 
@@ -1573,7 +1676,7 @@ pub struct QuickKeys {
 /// The keys of the staged run's answers: the HEAD tree and the stage's tree (git tree ids), the linter's build, the rules, the paths each child lints, and what the
 /// runs read besides the tree. The tip child reads the working tree, so the key is the stage only while the staged files and the declarations (config, architecture
 /// fragments, registry) in the working tree are what is staged -- otherwise Err names why (the run measures and keeps nothing).
-fn quick_keys(options: &CommitHookOptions, staged: &[String], rules: &[String], head_paths: &[String], paths: &[String]) -> Result<QuickKeys, String> {
+fn quick_keys(options: &CommitHookOptions, baseline: &CommitBaseline, staged: &[String], rules: &[String], head_paths: &[String], paths: &[String]) -> Result<QuickKeys, String> {
     let root = &options.root;
     let identity = linter_identity(&options.linter).ok_or("cannot tell the linter's build")?;
     let unstaged = git(root, &["diff", "--name-only", "--relative", "-z"])?;
@@ -1584,7 +1687,7 @@ fn quick_keys(options: &CommitHookOptions, staged: &[String], rules: &[String], 
         return Err(format!("{} in the working tree differs from the stage", path));
     }
     let tree_of = |what: &[&str]| git(root, what).map(|out| String::from_utf8_lossy(&out).trim().to_string());
-    let head_tree = tree_of(&["rev-parse", "HEAD^{tree}"])?;
+    let head_tree = tree_of(&["rev-parse", &format!("{}^{{tree}}", baseline.rev())])?;
     let stage_tree = tree_of(&["write-tree"])?;
     let outside = outside_of(options);
     let overlay: Vec<(String, String)> = options.overlay.iter().map(|rel| (rel.clone(), file_digest(&root.join(rel)))).collect();
@@ -1638,7 +1741,7 @@ struct Whole {
     notes: Vec<String>,
 }
 
-fn measure_whole(options: &CommitHookOptions, held: &HeadTree, promotion: &Promotion) -> Result<Whole, Stop> {
+fn measure_whole(options: &CommitHookOptions, baseline: &CommitBaseline, held: &HeadTree, promotion: &Promotion) -> Result<Whole, Stop> {
     let root = &options.root;
     let tree = held.path.as_path();
     let tree_text = tree.to_string_lossy().into_owned();
@@ -1659,7 +1762,7 @@ fn measure_whole(options: &CommitHookOptions, held: &HeadTree, promotion: &Promo
                 (rel.clone(), digest)
             })
             .collect();
-        let head_tree_id = git(root, &["rev-parse", "HEAD^{tree}"]).ok().map(|out| String::from_utf8_lossy(&out).trim().to_string());
+        let head_tree_id = git(root, &["rev-parse", &format!("{}^{{tree}}", baseline.rev())]).ok().map(|out| String::from_utf8_lossy(&out).trim().to_string());
         let key = match (&held.answers, &identity, head_tree_id) {
             (Some(_), Some(identity), Some(tree_id)) => Some(answer_key(&tree_id, identity, &head_rules, &overlay, &outside)),
             _ => None,
@@ -1746,9 +1849,14 @@ fn joined(target: Side, paths: Vec<String>, first: Value, second: Option<(Vec<St
 
 fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
     let root = &options.root;
-    let staged = staged_paths(root).map_err(Stop::Failed)?;
+    // What the change is compared from (decided here once; everything below reads it). Why a merge in progress is still compared from HEAD is said before the measuring starts.
+    let (baseline, why_head) = baseline_of(root);
+    if let Some(why) = why_head {
+        eprintln!("{}{}", PREFIX, why);
+    }
+    let staged = staged_paths(root, &baseline).map_err(Stop::Failed)?;
     if staged.is_empty() {
-        return Ok(Judged::unmeasured());
+        return Ok(Judged::unmeasured(baseline));
     }
     // Rules decided from one file on the staged paths. A declaration change adds the whole-repo comparison of the rules that read what changed (promotion_of) --
     // the merge gate compares every rule over the whole repo for it.
@@ -1756,7 +1864,7 @@ fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
     let quick_all = split_rules(&options.enabled).quick;
     let paths = linted_paths(&staged, |p| root.join(p).exists());
     if !declaration_changed && (quick_all.is_empty() || paths.is_empty()) {
-        return Ok(Judged::unmeasured());
+        return Ok(Judged::unmeasured(baseline));
     }
     let timeout = options.timeout;
     let mut blocking = Blocking::default();
@@ -1773,7 +1881,7 @@ fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
         }
         None => scratch.path.clone(),
     };
-    let held = head_tree(root, &options.overlay, &home, &scratch.path, LOCK_WAIT).map_err(Stop::Failed)?;
+    let held = tree_at(root, baseline.rev(), &options.overlay, &home, &scratch.path, LOCK_WAIT).map_err(Stop::Failed)?;
     let tree = held.as_ref().map(|h| h.path.as_path());
     if tree.is_some() && !options.overlay.is_empty() {
         eprintln!("{}{} — measuring the HEAD tree with the current declarations ({}) (one time only)", PREFIX, BASELINE_TRAILER, options.overlay.join(", "));
@@ -1791,7 +1899,7 @@ fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
     let (head_paths, base, tip, paths) = if quick.is_empty() || paths.is_empty() {
         (Vec::new(), empty_report(), empty_report(), Vec::new())
     } else {
-        let removed = removed_paths(root).map_err(Stop::Failed)?;
+        let removed = removed_paths(root, &baseline).map_err(Stop::Failed)?;
         let head_paths: Vec<String> = tree
             .map(|t| {
                 paths
@@ -1807,7 +1915,7 @@ fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
         // A second run of the same stage (the same HEAD, staged contents, linter build, rules and declarations) reads both answers kept by the first instead of linting
         // the staged files again (quick_keys -- None = this run measures and keeps nothing; quick_answers_of names why in one line).
         let answers = held.as_ref().and_then(|h| h.answers.as_ref()).map(|a| a.with_file_name(QUICK_ANSWERS_DIR));
-        let keys = answers.as_ref().map(|_| quick_keys(options, &staged, &quick, &head_paths, &paths));
+        let keys = answers.as_ref().map(|_| quick_keys(options, &baseline, &staged, &quick, &head_paths, &paths));
         let keys = match keys {
             Some(Ok(keys)) => Some(keys),
             Some(Err(reason)) => {
@@ -1853,7 +1961,7 @@ fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
 
     // The rules a declaration change promoted, over the whole repo on both trees (measure_whole -- a kept answer is read instead of measuring again).
     let whole = match (&held, promotion.promoted.is_empty()) {
-        (Some(held), false) => Some(measure_whole(options, held, &promotion)?),
+        (Some(held), false) => Some(measure_whole(options, &baseline, held, &promotion)?),
         _ => None,
     };
     if let Some(whole) = &whole {
@@ -1869,7 +1977,7 @@ fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
     }
     let second = |head: bool| whole.as_ref().map(|w| (vec![".".to_string()], if head { w.head.clone() } else { w.tip.clone() }));
     let measurements = vec![joined(Side::Head, head_paths, base, second(true)), joined(Side::Tip, paths, tip, second(false))];
-    Ok(Judged { blocking, measurements })
+    Ok(Judged { blocking, measurements, baseline })
 }
 
 
@@ -2018,17 +2126,42 @@ mod tests {
         let head = Measurement::none(Side::Head);
         assert!(head.paths.is_empty() && head.violations.is_empty() && head.judged_rules.is_empty(), "{:?}", head);
 
-        let assessment = Assessment { code: 1, lines: ids(&["x"]), measurements: vec![head, stage] };
+        let assessment = Assessment { code: 1, lines: ids(&["x"]), measurements: vec![head, stage], baseline: Some(CommitBaseline::Head) };
         assert_eq!(
             report_of(Path::new("/r"), &assessment),
-            json!({ "root": "/r", "code": 1, "measurements": [
+            json!({ "root": "/r", "code": 1, "baseline": { "kind": "head", "rev": "HEAD" }, "measurements": [
                 { "target": "HEAD", "paths": [], "violations": [], "judged_rules": [] },
                 { "target": "stage", "paths": ["a.hy"], "violations": [hit], "judged_rules": ["DOEFF016", "NOQA001"] },
             ]})
         );
         // A run that was cut off or could not be measured has empty measurements (declaring that the exit code did not judge).
-        let cut = Assessment { code: 1, lines: Vec::new(), measurements: Vec::new() };
+        let cut = Assessment { code: 1, lines: Vec::new(), measurements: Vec::new(), baseline: None };
         assert_eq!(report_of(Path::new("/r"), &cut)["measurements"], json!([]));
+        assert_eq!(report_of(Path::new("/r"), &cut)["baseline"], Value::Null);
+        // A merge commit of main is compared from the merged commit, and the report says so.
+        let merged = Assessment { code: 0, lines: Vec::new(), measurements: Vec::new(), baseline: Some(CommitBaseline::MainMerge("abc".to_string())) };
+        assert_eq!(report_of(Path::new("/r"), &merged)["baseline"], json!({ "kind": "main_merge", "rev": "abc" }));
+    }
+
+    /// The baseline is the merged commit only for one commit that is on origin/main; every other merge in progress is compared from HEAD and says why.
+    #[test]
+    fn commit_hook_baseline_is_the_merged_commit_only_for_one_commit_on_origin_main() {
+        let one = vec!["a1".to_string()];
+        let two = vec!["a1".to_string(), "b2".to_string()];
+        assert_eq!(classify_baseline(&[], None), (CommitBaseline::Head, None));
+        assert_eq!(classify_baseline(&[], Some(true)), (CommitBaseline::Head, None));
+        assert_eq!(classify_baseline(&one, Some(true)), (CommitBaseline::MainMerge("a1".to_string()), None));
+        let (not_on_main, why) = classify_baseline(&one, Some(false));
+        assert_eq!(not_on_main, CommitBaseline::Head);
+        assert!(why.unwrap().contains("not on origin/main — comparing from HEAD"));
+        let (unknown, why) = classify_baseline(&one, None);
+        assert_eq!(unknown, CommitBaseline::Head);
+        assert!(why.unwrap().contains("comparing from HEAD"));
+        let (octopus, why) = classify_baseline(&two, Some(true));
+        assert_eq!(octopus, CommitBaseline::Head);
+        assert!(why.unwrap().contains("2 commits (an octopus merge) — comparing from HEAD"));
+        assert_eq!(CommitBaseline::Head.rev(), "HEAD");
+        assert_eq!(CommitBaseline::MainMerge("a1".to_string()).rev(), "a1");
     }
 
     #[test]

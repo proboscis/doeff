@@ -1677,9 +1677,10 @@ fn a_merge_commit_still_stops_on_what_the_merge_commit_adds() {
     assert!(!stderr.contains("from_main.py"), "{}", stderr);
 }
 
-/// Paired: a file the branch changed is the branch's own change, so its error stops the merge commit as it does a plain commit.
+/// The baseline is the merged commit, not HEAD and the merged commit together: an error the branch committed earlier in a file the merged commit does not have (it went in before,
+/// with HEAD as the baseline) is judged again and stops the merge commit. A plain HEAD comparison skips it, because the file is the same as HEAD's.
 #[test]
-fn a_merge_commit_still_stops_on_a_file_the_branch_changed() {
+fn a_merge_commit_stops_on_an_error_the_branch_already_committed() {
     let dir = merging_repo(&[("app/queue/from_main.py", RELATIVE_IMPORT)], &[("app/queue/own.py", RELATIVE_IMPORT)], true);
     let (code, stderr) = hook(dir.path(), &[]);
     assert_eq!(code, 1, "{}", stderr);
@@ -1695,4 +1696,102 @@ fn a_merge_of_a_commit_not_on_origin_main_keeps_comparing_from_head() {
     assert_eq!(code, 1, "{}", stderr);
     assert!(stderr.contains("app/queue/from_main.py:1: DOEFF016"), "{}", stderr);
     assert!(stderr.contains("comparing from HEAD"), "{}", stderr);
+}
+
+/// A merge of main and a second branch at once: MERGE_HEAD names two commits, so the comparison stays on HEAD and the hook says why.
+fn octopus_repo() -> tempfile::TempDir {
+    let dir = baseline_repo();
+    let root = dir.path();
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    git(root, &["commit", "-q", "--allow-empty", "-m", "feature"]);
+    git(root, &["checkout", "-q", "-b", "other", "main"]);
+    write(root, "app/queue/other.hy", "(defk other [] 1)\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "other"]);
+    git(root, &["checkout", "-q", "main"]);
+    write(root, "app/queue/from_main.py", RELATIVE_IMPORT);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "main"]);
+    git(root, &["update-ref", "refs/remotes/origin/main", "main"]);
+    git(root, &["checkout", "-q", "feature"]);
+    git(root, &["merge", "-q", "--no-commit", "main", "other"]);
+    assert_eq!(std::fs::read_to_string(root.join(".git/MERGE_HEAD")).unwrap().lines().count(), 2);
+    dir
+}
+
+#[test]
+fn an_octopus_merge_keeps_comparing_from_head_and_says_why() {
+    let dir = octopus_repo();
+    let (code, stderr) = hook(dir.path(), &[]);
+    assert_eq!(code, 1, "{}", stderr);
+    assert!(stderr.contains("app/queue/from_main.py:1: DOEFF016"), "{}", stderr);
+    assert!(stderr.contains("2 commits (an octopus merge) — comparing from HEAD"), "{}", stderr);
+}
+
+/// The read-only answer of `--print-commit-baseline`.
+fn commit_baseline(root: &Path) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_doeff-linter"))
+        .arg("--print-commit-baseline")
+        .current_dir(root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_WORK_TREE")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn main_sha(root: &Path) -> String {
+    let out = Command::new("git").args(["rev-parse", "main"]).current_dir(root).env_remove("GIT_DIR").output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// One call answers the baseline, the paths from it and whether they touch a declaration: a plain commit is compared from HEAD (git's own default).
+#[test]
+fn the_commit_baseline_of_a_plain_commit_is_head() {
+    let dir = baseline_repo();
+    write(dir.path(), "app/queue/main.hy", "(defk cycle [] 2)\n");
+    git(dir.path(), &["add", "app/queue/main.hy"]);
+    let answer = commit_baseline(dir.path());
+    assert_eq!(answer["baseline"], serde_json::json!({ "kind": "head", "rev": "HEAD" }), "{}", answer);
+    assert_eq!(answer["paths"], serde_json::json!(["app/queue/main.hy"]), "{}", answer);
+    assert_eq!(answer["declaration_changed"], false, "{}", answer);
+    assert_eq!(answer["why"], Value::Null, "{}", answer);
+}
+
+/// A merge commit of main: the baseline is the merged commit, and the paths are the branch's own (what main brought in is not among them).
+#[test]
+fn the_commit_baseline_of_a_merge_of_main_is_the_merged_commit_and_leaves_mains_files_out() {
+    let dir = merging_repo(&[("app/queue/from_main.py", RELATIVE_IMPORT)], &[("app/queue/own.hy", "(defk own [] 1)\n")], true);
+    let answer = commit_baseline(dir.path());
+    assert_eq!(answer["baseline"], serde_json::json!({ "kind": "main_merge", "rev": main_sha(dir.path()) }), "{}", answer);
+    assert_eq!(answer["paths"], serde_json::json!(["app/queue/own.hy"]), "{}", answer);
+    assert_eq!(answer["why"], Value::Null, "{}", answer);
+}
+
+/// A merge of a commit that is not on origin/main, and an octopus merge, are compared from HEAD (every file main brought in is among the paths), and the answer says why.
+#[test]
+fn the_commit_baseline_of_any_other_merge_is_head_and_says_why() {
+    let not_on_main = merging_repo(&[("app/queue/from_main.py", RELATIVE_IMPORT)], &[("app/queue/own.hy", "(defk own [] 1)\n")], false);
+    let answer = commit_baseline(not_on_main.path());
+    assert_eq!(answer["baseline"]["kind"], "head", "{}", answer);
+    assert!(answer["paths"].as_array().unwrap().iter().any(|p| p == "app/queue/from_main.py"), "{}", answer);
+    assert!(answer["why"].as_str().unwrap().contains("comparing from HEAD"), "{}", answer);
+
+    let octopus = octopus_repo();
+    let answer = commit_baseline(octopus.path());
+    assert_eq!(answer["baseline"]["kind"], "head", "{}", answer);
+    assert!(answer["why"].as_str().unwrap().contains("2 commits (an octopus merge)"), "{}", answer);
+}
+
+/// The report says what the stage was compared from.
+#[test]
+fn the_report_out_names_the_baseline_of_a_merge_commit() {
+    let dir = merging_repo(&[("app/queue/from_main.py", RELATIVE_IMPORT)], &[("app/queue/own.hy", "(defk own [] 1)\n")], true);
+    let file = dir.path().join(".git").join("report.json");
+    let (code, stderr) = hook(dir.path(), &["--report-out", &file.to_string_lossy()]);
+    assert_eq!(code, 0, "{}", stderr);
+    assert_eq!(read_report(&file)["baseline"], serde_json::json!({ "kind": "main_merge", "rev": main_sha(dir.path()) }));
 }
