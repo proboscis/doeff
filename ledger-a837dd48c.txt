@@ -1,0 +1,48 @@
+agora spot run: 予約の道 fine — 命令の種類 doeff/pytest/packages/doeff-records の直近 72h の実測(Pod 7 個)・近い記録 2 本は 3 本に足りず使わない・CPU は 1 回の平均の使用の p50 × 0.8(build と test の倍率)・memory は 1 回の時間の平均の p50 × 1.15(台の memory の不足で kill されたら山の 0.875 GiB で 1 度だけ置き直す)・時間の平均を持つPod 7 個・持たないPod 0 個・すぐ落ちた回(rc!=0・30 秒未満)の Pod 4 個を数えない。申告 --cpu 1 --memory 2、実行は --cpu 0.55 --memory 0.5
+命令の種類 doeff/pytest/packages/doeff-records の直近 72h の実測: 細かい種類 CPU p50 0.638 core(標本 38)・memory の山 p90 0.713 GiB(Pod 7)、粗い種類 CPU p50 0.971 core(標本 381)・memory の山 p90 1.67 GiB(Pod 55)
+agora spot run: 優先クラス agora-build (列 doeff・自動判定(build/test または長時間・高負荷 kind=test・p50=-s・CPU 0.55・mem 0.5Gi))
+agora spot run: ephemeral-storage 予約 1Gi・上限 24Gi (道 kind — 種類 test の記録 48 本の ephemeral-storage 山 p90 × 1.15)
+agora spot run: 台の大きさ large(置き場付きの命令は local SSD の置き場を持つ大きい台へ(小さい台では木が共有の NFS へ落ちる))
+agora lease: master の紹介 — worker personal(https://custodian-personal.taildd050.ts.net/lease/github)へ送り直す
+agora lease git-credential: leaseId=568bab0c-4ee6-4315-9853-571ba46eb70e expiresAt=2026-11-30T02:30:55Z
+agora-task-workflow: Workflow task-c2423ef612992320-11810c62b729 を出した(commit cd000db492e6・置き場 doeff-4b3435200e)
+task-run: 台 agora-ca-compute-vega-vvms の置き場 doeff-4b3435200e は空(台の disk の置き場は台ごと — 初めての keep の名か、前の回が別の台)— 置き場の copy が在れば戻し、無ければ依存から全部を組む(compile は sccache に在る分を写す)
+task-run: GitHub の token を借りた(持ち主 proboscis・repo 1 個・貸与 efdf8c6c-2378-48ba-9d00-6f029125d471・期限 2026-11-30T02:31:12Z)
+task-run: 貸与 1 回・1.3 秒(持ち主 1 個)
+task-run: git-bundle seed skipped (proboscis/doeff): mirror_warm — mirror が既に在る温かい台のため seed しない
+task-run: git mirror proboscis/doeff fetch 2.410s objects=0
+task-run: 木の取り寄せの内訳 mirror_seed=0.00s fetch=5.46s checkout=1.12s
+task-run: 木の取り寄せ 7 秒
+task-run: 依存の crate の台の cache /node-place/cargo-home に Cargo.lock の crate 386 個のうち 25 個が無い(cache が古いか、別の platform の crate)— 命令が要る分を crates.io から取り寄せる
+task-run: commit cd000db49 node agora-ca-compute-vega-vvms cores 16 置き場 doeff-4b3435200e(台の disk の置き場 agora-ca-compute-vega-vvms local-ssd 737G)
+Using CPython 3.14.3+freethreaded
+Creating virtual environment at: .venv
+   Building doeff-records @ file:///shared/w/doeff-4b3435200e/src/packages/doeff-records
+   Building doeff @ file:///shared/w/doeff-4b3435200e/src
+   Building doeff-core-effects @ file:///shared/w/doeff-4b3435200e/src/packages/doeff-core-effects
+   Building doeff-events @ file:///shared/w/doeff-4b3435200e/src/packages/doeff-events
+   Building doeff-time @ file:///shared/w/doeff-4b3435200e/src/packages/doeff-time
+   Building doeff-vm @ file:///shared/w/doeff-4b3435200e/src/packages/doeff-vm
+   Building doeff-hy @ file:///shared/w/doeff-4b3435200e/src/packages/doeff-hy
+   Building doeff-hy-pytest @ file:///shared/w/doeff-4b3435200e/src/packages/doeff-hy-pytest
+      Built doeff-time @ file:///shared/w/doeff-4b3435200e/src/packages/doeff-time
+      Built doeff-hy-pytest @ file:///shared/w/doeff-4b3435200e/src/packages/doeff-hy-pytest
+      Built doeff-events @ file:///shared/w/doeff-4b3435200e/src/packages/doeff-events
+      Built doeff @ file:///shared/w/doeff-4b3435200e/src
+      Built doeff-vm @ file:///shared/w/doeff-4b3435200e/src/packages/doeff-vm
+      Built doeff-hy @ file:///shared/w/doeff-4b3435200e/src/packages/doeff-hy
+      Built doeff-core-effects @ file:///shared/w/doeff-4b3435200e/src/packages/doeff-core-effects
+      Built doeff-records @ file:///shared/w/doeff-4b3435200e/src/packages/doeff-records
+Installed 20 packages in 11ms
+error: Failed to spawn: `pytest`
+  cause: No such file or directory (os error 2)
+task-run: 命令 72 秒 終了 code 2・cache 当たり 0 外れ 0
+task-run: 予約 CPU 0.55・memory 0.5Gi、実測の山 0.939 CPU・0.879 GiB
+task-run: cargo-sweep の前に使用中にする crates.io の crate の中間物が無い(置き場 /tree に .fingerprint が無い)— 守る unit 無しで掃除する
+task-run: 置き場の copy: 同じ key の copy を別の回が 231 秒前から置いている(書きが重なった) — hy-code-store の copy は置かない
+agora-task-workflow: task-c2423ef612992320-11810c62b729: Workflow 終了(Failed・exit 2) — retryStrategy.expression evaluated to false
+agora spot run: 予約の道 fine — 命令の種類 doeff/pytest/tests の直近 72h の実測(Pod 32 個)・CPU は 1 回の平均の使用の p50 × 0.8(build と test の倍率)・memory は 1 回の時間の平均の p50 × 1.15(台の memory の不足で kill されたら山の 1.875 GiB で 1 度だけ置き直す)・時間の平均を持つPod 32 個・持たないPod 0 個・すぐ落ちた回(rc!=0・30 秒未満)の Pod 4 個を数えない。申告 --cpu 1 --memory 2、実行は --cpu 1 --memory 0.375
+命令の種類 doeff/pytest/tests の直近 72h の実測: 細かい種類 CPU p50 1 core(標本 201)・memory の山 p90 1.59 GiB(Pod 32)、粗い種類 CPU p50 0.97 core(標本 384)・memory の山 p90 1.67 GiB(Pod 56)
+agora spot run: 優先クラス agora-build (列 doeff・自動判定(build/test または長時間・高負荷 kind=test・p50=-s・CPU 1・mem 0.375Gi))
+agora spot run: ephemeral-storage 予約 1Gi・上限 24Gi (道 kind — 種類 test の記録 48 本の ephemeral-storage 山 p90 × 1.15)
+agora spot run: 台の大きさ large(置き場付きの命令は local SSD の置き場を持つ大きい台へ(小さい台では木が共有の NFS へ落ちる))
