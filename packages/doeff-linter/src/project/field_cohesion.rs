@@ -3,14 +3,16 @@
 //! Both judge a type against its version at the base (`base` = the base's version of the same file; None = the file is new, so every type in it is new):
 //! - DOEFF215 (Wide): a new type wider than `WIDTH_LIMIT` fields, or an existing type that gained fields and is wider than `WIDTH_LIMIT` after the change. A sum is
 //!   judged per variant: one more variant is one more case, not one more fact, so only a variant's payload counts. The fields past the limit (a new type) or the grown
-//!   ones (an existing type) pass only with an approval `ledger = "fields"` at the base for each (key `<rel>::<Type>`, value the field).
+//!   ones (an existing type) pass only with an approval `ledger = "fields"` at the base for each (key `<rel>::<Type>`, value the field). An existing type that only
+//!   moves fields it already had into new part types of the same file does not grow in this sense (`splits_into_parts`): it gains no fact, and a wide type can be
+//!   narrowed one part at a time. Each new part is a new type, so the limit applies to the part itself.
 //! - DOEFF216 (UnusedInModule): a field an existing type gained that no function body of the type's own module reads or writes — the fact rides on this type for another
 //!   module (a deterministic stand-in for LCOM4 ≥ 2). A module without function bodies (a `:types-only` layer, a module of types only) is not judged: its types are read
 //!   elsewhere by design. A new type is not judged either: its fields are its design, which DOEFF212's evidence answers.
 
 use doeff_indexer::hy_index::reader::{Form, Node, Reader};
 
-use super::design_evidence::{live, payload_members, shapes_of, tokenize_rust, Hit, Problem, RecordShape, ShapeKind, TokenKind};
+use super::design_evidence::{live, payload_members, shapes_of, tokenize_rust, FieldShape, Hit, Problem, RecordShape, ShapeKind, TokenKind};
 use super::ledger_guard::{ApprovalLedger, BaseApprovals};
 
 /// The most fields a type may have (a record's fields, or a variant's payload members).
@@ -29,7 +31,8 @@ pub fn judge(rel: &str, source: &str, base: Option<&str>, approvals: &BaseApprov
         let was = base_shapes.iter().find(|b| b.name == shape.name && b.kind == shape.kind);
         let key = format!("{}::{}", rel, shape.name);
         let hit = |problem: Problem| Hit { name: shape.name.clone(), start: shape.start, end: shape.end, problem };
-        let (width, past) = past_the_limit(shape, was);
+        let split = was.is_some_and(|was| splits_into_parts(shape, was, &shapes, &base_shapes));
+        let (width, past) = if split { (shape.fields.len(), Vec::new()) } else { past_the_limit(shape, was) };
         let unapproved: Vec<String> = past.into_iter().filter(|f| !approvals.covers(ApprovalLedger::Fields, &key, f)).collect();
         if !unapproved.is_empty() {
             hits.push(hit(Problem::Wide { width, fields: unapproved }));
@@ -79,6 +82,34 @@ fn past_the_limit(shape: &RecordShape, was: Option<&RecordShape>) -> (usize, Vec
             (widest, past)
         }
     }
+}
+
+/// Whether the change to an existing record only moves fields it had into part types: the record has fewer fields than at the base (`was`), each field it gained is spelled
+/// exactly as a type the change added to the same file (`shapes` = the file now, `base_shapes` = the file at the base) and is the only field of that type, each part has
+/// at least two fields, and the parts' fields together are exactly the fields the record lost (`same_fact`) — none missing, none added, none in two parts.
+fn splits_into_parts(shape: &RecordShape, was: &RecordShape, shapes: &[RecordShape], base_shapes: &[RecordShape]) -> bool {
+    if shape.kind == ShapeKind::Enum || shape.fields.len() >= was.fields.len() {
+        return false;
+    }
+    let absent_from = |other: &RecordShape, field: &FieldShape| !other.fields.iter().any(|f| f.name == field.name);
+    let gained: Vec<&FieldShape> = shape.fields.iter().filter(|f| absent_from(was, f)).collect();
+    let lost: Vec<&FieldShape> = was.fields.iter().filter(|f| absent_from(shape, f)).collect();
+    let part_of = |field: &FieldShape| {
+        let name = field.type_text.as_deref()?;
+        let added = !base_shapes.iter().any(|b| b.name == name);
+        shapes.iter().find(|s| added && s.name == name && s.kind == shape.kind && s.fields.len() >= 2)
+    };
+    let Some(parts) = gained.iter().map(|f| part_of(f)).collect::<Option<Vec<&RecordShape>>>() else { return false };
+    let distinct = parts.iter().enumerate().all(|(i, part)| parts[..i].iter().all(|earlier| earlier.name != part.name));
+    let held: Vec<&FieldShape> = parts.iter().flat_map(|part| part.fields.iter()).collect();
+    distinct && !held.is_empty() && held.len() == lost.len() && lost.iter().all(|l| held.iter().filter(|h| same_fact(l, h)).count() == 1)
+}
+
+/// Whether two fields state the same fact: the same name, the same spelled type, and the same admission of an absent value. An untyped field and a positional one (the
+/// members of a tuple struct are named `0`, `1`, …) cannot be shown to be the same fact, so neither matches.
+fn same_fact(a: &FieldShape, b: &FieldShape) -> bool {
+    let positional = a.name.chars().all(|c| c.is_ascii_digit());
+    !positional && a.name == b.name && a.type_text.is_some() && a.type_text == b.type_text && a.optional == b.optional
 }
 
 /// The name a grown field is spelled by in code (`Variant.member` → `member`).
@@ -308,6 +339,91 @@ mod tests {
         assert_eq!(problems("core/m.hy", &retyped, Some(seven), &BaseApprovals::default()), vec![]);
         let shrunk = seven.replace(" (#^ str g)", "");
         assert_eq!(problems("core/m.hy", &shrunk, Some(seven), &BaseApprovals::default()), vec![]);
+    }
+
+    /// A record of eight fields, the first four of which state how its body is written.
+    const WIDE_BASE: &str = "(defrecord Started (#^ int dropped) (#^ (| str None) refusal) (#^ Backlog backlog) (#^ (| Writer None) writer) (#^ str e) (#^ str f) (#^ str g) (#^ str h))\n";
+    const BODY_PART: &str = "(defrecord Body (#^ int dropped) (#^ (| str None) refusal) (#^ Backlog backlog) (#^ (| Writer None) writer))\n";
+    const REST: &str = "(#^ str e) (#^ str f) (#^ str g) (#^ str h)";
+
+    /// The width hits of a change from `WIDE_BASE` (a module of types only, so DOEFF216 has nothing to judge).
+    fn width_hits(parts: &str, fields: &str) -> Vec<(String, usize)> {
+        let now = format!("{}(defrecord Started {})\n", parts, fields);
+        problems("core/started_types.hy", &now, Some(WIDE_BASE), &BaseApprovals::default())
+            .into_iter()
+            .map(|(name, problem)| match problem {
+                Problem::Wide { width, .. } => (name, width),
+                other => panic!("only the width is judged here: {:?}", other),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn moving_fields_of_a_wide_type_into_a_new_part_passes() {
+        assert_eq!(width_hits(BODY_PART, &format!("(#^ Body body) {}", REST)), vec![], "8 → 5 fields");
+        // Still wide after the change: 8 → 7 fields, two of them moved.
+        let pair = "(defrecord Body (#^ int dropped) (#^ (| str None) refusal))\n";
+        assert_eq!(width_hits(pair, &format!("(#^ Body body) (#^ Backlog backlog) (#^ (| Writer None) writer) {}", REST)), vec![], "8 → 7 fields");
+        // Two parts in one change: 8 → 6 fields.
+        let two = "(defrecord Body (#^ int dropped) (#^ (| str None) refusal))\n(defrecord Pen (#^ Backlog backlog) (#^ (| Writer None) writer))\n";
+        assert_eq!(width_hits(two, &format!("(#^ Body body) (#^ Pen pen) {}", REST)), vec![], "8 → 6 fields, two parts");
+    }
+
+    #[test]
+    fn a_change_that_is_not_only_a_move_is_still_wide() {
+        let kept = "(#^ Backlog backlog) (#^ (| Writer None) writer)";
+        let pair = "(defrecord Body (#^ int dropped) (#^ (| str None) refusal))\n";
+        let all = "(#^ int dropped) (#^ (| str None) refusal) (#^ Backlog backlog) (#^ (| Writer None) writer)";
+        let started = |width: usize| vec![("Started".to_string(), width)];
+        let refused: [(&str, String, String, usize); 11] = [
+            ("a field is only added", String::new(), format!("{} {} (#^ str i)", all, REST), 9),
+            ("a lost field is nowhere", pair.to_string(), format!("(#^ Body body) (#^ Backlog backlog) {}", REST), 6),
+            ("the total stays the same", String::new(), format!("(#^ int dropped) (#^ (| str None) refusal) (#^ Backlog backlog) (#^ str i) {}", REST), 8),
+            ("an unrelated field rides along", BODY_PART.to_string(), format!("(#^ Body body) (#^ str i) {}", REST), 6),
+            ("the part is wrapped in an option", pair.to_string(), format!("(#^ (| Body None) body) {} {}", kept, REST), 7),
+            ("the part is wrapped in a tuple", pair.to_string(), format!("(#^ (get tuple #(Body ...)) body) {} {}", kept, REST), 7),
+            ("the part has a new field", "(defrecord Body (#^ int dropped) (#^ (| str None) refusal) (#^ str new))\n".to_string(), format!("(#^ Body body) {} {}", kept, REST), 7),
+            (
+                "a field is in two parts",
+                format!("{}(defrecord Pen (#^ int dropped) (#^ Backlog backlog) (#^ (| Writer None) writer))\n", pair),
+                format!("(#^ Body body) (#^ Pen pen) {}", REST),
+                6,
+            ),
+            (
+                "a part has one field",
+                format!("{}(defrecord Pen (#^ Backlog backlog))\n", pair),
+                format!("(#^ Body body) (#^ Pen pen) (#^ (| Writer None) writer) {}", REST),
+                7,
+            ),
+            ("a moved field has another type", "(defrecord Body (#^ str dropped) (#^ (| str None) refusal))\n".to_string(), format!("(#^ Body body) {} {}", kept, REST), 7),
+            ("a moved field loses its absent value", "(defrecord Body (#^ int dropped) (#^ str refusal))\n".to_string(), format!("(#^ Body body) {} {}", kept, REST), 7),
+        ];
+        for (why, parts, fields, width) in &refused {
+            assert_eq!(width_hits(parts, fields), started(*width), "{}", why);
+        }
+        // Two fields of one part, and a part the base already had.
+        assert_eq!(width_hits(pair, &format!("(#^ Body body) (#^ Body again) (#^ Backlog backlog) {}", REST)), started(7), "two fields of one part");
+        let had = format!("{}{}", pair, WIDE_BASE);
+        let now = format!("{}(defrecord Started (#^ Body body) {} {})\n", pair, kept, REST);
+        assert_eq!(problems("core/started_types.hy", &now, Some(&had), &BaseApprovals::default()).len(), 1, "a part the base had");
+    }
+
+    #[test]
+    fn a_part_past_the_limit_is_refused_as_a_new_type() {
+        let part = "(defrecord Body (#^ int dropped) (#^ (| str None) refusal) (#^ Backlog backlog) (#^ (| Writer None) writer) (#^ str e) (#^ str f))\n";
+        assert_eq!(width_hits(part, "(#^ Body body) (#^ str g) (#^ str h)"), vec![("Body".to_string(), 6)]);
+    }
+
+    #[test]
+    fn a_rust_struct_is_split_under_the_same_condition() {
+        let base = "pub struct Started { pub a: u8, pub b: Option<u8>, pub c: u8, pub d: u8, pub e: u8, pub f: u8, pub g: u8 }\n";
+        let split = "pub struct Body { pub a: u8, pub b: Option<u8> }\npub struct Started { pub body: Body, pub c: u8, pub d: u8, pub e: u8, pub f: u8, pub g: u8 }\n";
+        assert_eq!(problems("intent/src/started.rs", split, Some(base), &BaseApprovals::default()), vec![]);
+        let retyped = split.replace("pub b: Option<u8> }", "pub b: u8 }");
+        assert_eq!(problems("intent/src/started.rs", &retyped, Some(base), &BaseApprovals::default()).len(), 1, "the absent value is lost");
+        let tuple_base = "pub struct Started(u8, u8, u8, u8, u8, u8, u8);\n";
+        let tuple = "pub struct Body(u8, u8);\npub struct Started { pub body: Body, pub c: u8, pub d: u8, pub e: u8, pub f: u8, pub g: u8 }\n";
+        assert_eq!(problems("intent/src/started.rs", tuple, Some(tuple_base), &BaseApprovals::default()).len(), 1, "positional fields are not shown to be the same fact");
     }
 
     #[test]
