@@ -152,16 +152,18 @@ fn names_a_trait(toks: &Toks<'_>, at: usize, open: usize) -> bool {
     false
 }
 
-/// The type an `impl … {` block is for (`impl<T> Trait for Type<T>` → Type) and the index of its `{`.
+/// The type an `impl … {` block is for (`impl<T> Trait for Type<T>` → Type) and the index of its `{`. The type ends where `where` begins: a path in a bound (`where S::Future: Send`) is not the type.
 fn impl_target(toks: &Toks<'_>, at: usize) -> (Option<String>, Option<usize>) {
     let mut j = at + 1;
-    let (mut angle, mut target) = (0i32, None::<String>);
+    let (mut angle, mut target, mut in_where) = (0i32, None::<String>, false);
     while j < toks.tokens.len() && !(angle == 0 && toks.punct(j, '{')) && !toks.punct(j, ';') {
         match &toks.tokens[j].kind {
             TokenKind::Punct('<') => angle += 1,
             TokenKind::Punct('>') if !toks.punct(j.saturating_sub(1), '-') => angle -= 1,
+            TokenKind::Ident(name) if angle == 0 && name == "where" => in_where = true,
+            _ if in_where => {}
             TokenKind::Ident(name) if angle == 0 && name == "for" => target = None,
-            TokenKind::Ident(name) if angle == 0 && name != "dyn" && name != "where" && target.is_none() => target = Some(name.clone()),
+            TokenKind::Ident(name) if angle == 0 && name != "dyn" && target.is_none() => target = Some(name.clone()),
             TokenKind::Punct(':') if angle == 0 && toks.punct(j + 1, ':') => target = None,
             _ => {}
         }
