@@ -87,6 +87,24 @@ pub struct DefinitionSettings {
     pub deff_reason_marker: String,
     pub tags: TagReading,
     pub test_paths: Vec<String>,
+    /// Places only DOEFF126 adds to this population (`[tool.doeff-linter.bare_calls]`; None if absent).
+    pub bare_call_places: Option<ProgramSleepSettings>,
+}
+
+/// `[tool.doeff-linter.bare_calls]` — places where only DOEFF126 (a bare defk call) judges, on top of the population of `definitions` (the other definition-style rules,
+/// DOEFF110-112 and 119, are not applied there — a package whose definitions are not yet written in the repo's style still has its bare defk calls refused).
+/// Needs `definitions` (the rule is judged with that population's tag reading).
+#[derive(Debug, Deserialize, Serialize, Default, Clone)]
+pub struct BareCallsSection {
+    /// Locations to judge (dirs from the repo root; a trailing `*` is a prefix match). If empty, all of the repo's Hy.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Locations to exclude (written the same as paths).
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// Path segments to exclude (exact match of a dir name).
+    #[serde(default)]
+    pub exclude_parts: Vec<String>,
 }
 
 /// `[tool.doeff-linter.program_sleep]` — the population of DOEFF210 (a Hy program does not sleep on the wall clock) = the locations of programs.
@@ -343,6 +361,7 @@ pub struct ProjectSections<'a> {
     pub services: Option<&'a ServicesSection>,
     pub definitions: Option<&'a DefinitionsSection>,
     pub program_sleep: Option<&'a ProgramSleepSection>,
+    pub bare_calls: Option<&'a BareCallsSection>,
     pub test_sleep: Option<&'a TestSleepSection>,
 }
 
@@ -371,7 +390,15 @@ impl ProjectSettings {
             deff_reason_marker: section.deff_reason_marker.clone().unwrap_or_else(|| super::DEFAULT_REASON_MARKER.to_string()),
             tags: tag_reading(sections.tags, sections.layers.and_then(|l| l.function_definers.as_ref())),
             test_paths: section.test_paths.clone(),
+            bare_call_places: sections.bare_calls.map(|places| ProgramSleepSettings {
+                paths: places.paths.iter().map(|p| normalize_dir(p)).collect(),
+                exclude: places.exclude.iter().map(|p| normalize_dir(p)).collect(),
+                exclude_parts: places.exclude_parts.iter().cloned().collect(),
+            }),
         });
+        if sections.bare_calls.is_some() && sections.definitions.is_none() {
+            problems.push("bare_calls: DOEFF126 adds these places to the population of the definition rules — write [tool.doeff-linter.definitions] too".to_string());
+        }
         let program_sleep = sections.program_sleep.map(|section| ProgramSleepSettings {
             paths: section.paths.iter().map(|p| normalize_dir(p)).collect(),
             exclude: section.exclude.iter().map(|p| normalize_dir(p)).collect(),

@@ -5,7 +5,7 @@
 use crate::project::layers::{LayersSection, PathPatterns, RolesSection, TagsSection};
 use crate::project::settings::{
     EnvironmentNamesSection, LawEntry, ProjectSections, ProjectSettings, RawSideEffectsSection, RegistrySection, ServicesSection, DefinitionsSection,
-    ProgramSleepSection,
+    BareCallsSection, ProgramSleepSection,
     TestSleepSection,
 };
 use crate::models::Severity;
@@ -78,6 +78,10 @@ pub struct Config {
     /// Population of the rules on how definitions are written (DOEFF110 defn prohibition, 111 reasons for deff, 112 required tags) -- `[tool.doeff-linter.definitions]`
     #[serde(default)]
     pub definitions: Option<DefinitionsSection>,
+
+    /// Places only DOEFF126 (a bare defk call) adds to the population of `definitions` -- `[tool.doeff-linter.bare_calls]`
+    #[serde(default)]
+    pub bare_calls: Option<BareCallsSection>,
 
     /// Population of "a Hy program does not sleep on the wall clock" (DOEFF210) = where programs live -- `[tool.doeff-linter.program_sleep]`
     #[serde(default)]
@@ -376,6 +380,7 @@ impl Config {
             services: self.services.as_ref(),
             definitions: self.definitions.as_ref(),
             program_sleep: self.program_sleep.as_ref(),
+            bare_calls: self.bare_calls.as_ref(),
             test_sleep: self.test_sleep.as_ref(),
         })
     }
