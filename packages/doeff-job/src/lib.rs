@@ -59,6 +59,7 @@ fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(declaration::spec_of_declaration, m)?)?;
     m.add_function(wrap_pyfunction!(declaration::program_row_refusal, m)?)?;
     m.add_function(wrap_pyfunction!(declaration::binary_row_refusal, m)?)?;
+    m.add_function(wrap_pyfunction!(declaration::sim_start_refusal, m)?)?;
     m.add_function(wrap_pyfunction!(declaration::raw_entry_refusal, m)?)?;
     m.add_function(wrap_pyfunction!(declaration::identity_hash, m)?)?;
     m.add_function(wrap_pyfunction!(declaration::declared_runtime_env, m)?)?;
