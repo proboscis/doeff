@@ -44,7 +44,10 @@ Macro digest = digest of the closure of the macro function's code (:class:`_Walk
 - Import targets inside functions, targets of hy.R calls, and modules under a package: import them and include the attributes named in the name table (covering the whole module
   by file would also cover doeff_hy.macros, which defhandler imports in its body, and any line change in macros.hy would go cold). Verification
   runs in the middle of reading the .pyc (in the middle of an import), so an import target inside a function is a branch not taken at expansion time and may fail by requiring a module that is in the middle of a circular
-  import — when it fails, only the name is included.
+  import — when it fails, only the name is included. A target that is simply not installed (an optional dependency such as ``pydantic_core`` imported inside
+  ``OpaqueJson.__get_pydantic_core_schema__`` in an environment without pydantic) fails the same way in every process, so it enters the digest as a fixed
+  ``absent`` marker and does not make the digest in-the-middle (:class:`NotImportable`) — before, every record whose closure reached such a function got a None row
+  that the next check could never compare, and the module was recompiled at every root.
 - Digest of in-the-middle-of-import state: a digest where the walk hit a module in the middle of an import (its namespace not yet complete)
   or a module that cannot be imported depends on the progress of imports — which process read what in which order
   (doeff_hy._outcome_forms in deff's closure cannot be imported while doeff_hy.record is being read from a .pyc, and in a process where loading is finished
@@ -790,7 +793,9 @@ def _remembered(
     if entry is not None and any(each.readings.missed for each in walkers):
         # so that the next process's walk of the same macro does not re-read the code
         _write_facts(entry, {sha: facts for each in walkers for sha, facts in each.readings.used.items()})
-    modules = tuple(sorted({name for each in walkers for name in (*each.files, *each.unimportable)}))
+    modules = tuple(
+        sorted({name for each in walkers for name in (*each.files, *each.unimportable, *each.absent)})
+    )
     if any(each._mut_environment for each in walkers):
         # A digest that hit an environment variable read does not capture the environment variable values — mark it unverifiable and do not remember it. Decide this before the in-the-middle-of-import state
         # (rows in an in-the-middle state are compared by file and would not notice a difference in environment variables).
@@ -805,7 +810,8 @@ def _remembered(
         for path in sorted({path for each in walkers for path in each.files.values()})
         if (state := _state_now(path)) is not None
     )
-    has_unimportable = any(bool(each.unimportable) for each in walkers)
+    # An absent module has no file state, so the cross-process digest cache (keyed by file states) could not notice it being installed — do not share it.
+    has_unimportable = any(bool(each.unimportable) or bool(each.absent) for each in walkers)
     _REMEMBERED[key] = RememberedDigest(subject, states, closure, has_unimportable=has_unimportable)
     return closure
 
@@ -934,10 +940,16 @@ def _macro_now(table: str, module_name: str, name: str) -> FunctionType | None:
 
 @dataclass(frozen=True)
 class NotImportable:
-    """A module that could not be imported for the digest (the name, and the Hy or import failure text)."""
+    """A module that could not be imported for the digest (the name, and the Hy or import failure text).
+
+    ``absent`` is true when the module itself (or a package above it) is not installed in this environment — the import target of an optional dependency
+    inside a function, e.g. ``import pydantic_core`` inside ``__get_pydantic_core_schema__``, in an environment without pydantic. That failure does not
+    depend on import progress, so it enters the digest as a fixed marker (an environment that installs the module walks it and gets a different digest).
+    Other failures (a module in the middle of a circular import, a module whose body raises) may depend on import order and stay partial."""
 
     module: str
     reason: str
+    absent: bool = False
 
 
 def _import_for_digest(module_name: str) -> ModuleType | NotImportable:
@@ -951,7 +963,14 @@ def _import_for_digest(module_name: str) -> ModuleType | NotImportable:
     try:
         return importlib.import_module(module_name)
     except (ImportError, HyError) as error:
-        return NotImportable(module_name, f"{type(error).__name__}: {error}")
+        return NotImportable(module_name, f"{type(error).__name__}: {error}", _is_absent(module_name, error))
+
+
+def _is_absent(module_name: str, error: BaseException) -> bool:
+    """Whether the import failed because the module itself or a package above it is not installed (not found on the import path) — a failure that does not
+    depend on import order. A ModuleNotFoundError for some other module (raised by the target's body) is not this case."""
+    missing = error.name if isinstance(error, ModuleNotFoundError) else None
+    return isinstance(missing, str) and (module_name == missing or module_name.startswith(missing + "."))
 
 
 def _imported(module_name: str) -> ModuleType | None:
@@ -2154,6 +2173,8 @@ class _Walker:
         self.files: dict[str, str] = {}
         #: Names of modules that could not be imported (only the name goes into the digest, and it is covered by the record's file rows).
         self.unimportable: set[str] = set()
+        #: Names of modules not installed in this environment (NotImportable.absent — a fixed marker in the digest; listed among the modules the record depends on).
+        self.absent: set[str] = set()
         #: Whether it met a module in the middle of an import or a module that cannot be imported, or whether a file read from the current disk differs from when the module was executed
         #: (that digest depends on import progress or on stale in-process values, so it is neither remembered nor put in the record).
         self._mut_partial = False
@@ -2314,6 +2335,11 @@ class _Walker:
             case ModuleType() as module:
                 self._module(module, names)
                 return module
+            case NotImportable(absent=True):
+                # Not installed here: a fixed marker, not an in-the-middle state (NotImportable.absent) — the digest stays comparable.
+                self._feed("absent", module_name)
+                self.absent.add(module_name)
+                return None
             case NotImportable():
                 self._feed("unimportable", module_name)
                 self.unimportable.add(module_name)

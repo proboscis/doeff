@@ -590,6 +590,42 @@ def bytecode_dependency_modules(path: str, pyc: bytes) -> frozenset[str] | None:
     )
 
 
+def bytecode_incomparable_reason(path: str, pyc: bytes) -> str | None:
+    """One line naming why :func:`bytecode_dependency_modules` cannot judge a Hy .pyc by its modules (it answers None) — the body is not code, there is no record,
+    the record is of another Hy version, or rows whose digest cannot be compared (``environment-read`` = the closure reads an environment variable, always stale;
+    ``None`` = the walk hit a module in the middle of an import or one whose import failed for a reason that may depend on import order). None exactly when
+    :func:`bytecode_dependency_modules` answers a set. So the tool that precompiles bytecode writes the reason into the preparation log instead of rebaking the
+    module silently at every root."""
+    if not is_hy_source(path):
+        return None
+    from doeff_hy_bytecode_guard import _records as records  # load only when the tool reports a Hy .pyc
+    import marshal  # load only when a Hy .pyc is encountered
+
+    try:
+        code = marshal.loads(pyc[records.PYC_HEADER_BYTES :])
+    except (EOFError, ValueError, TypeError) as error:
+        return f"the .pyc body cannot be read ({type(error).__name__})"
+    if not isinstance(code, CodeType):
+        return "the .pyc body is not code"
+    record = _record_of(code)
+    if record is None:
+        return "the code carries no macro record"
+    if record.hy_version != _hy_version():
+        return f"the record was made for Hy {record.hy_version} (now {_hy_version()})"
+    from doeff_hy_bytecode_guard import _macro_use as macro_use  # load only when a record of this version is reported
+
+    rows = (
+        *((f"macro {used.module}:{used.name}", used.digest) for used in record.macros),
+        *((f"value {value.module}:{value.name}", value.digest) for value in record.values),
+    )
+    named = [
+        f"{row} digest={'environment-read' if digest == macro_use.ENVIRONMENT_READ else 'None'}"
+        for row, digest in rows
+        if digest is None or digest == macro_use.ENVIRONMENT_READ
+    ]
+    return "; ".join(named) if named else None
+
+
 def _store_key(fullname: str, path: str, source: bytes) -> str:
     """The code key determined by the source contents (the key and ordering are defined in one place, code_store -- one key holds entries per macro environment)."""
     from doeff_hy_bytecode_guard import _code_store as code_store  # load only when using the store
