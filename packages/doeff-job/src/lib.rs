@@ -13,6 +13,8 @@ pub mod stop;
 #[cfg(feature = "python")]
 pub mod declaration;
 #[cfg(feature = "python")]
+pub mod entry_probe;
+#[cfg(feature = "python")]
 pub mod job_spec;
 #[cfg(feature = "python")]
 pub mod launch;
@@ -61,6 +63,9 @@ fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(declaration::binary_row_refusal, m)?)?;
     m.add_function(wrap_pyfunction!(declaration::sim_start_refusal, m)?)?;
     m.add_function(wrap_pyfunction!(declaration::sim_program_path, m)?)?;
+    m.add_function(wrap_pyfunction!(entry_probe::probed_job, m)?)?;
+    m.add_function(wrap_pyfunction!(entry_probe::probe_refusal, m)?)?;
+    m.add("PROBE_ARGS", PyTuple::new(m.py(), entry_probe::PROBE_ARGS)?)?;
     m.add_function(wrap_pyfunction!(declaration::raw_entry_refusal, m)?)?;
     m.add_function(wrap_pyfunction!(declaration::identity_hash, m)?)?;
     m.add_function(wrap_pyfunction!(declaration::declared_runtime_env, m)?)?;
