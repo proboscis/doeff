@@ -304,7 +304,7 @@
   {:pre [(: beat Beat) (: procs str)] :post [(: % dict)] :tags {:context "doeff-cluster-test" :role "program"}}
   "筋書き 3: 持ち主の違う 3 本(宣言に在る kept・退いた process だけが残る old・宣言から消えた gone)と、知らない層の頼みを起こし、拍を
    回して gone だけが止まる事、退いた世代の宣言では止めない事、old の退いた process が終わると old も止まる事を見る。"
-  (<- kept HostedProcess (launched-one "kept" "clis"))
+  (<- kept HostedProcess (launched-one "kept" "turns"))
   (<- old HostedProcess (launched-one "old"))
   (<- gone HostedProcess (launched-one "gone"))
   (<- refused (| HostedProcess HostedRefused) (launched-one "kept" "nope"))
@@ -336,7 +336,7 @@
   ;; 層の cgroup.procs の代役(素の file — 置き方の sh が自分の pid を書く)。
   (val procs (str (/ tmp-path "clis.procs")))
   (.write-text (Path procs) "")
-  (<- settings HostedSettings (settings-of tmp-path {"clis" procs}))
+  (<- settings HostedSettings (settings-of tmp-path {"turns" procs}))
   (val beat (Beat None (WorldView :codes #() :processes #())))
   (val seen (! (on-real-host tmp-path settings (HostedCell) (owner-absent-scene beat procs) beat)))
   (val kept (get seen "kept"))
@@ -344,7 +344,7 @@
   (val gone (get seen "gone"))
   ;; 層: kept は層の cgroup.procs へ自分の pid を書いてから起きた。知らない層は断る。
   (assert (= (.split (get seen "placed")) [(str kept.pid)]) seen)
-  (assert (= kept.layer "clis") kept)
+  (assert (= kept.layer "turns") kept)
   (assert (isinstance (get seen "refused") HostedRefused) seen)
   ;; 退いた世代の宣言の間は 3 本とも残る。
   (assert (= (sorted (gfor p (get seen "held") p.id)) (sorted [kept.id old.id gone.id])) seen)
@@ -375,12 +375,12 @@
   {:pre [] :post [(: % dict)] :tags {:context "doeff-cluster-test" :role "program"}}
   "筋書き 4(子に controller を配る層): 層そのものへの頼みは起こす前に断られ、子を名指す頼みは子の cgroup.procs へ移ってから起き、
    子の cgroup.procs へ書けない頼みは命令を走らせずに終わって、移る先と断りの文が一覧の detail に載る。"
-  (<- direct (| HostedProcess HostedRefused) (launched-one "turn-host" "clis"))
+  (<- direct (| HostedProcess HostedRefused) (launched-one "turn-host" "turns"))
   (<- placed HostedProcess
-      (LaunchHosted (HostedLaunch :argv #("sleep" "300") :owner "turn-host" :layer "clis" :subgroup "c-one"
+      (LaunchHosted (HostedLaunch :argv #("sleep" "300") :owner "turn-host" :layer "turns" :subgroup "c-one"
                                   :env #((EnvEntry :name "PATH" :value (os.environ.get "PATH" ""))))))
   (<- broken HostedProcess
-      (LaunchHosted (HostedLaunch :argv #("sleep" "300") :owner "turn-host" :layer "clis" :subgroup "c-broken"
+      (LaunchHosted (HostedLaunch :argv #("sleep" "300") :owner "turn-host" :layer "turns" :subgroup "c-broken"
                                   :env #((EnvEntry :name "PATH" :value (os.environ.get "PATH" ""))))))
   (<- unplaced HostedProcess (ended-view broken.id WAIT-SECONDS))
   (<- (StopHosted placed.id))
@@ -392,11 +392,11 @@
   {:skip-if (not LINUX) :skip-reason NOT-LINUX}
   ;; 層 clis の代役: 子に cpu を配る cgroup(cgroup.subtree_control = cpu)。子 c-broken の cgroup.procs は dir にして書きを断らせる
   ;; (kernel の EBUSY の代役 — 書けない移る先)。
-  (val layer (/ tmp-path "clis"))
+  (val layer (/ tmp-path "turns"))
   (.mkdir (/ layer "c-broken" "cgroup.procs") :parents True)
   (.write-text (/ layer "cgroup.subtree_control") "cpu\n")
   (.write-text (/ layer "cgroup.procs") "")
-  (<- settings HostedSettings (settings-of tmp-path {"clis" (str (/ layer "cgroup.procs"))}))
+  (<- settings HostedSettings (settings-of tmp-path {"turns" (str (/ layer "cgroup.procs"))}))
   (val seen (! (on-real-host tmp-path settings (HostedCell) (inner-layer-scene))))
   (val direct (get seen "direct"))
   (val placed (get seen "placed"))

@@ -76,6 +76,7 @@
 (import doeff_cluster._worker.core.env_rules [oom-kills-of])
 (import doeff_cluster._worker.core.load_rules [keep-line-of])
 (import doeff_cluster._shared.core.compartment_rules [compartment-files held-limit-bytes])
+(import doeff_cluster._shared.core.layer_names [LOCAL-CMDS-LAYER layer-counterpart])
 
 (val EVICTION-LINE-LOG "worker: 追い出しの線を読めた")
 (val EVICTION-UNREAD-LOG "worker: 追い出しの線を読めない")
@@ -150,25 +151,12 @@
   (#^ str dir)
   (#^ int cap-bytes)
   (setv #^ str meminfo-path "/proc/meminfo")
-  (setv #^ str name "commands"))
+  (setv #^ str name LOCAL-CMDS-LAYER))
 
 
 (defrecord EvictionSettings
-  "追い出しの線の読みの設定(入口が起動の時に 1 度だけ作る — 頭の註): api = 自区画の API server の URL・token-file = ServiceAccount の
-   token の file・node = この worker の Pod が置かれた Node の名・pods-dir = kubepods の cgroup の dir(host の cgroupfs の mount の中 —
-   worker/core/eviction_rules の pods-dir-of)・host-root = host の cgroupfs の mount の場所(root の memory.stat を読む)・jobs-dir = jobs の
-   層の dir(None = 層が無い — 線を数えて見張りに渡すだけ)・jobs-cap-bytes = jobs の層の memory.max の宣言の静的な値(None = 上限なし)・
-   jobs-ceiling-bytes = jobs の層の天井の機体の宣言(None = 宣言が無い — 線と container の中の空きを読めた回も宣言の静的な値で切る・
-   worker/core/eviction_rules の頭の註の jobs の層の天井。在る時は jobs-cap-bytes 以上で clis も在る)・node-read-seconds = Node の宣言を読み直す間(kubelet の設定は kubelet の起動し直しでしか替わらない)・node-retry-seconds = 読めなかった
-   後に試し直す間・margin-bytes = jobs の層の上限に残す余裕の床(機体の宣言 WORKER_EVICTION_MARGIN — 無ければ worker/core/
-   eviction_rules の EVICTION-MARGIN-BYTES)・prepare-dir = 準備の層の dir(None = 層が無い — keeper は準備を jobs の層で起こす)・
-   prepare-cap-bytes = 準備の層の memory.max の宣言の静的な値(prepare-dir が在る時は必ず在る)・room-file = keeper の読む準備の空きの
-   file(None = keeper の無い worker か準備の層が無い — 書かない)・clis = 会話の CLI の層の掛け直しの設定(None = 掛け直さない — 天井の
-   宣言が無い機体)・commands = 命令の層の掛け直しの設定(None = 層の宣言に commands の memory.max が無い機体)・version-file = keeper の
-   読む版の file(None = keeper の世代でない — 準備を待つ間の取り置きをしない)・own-version = この世代の版(version-file と組で在る)・
-   retired-file = keeper がこの世代を退かせる時に置く印の file(None = keeper の世代でない — 印を読まない・頭の註の退いた世代)・
-   layers-dir = cgroup の層の dir の親(層 <名> は layers-dir/<名> — 持つ区画の上限を書く所・ADR-DOE-CLUSTER-005 R3。None = 書かない)・
-   block-dir = host の block の device の dir(zram<N>/mm_stat を読み、機体の線の使いに足す — worker/core/eviction_rules の頭の註)。"
+  "追い出しの線の読みの設定(入口が起動の時に 1 度だけ作る — 頭の註): api/token-file/node/pods-dir/host-root、jobs-dir/cap/ceiling、
+   prepare-dir/cap/room-file、margin-bytes、turns(clis)と local-cmds(commands)の設定、keeper の版・退き印、layers-dir、block-dir。"
   {:check [(> node-read-seconds 0) (> node-retry-seconds 0) (>= margin-bytes 0) (or (is jobs-cap-bytes None) (>= jobs-cap-bytes 0))
            (= (is prepare-dir None) (is prepare-cap-bytes None)) (or (is prepare-cap-bytes None) (>= prepare-cap-bytes 0))
            (or (is clis None) (is-not jobs-dir None)) (= (is version-file None) (is own-version None))
@@ -577,7 +565,7 @@
    限る層を掛け直して取り置きを数える(box-layers-held)。clis の使いを読めない・書けない回は前の上限を残し、その上限 − 床を貸しのまま引く。上限が床を越えた
    時と床へ戻った時に 1 行言う。答え = 書けない・読めない訳(\"\" = 書いた)。"
   (setv cell.box None cell.clis-lend-limit None cell.clis-reclaim None cell.clis-held-lend None)
-  (<- read (| LayerMemory str) (layer-read "clis" clis.dir False))
+  (<- read (| LayerMemory str) (layer-read (posixpath.basename clis.dir) clis.dir False))
   (when (isinstance read str)
     (setv cell.clis-current None
           cell.lent (if (is cell.clis-limit None) 0 (max 0 (- cell.clis-limit clis.floor-bytes))))
@@ -660,7 +648,7 @@
   (var current None)
   (var working None)
   (var jobs None)
-  (<- jobs-read (| LayerMemory str) (layer-read "jobs" settings.jobs-dir False))
+  (<- jobs-read (| LayerMemory str) (layer-read (posixpath.basename settings.jobs-dir) settings.jobs-dir False))
   (if (isinstance jobs-read str)
       (:= failure jobs-read)
       (do (:= jobs jobs-read) (:= current jobs-read.current-bytes) (:= working jobs-read.held-bytes)))
@@ -946,10 +934,7 @@
 
 (defk compartments-written [settings cell]
   {:pre [(: settings EvictionSettings) (: cell EvictionCell)] :post [(: % None)] :tags {:context "worker" :role "protocol"}}
-  "持つ区画(cell.compartments — heartbeat の返事の写し)を層の cgroup の file へ写すため(ADR-DOE-CLUSTER-005 R3): 区画ごとに memory.max =
-   memoryLimitMiB、守る区画は memory.min = memoryMiB も。前に書けた中身と同じ file は書かない(値が変わった時だけ書く)。空の区画の列は
-   何も書かない(kernel に在る値は残る — R2)。層の dir の親を知らない設定は書かない。書けた file の組が替わった時と、失敗の訳が替わった時に
-   1 行言う。"
+  "持つ区画を層の cgroup の file へ写すため(R3・切り替えの間は対の別名 dir も試す)。値が変わった時だけ書く。"
   (when (is settings.layers-dir None)
     (return None))
   (<- files tuple (compartment-files cell.compartments settings.layers-dir))
@@ -958,7 +943,13 @@
   (for [#(path text) files]
     (if (= (.get cell.compartment-files path) text)
         (:= written-now (| written-now {path text}))
-        (do (<- written (| FileFailed None) (WriteText path text))
+        (do (<- first (| FileFailed None) (WriteText path text))
+            (var written first)
+            (when (isinstance written FileFailed)
+              (<- alt (| str None) (layer-counterpart (posixpath.basename (posixpath.dirname path))))
+              (when alt
+                (<- alt-w (| FileFailed None) (WriteText (posixpath.join settings.layers-dir alt (posixpath.basename path)) text))
+                (when (not (isinstance alt-w FileFailed)) (:= written None))))
             (if (isinstance written FileFailed)
                 (:= failure (or failure (.format "{} に {} を書けない: {}" path text written.detail)))
                 (:= written-now (| written-now {path text}))))))

@@ -47,9 +47,9 @@
 (val ALLOCATABLE (* 20749400 1024))
 (val PODS-MAX (- CAPACITY (* 7 GIB)))
 (val NODE-A-LAYOUT (+ "worker:memory.min=256M,cpu.weight=1000 services:memory.min=256M,cpu.weight=1000 jobs:memory.max=10752M,cpu.weight=100 "
-                     "clis:memory.max=1536M,cpu.weight=100 commands:memory.max=1536M,cpu.weight=100 exec:memory.max=512M,cpu.weight=1000"))
+                     "turns:memory.max=1536M,cpu.weight=100 commands:memory.max=1536M,cpu.weight=100 exec:memory.max=512M,cpu.weight=1000"))
 (val NODE-C-LAYOUT (+ "worker:memory.min=1G,cpu.weight=1000 services:memory.min=24G,cpu.weight=1000 jobs:memory.max=8G,cpu.weight=100 "
-                      "clis:memory.max=10G,cpu.weight=100 commands:memory.max=4608M,cpu.weight=100 exec:memory.max=512M,cpu.weight=1000"))
+                      "turns:memory.max=10G,cpu.weight=100 commands:memory.max=4608M,cpu.weight=100 exec:memory.max=512M,cpu.weight=1000"))
 (val CONTAINER-MAX (* 22 GIB))
 (val FLOOR (* 1536 MIB))
 (val CEILING (* 6 GIB))
@@ -58,7 +58,7 @@
 (val PODS (+ HOST "/kubepods.slice"))
 (val OWN (+ PODS "/kubepods-burstable.slice/kubepods-burstable-pod1.slice/cri-containerd-1.scope"))
 (val JOBS (+ OWN "/jobs"))
-(val CLIS (+ OWN "/clis"))
+(val CLIS (+ OWN "/turns"))
 (val COMMANDS (+ OWN "/commands"))
 (val EXEC (+ OWN "/exec"))
 (val TOKEN "/sa/token")
@@ -183,8 +183,8 @@
 
 (deftest test-the-container-room-counts-the-other-limited-layers-and-bounds-the-jobs-layer
   ;; jobs と clis の外の限る層: node-a は commands 1536M・exec 512M・node-c は commands 4608M・exec 512M。
-  (<- node-a-layers tuple (layout-limited-layers NODE-A-LAYOUT #("jobs" "clis")))
-  (<- node-c-layers tuple (layout-limited-layers NODE-C-LAYOUT #("jobs" "clis")))
+  (<- node-a-layers tuple (layout-limited-layers NODE-A-LAYOUT #("jobs" "turns")))
+  (<- node-c-layers tuple (layout-limited-layers NODE-C-LAYOUT #("jobs" "turns")))
   (assert (= node-a-layers #((LimitedLayer :name "commands" :cap-bytes FLOOR) (LimitedLayer :name "exec" :cap-bytes (* 512 MIB))))
           node-a-layers)
   (assert (= (sum (gfor l node-c-layers l.cap-bytes)) (* 5120 MIB)) node-c-layers)
@@ -880,7 +880,7 @@
 ;; --- 上に載る系が clis に残させる余白(eviction_rules の頭の註の帳面の 2')------------------------------------------------------------
 
 ;; 上に載る系が書く余白の file(模擬の path)と、その値(3 GiB — 上に載る系の急ぎの仕事 3 本ぶん)。
-(val KEPT-FILE "/run/upper/clis-kept-bytes")
+(val KEPT-FILE "/run/upper/turns-kept-bytes")
 (val KEPT (* 3 GIB))
 
 

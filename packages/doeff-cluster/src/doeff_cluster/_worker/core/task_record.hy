@@ -40,8 +40,8 @@
 
 ;; 行の形の版(欄を替えたら上げる — 読み手は知らない版の行を読まずに数える)。
 (val TASK-RECORD-VERSION 1)
-;; 欄 layer の値(task を置く jobs の層 — worker/core/job_cgroup の「job ごとの子」の親)。
-(val TASK-RECORD-LAYER "jobs")
+;; 欄 layer の値(task を置く tasks の層 — worker/core/job_cgroup の「job ごとの子」の親)。
+(val TASK-RECORD-LAYER "tasks")
 ;; 行の scope の名(OTLP の InstrumentationScope — 送り手の名乗り)。
 (val TASK-RECORD-SCOPE "doeff.task-record")
 ;; 行の id の 16 進の字数。

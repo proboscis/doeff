@@ -81,7 +81,7 @@
 (deftest test-the-static-jobs-cap-and-the-pods-cgroup-are-read-from-the-declarations
   (<- cap (| int None) (layer-memory-max NODE-A-LAYOUT "jobs"))
   (<- services (| int None) (layer-memory-max NODE-A-LAYOUT "services"))
-  (<- missing (| int None) (layer-memory-max NODE-A-LAYOUT "clis"))
+  (<- missing (| int None) (layer-memory-max NODE-A-LAYOUT "turns"))
   (assert (= #(cap services missing) #((* 10752 MIB) None None)))
   (<- systemd (| str None) (pods-dir-of OWN HOST))
   (<- cgroupfs (| str None) (pods-dir-of "/host/cgroup/kubepods/burstable/pod1/abc" "/host/cgroup/"))

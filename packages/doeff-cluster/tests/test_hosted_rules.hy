@@ -53,15 +53,15 @@
 
 
 (deftest test-a-layer-is-chosen-only-when-the-worker-declares-layers
-  (val layers {"clis" "/cg/clis/cgroup.procs"})
-  (<- named (| str None HostedRefused) (hosted-layer-procs layers "clis"))
-  (assert (= named "/cg/clis/cgroup.procs") named)
+  (val layers {"turns" "/cg/turns/cgroup.procs"})
+  (<- named (| str None HostedRefused) (hosted-layer-procs layers "turns"))
+  (assert (= named "/cg/turns/cgroup.procs") named)
   (<- unasked (| str None HostedRefused) (hosted-layer-procs layers None))
   (assert (is unasked None) unasked)
   (<- unknown (| str None HostedRefused) (hosted-layer-procs layers "jobs"))
   (assert (isinstance unknown HostedRefused) unknown)
   ;; 層の宣言の無い worker(native の機体・macOS)は今の置き方のまま。
-  (<- bare (| str None HostedRefused) (hosted-layer-procs None "clis"))
+  (<- bare (| str None HostedRefused) (hosted-layer-procs None "turns"))
   (assert (is bare None) bare))
 
 
@@ -84,7 +84,7 @@
 
 
 (deftest test-the-socket-line-round-trips-each-request-and-answer
-  (val launch (LaunchHosted (HostedLaunch :argv #("cli-shim" "--x") :owner "turn-host" :layer "clis"
+  (val launch (LaunchHosted (HostedLaunch :argv #("cli-shim" "--x") :owner "turn-host" :layer "turns"
                                           :env #((EnvEntry :name "A" :value "1") (EnvEntry :name "B" :value "2")))))
   (for [#(request ask) #(#(launch (HostedAsk :op "launch" :launch launch.launch))
                            #((StopHosted "h-0001020304050607") (HostedAsk :op "stop" :id "h-0001020304050607"))
@@ -97,7 +97,7 @@
   (assert (isinstance broken HostedRefused) broken)
   (<- shapeless (| HostedAsk HostedRefused) (hosted-request-of "{\"v\": 1, \"op\": \"launch\"}"))
   (assert (isinstance shapeless HostedRefused) shapeless)
-  (val process (HostedProcess :id "h-0001020304050607" :pid 42 :owner "turn-host" :layer "clis" :place "/p" :started-ms 7))
+  (val process (HostedProcess :id "h-0001020304050607" :pid 42 :owner "turn-host" :layer "turns" :place "/p" :started-ms 7))
   (<- one str (hosted-answer-text process))
   (<- read-one (| HostedProcess HostedRefused tuple) (hosted-answer-of one False))
   (assert (= read-one process) read-one)
@@ -118,29 +118,29 @@
 
 
 (deftest test-a-subgroup-names-a-child-of-the-layer-and-odd-names-are-refused
-  (val procs "/cg/clis/cgroup.procs")
+  (val procs "/cg/turns/cgroup.procs")
   (<- same (| str HostedRefused) (hosted-subgroup-procs procs None))
   (assert (= same procs) same)
   (<- child (| str HostedRefused) (hosted-subgroup-procs procs "c-01ABC_x"))
-  (assert (= child "/cg/clis/c-01ABC_x/cgroup.procs") child)
+  (assert (= child "/cg/turns/c-01ABC_x/cgroup.procs") child)
   (for [odd ["../up" "a/b" "" "x.procs" (* "a" 121)]]
     (<- refused (| str HostedRefused) (hosted-subgroup-procs procs odd))
     (assert (isinstance refused HostedRefused) #(odd refused))))
 
 
 (deftest test-a-cgroup-that-hands-controllers-to-children-is-refused-with-its-path
-  (<- refused (| HostedRefused None) (inner-node-refusal "/cg/clis/cgroup.procs" "cpu\n"))
+  (<- refused (| HostedRefused None) (inner-node-refusal "/cg/turns/cgroup.procs" "cpu\n"))
   (assert (isinstance refused HostedRefused) refused)
-  (assert (in "/cg/clis" refused.detail) refused)
+  (assert (in "/cg/turns" refused.detail) refused)
   (assert (in "EBUSY" refused.detail) refused)
-  (<- leaf (| HostedRefused None) (inner-node-refusal "/cg/clis/c-1/cgroup.procs" "\n"))
+  (<- leaf (| HostedRefused None) (inner-node-refusal "/cg/turns/c-1/cgroup.procs" "\n"))
   (assert (is leaf None) leaf))
 
 
 (deftest test-the-unplaced-line-is-read-only-from-the-unplaced-exit
-  (val output (+ "x\n" UNPLACED-MARK " tee: /cg/clis/cgroup.procs: Device or resource busy\n"))
+  (val output (+ "x\n" UNPLACED-MARK " tee: /cg/turns/cgroup.procs: Device or resource busy\n"))
   (<- detail (| str None) (unplaced-detail UNPLACED-CODE output))
-  (assert (= detail "tee: /cg/clis/cgroup.procs: Device or resource busy") detail)
+  (assert (= detail "tee: /cg/turns/cgroup.procs: Device or resource busy") detail)
   (<- other (| str None) (unplaced-detail 1 output))
   (assert (is other None) other)
   (<- silent (| str None) (unplaced-detail UNPLACED-CODE "no mark\n"))
@@ -148,16 +148,16 @@
 
 
 (deftest test-the-subgroup-and-the-detail-round-trip-on-the-socket-line-and-the-record
-  (<- asked str (hosted-request-text (LaunchHosted (HostedLaunch :argv #("a") :owner "turn-host" :layer "clis" :subgroup "c-1"))))
+  (<- asked str (hosted-request-text (LaunchHosted (HostedLaunch :argv #("a") :owner "turn-host" :layer "turns" :subgroup "c-1"))))
   (<- ask (| HostedAsk HostedRefused) (hosted-request-of asked))
   (assert (= ask.launch.subgroup "c-1") ask)
-  (val process (HostedProcess :id "h-0001020304050607" :pid 7 :owner "turn-host" :layer "clis" :place "/p" :started-ms 1 :ended True
+  (val process (HostedProcess :id "h-0001020304050607" :pid 7 :owner "turn-host" :layer "turns" :place "/p" :started-ms 1 :ended True
                               :exit-code UNPLACED-CODE :subgroup "c-1" :detail "tee: /cg: busy"))
   (<- text str (hosted-answer-text process))
   (<- back (| HostedProcess HostedRefused tuple) (hosted-answer-of text False))
   (assert (= back process) back)
   (<- record HostedRecord (record-of-owner "h-0001020304050607" "turn-host"))
-  (val placed (HostedRecord :id record.id :pid 10 :start-ticks 5 :owner "turn-host" :layer "clis" :place record.place :started-ms 1
+  (val placed (HostedRecord :id record.id :pid 10 :start-ticks 5 :owner "turn-host" :layer "turns" :place record.place :started-ms 1
                             :generation "0123456789ab" :subgroup "c-1"))
   (<- body str (record-text placed))
   (<- read (record-of body))

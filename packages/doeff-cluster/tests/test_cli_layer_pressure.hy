@@ -4,7 +4,7 @@
 ;;       層の file を読めない間はその欄だけを外す(機体の測りは名乗り続ける)
 ;;   (2) coordinator は欄を Worker の記録に写して GET /state に出し、名簿の読み(runner-facts-of-view)が RunnerFact.cli-cpu-some-avg10 にする。
 ;;       欄の無い担い手は None(0 に倒さない)。負の値は本文の形の誤り
-;;   (3) 層の file の置き場は、層の宣言に clis が在り層の親の dir が在る機体だけ <層の親>/clis/cpu.pressure(無い機体は読まない)
+;;   (3) 層の file の置き場は、層の宣言に clis が在り層の親の dir が在る機体だけ <層の親>/turns/cpu.pressure(無い機体は読まない)
 ;;   (4) task の置き先は読まない — 同じ機体の task の空きは欄の有無で変わらない
 ;; 失敗ケース = 機体の PSI や task の層の PSI を CLI の層の値として名乗る・読めない間に前の値を名乗る・欄の無い担い手を 0 と読む。
 (require doeff-hy.macros [deff deftest <- val])
@@ -46,19 +46,19 @@
     (! (machine-load-of STAT-B MEMINFO CPU-PSI MEMORY-PSI None 1000 :cli-cpu-pressure "full avg10=1.00\n")))
   (assert (= (str e.value) "会話の CLI の層の cpu.pressure に some の avg10 が無いか数でない") e.value)
   ;; load-paths-under は層の file を LoadPaths にそのまま運ぶ(既定は読まない)。
-  (<- under LoadPaths (load-paths-under "/proc" "/sys/fs/cgroup/jobs/cpu.pressure" :cli-cpu-pressure "/sys/fs/cgroup/clis/cpu.pressure"))
-  (assert (= under.cli-cpu-pressure "/sys/fs/cgroup/clis/cpu.pressure") under)
+  (<- under LoadPaths (load-paths-under "/proc" "/sys/fs/cgroup/jobs/cpu.pressure" :cli-cpu-pressure "/sys/fs/cgroup/turns/cpu.pressure"))
+  (assert (= under.cli-cpu-pressure "/sys/fs/cgroup/turns/cpu.pressure") under)
   (<- bare LoadPaths (load-paths-under "/proc" None))
   (assert (is bare.cli-cpu-pressure None) bare))
 
 
 (deftest test-the-cli-layer-file-is-read-only-where-the-layout-declares-the-layer
   (<- declared (| str None) (cli-layer-cpu-pressure {"DOEFF_WORKER_CGROUP_DIR" "/sys/fs/cgroup/worker"
-                                                     "WORKER_CGROUP_LAYOUT" "services:memory.min=24G jobs:memory.max=10G clis:memory.max=8G"}))
-  (assert (= declared "/sys/fs/cgroup/worker/clis/cpu.pressure") declared)
+                                                     "WORKER_CGROUP_LAYOUT" "services:memory.min=24G jobs:memory.max=10G turns:memory.max=8G"}))
+  (assert (= declared "/sys/fs/cgroup/worker/turns/cpu.pressure") declared)
   ;; 層の宣言に clis が無い機体・層の親の dir を知らない機体は読まない。
   (<- no-layer (| str None) (cli-layer-cpu-pressure {"DOEFF_WORKER_CGROUP_DIR" "/sys/fs/cgroup/worker" "WORKER_CGROUP_LAYOUT" "jobs:memory.max=10G"}))
-  (<- no-dir (| str None) (cli-layer-cpu-pressure {"WORKER_CGROUP_LAYOUT" "clis:memory.max=8G"}))
+  (<- no-dir (| str None) (cli-layer-cpu-pressure {"WORKER_CGROUP_LAYOUT" "turns:memory.max=8G"}))
   (<- nothing (| str None) (cli-layer-cpu-pressure {}))
   (assert (= #(no-layer no-dir nothing) #(None None None))))
 
