@@ -5,7 +5,8 @@
 //!   * a change to a crate that already has that debt and does not deepen it gives no `meso-*` finding, and a test file's `use super::*;` is not one;
 //!   * a table of `pub const`s of one type gaining a row is not `meso-depth-degraded`, while a module of thin `pub fn`s gaining one still is;
 //!   * a shallow module that lost lines is not `meso-depth-degraded`, whatever another file gained, while one whose lines went to another file (of its crate
-//!     or of another, under other names too) is.
+//!     or of another, under other names too) is;
+//!   * a changed module holding a char literal outside ASCII is measured, not a panic.
 
 use std::path::Path;
 use std::process::Command;
@@ -267,6 +268,17 @@ fn a_shallow_module_that_only_deletes_lines_without_growing_another_file_is_not_
         &[("pkg/src/lib.rs", lib), ("pkg/src/service.rs", &shallow_service(10, 4)), ("pkg/src/other.rs", other_was)],
         &[("pkg/src/service.rs", &shallow_service(10, 2)), ("pkg/src/other.rs", other_now), ("pkg/src/other_test.rs", test_added)],
         &["pkg/src/service.rs", "pkg/src/other.rs", "pkg/src/other_test.rs"],
+    );
+    assert_eq!(findings, vec![]);
+}
+
+#[test]
+fn a_changed_module_with_a_char_literal_outside_ascii_is_measured() {
+    let service = |count: usize| format!("{}pub fn is_colon(c: char) -> bool {{\n    c == ':' || c == '：'\n}}\n", shallow_service(count, 4));
+    let findings = depth_findings_of_change(
+        &[("pkg/src/lib.rs", "//! The crate.\npub mod service;\n"), ("pkg/src/service.rs", &service(11))],
+        &[("pkg/src/service.rs", &service(10))],
+        &["pkg/src/service.rs"],
     );
     assert_eq!(findings, vec![]);
 }

@@ -337,8 +337,8 @@ pub(super) fn tokenize_rust(source: &str) -> Vec<Token> {
                 if i < len && bytes[i] == b'\'' {
                     i += 1;
                 }
-            } else if i + 1 < len && bytes[i + 1] == b'\'' {
-                i += 2;
+            } else if let Some(one) = source[i..].chars().next().filter(|one| source[i + one.len_utf8()..].starts_with('\'')) {
+                i += one.len_utf8() + 1;
             } else {
                 while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
@@ -366,10 +366,11 @@ pub(super) fn tokenize_rust(source: &str) -> Vec<Token> {
             tokens.push(Token { kind: TokenKind::Literal, start, end: i });
             continue;
         }
-        // Punctuation
+        // Punctuation (one char, not one byte: a token ends where a char ends, so its text can be sliced)
+        let Some(one) = source[i..].chars().next() else { break };
         let start = i;
-        i += 1;
-        tokens.push(Token { kind: TokenKind::Punct(b as char), start, end: i });
+        i += one.len_utf8();
+        tokens.push(Token { kind: TokenKind::Punct(one), start, end: i });
     }
 
     tokens
@@ -1250,6 +1251,15 @@ mod tests {
         let fields: Vec<(&str, Option<&str>, bool)> = shapes[0].fields.iter().map(|f| (f.name.as_str(), f.type_text.as_deref(), f.optional)).collect();
         assert_eq!(fields, vec![("card", Some("str"), false), ("merged-at", Some("(| str None)"), true)]);
         assert_eq!(shapes[0].canonical(), "card: str\nmerged-at: (| str None)\n", "a defrecord has no kind line (the Hy ledgers keep their fingerprints)");
+    }
+
+    #[test]
+    fn a_token_of_a_rust_source_ends_where_a_char_ends() {
+        let source = "fn f<'a>(c: char, s: &'a str) -> bool { c == '：' || c == 'x' || c == '\\n' } // 註\n： é";
+        let texts: Vec<&str> = tokenize_rust(source).iter().map(|t| &source[t.start..t.end]).collect();
+        let literals: Vec<&str> = texts.iter().copied().filter(|text| text.starts_with('\'')).collect();
+        assert_eq!(literals, ["'a", "'a", "'：'", "'x'", "'\\n'"]);
+        assert_eq!(texts[texts.len() - 3..], ["}", "：", "é"], "a char outside ASCII outside a literal is one token");
     }
 
     #[test]
