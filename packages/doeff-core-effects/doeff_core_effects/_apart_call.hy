@@ -30,6 +30,23 @@
 ;;;   - How to choose: a single pure computation whose entrance is visible -> Compute (compute_effects.hy - has a pool and meters). A blocking call of a driver -> offloaded
 ;;;     (offloaded_call.hy). A program that the user decides on and that computes for a long time while emitting effects -> run-apart (one thread per call, no limit and no meter -
 ;;;     the same shape as ThreadPerCall, so do not use it per request).
+;;;     A program of several tasks, or one whose cleanup performs effects -> run-apart-scheduled (next item).
+;;;   - run-apart-scheduled = a factory of a handler that gives the program a scheduler of its own on the other thread. run-apart sends every effect back, so a program that spawns
+;;;     tasks has them run by the firing run, and each of its scheduler effects costs the firing run a step. Here the other thread's VM holds (scheduled (outlet (Try (program)))):
+;;;     the scheduler effects and everything the program's own handlers answer stay on the other thread, and only an effect that gets past them crosses.
+;;;       - Several tasks of the program may wait for answers at once, so each crossing effect is answered by a task of its own in the firing run (spawn site "apart:<effect type>"); a long
+;;;         answer holds up only the task that asked.
+;;;       - RunOutside(program) runs a program at the firing site on purpose, past the program's own handlers. It is how the program waits for a Task, Future or Promise of the firing run
+;;;         ((RunOutside (Wait task))) and completes one: handles belong to the scheduler that made them and mean nothing (or another task) to the other one.
+;;;       - An effect that crosses must not carry a program or a handle that belongs to the other thread's scheduler: the firing run would run or wait for it there.
+;;;       - Cancelling the firing task cancels the root task of the program's scheduler. The lane keeps answering until the program has unwound, so effects in its finally blocks work,
+;;;         and the firing task ends after that. Cancelling a task of the program cancels the task that answers it, and waits for that one to unwind; an answer that was made before the
+;;;         cancellation arrived is handed over (the next wait raises), so a resource it acquired is not lost. An effect asked by a task that is already cancelled is answered by a task
+;;;         in the same state, so cleanup behaves as it does without the bridge: what does not wait, and what is shielded, is done.
+;;;       - holds-virtual-clock: a virtual clock moves when its run has nothing to do, and cannot see that another thread still computes. With True the firing run's clock stands still while the
+;;;         program can still take a step, and moves once every task of the program waits for an answer. The program reports each such moment, which costs the firing run a step, so
+;;;         leave it False (the default) on a real clock.
+;;;       - Give the program its own clock, state, file handlers and so on inside the call where they can live there. What has to exist once per process stays at the firing site.
 ;;; Where the mechanism comes from (precedents): waiting on an externally completed promise follows the same practice as offloaded in offloaded_call.hy; starting a fresh VM is the same as
 ;;; run-detached in offloaded_call.hy. Unlike Compute (pure programs only), the program may emit effects.
 (require doeff-hy.macros [defk deff <- val])
@@ -42,7 +59,12 @@
 (import doeff.program [ProgramHandler handler :as raw-handler])
 (import doeff [PyVM])
 (import collections.abc [Callable])
-(import doeff_core_effects._scheduler [CreateExternalPromise ExternalPromise Wait TaskCancelledError])
+(import collections [deque])
+(import doeff [EffectBase Pass])
+(import doeff_core_effects._scheduler [AcquireSemaphore Cancel CompletePromise CreateExternalPromise CreatePromise CreateSemaphore Discard
+                                       ExternalPromise FailPromise Gather Promise Race ReleaseSemaphore Semaphore ShieldEnter ShieldExit Spawn
+                                       Task TaskCancelledError TaskCompleted TaskPriority Wait _SchedulerIntrospection
+                                       scheduled shielded])
 (import doeff_core_effects._handlers [try-handler])
 
 (val MODULE-TAGS {:context "scheduler" :role "foundation"})
@@ -203,3 +225,400 @@
 ;; around that (the reading of the body wrapper by doeff-effect-analyzer - same as records-signal-handler in doeff_records).
 (setv run-apart.__doeff_handles__ #()
       run-apart.__doeff_effects__ #(CreateExternalPromise Wait))
+
+
+;; --- run-apart-scheduled (header note) ------------------------------------------------------------------------------------------------
+
+(defclass [(dataclass :frozen True)] RunOutside [EffectBase]
+  "Run program at the site where run-apart-scheduled was applied, past the handlers inside it (header note). Answer = the program's answer; its exception is raised."
+  (#^ (| Program EffectBase) program))
+
+
+;; The effects the program's own scheduler answers. The two semaphore effects also carry semaphores of other owners (a cluster's), which are not the scheduler's - own-scheduler-answers?.
+(val SCHEDULER-EFFECTS #(Spawn TaskCompleted Wait Gather Race Cancel Discard ShieldEnter ShieldExit CreatePromise CompletePromise FailPromise
+                         CreateExternalPromise CreateSemaphore _SchedulerIntrospection))
+
+
+(deff own-scheduler-answers? [effect]  ; cannot be a defk: asked by a raw handler for every effect
+  {:pre [(: effect EffectBase)] :post [(: % bool)]}
+  "Whether the scheduler on the other thread answers effect (a semaphore effect: only for a semaphore that scheduler made)."
+  (if (isinstance effect #(AcquireSemaphore ReleaseSemaphore))
+      (isinstance effect.semaphore Semaphore)
+      (isinstance effect SCHEDULER-EFFECTS)))
+
+
+(defrecord OutletValue
+  "The answer of a crossing effect: value = what the firing site answered."
+  (#^ object value))
+
+
+(defrecord OutletError
+  "The answer of a crossing effect: error = what the firing site raised (TaskCancelledError when the answering task was cancelled)."
+  (#^ BaseException error))
+
+
+(defclass OutletAsk []
+  "One crossing effect. It is a resource shared by both threads, so not a value type. effect = the effect / reply = the external promise of the program's scheduler that takes the
+   outcome / cancelled = the asking task was already cancelled when it asked (the effect is part of its cleanup) / outcome = the outcome once made (under the lane's lock) /
+   late = the promise that takes the outcome after the asking task was cancelled (the cancellation ended reply)."
+  (deff __init__ [self effect reply cancelled]  ; cannot be a defk: initialization of a resource class
+    {:pre [(: self OutletAsk) (: effect (| Program EffectBase)) (: reply ExternalPromise) (: cancelled bool)] :post [(: % None)]}
+    (setv self.effect effect
+          self.reply reply
+          self.cancelled cancelled
+          self.outcome None
+          self.late None)))
+
+
+(defrecord OutletWithdrawn
+  "The task that asked was cancelled: ask = the effect whose answering task is to be cancelled."
+  (#^ OutletAsk ask))
+
+
+(defrecord OutletQuiet
+  "Every task of the program waits for an answer: seen = the number of answers the program had taken by then (OutletLane.given counts the ones handed over)."
+  (#^ int seen))
+
+
+(defrecord OutletStirred
+  "An answer was handed to a program that had been quiet (wakes the firing task so that it holds the clock again).")
+
+
+(defclass OutletLane []
+  "The lane between the firing task and the scheduler on the other thread. It is a resource, so not a value type. messages = what the firing task has not taken yet / armed = the external
+   promise the firing task waits on / asks = the crossing effects without an outcome / stop = the promise that cancels the program / stopping = the stop was asked for /
+   given, seen = the answers handed to the program and taken by it / stirred = the promise the quiet reporter waits on / ready = a completed promise (outlet-handler asks with it whether the task is cancelled) / closed = the firing task has left.
+   holds-clock = whether quiet moments are reported. The lock guards all of them; promises are completed outside it."
+
+  (deff __init__ [self holds-clock]  ; cannot be a defk: initialization of a resource class
+    {:pre [(: self OutletLane) (: holds-clock bool)] :post [(: % None)]}
+    (setv self.lock (threading.Lock)
+          self.holds-clock holds-clock
+          self.messages (deque)
+          self.armed None
+          self.asks (set)
+          self.stop None
+          self.stopping False
+          self.given 0
+          self.seen 0
+          self.stirred None
+          self.ready None
+          self.closed False))
+
+  (deff open? [self]  ; cannot be a defk: called by the scheduler's stall check
+    {:pre [(: self OutletLane)] :post [(: % bool)]}
+    "Whether the firing task still answers (the program's wait for an answer is not a stall while it does)."
+    (not self.closed))
+
+  (deff send [self message]  ; cannot be a defk: a synchronous entry used from both threads
+    {:pre [(: self OutletLane) (: message (| OutletAsk OutletWithdrawn OutletQuiet OutletStirred ApartDone ApartFailed))] :post [(: % None)]}
+    "To leave a message for the firing task and wake it."
+    (with [_ self.lock]
+      (.append self.messages message)
+      (setv armed self.armed
+            self.armed None))
+    (when (is-not armed None)
+      (.complete armed None)))
+
+  (deff take [self]  ; cannot be a defk: a synchronous entry of the firing task
+    {:pre [(: self OutletLane)] :post [(: % tuple)]}
+    "To take the messages left so far."
+    (with [_ self.lock]
+      (setv taken (tuple self.messages))
+      (.clear self.messages))
+    taken)
+
+  (deff arm [self promise]  ; cannot be a defk: a synchronous entry of the firing task
+    {:pre [(: self OutletLane) (: promise ExternalPromise)] :post [(: % bool)]}
+    "To have promise completed by the next message. False = a message is already there (promise is not used)."
+    (with [_ self.lock]
+      (when self.messages
+        (return False))
+      (setv self.armed promise)
+      True))
+
+  (deff ask [self asked]  ; cannot be a defk: a synchronous entry of the program's scheduler thread
+    {:pre [(: self OutletLane) (: asked OutletAsk)] :post [(: % bool)]}
+    "To hand a crossing effect to the firing task. False = the firing task has left."
+    (with [_ self.lock]
+      (when self.closed
+        (return False))
+      (.add self.asks asked))
+    (.send self asked)
+    True)
+
+  (deff settle [self asked outcome]  ; cannot be a defk: a synchronous entry of the answering task
+    {:pre [(: self OutletLane) (: asked OutletAsk) (: outcome (| OutletValue OutletError))] :post [(: % None)]}
+    "To hand the outcome of a crossing effect to the program (only the first outcome counts)."
+    (with [_ self.lock]
+      (when (is-not asked.outcome None)
+        (return None))
+      (setv asked.outcome outcome
+            late asked.late)
+      (.discard self.asks asked)
+      (+= self.given 1))
+    (.complete asked.reply None)
+    (when (is-not late None)
+      (.complete late None))
+    (when (and self.holds-clock (not self.closed))
+      (.send self (OutletStirred)))
+    None)
+
+  (deff withdraw [self asked late]  ; cannot be a defk: a synchronous entry of the program's scheduler thread
+    {:pre [(: self OutletLane) (: asked OutletAsk) (: late ExternalPromise)] :post [(: % None)]}
+    "To have the answering task of asked cancelled, and late completed once there is an outcome."
+    (with [_ self.lock]
+      (setv made (is-not asked.outcome None))
+      (when (not made)
+        (setv asked.late late)))
+    (if made
+        (.complete late None)
+        (.send self (OutletWithdrawn :ask asked)))
+    None)
+
+  (deff hang-stirred [self promise]  ; cannot be a defk: a synchronous entry of the program's scheduler thread
+    {:pre [(: self OutletLane) (: promise ExternalPromise)] :post [(: % int)]}
+    "To have promise completed when the program takes its next answer. Answers the number of answers taken so far."
+    (with [_ self.lock]
+      (setv self.stirred promise)
+      self.seen))
+
+  (deff taken [self]  ; cannot be a defk: a synchronous entry of the program's scheduler thread
+    {:pre [(: self OutletLane)] :post [(: % None)]}
+    "To note that the program took one answer, so that its next quiet moment is reported."
+    (with [_ self.lock]
+      (+= self.seen 1)
+      (setv stirred self.stirred
+            self.stirred None))
+    (when (is-not stirred None)
+      (.complete stirred None))
+    None)
+
+  (deff accept-stop [self promise ready]  ; cannot be a defk: a synchronous entry of the program's scheduler thread
+    {:pre [(: self OutletLane) (: promise ExternalPromise) (: ready Promise)] :post [(: % None)]}
+    "To hang the promise that cancels the program (completed at once when the stop came first) and keep the completed promise ready."
+    (with [_ self.lock]
+      (setv self.stop promise
+            self.ready ready
+            stopping self.stopping))
+    (when stopping
+      (.complete promise STOPPED))
+    None)
+
+  (deff ask-stop [self]  ; cannot be a defk: a synchronous entry of the firing task
+    {:pre [(: self OutletLane)] :post [(: % None)]}
+    "To cancel the program. It counts as an answer handed over: the program has steps to take."
+    (with [_ self.lock]
+      (when self.stopping
+        (return None))
+      (setv self.stopping True
+            stop self.stop)
+      (+= self.given 1))
+    (when (is-not stop None)
+      (.complete stop STOPPED))
+    None)
+
+  (deff close [self]  ; cannot be a defk: a synchronous entry for when the firing task leaves
+    {:pre [(: self OutletLane)] :post [(: % None)]}
+    "To answer nothing any more: what is asked and what is still to be asked ends with ApartClosed, and the program is cancelled (nothing is left to do when it has ended)."
+    (with [_ self.lock]
+      (setv self.closed True
+            self.armed None
+            asks (tuple self.asks)))
+    (for [asked asks]
+      (.settle self asked (OutletError :error (ApartClosed "the firing task has left - the lane is closed"))))
+    (.ask-stop self)
+    None))
+
+
+;; What the stop promise is completed with (tells the stop apart from the program's answer in the Race).
+(val STOPPED (object))
+
+
+(deff outlet-handler [lane]  ; cannot be a defk: builds a raw handler for the VM on the other thread
+  {:pre [(: lane OutletLane)] :post [(: % Callable)]}
+  "To build the responder placed right inside the program's scheduler: the scheduler's own effects pass to it, every other effect crosses to the firing task while only the asking task waits."
+  (defn crossed [effect k]
+    (when (own-scheduler-answers? effect)
+      (return (yield (Pass effect k))))
+    (setv reply (yield (CreateExternalPromise :source-alive lane.open?))
+          cancelled False)
+    ;; A cancelled task is cancelled again at each wait, so waiting for the answer would withdraw every effect of its cleanup. Whether it is cancelled is asked with a wait that has
+    ;; nothing to wait for; then the answering task is put in the same state (outlet-answered) and this one waits for it shielded: what does not wait is answered, what waits is cancelled again.
+    (try
+      (yield (Wait lane.ready.future))
+      (except [TaskCancelledError]
+        (setv cancelled True)))
+    (setv asked (OutletAsk (if (isinstance effect RunOutside) effect.program effect) reply cancelled)
+          answer (Wait reply.future :priority TaskPriority.IDLE))
+    (when (not (.ask lane asked))
+      (return (yield (TransferThrow k (ApartClosed "the firing task has left - the lane is closed")))))
+    (try
+      ;; Parked without shielding a clock: the answer comes from the firing run, not from a thread at work.
+      (yield (if cancelled (shielded answer) answer))
+      (except [TaskCancelledError]
+        ;; The answering task is cancelled too, and this task goes on only when that one has unwound.
+        (setv late (yield (CreateExternalPromise :source-alive lane.open?)))
+        (.withdraw lane asked late)
+        (yield (shielded (Wait late.future :priority TaskPriority.IDLE)))))
+    (.taken lane)
+    (setv outcome asked.outcome)
+    (return (yield (if (isinstance outcome OutletError)
+                       (TransferThrow k outcome.error)
+                       (Transfer k outcome.value)))))
+  (raw-handler crossed))
+
+
+(defk quiet-reported [lane]
+  {:pre [(: lane OutletLane)] :post [(: % None)] :tags {:context "scheduler" :role "foundation"}}
+  "To tell the firing task each time the program has nothing left to do but wait for answers. It runs as a daemon of the lowest priority: it is reached only when no other task of the program can
+   take a step, and a wait for a thread at work keeps it out (the shield of the scheduler's external waits)."
+  (while True
+    (<- stirred (CreateExternalPromise :source-alive lane.open?))
+    (.send lane (OutletQuiet :seen (.hang-stirred lane stirred)))
+    (<- (Wait stirred.future :priority TaskPriority.IDLE)))
+  None)
+
+
+(defk outlet-root [lane program]
+  {:tp [T] :pre [(: lane OutletLane) (: program (get Program #(T object)))] :post [(: % T)] :tags {:context "scheduler" :role "foundation"}}
+  "The root of the program's scheduler: runs the program as a task, and cancels that task when the firing task asks for the stop."
+  (<- stop (CreateExternalPromise :source-alive lane.open?))
+  (<- ready (CreatePromise))
+  (<- (CompletePromise ready None))
+  (.accept-stop lane stop ready)
+  (when lane.holds-clock
+    (<- (Spawn (quiet-reported lane) :priority TaskPriority.IDLE :daemon True)))
+  (<- root (Spawn (with-handlers [(outlet-handler lane) try-handler] program)))
+  (<- first (Race root stop.future :priority TaskPriority.IDLE))
+  (when (is-not first STOPPED)
+    (return first))
+  (<- (Cancel root))
+  (.taken lane)
+  (<- answer (Wait root))
+  answer)
+
+
+(deff outlet-thread [lane program]  ; cannot be a defk: the body of the daemon thread (starts a fresh VM from outside the VM)
+  {:pre [(: lane OutletLane) (: program Program)] :post [(: % None)]}
+  "To run the program under a scheduler of its own in a fresh VM and leave its answer or exception on the lane. The scheduler unwinds the tasks the program left behind before this returns."
+  (try
+    (setv value (.run (PyVM) (scheduled (outlet-root lane program))))
+    (except [error BaseException]
+      (.send lane (ApartFailed :error error)))
+    (else
+      (.send lane (ApartDone :value value))))
+  None)
+
+
+(defk cancelled-here [own]
+  {:pre [(: own Promise)] :post [(: % None)] :tags {:context "scheduler" :role "foundation"}}
+  "To cancel the task that runs this (own = the promise of its own handle) and go on as a cancelled task: it stays cancelled, so its next unshielded wait raises."
+  (<- task Task (Wait own.future))
+  (try
+    (<- (Cancel task))
+    (except [TaskCancelledError]
+      None))
+  None)
+
+
+(defk outlet-answered [lane asked own]
+  {:pre [(: lane OutletLane) (: asked OutletAsk) (: own Promise)] :post [(: % None)] :tags {:context "scheduler" :role "foundation"}}
+  "The task that answers one crossing effect with the handlers of the firing site. own = the promise of this task's handle."
+  (try
+    (when asked.cancelled
+      (<- (cancelled-here own)))
+    (<- value asked.effect)
+    (except [error Exception]
+      (.settle lane asked (OutletError :error error)))
+    (else
+      (.settle lane asked (OutletValue :value value))))
+  None)
+
+
+(defk outlet-cancelled [lane asked task]
+  {:pre [(: lane OutletLane) (: asked OutletAsk) (: task Task)] :post [(: % None)] :tags {:context "scheduler" :role "foundation"}}
+  "To cancel an answering task and see that its effect gets an outcome even when the task had not started (then its body never runs)."
+  (<- (Cancel task))
+  (try
+    (<- (Wait task))
+    (except [error TaskCancelledError]
+      (.settle lane asked (OutletError :error error))))
+  None)
+
+
+(defk outlet-started [lane asked answering]
+  {:pre [(: lane OutletLane) (: asked OutletAsk) (: answering dict)] :post [(: % None)] :tags {:context "scheduler" :role "foundation"}}
+  "To start the answering task of one crossing effect and keep its handle in answering."
+  (<- own Promise (CreatePromise))
+  (<- task Task (Spawn (outlet-answered lane asked own) :site (+ "apart:" (. (type asked.effect) __name__))))
+  (setv (get answering asked) task)
+  (when asked.cancelled
+    (<- (CompletePromise own task)))
+  None)
+
+
+(defk outlet-messages [lane quiet thread]
+  {:pre [(: lane OutletLane) (: quiet bool) (: thread threading.Thread)] :post [(: % tuple)] :tags {:context "scheduler" :role "foundation"}}
+  "To wait for the next messages of the program. While the program may still take a step (quiet = False) the wait shields a virtual clock."
+  (val ready (.take lane))
+  (when ready
+    (return ready))
+  (<- promise (CreateExternalPromise :source-alive thread.is-alive))
+  (when (.arm lane promise)
+    (<- (Wait promise.future :priority (if quiet TaskPriority.IDLE None))))
+  (.take lane))
+
+
+(defk _apart-scheduled [holds-clock program]
+  {:tp [T] :pre [(: holds-clock bool) (: program (get Program #(T object)))] :post [(: % T)] :tags {:context "scheduler" :role "foundation"}}
+  "To run the program under a scheduler of its own on another thread and answer only the effects that get past it (header note). A scheduled is required outside."
+  (val lane (OutletLane holds-clock))
+  (val thread (threading.Thread :target (fn [] (outlet-thread lane program)) :name "doeff-apart-scheduled" :daemon True))
+  (val answering {})  ; crossing effect without an outcome -> its answering task
+  (var seen -1)       ; the answers the program had taken at its last quiet moment (-1 = none reported)
+  (var stopped None)  ; the cancellation of this task, once it came
+  (var ending None)
+  (.start thread)
+  (try
+    (while (is ending None)
+      (var messages #())
+      (try
+        ;; Without the clock to hold, the program never shields it.
+        (val waiting (outlet-messages lane (or (not holds-clock) (= seen lane.given)) thread))
+        (<- arrived tuple (if (is stopped None) waiting (shielded waiting)))
+        (:= messages arrived)
+        (except [cancelled TaskCancelledError]
+          (:= stopped cancelled)
+          (.ask-stop lane)))
+      (for [message messages]
+        (match message
+          (OutletAsk) (<- (outlet-started lane message answering))
+          (OutletWithdrawn :ask ask) (when (in ask answering)  ; not there = its outcome came before the withdrawal
+                                       (<- (Spawn (outlet-cancelled lane ask (get answering ask)) :site "apart:withdrawn")))
+          (OutletQuiet :seen at) (:= seen at)
+          (OutletStirred) None
+          (| (ApartDone) (ApartFailed)) (:= ending message)))
+      (for [asked (tuple answering)]
+        (when (is-not asked.outcome None)
+          (del (get answering asked)))))
+    ;; What a daemon of the program still asked for has no one to take it.
+    (for [task (.values answering)]
+      (<- (Cancel task)))
+    (finally
+      (.close lane)))
+  (when (and (isinstance ending ApartFailed) (or (is stopped None) (not (isinstance ending.error TaskCancelledError))))
+    (raise ending.error))
+  (when (is-not stopped None)
+    (raise stopped))
+  ending.value)
+
+
+(deff run-apart-scheduled [[holds-virtual-clock False]]  ; cannot be a defk: a factory that returns a handler
+  {:pre [(: holds-virtual-clock bool)] :post [(: % Callable)]}
+  "To make a handler that runs a program under a scheduler of its own on another thread: ((run-apart-scheduled) program). Its tasks and the effects its own handlers answer stay there; only the
+   effects that get past them are answered at the site where it is applied (header note). holds-virtual-clock = True under a virtual clock."
+  (setv applied (_ApartHandler _apart-scheduled holds-virtual-clock)
+        applied.__doeff_handles__ #(RunOutside)
+        applied.__doeff_effects__ #(CreateExternalPromise CreatePromise CompletePromise Wait Spawn Cancel ShieldEnter ShieldExit))
+  applied)

@@ -5,16 +5,20 @@
 ;;;   - Failures pass in both directions: an effect refused by the responder is thrown to the program as an exception (the program can catch it), and an exception of the program is the exception of run-apart.
 ;;;   - The program of Try stays in another thread (it is not sent back to where it was fired).
 ;;;   - Cancelling the task that fired it closes the channel, and ApartClosed is thrown to the program that was waiting for an answer (the program's cleanup runs).
+;;;   - run-apart-scheduled: the program's tasks and the effects its own handlers answer stay on the other thread. The three checks inner-spawn-runs-apart, cleanup-effect-is-answered and
+;;;     only-escaping-effects-cross take the handler to check, and fail with run-apart (test-run-apart-fails-the-three-checks keeps that difference).
 (require doeff-hy.macros [deftest defk <- val var])
 (require doeff-hy.handle [defhandler])
 (import threading)
 (import time)
 (import dataclasses [dataclass])
 (import doeff [with_handlers EffectBase Program])
-(import doeff_core_effects [Spawn Wait Cancel TaskCancelledError])
+(import collections.abc [Callable])
+(import datetime [datetime timezone])
+(import doeff_core_effects [CompletePromise CreatePromise Get Promise Put RunOutside Spawn Task Wait Cancel TaskCancelledError run-apart-scheduled shielded state])
 (import doeff_core_effects [Try])
 (import doeff_core_effects [await-handler])
-(import doeff_time [Delay async-time-handler])
+(import doeff_time [Delay GetTime SimClock async-time-handler sim-time-handler])
 (import doeff_core_effects [ApartClosed run-apart])
 
 ;; The seconds the program computes without issuing an effect, the seconds of the tick of the other tasks of the run that fired it, the lower bound of ticks that must advance during the computation, and the upper bound in seconds for waiting for the program's cleanup after cancelling
@@ -191,3 +195,245 @@
     (finally
       (setv threading.excepthook previous)))
   (assert (= raised []) raised))
+
+
+;; --- run-apart-scheduled --------------------------------------------------------------------------------------------------------------
+
+;; The tasks the counted program spawns, and the spawn site that tells them apart from the tasks the bridge spawns.
+(val INNER-TASKS 5)
+(val INNER-SITE "inner-work")
+
+
+(defclass [(dataclass :frozen True)] Noted [EffectBase]
+  "An effect answered only at the firing place (leaves word there). Answer = the thread that answered."
+  (#^ str word))
+
+
+(defhandler noting [#^ (get list str) words]
+  ;; Keeps the words that reached the firing place.
+  (Noted [word]
+    (.append words word)
+    (resume (threading.get-ident))))
+
+
+(defhandler crossings [#^ (get list str) names]
+  ;; Names the effects of the program that reach the firing place: its state effects, its notes and its own spawns (told by their site - the bridge spawns too). Each goes on unchanged
+  ;; (reperform - a Spawn performed again from here would give the child only the handlers outside this one).
+  (Get [] (.append names "Get") (reperform effect))
+  (Put [] (.append names "Put") (reperform effect))
+  (Noted [] (.append names "Noted") (reperform effect))
+  (Spawn [site]
+    (when (= site INNER-SITE)
+      (.append names "Spawn"))
+    (reperform effect)))
+
+
+(defk spawned-thread []
+  {:pre [] :post [(: % int)]}
+  "To return the thread that runs a task the program spawned."
+  (<- task Task (Spawn (computed-thread)))
+  (<- thread int (Wait task))
+  thread)
+
+
+(defk inner-spawn-runs-apart [apart]
+  {:pre [(: apart Callable)] :post [(: % None)]}
+  "Check (a): a task the program spawns runs on the other thread."
+  (<- thread int (apart (spawned-thread)))
+  (assert (!= thread (threading.get-ident)) "the task the program spawned ran in the firing thread")
+  None)
+
+
+(defk parked-with-cleanup []
+  {:pre [] :post [(: % None)]}
+  "To wait for good and issue effects while unwinding: one that does not wait, and a shielded one that does."
+  (<- never Promise (CreatePromise))
+  (try
+    (<- (Noted "parked"))
+    (<- (Wait never.future))
+    (finally
+      (<- (Noted "cleaned"))
+      (<- (shielded (Delay 0.05)))
+      (<- (Noted "waited"))))
+  None)
+
+
+(defk cancelled-once-parked [apart words]
+  {:pre [(: apart Callable) (: words (get list str))] :post [(: % (get list str))]}
+  "To cancel the firing task once the program is parked, wait for it to end, and return the words that had arrived by then."
+  (<- task Task (Spawn (apart (parked-with-cleanup))))
+  (while (not-in "parked" words)
+    (<- (Delay TICK-SECONDS)))
+  (<- (Delay 0.1))
+  (<- (Cancel task))
+  (try
+    (<- (Wait task))
+    (except [TaskCancelledError]
+      None))
+  (list words))
+
+
+(defk cleanup-effect-is-answered [apart]
+  {:pre [(: apart Callable)] :post [(: % None)]}
+  "Check (b): after a cancellation the effects of the program's finally are answered, and the firing task ends only after them."
+  (val words [])
+  (<- arrived list (with_handlers [await-handler (async-time-handler) (noting words)] (cancelled-once-parked apart words)))
+  (assert (= arrived ["parked" "cleaned" "waited"]) arrived)
+  None)
+
+
+(defk counted-work []
+  {:pre [] :post [(: % int)]}
+  "To count INNER-TASKS tasks in the program's own state, and issue one effect its handlers do not answer."
+  (<- (Put "count" 0))
+  (for [_ (range INNER-TASKS)]
+    (<- task Task (Spawn (counted-once) :site INNER-SITE))
+    (<- (Wait task)))
+  (<- (Noted "once"))
+  (<- count int (Get "count"))
+  count)
+
+
+(defk counted-once []
+  {:pre [] :post [(: % None)]}
+  "To add one to the count."
+  (<- count int (Get "count"))
+  (<- (Put "count" (+ count 1)))
+  None)
+
+
+(defk only-escaping-effects-cross [apart]
+  {:pre [(: apart Callable)] :post [(: % None)]}
+  "Check (c): what the program's scheduler and handlers answer does not reach the firing place."
+  (val names [])
+  ;; The firing place has a state of its own: what a child of run-apart counts ends up there.
+  (<- count int (with_handlers [(state {"count" 0}) (noting []) (crossings names)] (apart (with_handlers [(state)] (counted-work)))))
+  (assert (= names ["Noted"]) names)
+  (assert (= count INNER-TASKS) count)
+  None)
+
+
+(deftest test-scheduled-apart-keeps-the-spawned-tasks
+  (<- (inner-spawn-runs-apart (run-apart-scheduled))))
+
+
+(deftest test-scheduled-apart-answers-the-cleanup-after-a-cancellation
+  (<- (cleanup-effect-is-answered (run-apart-scheduled))))
+
+
+(deftest test-scheduled-apart-sends-back-only-what-escapes
+  (<- (only-escaping-effects-cross (run-apart-scheduled))))
+
+
+(deftest test-run-apart-fails-the-three-checks
+  ;; Counterexample: the checks tell the two bridges apart.
+  (for [check [inner-spawn-runs-apart cleanup-effect-is-answered only-escaping-effects-cross]]
+    (var failed None)
+    (try
+      (<- (check run-apart))
+      (except [error AssertionError]
+        (:= failed error)))
+    (assert (is-not failed None) check)))
+
+
+(deftest test-scheduled-apart-passes-failures-in-both-directions
+  (<- caught str (with_handlers [caller-answers] ((run-apart-scheduled) (refusal-caught))))
+  (assert (= caught "the responder at the firing place refused") caught)
+  (var raised None)
+  (try
+    (<- ((run-apart-scheduled) (broken)))
+    (except [error KeyError]
+      (:= raised error)))
+  (assert (is-not raised None) "the program's exception does not rise from run-apart-scheduled"))
+
+
+(defk handed-over [here]
+  {:pre [(: here Promise)] :post [(: % str)]}
+  "To wait for a promise of the firing run while another task of the program gets its answer and completes that promise."
+  (<- waiting Task (Spawn (RunOutside (Wait here.future))))
+  (<- (Noted "asked while the other waits"))
+  (<- (RunOutside (CompletePromise here "handed")))
+  (<- word str (Wait waiting))
+  word)
+
+
+(deftest test-a-waiting-answer-holds-up-only-its-task
+  (<- here Promise (CreatePromise))
+  (<- word str (with_handlers [(noting [])] ((run-apart-scheduled) (handed-over here))))
+  (assert (= word "handed") word))
+
+
+(defhandler slow-note [#^ (get list str) words]
+  ;; An answer that takes long at the firing place and cleans up there.
+  (Noted [word]
+    (.append words (+ word " began"))
+    (try
+      (<- (Delay 30.0))
+      (finally
+        (.append words (+ word " unwound"))))
+    (resume 0)))
+
+
+(defk inner-task-cancelled []
+  {:pre [] :post [(: % bool)]}
+  "To cancel a task of the program while the firing place answers it, and return whether it ended by the cancellation."
+  (<- task Task (Spawn (Noted "slow")))
+  (<- (Delay 0.2))
+  (<- (Cancel task))
+  (try
+    (<- (Wait task))
+    False
+    (except [TaskCancelledError]
+      True)))
+
+
+(deftest test-cancelling-an-inner-task-unwinds-its-answer-first
+  (val words [])
+  (val began (time.monotonic))
+  (<- cancelled bool (with_handlers [await-handler (async-time-handler) (slow-note words)] ((run-apart-scheduled) (inner-task-cancelled))))
+  (assert cancelled "the program's task did not end by the cancellation")
+  (assert (= words ["slow began" "slow unwound"]) words)
+  (assert (< (- (time.monotonic) began) 15.0) "the cancellation waited for the answer"))
+
+
+(val SIM-START (datetime 2026 1 1 :tzinfo timezone.utc))
+
+
+(defk computes-then-waits [times]
+  {:pre [(: times (get list float))] :post [(: % None)]}
+  "To compute between virtual waits, and note the virtual second after each."
+  (for [_ (range 3)]
+    (time.sleep 0.05)
+    (<- (Delay 1.0))
+    (time.sleep 0.05)
+    (<- now datetime (GetTime))
+    (.append times (.total-seconds (- now SIM-START))))
+  None)
+
+
+(defk far-timer []
+  {:pre [] :post [(: % None)]}
+  "A task of the firing run whose timer a clock that runs ahead would reach."
+  (for [_ (range 1000)]
+    (<- (Delay 0.5)))
+  None)
+
+
+(defk under-virtual-clock [apart times]
+  {:pre [(: apart Callable) (: times (get list float))] :post [(: % None)]}
+  "To run computes-then-waits apart beside far-timer."
+  (<- timer Task (Spawn (far-timer)))
+  (<- (apart (computes-then-waits times)))
+  (<- (Cancel timer))
+  None)
+
+
+(deftest test-the-virtual-clock-waits-for-the-program
+  (val times [])
+  (<- (with_handlers [(sim-time-handler :clock (SimClock SIM-START))]
+        (under-virtual-clock (run-apart-scheduled :holds-virtual-clock True) times)))
+  (assert (= times [1.0 2.0 3.0]) times)
+  ;; Counterexample: a bridge that does not hold the clock lets it run on while the program computes.
+  (val loose [])
+  (<- (with_handlers [(sim-time-handler :clock (SimClock SIM-START))] (under-virtual-clock (run-apart-scheduled) loose)))
+  (assert (!= loose [1.0 2.0 3.0]) loose))
