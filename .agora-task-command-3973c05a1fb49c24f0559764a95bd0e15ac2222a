@@ -1,0 +1,105 @@
+mkdir -p /tree/keep/doeff-design-gate && ln -sfn keep/doeff-design-gate /tree/keep-now; export AGORA_SPOT_KEEP=/tree/keep-now
+export AGORA_SPOT_OUT=/cache/out
+'sh' '-c' 'set -e
+pin=130e69c0b29095ac9934fbc1609a9b3f03edc1e0; obj=doeff-design-gate/130e69c0b29095ac9934fbc1609a9b3f03edc1e0; store="${GATE_SHARED_STORE:-/shared/cache/doeff-design-gate}/$pin"; locks="${GATE_SHARED_LOCKS:-/shared/locks}"; bin="$store/doeff-design-gate"; out="$AGORA_SPOT_OUT"
+made="$AGORA_SPOT_KEEP/target/release/doeff-design-gate"; src="$AGORA_SPOT_KEEP/doeff-src"
+tc="${TASK_TREE_COPY_PY:-/opt/task-run/tree_copy.py}"; py=/opt/agora-task/agora-controllers/.venv/bin/python; [ -x "$py" ] || py=python3
+say() { echo "doeff-design-gate: $1 $pin $2" >&2; }
+build() {
+  mkdir -p "$src"
+  [ -d "$src/.git" ] || git -C "$src" init -q
+  git -C "$src" fetch -q --depth 1 https://github.com/proboscis/doeff.git "$pin"
+  git -C "$src" checkout -q --force FETCH_HEAD
+  CARGO_BUILD_BUILD_DIR="$AGORA_SPOT_KEEP/cargo" cargo build --release -p doeff-design-gate --manifest-path "$src/packages/doeff-design-gate/Cargo.toml" --target-dir "$AGORA_SPOT_KEEP/target"
+}
+gcs() {
+  [ -r "$tc" ] || { echo "GCS の置き場の helper が台に無い($tc)"; return 4; }
+  TREE_COPY_BUCKET="${SCCACHE_GCS_BUCKET:-}" TREE_COPY_KEY_PATH="${SCCACHE_GCS_KEY_PATH:-}" timeout -k 5 300 "$py" -I "$tc" "$@"
+}
+repo=$(git rev-parse --show-toplevel)
+git -C "$repo" rev-parse --verify --quiet "89644f465af8f7c67531a3d1619d97427e4831e8^{commit}" >/dev/null || { echo "doeff-design-gate: unreachable base 89644f465af8f7c67531a3d1619d97427e4831e8 $pin" >&2; exit 77; }
+git -C "$repo" rev-parse --verify --quiet "fde0e4c6f9c39e6738663e4364f4790f77abda75^{commit}" >/dev/null || { echo "doeff-design-gate: unreachable head fde0e4c6f9c39e6738663e4364f4790f77abda75 $pin" >&2; exit 77; }
+new_hy=$("$py" -I -c '\''import json, os, subprocess, sys
+repo, base, head, rel = sys.argv[1:5]
+def done(doc):
+    print(json.dumps(doc, ensure_ascii=False, separators=('\''"'\''"'\'','\''"'\''"'\'', '\''"'\''"'\'':'\''"'\''"'\'')))
+    sys.exit(0)
+gate = os.path.join(repo, rel)
+if not os.path.isfile(gate): done({'\''"'\''"'\''state'\''"'\''"'\'': '\''"'\''"'\''undeclared'\''"'\''"'\''})
+diff = subprocess.run(['\''"'\''"'\''git'\''"'\''"'\'', '\''"'\''"'\''-C'\''"'\''"'\'', repo, '\''"'\''"'\''diff'\''"'\''"'\'', '\''"'\''"'\''--name-only'\''"'\''"'\'', '\''"'\''"'\''--no-renames'\''"'\''"'\'', '\''"'\''"'\''-z'\''"'\''"'\'', base, head], capture_output=True)
+if diff.returncode != 0: done({'\''"'\''"'\''state'\''"'\''"'\'': '\''"'\''"'\''unjudgeable'\''"'\''"'\'', '\''"'\''"'\''why'\''"'\''"'\'': '\''"'\''"'\''git diff: '\''"'\''"'\'' + diff.stderr.decode('\''"'\''"'\''utf-8'\''"'\''"'\'', '\''"'\''"'\''replace'\''"'\''"'\'').strip()[-300:]})
+paths = [p for p in diff.stdout.decode('\''"'\''"'\''utf-8'\''"'\''"'\'', '\''"'\''"'\''replace'\''"'\''"'\'').split('\''"'\''"'\''\0'\''"'\''"'\'') if p]
+import types
+from pathlib import Path
+try:
+    linter = sys.modules['\''"'\''"'\''srp_review_no_new_hy_gate'\''"'\''"'\''] = types.ModuleType('\''"'\''"'\''srp_review_no_new_hy_gate'\''"'\''"'\'')
+    with open(gate, encoding='\''"'\''"'\''utf-8'\''"'\''"'\'') as f: exec(compile(f.read(), rel, '\''"'\''"'\''exec'\''"'\''"'\''), vars(linter))
+    if not hasattr(linter, '\''"'\''"'\''REFUSED_PATH'\''"'\''"'\''): done({'\''"'\''"'\''state'\''"'\''"'\'': '\''"'\''"'\''undeclared'\''"'\''"'\''})
+    match linter._judge(Path(repo), linter.AgainstBase(base, tuple(paths))):
+        case linter.Judged(refused=lines): answer = {'\''"'\''"'\''state'\''"'\''"'\'': '\''"'\''"'\''judged'\''"'\''"'\'', '\''"'\''"'\''refused'\''"'\''"'\'': [{'\''"'\''"'\''path'\''"'\''"'\'': linter.REFUSED_PATH.match(l)['\''"'\''"'\''path'\''"'\''"'\''], '\''"'\''"'\''detail'\''"'\''"'\'': l} for l in lines]}
+        case linter.Unreadable(why=why): answer = {'\''"'\''"'\''state'\''"'\''"'\'': '\''"'\''"'\''unjudgeable'\''"'\''"'\'', '\''"'\''"'\''why'\''"'\''"'\'': why}
+        case other: answer = {'\''"'\''"'\''state'\''"'\''"'\'': '\''"'\''"'\''unjudgeable'\''"'\''"'\'', '\''"'\''"'\''why'\''"'\''"'\'': f'\''"'\''"'\''{rel}: 知らない答えの型 {type(other).__name__}'\''"'\''"'\''}
+except Exception as e:
+    answer = {'\''"'\''"'\''state'\''"'\''"'\'': '\''"'\''"'\''unjudgeable'\''"'\''"'\'', '\''"'\''"'\''why'\''"'\''"'\'': f'\''"'\''"'\''{rel}: {type(e).__name__}: {str(e)[-300:]}'\''"'\''"'\''}
+done(answer)'\'' "$repo" 89644f465af8f7c67531a3d1619d97427e4831e8 fde0e4c6f9c39e6738663e4364f4790f77abda75 agent-env/hooks/no_new_hy_gate.py)
+keep_bin="${AGORA_SPOT_KEEP:-}/bin/$pin/doeff-design-gate"
+tmp_out="${TMPDIR:-/tmp}/doeff-design-gate-$pin.$$"
+out="$tmp_out"
+trap '\''rm -f "$tmp_out"'\'' EXIT
+save_keep() { if [ -n "${AGORA_SPOT_KEEP:-}" ] && mkdir -p "$AGORA_SPOT_KEEP/bin/$pin" 2>/dev/null; then cp "$1" "$keep_bin.part.$$"; chmod 755 "$keep_bin.part.$$"; mv -f "$keep_bin.part.$$" "$keep_bin"; fi; }
+if [ -n "${AGORA_SPOT_KEEP:-}" ] && [ -x "$keep_bin" ]; then out="$keep_bin"; say hit keep; else
+  rc=0; why=$(gcs gate-get "$obj" "$out" "$pin") || rc=$?
+  case $rc in
+    0) save_keep "$out"; say hit gcs ;;
+  3) { build; cp "$made" "$out"; } >&2
+     rc=0; why=$(gcs gate-put "$obj" "$out" "$pin") || rc=$?
+     case $rc in
+       0) save_keep "$out"; say built gcs ;;
+       5) rc=0; why=$(gcs gate-get "$obj" "$out" "$pin") || rc=$?
+          if [ $rc = 0 ]; then save_keep "$out"; say raced gcs; else echo "doeff-design-gate: fallback 412 の後の取り寄せ(${why:-code $rc}) $pin" >&2; save_keep "$out"; say built unshared; fi ;;
+       *) echo "doeff-design-gate: fallback GCS へ置けない(${why:-code $rc}) $pin" >&2; save_keep "$out"; say built unshared ;;
+     esac ;;
+  *) echo "doeff-design-gate: fallback ${why:-GCS の取り寄せが code $rc で終わった} $pin" >&2
+     if mkdir -p "$store" "$locks" 2>/dev/null; then
+       exec 9>"$locks/doeff-design-gate-$pin.lock"; flock -w 1500 9
+       if [ -x "$bin" ]; then how=hit; else { build; cp "$made" "$bin.part.$$"; chmod 755 "$bin.part.$$"; mv -f "$bin.part.$$" "$bin"; } >&2; how=built; fi
+       cp "$bin" "$out"; exec 9>&-; save_keep "$out"; say "$how" node
+     else { build; cp "$made" "$out"; } >&2; save_keep "$out"; say unshared node; fi ;;
+  esac
+fi
+"$py" -I -c '\''import json, os, subprocess, sys, time
+started = time.time()
+bin_path, repo, new_hy, spec = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), json.loads(sys.argv[4])
+def answer(doc):
+    doc['\''"'\''"'\''run'\''"'\''"'\''] = {'\''"'\''"'\''started'\''"'\''"'\'': started, '\''"'\''"'\''seconds'\''"'\''"'\'': round(time.time() - started, 1)}
+    text = json.dumps(doc, ensure_ascii=False, separators=('\''"'\''"'\'','\''"'\''"'\'', '\''"'\''"'\'':'\''"'\''"'\''))
+    print(text)
+    out_path = os.environ.get('\''"'\''"'\''AGORA_SPOT_OUT'\''"'\''"'\'')
+    if out_path:
+        with open(out_path, '\''"'\''"'\''w'\''"'\''"'\'') as out: out.write(text)
+base, head, paths, undeclared = spec['\''"'\''"'\''base'\''"'\''"'\''], spec['\''"'\''"'\''head'\''"'\''"'\''], spec['\''"'\''"'\''paths'\''"'\''"'\''], spec['\''"'\''"'\''undeclared'\''"'\''"'\'']
+def parse_dict(text):
+    try:
+        doc = json.loads(text)
+        return doc if isinstance(doc, dict) else None
+    except ValueError:
+        return None
+t1_cmd = [bin_path, '\''"'\''"'\''--base'\''"'\''"'\'', base, '\''"'\''"'\''--repo'\''"'\''"'\'', repo, '\''"'\''"'\''--head'\''"'\''"'\'', head, '\''"'\''"'\''--format'\''"'\''"'\'', '\''"'\''"'\''json'\''"'\''"'\'', '\''"'\''"'\''--classify-trigger'\''"'\''"'\'']
+if undeclared: t1_cmd.append('\''"'\''"'\''--undeclared'\''"'\''"'\'')
+t1_cmd.extend(['\''"'\''"'\''--paths'\''"'\''"'\'', *paths])
+t1 = subprocess.run(t1_cmd, capture_output=True, text=True)
+t1_doc = parse_dict(t1.stdout)
+if t1.returncode not in (0, 1, 2) or t1_doc is None:
+    sys.stderr.write(f'\''"'\''"'\''doeff-design-gate: tier1 code {t1.returncode} の標準出力が JSON の object でない: {t1.stderr.strip()[-300:]}\n'\''"'\''"'\'')
+    sys.exit(78)
+inv = subprocess.run([bin_path, '\''"'\''"'\''inventory'\''"'\''"'\'', '\''"'\''"'\''--repo'\''"'\''"'\'', repo, '\''"'\''"'\''--rev'\''"'\''"'\'', head, '\''"'\''"'\''--paths'\''"'\''"'\'', *paths], capture_output=True, text=True)
+inv_doc = parse_dict(inv.stdout) if inv.returncode == 0 else None
+if inv_doc is None: inv_doc = {'\''"'\''"'\''unmeasured'\''"'\''"'\'': f'\''"'\''"'\''inventory が code {inv.returncode} で JSON の object を出さない(pin の doeff に inventory が無いか): {inv.stderr.strip()[-300:]}'\''"'\''"'\''}
+fwd = subprocess.run([bin_path, '\''"'\''"'\''cohesion'\''"'\''"'\'', '\''"'\''"'\''--repo'\''"'\''"'\'', repo, '\''"'\''"'\''--base'\''"'\''"'\'', base, '\''"'\''"'\''--head'\''"'\''"'\'', head, '\''"'\''"'\''--include-meso'\''"'\''"'\'', '\''"'\''"'\''--include-evidence'\''"'\''"'\'', '\''"'\''"'\''--include-base-rules'\''"'\''"'\'', '\''"'\''"'\''architecture/watched-file-sets.toml'\''"'\''"'\'', '\''"'\''"'\''--paths'\''"'\''"'\'', *paths], capture_output=True, text=True)
+fwd_doc = parse_dict(fwd.stdout) if fwd.returncode == 0 else None
+if fwd_doc is None:
+    answer({'\''"'\''"'\''tier1'\''"'\''"'\'': t1_doc, '\''"'\''"'\''forward'\''"'\''"'\'': None, '\''"'\''"'\''forward_error'\''"'\''"'\'': f'\''"'\''"'\''cohesion が code {fwd.returncode} で JSON の object を出さない(pin の doeff に cohesion が無いか): {fwd.stderr.strip()[-300:]}'\''"'\''"'\'', '\''"'\''"'\''reverse'\''"'\''"'\'': None, '\''"'\''"'\''no_new_hy'\''"'\''"'\'': new_hy, '\''"'\''"'\''inventory'\''"'\''"'\'': inv_doc})
+    sys.exit(0)
+rev = subprocess.run([bin_path, '\''"'\''"'\''cohesion'\''"'\''"'\'', '\''"'\''"'\''--repo'\''"'\''"'\'', repo, '\''"'\''"'\''--base'\''"'\''"'\'', head, '\''"'\''"'\''--head'\''"'\''"'\'', base, '\''"'\''"'\''--paths'\''"'\''"'\'', *paths], capture_output=True, text=True)
+rev_doc = parse_dict(rev.stdout) if rev.returncode == 0 else None
+answer({'\''"'\''"'\''tier1'\''"'\''"'\'': t1_doc, '\''"'\''"'\''forward'\''"'\''"'\'': fwd_doc, '\''"'\''"'\''forward_error'\''"'\''"'\'': None, '\''"'\''"'\''reverse'\''"'\''"'\'': rev_doc, '\''"'\''"'\''no_new_hy'\''"'\''"'\'': new_hy, '\''"'\''"'\''inventory'\''"'\''"'\'': inv_doc})'\'' "$out" "$repo" "$new_hy" '\''{"pin":"130e69c0b29095ac9934fbc1609a9b3f03edc1e0","base":"89644f465af8f7c67531a3d1619d97427e4831e8","head":"fde0e4c6f9c39e6738663e4364f4790f77abda75","paths":["packages/doeff-linter/src/project/entity_cohesion/python.rs","packages/doeff-linter/src/project/entity_cohesion/rust.rs"],"undeclared":true,"reach":"cache-or-place"}'\''' 
