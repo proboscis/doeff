@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use doeff_indexer::hy_index::reader::{Form, Node};
+use doeff_indexer::hy_index::reader::{Form, Node, Reader, Span, StrKind};
 
 use super::ir::{Access, CallSite};
 
@@ -100,6 +100,46 @@ fn key_of(source: &str, form: &Form) -> Option<String> {
     }
 }
 
+/// The expressions an f-string formats: the first form of each replacement field of the string whose body is `body` (`f"{x:.2f} {(f y)!r}"` → `x`, `(f y)`).
+/// The reader's field range runs to the closing brace, so the `!r` conversion and the `:spec` after the expression are cut here — else `x:.2f` reads as one name.
+fn fstring_expressions(source: &str, body: &Span) -> Vec<Form> {
+    Reader::format_fields(source, body.start, body.end)
+        .into_iter()
+        .filter_map(|(start, end)| Reader::new(source, start, expression_end(source, start, end)).read_all().into_iter().next())
+        .collect()
+}
+
+/// Where the expression of the replacement field `[start, end)` ends: before the first `:` outside brackets and strings (the format spec), and before a trailing `!r` / `!s` / `!a`.
+fn expression_end(source: &str, start: usize, end: usize) -> usize {
+    let bytes = source.as_bytes();
+    let (mut depth, mut pos, mut stop) = (0usize, start, end);
+    while pos < end {
+        match bytes[pos] {
+            b'"' => {
+                pos += 1;
+                while pos < end && bytes[pos] != b'"' {
+                    pos += if bytes[pos] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b':' if depth == 0 && pos > start => {
+                stop = pos;
+                break;
+            }
+            _ => {}
+        }
+        pos += 1;
+    }
+    let field = source.get(start..stop).unwrap_or("").trim_end();
+    let conversion = field.len() >= 2 && field.as_bytes()[field.len() - 2] == b'!' && matches!(field.as_bytes()[field.len() - 1], b'r' | b's' | b'a');
+    if conversion {
+        start + field.len() - 2
+    } else {
+        stop
+    }
+}
+
 pub(super) fn reads(source: &str, form: &Form) -> Reads {
     let mut out = Reads::default();
     walk(source, form, &mut out);
@@ -127,6 +167,11 @@ fn walk(source: &str, form: &Form, out: &mut Reads) {
         Node::Annotated { target, .. } => {
             if let Some(target) = target {
                 walk(source, target, out);
+            }
+        }
+        Node::Str { kind: StrKind::Format | StrKind::FormatBracket, body } => {
+            for expression in fstring_expressions(source, body) {
+                walk(source, &expression, out);
             }
         }
         Node::Keyword | Node::Str { .. } | Node::Number | Node::Discarded => {}
@@ -270,6 +315,11 @@ impl Mentions {
             Node::Annotated { annotation, target } => {
                 for part in [annotation, target].into_iter().flatten() {
                     self.form(source, part);
+                }
+            }
+            Node::Str { kind: StrKind::Format | StrKind::FormatBracket, body } => {
+                for expression in fstring_expressions(source, body) {
+                    self.form(source, &expression);
                 }
             }
             Node::Str { .. } | Node::Number | Node::Discarded => {}
