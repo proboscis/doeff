@@ -8,7 +8,8 @@
 //!   (`facts::module_dependencies` — imports come from `collect_imports` and `python_imports`, with the modules of Hy `(require …)` added).
 //! - Module name = the file's path spelled with dots from its source root. Source root = among the dirs found walking up from the file, the first dir that
 //!   is named `src`, has a name that is not a Python identifier (`doeff-core-effects`), or is one named by the parent's pyproject.toml
-//!   `[tool.maturin] python-source` (the repo root is also a root). A dir whose name is an identifier is not made a root even if it has its own `pyproject.toml` — agora-controllers'
+//!   `[tool.maturin] python-source`, or has a pyproject.toml whose `[tool.hatch.build.targets.wheel] packages` names a package directly under it
+//!   (`packages = ["agora_cli"]` — the wheel's import names start at that dir) (the repo root is also a root). A dir whose name is an identifier is not made a root even if it has its own `pyproject.toml` — agora-controllers'
 //!   `controllers/scheduling` has a pyproject.toml, but every user imports it by a name from the repo root (`controllers.scheduling.protocol.…`).
 //!   Making it a root would name the module `protocol.…`, which would not connect to its users, and the reverse-dependency check silently became 0 (2026-10-05;
 //!   files that import by the nested side's name were counted as 0 across the 4 repos that use the linter before this was dropped).
@@ -147,16 +148,31 @@ impl<'a> SourceRoots<'a> {
             return *known;
         }
         let (parent, name) = dir.rsplit_once('/').unwrap_or(("", dir));
-        let answer = name == "src" || !is_identifier(name) || self.declared_python_source(parent).as_deref() == Some(name);
+        let answer = name == "src"
+            || !is_identifier(name)
+            || self.declared_python_source(parent).as_deref() == Some(name)
+            || self.declares_child_packages(dir);
         self.memo.insert(dir.to_string(), answer);
         answer
     }
 
-    /// The pyproject.toml `[tool.maturin] python-source` of the dir (None if absent or unreadable — an unreadable setting is decided by the markers of other roots).
-    fn declared_python_source(&self, dir: &str) -> Option<String> {
+    /// The dir's pyproject.toml (None if absent or unreadable — an unreadable setting is decided by the markers of other roots).
+    fn pyproject(&self, dir: &str) -> Option<toml::Value> {
         let text = std::fs::read_to_string(self.root.join(dir).join("pyproject.toml")).ok()?;
-        let value: toml::Value = toml::from_str(&text).ok()?;
-        value.get("tool")?.get("maturin")?.get("python-source")?.as_str().map(str::to_string)
+        toml::from_str(&text).ok()
+    }
+
+    /// The pyproject.toml `[tool.maturin] python-source` of the dir.
+    fn declared_python_source(&self, dir: &str) -> Option<String> {
+        self.pyproject(dir)?.get("tool")?.get("maturin")?.get("python-source")?.as_str().map(str::to_string)
+    }
+
+    /// Whether the dir's pyproject.toml `[tool.hatch.build.targets.wheel] packages` names a package directly under the dir (`["agora_cli"]` — not `["../../controllers"]`
+    /// or `["src/x"]`): the wheel's import names start at this dir.
+    fn declares_child_packages(&self, dir: &str) -> bool {
+        let Some(value) = self.pyproject(dir) else { return false };
+        let packages = ["tool", "hatch", "build", "targets", "wheel", "packages"].iter().try_fold(&value, |at, key| at.get(key));
+        packages.and_then(|p| p.as_array()).is_some_and(|list| list.iter().filter_map(|p| p.as_str()).any(is_identifier))
     }
 
     /// The module of a path from the root (the source root dir and module name — None unless it is Python or Hy source or a stub).
@@ -174,6 +190,25 @@ impl<'a> SourceRoots<'a> {
         let named: Vec<&str> = dirs[start..].iter().copied().chain((*stem != "__init__").then_some(*stem)).collect();
         (!named.is_empty()).then(|| ModuleKey { root: dirs[..start].join("/"), module: named.join(".") })
     }
+}
+
+/// Source-root decisions shared by the whole process, per repo root (the rules that read module names call this from parallel workers).
+static SHARED_ROOTS: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, HashMap<String, bool>>>> = std::sync::OnceLock::new();
+
+/// The module of a path from the root by its source root (`agent-env/cli/agora_cli/x.hy` -> dir `agent-env/cli`, module `agora_cli.x` when `agent-env/cli/pyproject.toml`
+/// declares the wheel package `agora_cli`) — the spelling an import of it uses. A path that is not Python or Hy source keeps `names::module_of` with the root dir.
+pub(crate) fn source_module(root: &Path, rel: &str) -> (String, String) {
+    let mut shared = SHARED_ROOTS.get_or_init(Default::default).lock().expect("source roots memo");
+    let memo = shared.entry(root.to_path_buf()).or_default();
+    let mut roots = SourceRoots { root, memo: std::mem::take(memo) };
+    let key = roots.module_key(rel);
+    *memo = roots.memo;
+    key.map_or_else(|| (String::new(), super::names::module_of(rel)), |key| (key.root, key.module))
+}
+
+/// The module name of a path from the root by its source root (`source_module`).
+pub(crate) fn module_name(root: &Path, rel: &str) -> String {
+    source_module(root, rel).1
 }
 
 /// Identity of one module — the source root dir and the module name (kept distinct even if modules of the same name exist in each package).
@@ -511,6 +546,24 @@ mod tests {
             roots.module_key("controllers/scheduling/protocol/records_turns.hy").map(|k| k.module).as_deref(),
             Some("controllers.scheduling.protocol.records_turns")
         );
+    }
+
+    /// Failure case: a nested package dir whose pyproject.toml declares the wheel package directly under it (`agent-env/cli` with `packages = ["agora_cli"]`) is where the import
+    /// names start — before the fix its files were named `cli.agora_cli.…` (the non-identifier `agent-env` was the nearest root) and no import of `agora_cli.…` connected.
+    /// A pyproject that names packages elsewhere (`["../../controllers"]`) or none does not make its dir a root.
+    #[test]
+    fn a_dir_declaring_its_wheel_package_is_a_source_root() {
+        let (dir, _) = model(&[
+            ("pyproject.toml", "[tool.hatch.build.targets.wheel]\npackages = [\"controllers\"]\n"),
+            ("agent-env/cli/pyproject.toml", "[project]\nname = \"agora-cli\"\n[tool.hatch.build.targets.wheel]\npackages = [\"agora_cli\"]\n"),
+            ("agent-env/cli/agora_cli/__init__.py", ""),
+            ("controllers/screen/pyproject.toml", "[tool.hatch.build.targets.wheel]\npackages = [\"../../controllers\"]\n"),
+            ("controllers/screen/__init__.py", ""),
+        ]);
+        assert_eq!(module_name(dir.path(), "agent-env/cli/agora_cli/exec_main.hy"), "agora_cli.exec_main");
+        assert_eq!(source_module(dir.path(), "agent-env/cli/tests/test_x.hy"), ("agent-env/cli".to_string(), "tests.test_x".to_string()));
+        assert_eq!(module_name(dir.path(), "controllers/screen/core/x.hy"), "controllers.screen.core.x");
+        assert_eq!(module_name(dir.path(), "agent-env/hooks/x.hy"), "hooks.x");
     }
 
     #[test]

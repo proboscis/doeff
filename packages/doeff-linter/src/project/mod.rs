@@ -709,7 +709,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                     let files: Vec<SourceFile> = hy_files::walked(root, &settings.include)
                         .into_iter()
                         .filter_map(|(rel, path)| {
-                            (is_definition_file(&rel, definitions) || is_test_file(&rel, definitions))
+                            is_bare_call_file(&rel, definitions)
                                 .then_some(SourceFile { rel, path, language: Language::Hy })
                         })
                         // If something is named, judge only the files under it — the judgment is decided by one file (and the whole-repo tables), and the output is narrowed by the named path
@@ -721,15 +721,20 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                         .map(|file| {
                             std::fs::read_to_string(&file.path)
                                 .map(|source| {
-                                    let mut found = judge_definitions(file, &source, definitions, enabled, plain_callable_reasons(settings), hy.get(&file.rel));
-                                    found.extend(judge_smells(file, &source, settings, definitions, enabled, &failure));
-                                    found.extend(judge_stale_branches(file, &source, definitions, enabled, &failure));
+                                    // A place only `[tool.doeff-linter.bare_calls]` adds is judged by DOEFF126 alone (the definition-style rules are not applied there).
+                                    let only_bare_calls = is_bare_call_only_file(&file.rel, definitions);
+                                    let mut found = Vec::new();
+                                    if !only_bare_calls {
+                                        found.extend(judge_definitions(file, &source, definitions, enabled, plain_callable_reasons(settings), hy.get(&file.rel)));
+                                        found.extend(judge_smells(file, &source, settings, definitions, enabled, &failure));
+                                        found.extend(judge_stale_branches(file, &source, definitions, enabled, &failure));
+                                    }
                                     // A repo with no defk matches neither bare calls nor argument calls (the set is empty — a single-file run has a set of only the named modules,
                                     // so even if empty, other modules may have defks. Only a whole run is excluded here).
                                     if !defks.is_empty() {
-                                        found.extend(judge_bare_calls(file, &source, definitions, enabled, &defks, &program_params, &program_fields));
+                                        found.extend(judge_bare_calls(root, file, &source, definitions, enabled, &defks, &program_params, &program_fields));
                                     }
-                                    if enabled.contains(&ProjectRule::EffectsDisagreeWithInference) {
+                                    if enabled.contains(&ProjectRule::EffectsDisagreeWithInference) && !only_bare_calls {
                                         found.extend(judge_effect_mismatches(file, &source, definitions, effect_world.as_ref()));
                                     }
                                     without_exempted(found, &layer_exemption(&file.path))
@@ -881,31 +886,37 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
             if let (Some(definitions), Some(rel)) = (&settings.definitions, &definition_rel) {
                 if wants_definitions(enabled)
                     && language_of(&path) == Some(Language::Hy)
-                    && (is_definition_file(rel, definitions) || is_test_file(rel, definitions))
+                    && is_bare_call_file(rel, definitions)
                 {
                     let file = SourceFile { rel: rel.clone(), path: path.clone(), language: Language::Hy };
-                    let mut found = crate::timing::timed("single.definitions", || judge_definitions(&file, source, definitions, enabled, plain_callable_reasons(settings), hy_file.as_ref()));
+                    // A place only `[tool.doeff-linter.bare_calls]` adds is judged by DOEFF126 alone (the definition-style rules are not applied there).
+                    let only_bare_calls = is_bare_call_only_file(rel, definitions);
+                    let mut found = Vec::new();
+                    if !only_bare_calls {
+                        found.extend(crate::timing::timed("single.definitions", || judge_definitions(&file, source, definitions, enabled, plain_callable_reasons(settings), hy_file.as_ref())));
+                    }
                     // The repo's facts are built only from the files of modules the written file names (defk names, record fields — looked up by the name including the module, and
                     // the looked-up name is the written file's symbol resolved). Reverse dependencies — failure types (declared by a defeffect in another file) and Programs passed as arguments
                     // (passed by callers in other files) — are built only when looked up, and only from files that contain the looked-up name literally (`SpelledFailures`, `SpelledCallers` —
                     // both the declaration and the caller must contain the spelling of the looked-up name). A class's frozen-ness is decided by whether a class of the same name exists anywhere in the repo, so it is built from the whole repo when looked up (`Deferred`).
                     let (named_files, named_py_files) = if enabled.contains(&ProjectRule::DefkCalledBare) {
-                        let known = hy_files::by_module(root);
-                        let hy = named_modules::files_of(&known, &named_modules::of_file(&known, &file.rel, source), None);
+                        let hy = named_files_by_source_root(root, &file.rel, source, hy_files::by_module);
                         (hy, named_python_files(root, &file.rel, source))
                     } else {
                         (Vec::new(), Vec::new())
                     };
                     let failure = spelled_failures::SpelledFailures::new(root, enabled, &definitions.tags);
-                    found.extend(crate::timing::timed("single.smells", || judge_smells(&file, source, settings, definitions, enabled, &failure)));
-                    found.extend(crate::timing::timed("single.stale-branches", || judge_stale_branches(&file, source, definitions, enabled, &failure)));
+                    if !only_bare_calls {
+                        found.extend(crate::timing::timed("single.smells", || judge_smells(&file, source, settings, definitions, enabled, &failure)));
+                        found.extend(crate::timing::timed("single.stale-branches", || judge_stale_branches(&file, source, definitions, enabled, &failure)));
+                    }
                     let defks = crate::timing::timed("defk-names", || bare_calls::defk_names_over(root, enabled, facts_cache::Reach::Named, &named_files));
                     let program_fields = crate::timing::timed("program-fields", || {
                         let files: Vec<(String, PathBuf)> = named_files.iter().chain(&named_py_files).cloned().collect();
                         program_fields_over(root, enabled, facts_cache::Reach::Named, &files)
                     });
-                    found.extend(crate::timing::timed("single.bare-calls", || judge_bare_calls(&file, source, definitions, enabled, &defks, &program_params, &program_fields)));
-                    if enabled.contains(&ProjectRule::EffectsDisagreeWithInference) {
+                    found.extend(crate::timing::timed("single.bare-calls", || judge_bare_calls(root, &file, source, definitions, enabled, &defks, &program_params, &program_fields)));
+                    if enabled.contains(&ProjectRule::EffectsDisagreeWithInference) && !only_bare_calls {
                         found.extend(crate::timing::timed("single.effect-mismatches", || judge_effect_mismatches(&file, source, definitions, effect_world.as_ref())));
                     }
                     // At the same single point as a whole run, drop the definition-style rules for definitions that the layer declaration excluded from the named module (#2913).
@@ -5258,6 +5269,18 @@ fn is_test_file(rel: &str, definitions: &settings::DefinitionSettings) -> bool {
     language_of(Path::new(rel)) == Some(Language::Hy) && definitions.test_paths.iter().any(|pattern| glob_matches(pattern, rel))
 }
 
+/// Whether DOEFF126 judges the file: the population of the definition rules and test locations, plus the places of `[tool.doeff-linter.bare_calls]` (where only DOEFF126 judges).
+fn is_bare_call_file(rel: &str, definitions: &settings::DefinitionSettings) -> bool {
+    is_definition_file(rel, definitions)
+        || is_test_file(rel, definitions)
+        || definitions.bare_call_places.as_ref().is_some_and(|places| is_program_sleep_file(rel, places))
+}
+
+/// Whether the file is only in the places of `[tool.doeff-linter.bare_calls]` (DOEFF126 judges it; the other definition-style rules do not).
+fn is_bare_call_only_file(rel: &str, definitions: &settings::DefinitionSettings) -> bool {
+    !is_definition_file(rel, definitions) && !is_test_file(rel, definitions) && is_bare_call_file(rel, definitions)
+}
+
 /// Whether it is a file in the population of the definition rules (under one of the locations — if the locations are empty, all — and a Hy file not matching an excluded location or separator).
 fn is_definition_file(rel: &str, definitions: &settings::DefinitionSettings) -> bool {
     language_of(Path::new(rel)) == Some(Language::Hy)
@@ -5525,7 +5548,7 @@ fn unreadable_findings(root: &Path, settings: &ProjectSettings, single: &Option<
 /// document) does not lose any violation even if unreadable, so it is not reported.
 fn is_judged_file(rel: &str, source: &str, settings: &ProjectSettings) -> bool {
     let layered = settings.layers.as_ref().is_some_and(|layers| classify_layer_file(rel, layers).or_else(|| infer_layer_site(rel, source, layers)).is_some());
-    let defined = settings.definitions.as_ref().is_some_and(|d| is_definition_file(rel, d) || is_test_file(rel, d));
+    let defined = settings.definitions.as_ref().is_some_and(|d| is_bare_call_file(rel, d));
     let named = settings.environment.as_ref().is_some_and(|env| is_environment_file(rel, env));
     let programs = settings.program_sleep.as_ref().is_some_and(|places| is_program_sleep_file(rel, places));
     let tests = settings.test_sleep.as_ref().is_some_and(|places| is_test_sleep_file(rel, places));
@@ -5557,8 +5580,28 @@ fn program_fields_for(root: &Path, enabled: &BTreeSet<ProjectRule>) -> bare_call
 
 /// The Python files of the modules a written file names (`named_modules::of_file` over a probe of .py files) — the single-file run reads the Python classes from only these.
 fn named_python_files(root: &Path, rel: &str, source: &str) -> Vec<(String, PathBuf)> {
-    let known = hy_files::ModuleFiles::new(root, &["py"], doeff_indexer::hy_index::SKIPPED_DIRS);
-    named_modules::files_of(&known, &named_modules::of_file(&known, rel, source), None)
+    named_files_by_source_root(root, rel, source, |dir| Arc::new(hy_files::ModuleFiles::new(dir, &["py"], doeff_indexer::hy_index::SKIPPED_DIRS)))
+}
+
+/// The files of the modules a written file names, looked up from the repo root and — when the file sits under a nested source root (`agent-env/cli` for
+/// `agent-env/cli/agora_cli/x.hy`) — also from that root, where its imports' spellings (`agora_cli.y`) start (`affected_tests::source_module`).
+fn named_files_by_source_root(
+    root: &Path,
+    rel: &str,
+    source: &str,
+    probe: impl Fn(&Path) -> Arc<hy_files::ModuleFiles>,
+) -> Vec<(String, PathBuf)> {
+    let (dir, own) = affected_tests::source_module(root, rel);
+    let known = probe(root);
+    let mut files = named_modules::files_of(&known, &named_modules::of_module(&known, &own, rel, source), None);
+    if !dir.is_empty() && !dir.starts_with("..") {
+        let nested = probe(&root.join(&dir));
+        let found = named_modules::files_of(&nested, &named_modules::of_module(&nested, &own, rel, source), None);
+        files.extend(found.into_iter().map(|(name, path)| (format!("{dir}/{name}"), path)));
+        files.sort();
+        files.dedup();
+    }
+    files
 }
 
 /// The body of `program_fields_for` — receives the files to collect and how to look up (the same as `defk_names_over`. A record's type is looked up by a name including the module).
@@ -5570,16 +5613,16 @@ fn program_fields_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: fact
     let found: Vec<bare_calls::ProgramFields> = facts_cache::per_file_in(reach, root, "program-fields", "", files, |rel, path| {
         let source = std::fs::read_to_string(path).ok()?;
         if rel.ends_with(".py") {
-            return Some(bare_calls::py_value_classes_in(&source, &module_of(rel))).filter(|f| !f.is_empty());
+            return Some(bare_calls::py_value_classes_in(&source, &affected_tests::module_name(root, rel))).filter(|f| !f.is_empty());
         }
         ["(defrecord", "(defwire", "(defenum"]
             .iter()
             .any(|head| source.contains(head))
-            .then(|| bare_calls::program_fields_in(&source, &module_of(rel)))
+            .then(|| bare_calls::program_fields_in(&source, &affected_tests::module_name(root, rel)))
             .filter(|f| !f.is_empty())
     });
     for (rel, _) in files {
-        all.insert_module(module_of(rel));
+        all.insert_module(affected_tests::module_name(root, rel));
     }
     for fields in found {
         all.extend(fields);
@@ -5802,12 +5845,13 @@ fn judge_effect_mismatches(
 fn bare_call_population_rel(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<ProjectRule>, path: &Path) -> Option<String> {
     let definitions = settings.definitions.as_ref()?;
     let rel = relative_path(root, path).or_else(|| hy_files::walked_rel(root, &settings.include, path))?;
-    let in_population = language_of(path) == Some(Language::Hy) && (is_definition_file(&rel, definitions) || is_test_file(&rel, definitions));
+    let in_population = language_of(path) == Some(Language::Hy) && is_bare_call_file(&rel, definitions);
     (wants_definitions(enabled) && in_population).then_some(rel)
 }
 
 /// DOEFF126: judge where a business Hy file (test locations too) calls a defk definition bare (error — because it is a silent mistake).
 fn judge_bare_calls(
+    root: &Path,
     file: &SourceFile,
     source: &str,
     definitions: &settings::DefinitionSettings,
@@ -5816,12 +5860,12 @@ fn judge_bare_calls(
     program_params: &dyn param_calls::ProgramParamsLookup,
     program_fields: &bare_calls::ProgramFields,
 ) -> Vec<Draft> {
-    let in_population = is_definition_file(&file.rel, definitions) || is_test_file(&file.rel, definitions);
+    let in_population = is_bare_call_file(&file.rel, definitions);
     if !enabled.contains(&ProjectRule::DefkCalledBare) || !in_population {
         return Vec::new();
     }
     let lines = LineIndex::new(source);
-    let module = module_of(&file.rel);
+    let module = affected_tests::module_name(root, &file.rel);
     let facts = read_facts(Language::Hy, source, &module, &definitions.tags);
     let scope = smells::Scope { module: &module, bindings: &facts.bindings };
     // Bare calls placed in a record field whose declared type names Program or EffectBase are not counted.
@@ -5873,7 +5917,7 @@ fn program_params_for(
     let found: Vec<param_calls::ProgramParams> =
         facts_cache::per_file_keyed(root, "program-params", &defks.digest(), &files, |rel, path| {
             let source = std::fs::read_to_string(path).ok()?;
-            let module = module_of(rel);
+            let module = affected_tests::module_name(root, rel);
             let bindings = facts::hy_bindings(&source, &module);
             let mut one = param_calls::ProgramParams::default();
             one.collect(&source, rel, smells::Scope { module: &module, bindings: &bindings }, defks);

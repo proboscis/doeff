@@ -38,11 +38,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use doeff_indexer::hy_index::reader::{Delim, Form, Node, Prefix, Reader};
+use doeff_indexer::hy_index::reader::{Delim, Form, Node, Prefix, Reader, StrKind};
 
 use super::facts::ByteSpan;
 use super::facts_cache;
-use super::names::{hy_mangle, module_of};
+use super::names::hy_mangle;
 use super::rule::ProjectRule;
 use super::smells::{children, live, span_of, Hy, Scope};
 
@@ -252,7 +252,7 @@ pub fn defk_names_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: fact
     // needs the names of the whole repo — #1025).
     let found: Vec<DefkNames> = facts_cache::per_file_in(reach, root, "defk-names", "", files, |rel, path| {
         let source = std::fs::read_to_string(path).ok()?;
-        source.contains("(defk").then(|| defk_names_in(&source, &module_of(rel)))
+        source.contains("(defk").then(|| defk_names_in(&source, &super::affected_tests::module_name(root, rel)))
     });
     for names in found {
         all.extend(names);
@@ -585,6 +585,15 @@ impl Walker<'_> {
                 let inner = context.inside_nested_scope(false);
                 for child in children(form) {
                     self.walk(child, false, &inner, out);
+                }
+            }
+            // The expression of an f-string's replacement field (`f"… {(f x)} …"`) is formatted into the text — a place that uses the answer (a bare defk call there
+            // writes the Program's repr into the string — the shape of a worker's holds line `{(since-text h.since-ms)}`).
+            Node::Str { kind: StrKind::Format | StrKind::FormatBracket, body } => {
+                for (start, end) in Reader::format_fields(self.hy.src, body.start, body.end) {
+                    if let Some(expression) = Reader::new(self.hy.src, start, end).read_all().first() {
+                        self.walk(expression, true, context, out);
+                    }
                 }
             }
             // Reader tags outside a definition are descended with the same judgment as inside a definition.
@@ -965,6 +974,20 @@ mod tests {
         let bindings: BTreeMap<String, String> = bindings.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let defks = DefkNames::of(&["m.fetch", "lib.load"]);
         bare_calls_in(source, Scope { module: "m", bindings: &bindings }, &defks).iter().map(|c| c.detail()).collect()
+    }
+
+    /// Failure case: a bare defk call inside an f-string's replacement field writes the Program's repr into the text (the shape of a worker's holds line
+    /// `f"… {(since-text h.since-ms)} …"`). Before the fix the walk did not enter the string, and none of these was found.
+    #[test]
+    fn bare_calls_inside_format_string_fields_are_found() {
+        let source = r#"(deff holds-line [h] f"held since {(fetch h.since-ms)} by {h.owner}")
+(deff nested [h] f"outer {(.join ", " [f"inner {(load h)}"])}")
+(deff spec [h] f"{(fetch h) !r:>10}")
+(deff literal [h] f"{{(fetch h)}} is text")
+(defk ran [h] (<- since (fetch h)) (return f"since {since}"))
+(deff plain [h] "not formatted {(fetch h)}")
+"#;
+        assert_eq!(found(source, &[("load", "lib.load")]), vec!["holds-line::fetch", "nested::load", "spec::fetch"]);
     }
 
     #[test]

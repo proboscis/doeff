@@ -591,6 +591,13 @@ fn format_strings_skip_strings_and_brackets_inside_replacement_fields() {
         assert_eq!(forms.len(), 1, "{:?}", source);
         assert_eq!(forms[0].span.end, source.len(), "{:?}", source);
     }
+    // The replacement fields are the ranges inside each `{…}` (a `{{` is not a field; strings and brackets inside a field do not end it).
+    let source = r#"f"{{lit}} {(since-text h.since-ms)} {(get d "}")} {x !r}""#;
+    let fields: Vec<&str> = crate::hy_index::reader::Reader::format_fields(source, 2, source.len() - 1)
+        .into_iter()
+        .map(|(start, end)| &source[start..end])
+        .collect();
+    assert_eq!(fields, vec!["(since-text h.since-ms)", r#"(get d "}")"#, "x !r"]);
     // An unclosed f-string is still recorded as an unreadable place, as before.
     let broken = r#"(print f"{(get d "k")}"#;
     let mut reader = crate::hy_index::reader::Reader::new(broken, 0, broken.len());

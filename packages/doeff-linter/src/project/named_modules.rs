@@ -48,7 +48,12 @@ fn prefixes(qualified: &str) -> impl Iterator<Item = &str> {
 
 /// Spellings of the modules named by the written file (`rel`, `source`) (those present in the repo, plus the file's own module).
 pub fn of_file(known: &ModuleFiles, rel: &str, source: &str) -> BTreeSet<String> {
-    let own = module_of(rel);
+    of_module(known, &module_of(rel), rel, source)
+}
+
+/// Same as `of_file` for a file whose module name is `own` (a file under a nested source root — `agora_cli.x` for `agent-env/cli/agora_cli/x.hy`).
+pub fn of_module(known: &ModuleFiles, own: &str, rel: &str, source: &str) -> BTreeSet<String> {
+    let own = own.to_string();
     let mut named = BTreeSet::from([own.clone()]);
     if !is_hy(rel) {
         return named;
