@@ -1050,4 +1050,6 @@ def test_a_handler_list_field_of_a_construction_is_not_read_by_the_annotation(pa
     """The annotation is read for a call of a field only: the handler list of a passed construction
     stays the unread place it was (its builder writes another list)."""
     module = importlib.import_module(f"{passing}.passing")
-    assert len(check_coverage(module.constructed_lane).unknown) == 1
+    asked = CheckCoverage(module.constructed_lane, fold=FoldCarried(declared=True))
+    coverage = run(effect_analysis(result_cache=False)(asked))
+    assert len(coverage.unknown) == 1
