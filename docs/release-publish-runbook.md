@@ -88,6 +88,7 @@ of the tables above, and the build and metadata checks in the same change.
 | `doeff-job` | Internal native extension | Built via `rust-wheels.yml` for internal `doeff-cluster` callers. Not released on PyPI |
 | `doeff-hy-reader` | Internal native extension | Built via `rust-wheels.yml`; `doeff-hy` reads Hy source with it when it is installed (extra `doeff-hy[reader]`). Not released on PyPI |
 | `doeff-watch` | Internal native binary | Built via `rust-wheels.yml` as the native job watcher for `doeff-cluster`. Not released on PyPI |
+| `doeff-cargo-backend` | Internal build entry | The PEP 517 build entry (`tools/doeff_cargo_backend.py`) that Rust packages name in `[build-system] requires` by path or git source of this dir. Has no module of its own and is not released on PyPI |
 
 ## Versions and tags
 

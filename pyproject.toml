@@ -898,6 +898,10 @@ tests = [
     "tests/test_public_api_known_violations.py::test_public_api_outside_effects_and_handlers_is_in_the_known_table[doeff-watch]",  # the public names other than effects and handlers match the known table
 ]
 
+[[tool.doeff.contract-tests]]
+prefix = "packages/doeff-cargo-backend/"
+reason = "no check verifies the package's public shape as a whole: the package has no Python module of its own (the wheel force-includes the one file tools/doeff_cargo_backend.py, which tests/test_rust_build_target_outside_package.py, tests/test_land_install_follows_rust_keys.py and tests/test_editable_native_survives_tree_prune.py check directly), so there are no public names, stubs or population to verify"
+
 [dependency-groups]
 dev = [
     # make sync builds the Rust VM with maturin — declared here so every machine gets it
