@@ -15,6 +15,7 @@ use crate::python_syntax::{module_of, parse_module, parse_with_tokens, Unreadabl
 
 use super::names::{absolute_module, hy_mangle};
 use super::layers::TagReading;
+use std::path::Path;
 
 /// A byte range `[start, end)` in the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1112,6 +1113,15 @@ fn word_occurrences(text: &str, names: &[&str]) -> Vec<ByteSpan> {
 /// Turns a range of the syntax tree into a ByteSpan.
 fn text_span(range: TextRange) -> ByteSpan {
     ByteSpan { start: usize::from(range.start()), end: usize::from(range.end()) }
+}
+
+/// Decides the language from the path's extension (None if neither Hy nor Python).
+pub(super) fn language_of(path: &Path) -> Option<Language> {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("py") => Some(Language::Python),
+        Some("hy" | "hyk" | "hyp") => Some(Language::Hy),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

@@ -25,6 +25,12 @@ use doeff_indexer::hy_index::{Definition, DefinitionKind, HyFileIndex};
 use super::architecture::{ArchService, Architecture, DefinitionRef, SystemDecl};
 use super::invariants::module_path;
 use super::layers::normalize_dir;
+use crate::models::Severity;
+use super::architecture;
+use super::draft::Draft;
+use super::explain::Explain;
+use super::paths::declared_rel;
+use super::rule::ProjectRule;
 
 /// Type heads not accepted as a foundation type (the generic test cannot build a foundation from them).
 const UNTYPED_FOUNDATION_HEADS: &[&str] =
@@ -296,6 +302,30 @@ pub fn gaps<'a>(root_path: &Path, architecture: &'a Architecture, hy: &HashMap<S
                 }
             };
             found.into_iter().map(move |gap| (service, gap))
+        })
+        .collect()
+}
+
+/// DOEFF173: turns gaps in a code-holding service's system declarations into drafts at the defservice's position (key detail = the service's name; a missing system is named with `::`).
+pub(super) fn judge_service_systems(root: &Path, architecture: &architecture::Architecture, hy: &HashMap<String, HyFileIndex>) -> Vec<Draft> {
+    gaps(root, architecture, hy)
+        .into_iter()
+        .map(|(service, gap)| {
+            let message = gap.describe(&service.name);
+            Draft {
+                rule: ProjectRule::ServiceSystemMissing,
+                layer: None,
+                rel: declared_rel(root, &service.file),
+                path: service.file.clone(),
+                range: service.range,
+                detail: Some(match gap.detail() {
+                    Some(spelling) => format!("{}::{}", service.name, spelling),
+                    None => service.name.clone(),
+                }),
+                base: Severity::Error,
+                explain: Explain::ServiceSystemMissing { service: service.name.clone(), gap: message.clone() },
+                message,
+            }
         })
         .collect()
 }

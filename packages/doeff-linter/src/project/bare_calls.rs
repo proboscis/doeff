@@ -43,6 +43,16 @@ use super::facts::ByteSpan;
 use super::called_defks::CalledDefks;
 use super::names::hy_mangle;
 use super::smells::{children, live, span_of, Hy, Scope};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use crate::python_syntax::{Unreadable, text_in};
+use crate::unread::Unread;
+use super::affected_tests;
+use super::batch_memo;
+use super::facts_cache;
+use super::handler_arguments;
+use super::hy_files::hy_rel_files;
+use super::rule::ProjectRule;
 
 /// The set of defks (names including the module, mangled) and, for each defk's parameters, those whose `:pre` type is named (`ValueParams`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -985,6 +995,54 @@ impl Walker<'_> {
         bound.retain(|name, _| !effect_bound.contains(name));
         bound
     }
+}
+
+/// Collects, from the repo's Hy files, the record fields that DOEFF126 does not count as answers (fields whose declared type names Program or EffectBase) (only when the rule
+/// is enabled — otherwise empty). Reads only files that contain the spelling `(defrecord`. Like the defk names, remembered per file, and only changed files are re-read.
+/// The classes of the repo's Python files are also read, as types that cannot accept a Program (`py_value_classes_in`).
+pub(super) fn program_fields_for(root: &Path, enabled: &BTreeSet<ProjectRule>) -> (ProgramFields, Unread) {
+    if !enabled.contains(&ProjectRule::DefkCalledBare) {
+        return Default::default();
+    }
+    let mut files = hy_rel_files(root);
+    files.extend(handler_arguments::walk(root, &["py"]));
+    program_fields_over(root, enabled, facts_cache::Reach::Whole, &files, batch_memo::Reads::Alone)
+}
+
+/// The body of `program_fields_for` — receives the files to collect and how to look up (the same as `repo_defks::defk_names_over`. A record's type is looked up by a name including the module).
+/// The Python files that could not be read are returned beside it.
+pub(super) fn program_fields_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: facts_cache::Reach, files: &[(String, PathBuf)], reads: batch_memo::Reads<'_>) -> (ProgramFields, Unread) {
+    let mut all = ProgramFields::default();
+    let mut unread = Unread::new();
+    if !enabled.contains(&ProjectRule::DefkCalledBare) {
+        return (all, unread);
+    }
+    // A file that cannot be read is kept as (path from the root, reason), so a run that takes the answer from the cache tells it too.
+    let found: Vec<Arc<Result<ProgramFields, (String, Unreadable)>>> = facts_cache::per_file_in_with(reads, reach, root, "program-fields", "", files, |rel, path| {
+        if rel.ends_with(".py") {
+            let classes = text_in(path).and_then(|source| py_value_classes_in(&source, &affected_tests::module_name(root, rel)));
+            return Some(classes.map_err(|reason| (rel.to_string(), reason))).filter(|classes| !classes.as_ref().is_ok_and(|fields| fields.is_empty()));
+        }
+        let source = std::fs::read_to_string(path).ok()?;
+        ["(defrecord", "(defwire", "(defenum"]
+            .iter()
+            .any(|head| source.contains(head))
+            .then(|| program_fields_in(&source, &affected_tests::module_name(root, rel)))
+            .filter(|f| !f.is_empty())
+            .map(Ok)
+    });
+    for (rel, _) in files {
+        all.insert_module(affected_tests::module_name(root, rel));
+    }
+    for fields in &found {
+        match fields.as_ref() {
+            Ok(fields) => all.extend(fields),
+            Err((rel, reason)) => {
+                unread.insert(root.join(rel), reason.clone());
+            }
+        }
+    }
+    (all, unread)
 }
 
 #[cfg(test)]

@@ -23,6 +23,11 @@ use sha2::{Digest, Sha256};
 use super::architecture::DesignEvidenceDecl;
 use super::field_cohesion::WIDTH_LIMIT;
 use super::retired::{judge_files, selected};
+use crate::models::Severity;
+use crate::position::LineIndex;
+use super::draft::Draft;
+use super::explain::Explain;
+use super::rule::ProjectRule;
 
 /// The suffix of an evidence file, replacing the module's extension.
 pub const EVIDENCE_SUFFIX: &str = "evidence.toml";
@@ -1223,6 +1228,28 @@ pub fn with_sibling_modules(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Turns the hits of DOEFF212 into draft violations (for one .hy — the key detail is the type name).
+pub(super) fn design_evidence_drafts(rel: &str, path: &Path, source: &str, hits: Vec<Hit>) -> Vec<Draft> {
+    let lines = LineIndex::new(source);
+    let evidence_rel = evidence_rel(rel);
+    hits.into_iter()
+        .map(|hit| {
+            let reason = hit.problem.describe(&hit.name, &evidence_rel);
+            Draft {
+                rule: ProjectRule::DesignEvidence,
+                layer: None,
+                path: path.to_path_buf(),
+                range: lines.range(hit.start, hit.end),
+                message: format!("{} — {}", rel, reason),
+                detail: Some(hit.problem.key_detail(&hit.name)),
+                base: Severity::Error,
+                explain: Explain::DesignEvidence { subject: format!("defrecord {}", hit.name), reason },
+                rel: rel.to_string(),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

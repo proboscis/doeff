@@ -31,6 +31,12 @@ use super::blob_chunks::{ChunkedFacts, Lookup};
 use super::hy_files::{self, WalkRules};
 use super::facts::ByteSpan;
 use super::paths::glob_matches;
+use crate::models::Severity;
+use crate::position::LineIndex;
+use super::architecture;
+use super::draft::Draft;
+use super::explain::Explain;
+use super::rule::ProjectRule;
 
 /// Kind of argument (a closed set).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -470,6 +476,28 @@ fn index_of(root: &Path, found: &[(String, FileClasses)], overlay: Option<(&str,
         }
     }
     (index, unread)
+}
+
+/// DOEFF142: matches of defhandler parameters in one file -> drafts (critical — a boundary of responsibility).
+pub(super) fn judge_handler_arguments(root: &Path, rel: &str, source: &str, decl: &architecture::HandlerArguments, classes: &dyn ClassLookup) -> Vec<Draft> {
+    let lines = LineIndex::new(source);
+    findings_in(source, decl, classes)
+        .into_iter()
+        .map(|found| {
+            let type_part = if found.type_text.is_empty() { String::new() } else { format!(" {}", found.type_text) };
+            Draft {
+                rule: ProjectRule::HandlerArgumentHoldsState,
+                layer: None,
+                path: root.join(rel),
+                rel: rel.to_string(),
+                range: lines.range(found.span.start, found.span.end),
+                message: format!("{}: {} takes parameter {} ({}{}) — hold the connection target and settings with Ask, a client with (session val …), and state with (session var …)", rel, found.handler, found.param, found.kind.word(), type_part),
+                detail: Some(found.detail()),
+                base: Severity::Error,
+                explain: Explain::HandlerArgumentHoldsState { handler: found.handler.clone(), param: found.param.clone(), kind: found.kind.word(), type_text: found.type_text.clone() },
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

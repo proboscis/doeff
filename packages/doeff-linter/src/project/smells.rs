@@ -21,6 +21,10 @@ use doeff_indexer::hy_index::reader::{Delim, Form, Node, StrKind};
 use super::facts::{read_facts, ByteSpan, Language};
 use super::layers::TagReading;
 use super::names::{hy_mangle, module_of};
+use super::facts_cache;
+use super::hy_files::hy_rel_files;
+use super::layers;
+use super::rule::ProjectRule;
 
 /// The kinds of smell, and the material inserted into the explanation text (a closed set).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -664,6 +668,25 @@ impl<'a> Hy<'a> {
 /// Whether the path is a Hy file (the population from which failure-type declarations are collected).
 pub fn is_hy(path: &Path) -> bool {
     matches!(path.extension().and_then(|e| e.to_str()), Some("hy" | "hyk" | "hyp"))
+}
+
+/// Collects, from the repo's Hy files, the failure-type declarations for DOEFF122 (only when the rule is enabled — otherwise empty). Reads only files
+/// that contain the spelling `:failure` / `:absent`, and resolves the declared types to names including the module using the file's imports and module. Unreadable files are skipped.
+pub(super) fn failure_types_for(root: &Path, enabled: &BTreeSet<ProjectRule>, reading: &layers::TagReading) -> FailureTypes {
+    let mut all = FailureTypes::default();
+    // Failure types are consulted by DOEFF122 and per-effect declarations by DOEFF175 — if both are disabled, declarations are not collected.
+    if !enabled.contains(&ProjectRule::FailureRethrow) && !enabled.contains(&ProjectRule::StaleOutcomeBranch) {
+        return all;
+    }
+    // A file's failure types are decided by the file's contents and the tag-reading setting — the fingerprint of the reading is included in the mark, remembered per file, and
+    // only changed files are re-read (#1033). It is a union of sets, so the order of combining does not change the answer.
+    let files = hy_rel_files(root);
+    let found: Vec<FailureTypes> =
+        facts_cache::per_file_keyed(root, FAILURE_TYPES_KIND, &failure_types_key(reading), &files, |rel, path| failure_types_of_file(rel, path, reading));
+    for one in found {
+        all.extend(one);
+    }
+    all
 }
 
 #[cfg(test)]

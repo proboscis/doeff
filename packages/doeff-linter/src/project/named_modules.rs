@@ -16,6 +16,11 @@ use super::facts::hy_bindings;
 use super::hy_files::ModuleFiles;
 use super::names::module_of;
 use super::smells::{children, Hy, Scope};
+use std::path::Path;
+use std::sync::Arc;
+use super::affected_tests;
+use super::batch_memo;
+use super::hy_files;
 
 /// Whether this is a Hy file (the target for reading symbols — a Python file names only its own module).
 fn is_hy(rel: &str) -> bool {
@@ -73,6 +78,35 @@ pub fn files_of<'a>(known: &ModuleFiles, modules: impl IntoIterator<Item = &'a S
         modules.into_iter().flat_map(|module| known.files(module).to_vec()).filter(|(rel, _)| Some(rel.as_str()) != except).collect();
     files.sort();
     files.dedup();
+    files
+}
+
+/// The Python files of the modules a written file names (`of_file` over a probe of .py files) — the single-file run reads the Python classes from only these.
+pub(super) fn named_python_files(root: &Path, rel: &str, source: &str, reads: batch_memo::Reads<'_>) -> Vec<(String, PathBuf)> {
+    named_files_by_source_root(root, rel, source, |dir| {
+        let probe = || Arc::new(hy_files::ModuleFiles::new(dir, &["py"], doeff_indexer::hy_index::SKIPPED_DIRS));
+        reads.once(|| batch_memo::MemoKey::PyModuleFiles(dir.to_path_buf()), probe)
+    })
+}
+
+/// The files of the modules a written file names, looked up from the repo root and — when the file sits under a nested source root (`agent-env/cli` for
+/// `agent-env/cli/agora_cli/x.hy`) — also from that root, where its imports' spellings (`agora_cli.y`) start (`affected_tests::source_module`).
+pub(super) fn named_files_by_source_root(
+    root: &Path,
+    rel: &str,
+    source: &str,
+    probe: impl Fn(&Path) -> Arc<hy_files::ModuleFiles>,
+) -> Vec<(String, PathBuf)> {
+    let (dir, own) = affected_tests::source_module(root, rel);
+    let known = probe(root);
+    let mut files = files_of(&known, &of_module(&known, &own, rel, source), None);
+    if !dir.is_empty() && !dir.starts_with("..") {
+        let nested = probe(&root.join(&dir));
+        let found = files_of(&nested, &of_module(&nested, &own, rel, source), None);
+        files.extend(found.into_iter().map(|(name, path)| (format!("{dir}/{name}"), path)));
+        files.sort();
+        files.dedup();
+    }
     files
 }
 

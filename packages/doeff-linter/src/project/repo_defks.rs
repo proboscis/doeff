@@ -11,6 +11,7 @@ use super::bare_calls::{defk_names_in, DefkNames};
 use super::batch_memo::Reads;
 use super::facts_cache::{self, NamedFacts, Reach};
 use super::rule::ProjectRule;
+use super::hy_files::hy_rel_files;
 
 /// The kind under which the facts cache keeps a file's top-level defks. They are decided by the file's contents and its path from the root alone, so only changed files are re-read.
 const KIND: &str = "defk-names";
@@ -75,4 +76,11 @@ impl<'a> RepoDefks<'a> {
         });
         (module_name(self.root, rel), names)
     }
+}
+
+/// Collects the set of defks for DOEFF126 from the repo's Hy files (only when the rule is enabled — otherwise empty). Reads only files that contain the spelling `(defk`, and
+/// makes the top-level defk names into names including the module. Unreadable files are skipped.
+pub(super) fn defk_names_for<'a>(root: &'a Path, enabled: &BTreeSet<ProjectRule>) -> RepoDefks<'a> {
+    let files = if enabled.contains(&ProjectRule::DefkCalledBare) { hy_rel_files(root) } else { Vec::new() };
+    RepoDefks::listed(root, &files)
 }

@@ -27,6 +27,12 @@ use std::collections::BTreeMap;
 use doeff_indexer::hy_index::reader::{Delim, Form, Node, Reader};
 
 use super::program_sleep::{bound_names, children, headed, is_zero, live, string, text, value_of, SLEEP_MODULES, SLEEP_NAME};
+use crate::models::Severity;
+use crate::position::LineIndex;
+use super::draft::Draft;
+use super::explain::Explain;
+use super::rule::ProjectRule;
+use super::source_files::SourceFile;
 
 /// Name of the marker (pytest marker) for tests whose subject is real time.
 const MARK: &str = "realtime";
@@ -209,6 +215,28 @@ impl Judge<'_> {
         }
         None
     }
+}
+
+/// DOEFF211: turn wall-clock sleeps inside tests that do not claim realtime into drafts at the call form's position (key detail = enclosing definition name::sleep function).
+pub(super) fn judge_test_sleep(file: &SourceFile, source: &str) -> Vec<Draft> {
+    let lines = LineIndex::new(source);
+    judge(source)
+        .into_iter()
+        .map(|hit| Draft {
+            rule: ProjectRule::TestSleepsOnWallClock,
+            layer: None,
+            path: file.path.clone(),
+            rel: file.rel.clone(),
+            range: lines.range(hit.start, hit.end),
+            message: format!("{} — test {} waits on the wall clock with {} (if real time is the subject, claim realtime; otherwise wait on an event or a virtual clock)", file.rel, hit.definition, hit.callee),
+            detail: Some(hit.detail()),
+            base: Severity::Error,
+            explain: Explain::TestSleepsOnWallClock {
+                subject: format!("call of {} in test {}", hit.callee, hit.definition),
+                reason: "If a test waits with time.sleep or asyncio.sleep, what it waits for (an event) is not named, it is slowed by the real time, and on a busy machine goes red by timeout. A test either has the program emit doeff-time effects (such as Delay) and runs it on a virtual clock (sim-time-handler), or names the event to wait for. Only tests whose subject is real time itself (a real thread, a real asyncio loop, a real external process) claim realtime, and they are listed in the roster together with a reason (doeff's ADR-DOE-TIME-001 R3).".to_string(),
+            },
+        })
+        .collect()
 }
 
 #[cfg(test)]

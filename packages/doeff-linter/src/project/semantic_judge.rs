@@ -1,4 +1,4 @@
-//! Asks the semantic rules (DOEFF201-205 -- Jev) about the definitions of the layers.
+//! The semantic rules (DOEFF201 to 205), asked of Jev for the definitions of the layers.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -6,16 +6,18 @@ use std::path::Path;
 use doeff_indexer::hy_index::{self, DefinitionKind, HyFileIndex};
 
 use crate::position::{LineIndex, Position, Range};
-use super::{architecture, layers, semantic};
-use super::definition_judge::{ClassJudgement, judge_class, repo_root_of};
+use super::architecture;
+use super::definition_judge::{ClassJudgement, is_not_a_reason, judge_class, line_and_previous, repo_root_of};
 use super::draft::Draft;
 use super::explain::{Explain, Placement};
 use super::facts::{Language, read_facts};
-use super::layer_files::{LayerFile, SourceFile};
-use super::layers::{LayerId, LayerSettings};
+use super::layer_files::LayerFile;
+use super::layers::{self, LayerId, LayerSettings};
 use super::names::{hy_mangle, module_of};
-use super::reason_comment::{ReasonComment, is_not_a_reason, line_and_previous, parse_reason_comment};
+use super::reason_comment::{ReasonComment, parse_reason_comment};
 use super::rule::ProjectRule;
+use super::semantic;
+use super::source_files::SourceFile;
 
 /// The kind of definition to which a semantic question is applied (types, functions and handlers — value bindings, tests and macros are not asked).
 fn semantic_kind(kind: DefinitionKind) -> bool {

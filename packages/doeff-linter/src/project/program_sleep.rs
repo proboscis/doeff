@@ -22,6 +22,12 @@
 use std::collections::BTreeMap;
 
 use doeff_indexer::hy_index::reader::{Delim, Form, Node, Prefix, Reader, StrKind};
+use crate::models::Severity;
+use crate::position::LineIndex;
+use super::draft::Draft;
+use super::explain::Explain;
+use super::rule::ProjectRule;
+use super::source_files::SourceFile;
 
 /// The modules with a sleep function (the two in the Python standard library) and the function name. The test-sleep rule (DOEFF211, test_sleep.rs) reads the same two.
 pub(super) const SLEEP_MODULES: &[&str] = &["time", "asyncio"];
@@ -222,6 +228,28 @@ pub(super) fn string<'a>(source: &'a str, form: &Form) -> Option<&'a str> {
         Node::Str { kind: StrKind::Plain | StrKind::Raw | StrKind::Bracket, body } => source.get(body.start..body.end),
         _ => None,
     }
+}
+
+/// DOEFF210: turn wall-clock sleeps inside programs (defk, defp) into drafts at the call form's position (key detail = program name::sleep function).
+pub(super) fn judge_program_sleep(file: &SourceFile, source: &str) -> Vec<Draft> {
+    let lines = LineIndex::new(source);
+    judge(source)
+        .into_iter()
+        .map(|hit| Draft {
+            rule: ProjectRule::ProgramSleepsOnWallClock,
+            layer: None,
+            path: file.path.clone(),
+            rel: file.rel.clone(),
+            range: lines.range(hit.start, hit.end),
+            message: format!("{} — program {} waits on the wall clock with {} (wait using doeff-time effects for time)", file.rel, hit.definition, hit.callee),
+            detail: Some(hit.detail()),
+            base: Severity::Error,
+            explain: Explain::ProgramSleepsOnWallClock {
+                subject: format!("call of {} in program {}", hit.callee, hit.definition),
+                reason: "If a program calls time.sleep or asyncio.sleep, it waits on the wall clock whatever time handler is installed — its test cannot run on a virtual clock (sim-time-handler), is slowed by the real time, and on a busy machine goes red by timeout. A program emits doeff-time effects (such as Delay), and what one second means is decided by the time handler the caller installs. Waiting on the wall clock is the responsibility of the handler implementation (doeff's ADR-DOE-TIME-001 R1, R2).".to_string(),
+            },
+        })
+        .collect()
 }
 
 #[cfg(test)]

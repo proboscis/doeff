@@ -1,38 +1,25 @@
-//! Judges how definitions are written (DOEFF110-112), their smells and stale branches, and which files those rules read.
+//! The rules on how a definition is written.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use doeff_indexer::hy_index::{DefinitionKind, HyFileIndex};
 
 use crate::models::Severity;
 use crate::position::LineIndex;
-use super::{architecture, explain, facts, facts_cache, layers, macro_reach, settings, smells, stale_outcome_branches};
+use super::architecture;
 use super::draft::Draft;
-use super::explain::Explain;
-use super::facts::{ByteSpan, Language, read_facts};
-use super::layer_files::{SourceFile, classify_layer_file, hy_rel_files, infer_layer_site, language_of, matches_place};
+use super::explain::{self, Explain};
+use super::facts::{self, ByteSpan, Language, language_of, read_facts};
+use super::layer_files::{classify_layer_file, infer_layer_site};
 use super::names::{hy_mangle, module_of};
-use super::paths::glob_matches;
-use super::reason_comment::{ReasonComment, is_not_a_reason, line_and_previous, parse_reason_comment};
+use super::paths::{glob_matches, matches_place};
+use super::reason_comment::{ReasonComment, parse_reason_comment};
 use super::rule::ProjectRule;
-use super::settings::ProjectSettings;
-use super::sleep_walk::is_program_sleep_file;
-
-/// Whether any of the definition-writing rules is enabled.
-pub(super) fn wants_definitions(enabled: &BTreeSet<ProjectRule>) -> bool {
-    if enabled.iter().any(|rule| rule.is_smell())
-        || enabled.contains(&ProjectRule::DefkCalledBare)
-        || enabled.contains(&ProjectRule::EffectsDisagreeWithInference)
-        || enabled.contains(&ProjectRule::StaleOutcomeBranch)
-    {
-        return true;
-    }
-    [ProjectRule::DefnForbidden, ProjectRule::DeffNeedsReason, ProjectRule::DefinitionTagsRequired, ProjectRule::TestIsDeftest, ProjectRule::ClassWithBehaviour]
-        .iter()
-        .any(|rule| enabled.contains(rule))
-}
+use super::settings::{self, ProgramSleepSettings, ProjectSettings};
+use super::smells;
+use super::source_files::SourceFile;
+use super::stale_outcome_branches;
 
 /// Whether it is a Hy file in the test locations (the population of DOEFF118).
 fn is_test_file(rel: &str, definitions: &settings::DefinitionSettings) -> bool {
@@ -57,57 +44,6 @@ pub(super) fn is_definition_file(rel: &str, definitions: &settings::DefinitionSe
         && (definitions.paths.is_empty() || definitions.paths.iter().any(|place| matches_place(rel, place)))
         && !definitions.exclude.iter().any(|place| matches_place(rel, place))
         && !rel.split('/').any(|part| definitions.exclude_parts.contains(part))
-}
-
-/// The definition-writing rules (only those of ProjectRule::exemptible_by_layer) that the layer declaration's (the nearest architecture.hy above the file) `:exempt` removed by naming this file's module,
-/// and, only when DOEFF110 is removed, the "names reachable from any
-/// defmacro of the package" (macro_reach). Decided at the same one point as Python's per-statement rules (crate::population). If the declaration cannot be read, nothing is
-/// removed — it does not silently go green (an unreadable declaration is named by DOEFF032 of the Python files of the same package).
-pub(super) struct LayerExemption {
-    rules: BTreeSet<ProjectRule>,
-    reached: Option<Arc<BTreeSet<String>>>,
-}
-
-pub(super) fn layer_exemption(path: &Path) -> LayerExemption {
-    match crate::population::population_of(path) {
-        Ok(crate::population::FilePopulation::Exempt { rules, declaration, .. }) => {
-            let rules: BTreeSet<ProjectRule> =
-                rules.iter().filter_map(|id| ProjectRule::parse(id)).filter(|rule| rule.exemptible_by_layer()).collect();
-            let reached = rules
-                .contains(&ProjectRule::DefnForbidden)
-                .then(|| declaration.parent().map(macro_reach::reached_in_package))
-                .flatten();
-            LayerExemption { rules, reached }
-        }
-        Ok(crate::population::FilePopulation::Plain) | Err(_) => LayerExemption { rules: BTreeSet::new(), reached: None },
-    }
-}
-
-/// Drops the hits of removed rules. For DOEFF110, drops only the defn reachable from any defmacro of the package, and keeps a defn that is not reachable (a definition at
-/// execution time — the watch of decision 2 of #2877) with the reason added.
-pub(super) fn without_exempted(found: Vec<Draft>, exemption: &LayerExemption) -> Vec<Draft> {
-    found
-        .into_iter()
-        .filter_map(|draft| {
-            if !exemption.rules.contains(&draft.rule) {
-                return Some(draft);
-            }
-            let reached = draft.rule != ProjectRule::DefnForbidden
-                || matches!((&exemption.reached, &draft.detail), (Some(reached), Some(name)) if reached.contains(name));
-            (!reached).then(|| Draft {
-                message: format!(
-                    "{} — a module the layer declaration excluded from DOEFF110, but no defmacro of the package reaches it (a definition at execution time)",
-                    draft.message
-                ),
-                ..draft
-            })
-        })
-        .collect()
-}
-
-/// The kinds of reason for allowing a plain function that architecture.hy declared (empty if none).
-pub(super) fn plain_callable_reasons(settings: &ProjectSettings) -> &[architecture::ReasonKind] {
-    settings.architecture.as_ref().map(|a| a.plain_callable_reasons.as_slice()).unwrap_or(&[])
 }
 
 /// Derives the repo root from the file's path and its path from the root (to see whether a base module is in the repo).
@@ -208,23 +144,24 @@ pub(super) fn judge_class(
     }
 }
 
-/// Collects, from the repo's Hy files, the failure-type declarations for DOEFF122 (only when the rule is enabled — otherwise empty). Reads only files
-/// that contain the spelling `:failure` / `:absent`, and resolves the declared types to names including the module using the file's imports and module. Unreadable files are skipped.
-pub(super) fn failure_types_for(root: &Path, enabled: &BTreeSet<ProjectRule>, reading: &layers::TagReading) -> smells::FailureTypes {
-    let mut all = smells::FailureTypes::default();
-    // Failure types are consulted by DOEFF122 and per-effect declarations by DOEFF175 — if both are disabled, declarations are not collected.
-    if !enabled.contains(&ProjectRule::FailureRethrow) && !enabled.contains(&ProjectRule::StaleOutcomeBranch) {
-        return all;
-    }
-    // A file's failure types are decided by the file's contents and the tag-reading setting — the fingerprint of the reading is included in the mark, remembered per file, and
-    // only changed files are re-read (#1033). It is a union of sets, so the order of combining does not change the answer.
-    let files = hy_rel_files(root);
-    let found: Vec<smells::FailureTypes> =
-        facts_cache::per_file_keyed(root, smells::FAILURE_TYPES_KIND, &smells::failure_types_key(reading), &files, |rel, path| smells::failure_types_of_file(rel, path, reading));
-    for one in found {
-        all.extend(one);
-    }
-    all
+/// Whether the reason text fails to be a reason specific to that definition (empty, "same as above" and its variants).
+pub(super) fn is_not_a_reason(detail: &str) -> bool {
+    let text = detail.trim();
+    text.is_empty() || ["同上", "上と同じ", "上に同じ", "前と同じ", "同前"].iter().any(|word| text.starts_with(word))
+}
+
+/// Returns the text of the line at the head byte position (the line containing the offset, and the line before it).
+pub(super) fn line_and_previous(source: &str, offset: usize) -> (String, String) {
+    let offset = offset.min(source.len());
+    let line_start = source[..offset].rfind('\n').map(|at| at + 1).unwrap_or(0);
+    let line_end = source[offset..].find('\n').map(|at| offset + at).unwrap_or(source.len());
+    let previous = if line_start == 0 {
+        String::new()
+    } else {
+        let before = &source[..line_start - 1];
+        before[before.rfind('\n').map(|at| at + 1).unwrap_or(0)..].to_string()
+    };
+    (source[line_start..line_end].to_string(), previous)
 }
 
 /// DOEFF175: judge stale branches on an effect whose declaration was switched (a branch that separates, as values, a type the effect declared as absent or failure, on a variable bound to its answer).
@@ -465,4 +402,12 @@ pub(super) fn judge_definitions(
         }
     }
     drafts
+}
+
+/// Whether a file is in a program location (under one of the locations — all if the locations are empty — and a Hy file that matches neither an excluded location nor a separator).
+pub(super) fn is_program_sleep_file(rel: &str, places: &ProgramSleepSettings) -> bool {
+    language_of(Path::new(rel)) == Some(Language::Hy)
+        && (places.paths.is_empty() || places.paths.iter().any(|place| matches_place(rel, place)))
+        && !places.exclude.iter().any(|place| matches_place(rel, place))
+        && !rel.split('/').any(|part| places.exclude_parts.contains(part))
 }

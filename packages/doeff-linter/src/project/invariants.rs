@@ -14,6 +14,13 @@ use doeff_indexer::hy_index::HyFileIndex;
 
 use super::architecture::{ArchService, Architecture, DefinitionRef};
 use super::layers::normalize_dir;
+use std::path::Path;
+use crate::models::Severity;
+use super::architecture;
+use super::draft::Draft;
+use super::explain::Explain;
+use super::paths::declared_rel;
+use super::rule::ProjectRule;
 
 /// Role of an invariant (the :role in the definition's :tags).
 pub const JUDGMENT_ROLE: &str = "judgment";
@@ -115,4 +122,28 @@ pub fn gaps<'a>(architecture: &'a Architecture, hy: &HashMap<String, HyFileIndex
         }
     }
     out
+}
+
+/// DOEFF163: turns gaps in a code-holding service's invariant declarations into drafts at the defservice's position (key detail = the service's name; a missing function is named with `::`).
+pub(super) fn judge_service_invariants(root: &Path, architecture: &architecture::Architecture, hy: &HashMap<String, HyFileIndex>) -> Vec<Draft> {
+    gaps(architecture, hy)
+        .into_iter()
+        .map(|(service, gap)| {
+            let message = gap.describe(&service.name);
+            Draft {
+                rule: ProjectRule::ServiceInvariantsMissing,
+                layer: None,
+                rel: declared_rel(root, &service.file),
+                path: service.file.clone(),
+                range: service.range,
+                detail: Some(match gap.detail() {
+                    Some(spelling) => format!("{}::{}", service.name, spelling),
+                    None => service.name.clone(),
+                }),
+                base: Severity::Error,
+                explain: Explain::ServiceInvariantsMissing { service: service.name.clone(), gap: message.clone() },
+                message,
+            }
+        })
+        .collect()
 }

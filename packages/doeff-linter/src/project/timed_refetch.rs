@@ -54,6 +54,11 @@ use super::facts_cache;
 use super::hy_files;
 use super::paths::relative_path;
 use crate::position::{LineIndex, Range};
+use crate::models::Severity;
+use super::architecture;
+use super::draft::Draft;
+use super::explain::Explain;
+use super::rule::ProjectRule;
 
 /// Heads of calls that return now (last segment).
 const CLOCK_HEADS: &[&str] = &["GetTime", "now-ms", "clock-ms"];
@@ -1571,6 +1576,33 @@ pub fn find(root: &Path, decl: &BusinessFakes) -> (Vec<RefetchFinding>, Vec<Stri
         trimmed_line(source, line0)
     });
     (findings, errors)
+}
+
+/// DOEFF209: turns the places where production code's Program repeatedly fetches the same thing with time waits in between into drafts at the call head's position (key detail =
+/// definition name::head spelling::category), and the reasons for unreadable files.
+pub(super) fn judge_timed_refetch(root: &Path, decl: &architecture::BusinessFakes) -> (Vec<Draft>, Vec<String>) {
+    let (found, problems) = find(root, decl);
+    let drafts = found
+        .into_iter()
+        .map(|found| {
+            let message = format!("{} — {}", found.rel, found.describe());
+            Draft {
+                rule: ProjectRule::PollingOnTimer,
+                layer: None,
+                path: root.join(&found.rel),
+                range: found.range,
+                detail: Some(found.detail()),
+                base: Severity::Error,
+                explain: Explain::PollingOnTimer {
+                    subject: format!("{} (category {})", found.subject(), found.refetch.label()),
+                    reason: "Polling by time is a last resort (every polling loop is a target to fix). Fetching the same thing at intervals delays the reaction to a change by the interval, keeps reading the other party while nothing changes, and makes the load grow in proportion to the number of pollers. What wakes should be the other party's change notice (an event), and for a deadline whose wake time is decided by a row or a schedule, schedule that time.".to_string(),
+                },
+                rel: found.rel,
+                message,
+            }
+        })
+        .collect();
+    (drafts, problems)
 }
 
 #[cfg(test)]

@@ -91,3 +91,16 @@ fn segment_matches(pattern: &str, name: &str) -> bool {
         }
     }
 }
+
+/// Whether rel is under dir (or is dir itself).
+pub(super) fn under(rel: &str, dir: &str) -> bool {
+    dir.is_empty() || rel == dir || rel.starts_with(&format!("{}/", dir))
+}
+
+/// Whether rel matches the way a location is written (a dir, or a prefix match before a trailing `*`).
+pub(super) fn matches_place(rel: &str, place: &str) -> bool {
+    match place.strip_suffix('*') {
+        Some(prefix) => rel.starts_with(prefix),
+        None => under(rel, place),
+    }
+}

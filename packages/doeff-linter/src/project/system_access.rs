@@ -20,6 +20,13 @@ use doeff_indexer::hy_index::{DefinitionKind, HyFileIndex};
 
 use super::architecture::{Architecture, DefinitionRef, SystemDecl};
 use super::system_decls::{find, items_of, symbol};
+use crate::models::Severity;
+use crate::position::{Position, Range};
+use super::architecture;
+use super::draft::Draft;
+use super::explain::Explain;
+use super::production_reach::reachable_function_writers;
+use super::rule::ProjectRule;
 
 /// Kind of gap (a closed set).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +203,28 @@ pub fn gaps(
                 .filter(|access| !written.contains(access.as_str()) && !outside.contains(access.as_str()))
                 .map(|access| finding(AccessGap::ReadWithoutWriter { access: access.clone() }));
             missing.chain(unwritten).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// DOEFF207: turns gaps in the read/write fields of production system jobs, and reads with no writer, into drafts at the job row's position (key detail = system::job::field or system::job::pair).
+pub(super) fn judge_system_access(root: &Path, architecture: &architecture::Architecture, hy: &HashMap<String, HyFileIndex>) -> Vec<Draft> {
+    gaps(root, architecture, hy, &reachable_function_writers(root, architecture, hy))
+        .into_iter()
+        .map(|found| {
+            let message = found.describe();
+            let start = Position { line: found.line, character: 0 };
+            Draft {
+                rule: ProjectRule::SystemAccessUnwritten,
+                layer: None,
+                path: root.join(&found.rel),
+                rel: found.rel.clone(),
+                range: Range { start, end: start },
+                detail: Some(found.detail()),
+                base: Severity::Error,
+                explain: Explain::SystemAccessUnwritten { subject: format!("{}::{}", found.system, found.job), reason: message.clone() },
+                message,
+            }
         })
         .collect()
 }

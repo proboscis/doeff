@@ -22,6 +22,14 @@ use super::bare_calls::DefkNames;
 use super::facts::ByteSpan;
 use super::names::hy_mangle;
 use super::smells::{children, live, live_items, span_of, Hy, Scope};
+use std::path::Path;
+use super::affected_tests;
+use super::bare_calls;
+use super::facts;
+use super::facts_cache;
+use super::hy_files::hy_rel_files;
+use super::rule::ProjectRule;
+use super::smells;
 
 /// Argument position (for a positional argument, which position; for a keyword argument, the mangled name).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
@@ -482,6 +490,34 @@ impl Walker<'_, '_> {
             self.walk(child, child_program, out);
         }
     }
+}
+
+/// Material for the second form of DOEFF126 — among all calls in the repo, those that pass a defk or fnk as an argument (only when the rule is enabled).
+pub(super) fn program_params_for(
+    root: &Path,
+    enabled: &BTreeSet<ProjectRule>,
+    defks: &bare_calls::DefkNames,
+) -> ProgramParams {
+    let mut params = ProgramParams::default();
+    if !enabled.contains(&ProjectRule::DefkCalledBare) || defks.is_empty() {
+        return params;
+    }
+    // A file's result is decided by the file's contents and the names of defks across the whole repo (defks). The fingerprint of defks is included in the mark and remembered per file,
+    // and while defks does not change, only changed files are re-analyzed (if defks changes, everything is rebuilt, #1026).
+    let files = hy_rel_files(root);
+    let found: Vec<ProgramParams> =
+        facts_cache::per_file_keyed(root, "program-params", &defks.digest(), &files, |rel, path| {
+            let source = std::fs::read_to_string(path).ok()?;
+            let module = affected_tests::module_name(root, rel);
+            let bindings = facts::hy_bindings(&source, &module);
+            let mut one = ProgramParams::default();
+            one.collect(&source, rel, smells::Scope { module: &module, bindings: &bindings }, defks);
+            (!one.is_empty()).then_some(one)
+        });
+    for one in found {
+        params.merge(one);
+    }
+    params
 }
 
 #[cfg(test)]

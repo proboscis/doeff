@@ -1,9 +1,9 @@
-//! The draft of a violation, before laws and the registry are applied (`finishing.rs`) -- every rule makes these.
+//! The draft of a violation, which every rule makes before laws and the registry are applied.
 
 use std::path::PathBuf;
 
 use crate::models::Severity;
-use crate::position::{Position, Range};
+use crate::position::Range;
 use super::explain::Explain;
 use super::layers::LayerId;
 use super::rule::ProjectRule;
@@ -21,10 +21,4 @@ pub(super) struct Draft {
     pub(super) base: Severity,
     /// Material for the explanation.
     pub(super) explain: Explain,
-}
-
-/// A zero-length range at the head of the file (a location violation applies to the whole file).
-pub(super) fn zero_range() -> Range {
-    let start = Position { line: 0, character: 0 };
-    Range { start, end: start }
 }

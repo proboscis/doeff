@@ -20,6 +20,11 @@ use serde::{Deserialize, Serialize};
 use super::architecture::DesignEvidenceDecl;
 use super::retired::judge_files;
 use super::typed_values::{substitute_hits, SubstituteHit, SubstituteKind};
+use crate::models::Severity;
+use crate::position::LineIndex;
+use super::draft::Draft;
+use super::explain::Explain;
+use super::rule::ProjectRule;
 
 /// Whether a file is in DOEFF213's population: a .hy of the :design-evidence population (the Rust forms of a substitute are not read yet — v2 §12).
 pub fn wants(rel: &str, decl: &DesignEvidenceDecl) -> bool {
@@ -144,6 +149,45 @@ pub fn existing_counts(root: &Path, decl: &DesignEvidenceDecl) -> (String, Vec<S
         }
     }
     (SubstituteCounts::spell(found.iter().map(|(rel, hits)| (rel.as_str(), hits.as_slice()))), errors)
+}
+
+/// Turns the excess of DOEFF213 into draft violations (one per value of a kind above its ledger count — the key detail is `<kind>:<owner>:<n>`, n counting from 1 per owner and kind).
+pub(super) fn type_substitute_drafts(rel: &str, path: &Path, source: &str, excess: Vec<Excess>) -> Vec<Draft> {
+    let lines = LineIndex::new(source);
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    excess
+        .into_iter()
+        .flat_map(|e| {
+            let total = e.hits.len();
+            let allowed = e.allowed;
+            e.hits.into_iter().map(move |hit| (hit, total, allowed))
+        })
+        .map(|(hit, total, allowed)| {
+            let base = format!("{}{}:{}", if hit.boundary { "boundary." } else { "" }, hit.kind.word(), hit.owner);
+            let n = seen.entry(base.clone()).and_modify(|n| *n += 1).or_insert(1);
+            let boundary = if hit.boundary { " (in a definition that spells or reads an outside shape)" } else { "" };
+            let reason = format!(
+                "{} {} holds a {}{} — the file has {} of this kind and the ledger allows {}; carry the fact in a type",
+                rel,
+                hit.owner,
+                hit.kind.word(),
+                boundary,
+                total,
+                allowed
+            );
+            Draft {
+                rule: ProjectRule::TypeSubstitute,
+                layer: None,
+                path: path.to_path_buf(),
+                range: lines.range(hit.start, hit.end),
+                message: reason.clone(),
+                detail: Some(format!("{}:{}", base, n)),
+                base: Severity::Error,
+                explain: Explain::DesignEvidence { subject: format!("{} in {}", hit.kind.word(), hit.owner), reason },
+                rel: rel.to_string(),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

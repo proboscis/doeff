@@ -21,6 +21,12 @@ use super::architecture::BusinessFakes;
 use super::business_fakes::production_code;
 use super::hy_files;
 use crate::position::{LineIndex, Range};
+use std::path::PathBuf;
+use crate::models::Severity;
+use super::architecture;
+use super::draft::Draft;
+use super::explain::Explain;
+use super::rule::ProjectRule;
 
 /// The factory that makes record changes an event source (doeff-records' event_source.hy) — the last segment of the call head's spelling.
 const SIGNAL_SOURCES: &[&str] = &["read-signal-handler", "records-signal-handler"];
@@ -233,6 +239,33 @@ pub fn find_in(root: &Path, decl: &BusinessFakes, focus: Option<&[std::path::Pat
         .collect();
     let (found, errors): (Vec<_>, Vec<_>) = judged.into_iter().partition(Result::is_ok);
     (found.into_iter().flat_map(Result::unwrap_or_default).collect(), errors.into_iter().filter_map(Result::err).collect())
+}
+
+/// DOEFF208: turns the places where production code wakes a job by waiting on a record change into drafts at the call head's position (key detail = definition name::head spelling), and
+/// the reasons for unreadable files.
+pub(super) fn judge_record_waits(root: &Path, decl: &architecture::BusinessFakes, focus: Option<&[PathBuf]>) -> (Vec<Draft>, Vec<String>) {
+    let (found, problems) = find_in(root, decl, focus);
+    let drafts = found
+        .into_iter()
+        .map(|found| {
+            let message = format!("{} — {}", found.rel, found.describe());
+            Draft {
+                rule: ProjectRule::RecordChangeWakesJob,
+                layer: None,
+                path: root.join(&found.rel),
+                range: found.range,
+                detail: Some(found.detail()),
+                base: Severity::Error,
+                explain: Explain::RecordChangeWakesJob {
+                    subject: found.subject(),
+                    reason: "A record is a record, and a start is a start. If you wake a job by waiting for a record change, the record store doubles as the carrier of events, the reaction is delayed by the waiting seconds and the re-reading, and the store's load grows in proportion to the number of waiters. Receive the waking notice from the event infrastructure and only write the record — a catch-up read at startup or reconnection is enough as a single non-waiting read (0 seconds).".to_string(),
+                },
+                rel: found.rel,
+                message,
+            }
+        })
+        .collect();
+    (drafts, problems)
 }
 
 #[cfg(test)]

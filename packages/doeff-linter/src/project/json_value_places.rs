@@ -1,20 +1,17 @@
-//! Judges where JsonValue is used (DOEFF120).
-
-use std::path::{Path, PathBuf};
-
-use walkdir::WalkDir;
+//! DOEFF120: the modules where JsonValue may be used.
 
 use crate::models::Severity;
 use crate::position::LineIndex;
-use super::{architecture, explain, facts, layers, named_walk};
+use super::architecture;
 use super::draft::Draft;
-use super::explain::Explain;
-use super::facts::ByteSpan;
-use super::layer_files::{SourceFile, classify_layer_file, language_of};
-use super::layers::LayerSettings;
+use super::explain::{self, Explain};
+use super::facts::{self, ByteSpan};
+use super::layer_files::classify_layer_file;
+use super::layers::{self, LayerSettings};
 use super::names::module_of;
-use super::paths::{relative_path, segments_match};
+use super::paths::segments_match;
 use super::rule::ProjectRule;
+use super::source_files::SourceFile;
 
 /// Names counted by DOEFF120 — types that merely wrap a plain dict, list, str ... with a name (JsonObject = dict[str, JsonValue] is the same escape hatch).
 const JSON_VALUE_NAMES: &[&str] = &["JsonValue", "JSONValue", "JsonObject", "JSONObject"];
@@ -22,9 +19,6 @@ const JSON_VALUE_NAMES: &[&str] = &["JsonValue", "JSONValue", "JsonObject", "JSO
 /// Modules of the generic resolvers that may use JsonValue in any repo (the runtime of doeff-hy's defwire, and doeff-records' wire).
 /// Matched against the last segment of the module spelling (doeff's repo `packages/doeff-hy/src/doeff_hy/_wire.hy` = `packages.doeff-hy.src.doeff_hy._wire` also matches).
 const BUILTIN_WIRE_MODULES: &[&str] = &["doeff_hy._wire", "doeff_records._wire"];
-
-/// Dirs not descended into in the DOEFF120 population (hidden dirs starting with `.` are also not descended into — `.venv`, `.git`, `.worktrees` ...).
-const JSON_VALUE_SKIPPED_DIRS: &[&str] = &["node_modules", "target", "__pycache__", "venv", "site-packages"];
 
 /// The allowance verdict of DOEFF120 (a closed set).
 enum JsonValueAllowance {
@@ -68,39 +62,6 @@ fn module_pattern_matches(pattern: &str, module: &str) -> bool {
     let pattern: Vec<&str> = pattern.split('.').collect();
     let module: Vec<&str> = module.split('.').collect();
     segments_match(&pattern, &module)
-}
-
-/// Whether a directory name is descended into when collecting the DOEFF120 population (neither hidden nor in `JSON_VALUE_SKIPPED_DIRS`).
-pub(super) fn is_json_value_dir(name: &str) -> bool {
-    !(name.starts_with('.') || JSON_VALUE_SKIPPED_DIRS.contains(&name))
-}
-
-/// Whether a file is in the DOEFF120 population — a Hy or Python file not under a hidden dir or `JSON_VALUE_SKIPPED_DIRS`.
-pub(super) fn is_json_value_file(rel: &str) -> bool {
-    let parts: Vec<&str> = rel.split('/').collect();
-    let dirs = &parts[..parts.len().saturating_sub(1)];
-    language_of(Path::new(rel)).is_some() && dirs.iter().all(|dir| is_json_value_dir(dir))
-}
-
-/// The DOEFF120 population (all the repo's Hy and Python files — in path order). If paths are named (`focus`), only the ones under them, pruning excluded dirs before opening them.
-pub(super) fn collect_json_value_files(root: &Path, focus: Option<&[PathBuf]>) -> Vec<SourceFile> {
-    let walker = named_walk::starts(root, focus, is_json_value_dir).into_iter().flat_map(|start| {
-        WalkDir::new(start).follow_links(false).into_iter().filter_entry(|entry| {
-            entry.depth() == 0 || !entry.file_type().is_dir() || is_json_value_dir(&entry.file_name().to_string_lossy())
-        })
-    });
-    let mut files: Vec<SourceFile> = walker
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file())
-        .filter_map(|entry| {
-            let path = entry.into_path();
-            let rel = relative_path(root, &path)?;
-            let language = language_of(&path)?;
-            is_json_value_file(&rel).then_some(SourceFile { rel, path, language })
-        })
-        .collect();
-    files.sort_by(|a, b| a.rel.cmp(&b.rel));
-    files
 }
 
 /// DOEFF120: count the JsonValue uses of one module and, if the module is not allowed, emit one finding (the position is the first use; the count and other lines go in the explanation).

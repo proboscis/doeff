@@ -1,4 +1,4 @@
-//! Judges what a test reaches: its kind, and the contract tests of world handlers and stand-ins.
+//! The rules on what a test reaches.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -7,15 +7,19 @@ use doeff_indexer::hy_index::{Definition, DefinitionKind, HyFileIndex, RawCatalo
 
 use crate::models::Severity;
 use crate::position::Range;
-use super::{architecture, python_reach, shared_forms, world_catalog};
+use super::architecture;
 use super::contract_breach::ContractTestBreach;
-use super::definition_graph::{DefinitionGraph, Reach, definition_graph, definition_graph_with, range_inside, reach_seeds, resolve_in_by_name, running_nodes};
+use super::definition_graph::{DefinitionGraph, definition_graph, definition_graph_with, range_inside, resolve_in_by_name};
 use super::draft::Draft;
 use super::explain::Explain;
-use super::layer_judge::definition_label;
+use super::graph_reach::{Reach, reach_seeds, running_nodes};
 use super::paths::declared_rel;
+use super::python_reach;
+use super::raw_evidence::definition_label;
 use super::rule::ProjectRule;
+use super::shared_forms;
 use super::spans::innermost_definition;
+use super::world_catalog;
 
 /// Reading of the marks of one test file (read once per file with the Hy reader — not re-read per deftest).
 /// Module marks = the spelling of the value of a top-level `(val pytestmark value)` / `(setv pytestmark value)`. Deftest marks = start line of the deftest -> the sequence of spellings in :marks

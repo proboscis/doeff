@@ -1,27 +1,18 @@
-//! The files the layer rules judge and where each one sits: the walk of the population, and the layer and service of a module.
+//! The layer files of a repo with the site each module has.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use walkdir::WalkDir;
-
-use super::{architecture, hy_files, named_walk};
-use super::facts::{Language, read_facts};
+use super::facts::{Language, language_of, read_facts};
 use super::layers::{LayerId, LayerSettings};
 use super::module_index::{ModuleIndex, Roads};
+use super::named_walk;
 use super::names::module_of;
-use super::paths::relative_path;
+use super::paths::{relative_path, under};
+use super::source_files::{SourceFile, walk_files};
 
 /// Index of module spelling -> location (to resolve import targets to layers and services).
 pub(super) type SiteIndex<'a> = ModuleIndex<'a, ModuleSite>;
-
-/// One file of the population.
-#[derive(Debug, Clone)]
-pub(super) struct SourceFile {
-    pub(super) rel: String,
-    pub(super) path: PathBuf,
-    pub(super) language: Language,
-}
 
 /// One file of a layer's population.
 #[derive(Debug, Clone)]
@@ -34,38 +25,11 @@ pub(super) struct LayerFile {
 /// A module's location — the layer, the actual dir of the matched location, and the name of the service matched by the `*` segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ModuleSite {
-    pub(super) layer: LayerId,
-    pub(super) dir: String,
-    pub(super) service: Option<String>,
+    layer: LayerId,
+    dir: String,
+    service: Option<String>,
     /// Whether the layer was inferred from the tag's role rather than the path (a module outside the locations declared in architecture.hy).
-    pub(super) by_tags: bool,
-}
-
-/// Whether the path is inside the range to read (file_local_scope — None = everything).
-pub(super) fn in_scope(path: &Path, scope: Option<&[PathBuf]>) -> bool {
-    scope.is_none_or(|only| only.iter().any(|p| path.starts_with(p)))
-}
-
-/// Decides the language from the path's extension (None if neither Hy nor Python).
-pub(super) fn language_of(path: &Path) -> Option<Language> {
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("py") => Some(Language::Python),
-        Some("hy" | "hyk" | "hyp") => Some(Language::Hy),
-        _ => None,
-    }
-}
-
-/// Whether rel is under dir (or is dir itself).
-pub(super) fn under(rel: &str, dir: &str) -> bool {
-    dir.is_empty() || rel == dir || rel.starts_with(&format!("{}/", dir))
-}
-
-/// Whether rel matches the way a location is written (a dir, or a prefix match before a trailing `*`).
-pub(super) fn matches_place(rel: &str, place: &str) -> bool {
-    match place.strip_suffix('*') {
-        Some(prefix) => rel.starts_with(prefix),
-        None => under(rel, place),
-    }
+    by_tags: bool,
 }
 
 /// Whether it is a file of a layer's population — under some layer's location, with a matching extension, and not containing an excluded segment. If two or more locations match,
@@ -155,38 +119,6 @@ pub(super) fn collect_layer_files(root: &Path, layers: &LayerSettings, scope: Op
     out
 }
 
-/// Collects modules under additional foundation locations declared in `:world-handler-places` (DOEFF132).
-/// Uses the same extension and exclude rules as `classify_layer_file` without adding these files to the layer rules' population.
-pub(super) fn collect_world_handler_place_files(
-    root: &Path,
-    architecture: &architecture::Architecture,
-    layers: &LayerSettings,
-) -> Vec<(String, SourceFile)> {
-    let patterns = architecture.world_handler_place_patterns();
-    if patterns.is_empty() {
-        return Vec::new();
-    }
-    let bases: BTreeSet<String> = patterns.iter().map(|p| p.base()).collect();
-    let mut found: BTreeMap<String, (String, SourceFile)> = BTreeMap::new();
-    for base in bases {
-        for path in walk_files(&root.join(&base)) {
-            let Some(rel) = relative_path(root, &path) else { continue };
-            if found.contains_key(&rel) {
-                continue;
-            }
-            let Some(language) = language_of(Path::new(&rel)) else { continue };
-            let Some(extension) = Path::new(&rel).extension().and_then(|e| e.to_str()) else { continue };
-            if !layers.extensions.contains(extension) || rel.split('/').any(|part| layers.exclude.contains(part)) {
-                continue;
-            }
-            if patterns.iter().any(|p| p.matches(&rel).is_some()) {
-                found.insert(rel.clone(), (module_of(&rel), SourceFile { rel, path, language }));
-            }
-        }
-    }
-    found.into_values().collect()
-}
-
 /// The module location index of a single-file run — applies the same procedure as `collect_layer_files` (under the declared locations it is decided by path; outside the declaration and under infer_root it is inferred from contents)
 /// only to the files of the modules looked up. The written file (`own`, if there is one) has the location judged from its pre-save contents, and overrides other files for its own module.
 pub(super) fn named_site_index<'a>(root: &'a Path, layers: &'a LayerSettings, own: Option<&LayerFile>) -> SiteIndex<'a> {
@@ -210,12 +142,11 @@ pub(super) fn named_site_index<'a>(root: &'a Path, layers: &'a LayerSettings, ow
     )
 }
 
-/// Collects all files under a dir (skipping unreadable branches; symlinks are not followed).
-pub(super) fn walk_files(dir: &Path) -> Vec<PathBuf> {
-    WalkDir::new(dir).follow_links(false).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_file()).map(|e| e.into_path()).collect()
-}
-
-/// The repo's Hy files (path from the root and absolute path — in walk order).
-pub(super) fn hy_rel_files(root: &Path) -> Vec<(String, PathBuf)> {
-    hy_files::collect(root).into_iter().filter_map(|path| relative_path(root, &path).map(|rel| (rel, path))).collect()
+/// Resolves an import target to a module of the population (the module itself, or `module.name`). None if outside the population.
+pub(super) fn resolve_target<'i>(target: &'i str, index: &SiteIndex<'_>) -> Option<(&'i str, ModuleSite)> {
+    if let Some(site) = index.get(target) {
+        return Some((target, site));
+    }
+    let (owner, _) = target.rsplit_once('.')?;
+    index.get(owner).map(|site| (owner, site))
 }

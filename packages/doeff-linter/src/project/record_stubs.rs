@@ -22,6 +22,11 @@ use crate::python_syntax::parse_module;
 use super::architecture::FileSelection;
 use super::names::hy_mangle;
 use super::retired::{judge_files, selected};
+use crate::models::Severity;
+use crate::position::LineIndex;
+use super::draft::Draft;
+use super::explain::Explain;
+use super::rule::ProjectRule;
 
 const DATACLASS_NAMES: &[&str] = &["dataclass", "dataclasses.dataclass"];
 /// How it is written on the .hy side (a word in the notice text).
@@ -178,6 +183,28 @@ pub fn find(root: &Path, selection: &FileSelection, focus: Option<&[PathBuf]>) -
             Ok((!mismatches.is_empty()).then(|| FileMismatches { rel, path, source, mismatches }))
         },
     )
+}
+
+/// Turns the mismatches of DOEFF145 into draft violations (for one .pyi — the key detail is the class name).
+pub(super) fn record_stub_drafts(rel: &str, path: &Path, source: &str, mismatches: Vec<Mismatch>) -> Vec<Draft> {
+    let lines = LineIndex::new(source);
+    mismatches
+        .into_iter()
+        .map(|m| Draft {
+            rule: ProjectRule::RecordStubNotKwOnly,
+            layer: None,
+            path: path.to_path_buf(),
+            range: lines.range(m.start, m.end),
+            message: format!(
+                "{} — class {} has a .hy of the same name with {} (at runtime fields are accepted only by name), but the type declaration's @dataclass lacks kw_only=True",
+                rel, m.name, m.form
+            ),
+            detail: Some(m.name.clone()),
+            base: Severity::Error,
+            explain: Explain::RecordStubNotKwOnly { class: m.name, form: m.form.to_string() },
+            rel: rel.to_string(),
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -23,6 +23,11 @@ use serde::Deserialize;
 use super::architecture::{DesignEvidenceDecl, LedgerGuardDecl};
 use super::design_evidence::ExistingShapes;
 use super::type_substitutes::SubstituteCounts;
+use crate::models::Severity;
+use crate::position::LineIndex;
+use super::draft::Draft;
+use super::explain::Explain;
+use super::rule::ProjectRule;
 
 /// The environment variable that names the git checkout when the linter runs on a tree placed outside it (the commit hook's snapshot trees).
 pub const GIT_ROOT_ENV: &str = "DOEFF_LINTER_GIT_ROOT";
@@ -359,6 +364,29 @@ pub fn reads(rel: &str, architecture_rel: &str, decl: &DesignEvidenceDecl) -> bo
             || decl.existing.as_deref() == Some(rel)
             || decl.existing_substitutes.as_deref() == Some(rel)
             || decl.guard.as_ref().and_then(|g| g.approvals.as_deref()) == Some(rel))
+}
+
+/// Turns the hits of DOEFF214 into draft violations (at the first line of the ledger, approvals file, or architecture.hy).
+pub(super) fn ledger_guard_drafts(root: &Path, hits: Vec<GuardHit>) -> Vec<Draft> {
+    hits.into_iter()
+        .map(|hit| {
+            let path = root.join(&hit.rel);
+            let source = std::fs::read_to_string(&path).unwrap_or_default();
+            let lines = LineIndex::new(&source);
+            let first_line_end = source.find('\n').unwrap_or(source.len());
+            Draft {
+                rule: ProjectRule::LedgerGrew,
+                layer: None,
+                range: lines.range(0, first_line_end),
+                path,
+                message: hit.reason.clone(),
+                detail: Some(hit.detail.clone()),
+                base: Severity::Error,
+                explain: Explain::DesignEvidence { subject: hit.detail, reason: hit.reason },
+                rel: hit.rel,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

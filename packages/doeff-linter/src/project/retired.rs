@@ -46,6 +46,12 @@ use super::facts_cache::{self, Reach};
 use super::names::module_of;
 use super::paths::relative_path;
 use super::world_catalog::touch_of_raw;
+use crate::models::Severity;
+use crate::position::LineIndex;
+use super::architecture;
+use super::draft::Draft;
+use super::explain::Explain;
+use super::rule::ProjectRule;
 
 /// Dirs not walked (hidden dirs and generated output — below the leading dir of the declared glob).
 const SKIPPED_DIRS: &[&str] = &["node_modules", "target", "__pycache__", "venv", "site-packages"];
@@ -1009,6 +1015,70 @@ pub(super) fn judge_files<'g, R: Send>(
         }
     }
     (found, errors)
+}
+
+/// The groups for the enabled rules (if DOEFF150 is disabled, the word groups are empty; if DOEFF151 is disabled, the call groups are empty).
+pub(super) fn retired_groups<'a>(architecture: &'a architecture::Architecture, enabled: &BTreeSet<ProjectRule>) -> (&'a [architecture::RetiredWords], &'a [architecture::RetiredCalls]) {
+    let words: &[architecture::RetiredWords] = if enabled.contains(&ProjectRule::RetiredWord) { &architecture.retired_words } else { &[] };
+    let calls: &[architecture::RetiredCalls] = if enabled.contains(&ProjectRule::RetiredCall) { &architecture.retired_calls } else { &[] };
+    (words, calls)
+}
+
+/// Judges DOEFF150 and 151 in a whole run (if focus is given, reads only the files under it). The calls inside boundary parts are classified by the catalog (the same catalog of raw side effects
+/// as DOEFF106) and checked against the part's :touches.
+pub(super) fn judge_retired_files(
+    root: &Path,
+    architecture: &architecture::Architecture,
+    enabled: &BTreeSet<ProjectRule>,
+    catalog: &RawCatalog,
+    focus: Option<&[PathBuf]>,
+) -> (Vec<Draft>, Vec<String>) {
+    let (words, calls) = retired_groups(architecture, enabled);
+    if words.is_empty() && calls.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let parts = PartCalls::new(calls, &architecture.boundary_touches(), catalog);
+    let (found, errors) = find(root, words, calls, &parts, focus);
+    let drafts = found.into_iter().flat_map(|file| retired_drafts(&file.path, &file.source, file.words, file.calls)).collect();
+    (drafts, errors)
+}
+
+/// Turns hits into draft violations (for one file).
+pub(super) fn retired_drafts(path: &Path, source: &str, words: Vec<WordHit>, calls: Vec<CallHit>) -> Vec<Draft> {
+    let lines = LineIndex::new(source);
+    let mut out: Vec<Draft> = words
+        .into_iter()
+        .map(|hit| {
+            let what = match (&hit.place, &hit.name) {
+                (architecture::WordPlace::Paths, _) => format!("retired spelling {} in a file name", hit.spelling),
+                (_, Some(name)) => format!("definition name {} uses the retired spelling {}", name, hit.spelling),
+                (_, None) => format!("retired spelling {}", hit.spelling),
+            };
+            Draft {
+                rule: ProjectRule::RetiredWord,
+                layer: None,
+                path: path.to_path_buf(),
+                range: lines.range(hit.start, hit.end),
+                message: format!("{} — {} (group {}, instead: {})", hit.rel, what, hit.group, hit.instead),
+                detail: Some(hit.detail),
+                base: Severity::Error,
+                explain: Explain::RetiredWord { group: hit.group, spelling: hit.spelling, instead: hit.instead, name: hit.name, place: hit.place },
+                rel: hit.rel,
+            }
+        })
+        .collect();
+    out.extend(calls.into_iter().map(|hit| Draft {
+        rule: ProjectRule::RetiredCall,
+        layer: None,
+        path: path.to_path_buf(),
+        range: lines.range(hit.start, hit.end),
+        message: format!("{} — retired call ({} …) (group {}, instead: {})", hit.rel, hit.call, hit.group, hit.instead),
+        detail: Some(hit.call.clone()),
+        base: Severity::Error,
+        explain: Explain::RetiredCall { group: hit.group, call: hit.call, instead: hit.instead },
+        rel: hit.rel,
+    }));
+    out
 }
 
 #[cfg(test)]

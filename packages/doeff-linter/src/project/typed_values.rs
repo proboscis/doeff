@@ -39,6 +39,11 @@ use crate::python_syntax::parse_module;
 
 use super::architecture::FileSelection;
 use super::retired::{judge_files, selected};
+use crate::models::Severity;
+use crate::position::LineIndex;
+use super::draft::Draft;
+use super::explain::Explain;
+use super::rule::ProjectRule;
 
 /// Bare mappings (mappings with no type for the contents). Aliases of JSON values are bare mappings renamed to dict | list | … and dict[str, JsonValue], so they are counted the same.
 const BARE_MAPPINGS: &[&str] = &[
@@ -1467,6 +1472,24 @@ pub fn substitute_hits(source: &str) -> Result<Vec<SubstituteHit>, String> {
     out.sort_by(|a, b| (a.start, a.kind).cmp(&(b.start, b.kind)));
     out.dedup_by(|a, b| a.start == b.start && a.kind == b.kind);
     Ok(out)
+}
+
+/// Turns the hits of DOEFF144 into draft violations (for one file — the key detail is `<kind>:<name>`).
+pub(super) fn typed_value_drafts(rel: &str, path: &Path, source: &str, hits: Vec<TypedHit>) -> Vec<Draft> {
+    let lines = LineIndex::new(source);
+    hits.into_iter()
+        .map(|hit| Draft {
+            rule: ProjectRule::UntypedStructuredValue,
+            layer: None,
+            path: path.to_path_buf(),
+            range: lines.range(hit.start, hit.end),
+            message: format!("{} — {} {} has type {} (express it with a type that has field names and types)", rel, hit.what.label(), hit.name, hit.problem),
+            detail: Some(hit.detail()),
+            base: Severity::Error,
+            explain: Explain::UntypedStructuredValue { what: hit.what.label().to_string(), name: hit.name, problem: hit.problem },
+            rel: rel.to_string(),
+        })
+        .collect()
 }
 
 #[cfg(test)]

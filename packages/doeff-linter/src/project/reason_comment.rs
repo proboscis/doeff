@@ -1,4 +1,4 @@
-//! Reads the comment that says why a definition cannot be a defk.
+//! The comment that says why a definition cannot be a defk.
 
 
 /// The result of reading a reason comment `; <marker>(<kind>): <detail>` (the parentheses of the kind may be half-width or full-width. In the old form with no kind, kind = None).
@@ -43,26 +43,6 @@ pub fn parse_reason_comment(line: &str, marker: &str) -> Option<ReasonComment> {
     };
     let detail = rest.trim_start().trim_start_matches([':', '\u{ff1a}']).trim().to_string();
     Some(ReasonComment { kind: kind.filter(|k| !k.is_empty()), detail })
-}
-
-/// Whether the reason text fails to be a reason specific to that definition (empty, "same as above" and its variants).
-pub(super) fn is_not_a_reason(detail: &str) -> bool {
-    let text = detail.trim();
-    text.is_empty() || ["同上", "上と同じ", "上に同じ", "前と同じ", "同前"].iter().any(|word| text.starts_with(word))
-}
-
-/// Returns the text of the line at the head byte position (the line containing the offset, and the line before it).
-pub(super) fn line_and_previous(source: &str, offset: usize) -> (String, String) {
-    let offset = offset.min(source.len());
-    let line_start = source[..offset].rfind('\n').map(|at| at + 1).unwrap_or(0);
-    let line_end = source[offset..].find('\n').map(|at| offset + at).unwrap_or(source.len());
-    let previous = if line_start == 0 {
-        String::new()
-    } else {
-        let before = &source[..line_start - 1];
-        before[before.rfind('\n').map(|at| at + 1).unwrap_or(0)..].to_string()
-    };
-    (source[line_start..line_end].to_string(), previous)
 }
 
 #[cfg(test)]

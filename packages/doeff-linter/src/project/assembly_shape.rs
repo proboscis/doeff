@@ -36,8 +36,8 @@ use super::names::{absolute_module, hy_mangle, module_of};
 use super::paths::glob_matches;
 use super::spans::innermost_definition;
 
-/// Of the material for judgment, the part built from the whole definition graph (the caller builds it — judge_assembly_shape in project/service_checks.rs). It is received so that the graph's type and construction
-/// stay in definition_graph.rs, and this module does not read back service_checks.rs, which reads it (reading it back would make a dependency cycle).
+/// Of the material for judgment, the part built from the whole definition graph (the caller builds it — judge_assembly_shape in project/mod.rs). It is received so that the graph's type and construction
+/// stay in definition_graph.rs, and this module does not read mod.rs back (reading it back would make a dependency cycle).
 pub struct GraphInputs<'h> {
     /// The order of the graph's files (the order of definition sections).
     pub rels: Vec<&'h String>,

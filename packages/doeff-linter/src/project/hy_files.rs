@@ -18,6 +18,7 @@ static BY_MODULE: OnceLock<Mutex<HashMap<PathBuf, Arc<ModuleFiles>>>> = OnceLock
 
 /// Module spelling (`a.b.c`) -> that module's Hy files (path from the root and absolute path). All files that match the same module (`a/b.hy` and `a/b.hyk`).
 pub use super::module_probe::ModuleProbe as ModuleFiles;
+use super::paths::relative_path;
 
 /// The Hy files under root (the same set and order as `hy_index::collect_hy_files`) -- the same root is not walked from the second time.
 pub fn collect(root: &Path) -> Vec<PathBuf> {
@@ -212,6 +213,11 @@ pub fn outside_walk(root: &Path, include: &[PathBuf], named: &[PathBuf], declara
         .filter(|file| !file.canonicalize().is_ok_and(|real| walked.contains(&real)))
         .collect();
     outside.into_iter().collect()
+}
+
+/// The repo's Hy files (path from the root and absolute path — in walk order).
+pub(super) fn hy_rel_files(root: &Path) -> Vec<(String, PathBuf)> {
+    collect(root).into_iter().filter_map(|path| relative_path(root, &path).map(|rel| (rel, path))).collect()
 }
 
 #[cfg(test)]
