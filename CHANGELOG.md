@@ -90,6 +90,11 @@
 
 ### Changed
 
+- **doeff-linter, doeff-design-gate:** `DOEFF215` (a type is at most 5 fields wide) no longer refuses a change that only
+  moves fields of an existing wide record into new part types of the same file. It passes when the record ends with fewer
+  fields, every field it gained is exactly one new part type of at least two fields, and the parts together hold exactly
+  the fields the record lost, with the same names and types. A wide type can now be narrowed one part at a time. A new
+  part is still limited to 5 fields, and the review that `width-or-cohesion` asks for is unchanged.
 - **doeff-core-effects:** on PostgreSQL, `SqlEnsureTables` no longer sends `CREATE INDEX IF NOT EXISTS` for an index
   the table already has. PostgreSQL takes the lock that stops the writes of the table before it looks for the index, so
   every preparation of an existing table waited for, and held back, its writers. `SqlSchemaApplied.statements` lists
