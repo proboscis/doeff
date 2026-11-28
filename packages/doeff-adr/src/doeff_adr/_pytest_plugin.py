@@ -21,7 +21,7 @@ import pytest
 from doeff_hy._pytest_items import FunctionItem
 from hy.importer import HyLoader
 
-from doeff_adr._indexed_pytest import IndexedFunctions, supports_indexed_collection
+from doeff_adr._indexed_pytest import IndexedFunctions, indexed_collection_blocker
 from doeff_adr._item_cache import (
     ExpansionUnknown,
     PendingEntry,
@@ -484,10 +484,11 @@ class DoeffAdrHyFile(pytest.Module):
         base = _import_base_for_path(source, root)
         module_name = _module_name_for_path(source, base)
         checks = self.config.stash.setdefault(_DEPENDENCY_CHECKS_KEY, DependencyChecks())
+        blocker = indexed_collection_blocker(self)
         plan = (
             plan_collection(source, paths.cache_dir, root, checks)
-            if supports_indexed_collection(self)
-            else NeedsImport("unknown collection hook — use normal import and collection")
+            if blocker is None
+            else NeedsImport(blocker)
         )
         match plan:
             case Indexed(records, fixtures):

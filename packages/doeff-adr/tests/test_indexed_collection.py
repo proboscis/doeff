@@ -550,3 +550,42 @@ def test_every_child_deadline_in_this_file_is_scaled() -> None:
         and isinstance(keyword.value.value, (int, float))
     ]
     assert fixed == [], f"lines that start a child with a fixed time limit: {fixed}"
+
+
+def test_fixture_registry_reads_each_known_pytest_layout_and_names_an_unknown_one() -> None:
+    """pytest up to 9.1 keeps ``_arg2fixturedefs``; 9.2 keeps ``_arg2node2fixturedefs`` and
+    ``_arg2nodeid2fixturedefs``. Any other layout is named with the running pytest version, and the
+    module falls back to normal import with that reason instead of an AttributeError."""
+    from types import SimpleNamespace
+
+    from doeff_adr._indexed_pytest import (
+        FixtureInfoCache,
+        fixture_registry,
+        indexed_collection_blocker,
+    )
+
+    first, second = object(), object()
+    flat = SimpleNamespace(_arg2fixturedefs={"answer": [first]})
+    assert fixture_registry(flat) == {"answer": (first,)}
+    node = SimpleNamespace(nodeid="pkg")
+    split = SimpleNamespace(
+        _arg2node2fixturedefs={"answer": {node: [first]}},
+        _arg2nodeid2fixturedefs={"answer": {"pkg/sub": [second]}},
+    )
+    assert fixture_registry(split) == {("answer", node): (first,), ("answer", "pkg/sub"): (second,)}
+    cache = FixtureInfoCache()
+    cache.refresh(split)
+    split._arg2node2fixturedefs["answer"][node].insert(0, second)
+    entries = cache._mut_definitions
+    cache.refresh(split)
+    assert cache._mut_definitions != entries
+
+    unknown = SimpleNamespace(_name2fixturedefs={})
+    assert fixture_registry(unknown) is None
+    collector = SimpleNamespace(session=SimpleNamespace(_fixturemanager=unknown))
+    reason = indexed_collection_blocker(collector)
+    assert reason is not None
+    assert f"pytest {pytest.__version__}" in reason
+    assert "use normal import and collection" in reason
+    with pytest.raises(RuntimeError, match="_arg2node2fixturedefs"):
+        FixtureInfoCache().refresh(unknown)

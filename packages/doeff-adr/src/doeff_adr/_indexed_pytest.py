@@ -66,6 +66,49 @@ def supports_indexed_collection(collector: pytest.Module) -> bool:
     )
 
 
+# A fixture name, or a fixture name with the node (or legacy nodeid) it is registered under.
+RegistryKey = str | tuple[str, Node | str]
+
+
+def fixture_registry(manager: FixtureManager) -> dict[RegistryKey, tuple[FixtureDef[object], ...]] | None:
+    """Snapshot of every registered fixture, in the layout of the running pytest; None when the layout is unknown.
+
+    pytest up to 9.1 keeps one list per name (``_arg2fixturedefs``); 9.2 keeps them per name and node
+    (``_arg2node2fixturedefs``) plus a legacy per-nodeid map (``_arg2nodeid2fixturedefs``).
+    """
+    state = vars(manager)
+    flat = state.get("_arg2fixturedefs")
+    if isinstance(flat, dict):
+        return {name: tuple(defs) for name, defs in flat.items()}
+    by_node = state.get("_arg2node2fixturedefs")
+    by_nodeid = state.get("_arg2nodeid2fixturedefs")
+    if not isinstance(by_node, dict) or not isinstance(by_nodeid, dict):
+        return None
+    snapshot: dict[RegistryKey, tuple[FixtureDef[object], ...]] = {}
+    for registry in (by_node, by_nodeid):
+        for name, places in registry.items():
+            for place, defs in places.items():
+                snapshot[(name, place)] = tuple(defs)
+    return snapshot
+
+
+def unknown_fixture_registry(manager: FixtureManager) -> str:
+    return (
+        f"pytest {pytest.__version__}: FixtureManager has neither _arg2fixturedefs nor"
+        " _arg2node2fixturedefs with _arg2nodeid2fixturedefs — use normal import and collection"
+    )
+
+
+def indexed_collection_blocker(collector: pytest.Module) -> str | None:
+    """Why this module cannot be collected from its record, or None when it can."""
+    manager = collector.session._fixturemanager
+    if fixture_registry(manager) is None:
+        return unknown_fixture_registry(manager)
+    if not supports_indexed_collection(collector):
+        return "unknown collection hook — use normal import and collection"
+    return None
+
+
 @dataclass(frozen=True)
 class FixtureKey:
     visibility: Node | None
@@ -82,11 +125,13 @@ class FixtureInfoCache:
     Even if the internal fixture array grows in place, the tuple snapshot stays independent.
     """
 
-    _mut_definitions: dict[str, tuple[FixtureDef[object], ...]] = field(default_factory=dict)
+    _mut_definitions: dict[RegistryKey, tuple[FixtureDef[object], ...]] = field(default_factory=dict)
     _mut_entries: dict[FixtureKey, FuncFixtureInfo] = field(default_factory=dict)
 
     def refresh(self, manager: FixtureManager) -> None:
-        definitions = {name: tuple(defs) for name, defs in manager._arg2fixturedefs.items()}
+        definitions = fixture_registry(manager)
+        if definitions is None:
+            raise RuntimeError(unknown_fixture_registry(manager))
         if definitions != self._mut_definitions:
             self._mut_definitions = definitions
             self._mut_entries.clear()
