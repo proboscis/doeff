@@ -12,6 +12,7 @@ doeff_interpreter fixture -- defsemgrep in another repo works just by bumping th
 semgrep, install semgrep_enforcements(table=..., semgrep=...) around part of the program: the innermost handler answers first.
 """
 
+import sys
 from dataclasses import KW_ONLY, dataclass
 from os import PathLike, fspath
 
@@ -32,7 +33,8 @@ class RegisterSemgrep(EffectBase[SemgrepSpec]):
     """Register a Semgrep check in the table: yield RegisterSemgrep("id", rule_id=..., hit_fixtures=[...], clean_fixtures=[...]) -> SemgrepSpec.
 
     The installed rule form is rule_id plus the samples that hit (hit_fixtures) and the samples that do not hit (clean_fixtures); the in-place rule form is pattern plus
-    bad and good. The fields are the same as the defsemgrep expansion (declared_in = the declaring file -- a relative config is read from that dir). ValueError if the same id is already in the
+    bad and good. The fields are the same as the defsemgrep expansion (declared_in = the declaring file -- a relative config is read from that dir; declared_in_module = the
+    imported module whose file is the declaring file, which the defsemgrep expansion passes). ValueError if the same id is already in the
     table, or if there is neither pattern nor rule_id.
     """
 
@@ -42,6 +44,7 @@ class RegisterSemgrep(EffectBase[SemgrepSpec]):
     rule_id: str | None = None
     config: str = ".semgrep.yaml"
     declared_in: str | None = None
+    declared_in_module: str | None = None
     expand_hy: bool = False
     languages: list[str] | tuple[str, ...] | None = None
     message: str = "ADR Semgrep enforcement failed"
@@ -51,6 +54,15 @@ class RegisterSemgrep(EffectBase[SemgrepSpec]):
     hit_fixtures: list[dict[str, str]] | tuple[dict[str, str], ...] | None = None
     clean_fixtures: list[dict[str, str]] | tuple[dict[str, str], ...] | None = None
     mode: EnforcementMode = "green"
+
+
+def _declaring_file(effect: RegisterSemgrep) -> str | None:
+    if effect.declared_in is not None or effect.declared_in_module is None:
+        return effect.declared_in
+    module = sys.modules.get(effect.declared_in_module)
+    if module is None:
+        raise ValueError(f"RegisterSemgrep: declaring module {effect.declared_in_module} is not imported")
+    return module.__file__
 
 
 @dataclass(frozen=True)
@@ -91,7 +103,7 @@ def semgrep_enforcements(
                     pattern=effect.pattern,
                     rule_id=effect.rule_id,
                     config=effect.config,
-                    declared_in=effect.declared_in,
+                    declared_in=_declaring_file(effect),
                     expand_hy=effect.expand_hy,
                     languages=effect.languages,
                     message=effect.message,

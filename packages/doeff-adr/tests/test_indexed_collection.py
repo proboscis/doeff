@@ -589,3 +589,28 @@ def test_fixture_registry_reads_each_known_pytest_layout_and_names_an_unknown_on
     assert "use normal import and collection" in reason
     with pytest.raises(RuntimeError, match="_arg2node2fixturedefs"):
         FixtureInfoCache().refresh(unknown)
+
+
+def test_installed_defsemgrep_with_a_config_is_collected_from_its_record(
+    indexed_project: pytest.Pytester, collect: Collect
+) -> None:
+    """The expansion of defsemgrep with :config names its declaring module, not its file, so doeff-hy can verify the
+    expansion record and the second collection reads the record instead of importing the file again."""
+    project = indexed_project
+    (project.path / "rules.yaml").write_text("rules: []\n")
+    project.makefile(
+        ".hy",
+        test_rule="""
+        (require doeff-adr.macros [defsemgrep])
+        (defsemgrep no-socket-rule
+          "no-socket"
+          [{"relative-path" "app/net.py" "source" "import socket\\n"}]
+          [{"relative-path" "app/net.py" "source" "x = 1\\n"}]
+          :config "rules.yaml")
+    """,
+    )
+    cold = collect(project)
+    warm = collect(project)
+    assert cold.ret == warm.ret == 0, warm.stdout.str()
+    assert nodeids(cold) == nodeids(warm) == ["test_rule.hy::test_no_socket_rule_defsemgrep"]
+    assert "collected from record: 1 files; imported during collection: 0 files" in warm.stdout.str()

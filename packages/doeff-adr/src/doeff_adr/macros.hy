@@ -95,7 +95,9 @@
                               name key)))))
         (setv config-forms
           (+ (if (in "config" options)
-                 `[:config ~(get options "config") :declared-in __file__]
+                 ;; The declaring module by name, resolved to its file when registering: a module-location name in this macro's code
+                 ;; makes doeff-hy mark every expansion record of defsemgrep unverifiable, so no file using it was ever collected from its record.
+                 `[:config ~(get options "config") :declared-in-module __name__]
                  `[])
              (if (in "expand-hy" options)
                  `[:expand-hy ~(get options "expand-hy")]
