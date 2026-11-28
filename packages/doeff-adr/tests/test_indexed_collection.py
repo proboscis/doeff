@@ -567,7 +567,7 @@ def test_fixture_registry_reads_each_known_pytest_layout_and_names_an_unknown_on
     first, second = object(), object()
     flat = SimpleNamespace(_arg2fixturedefs={"answer": [first]})
     assert fixture_registry(flat) == {"answer": (first,)}
-    node = SimpleNamespace(nodeid="pkg")
+    node = type("Node", (), {"nodeid": "pkg"})()
     split = SimpleNamespace(
         _arg2node2fixturedefs={"answer": {node: [first]}},
         _arg2nodeid2fixturedefs={"answer": {"pkg/sub": [second]}},
