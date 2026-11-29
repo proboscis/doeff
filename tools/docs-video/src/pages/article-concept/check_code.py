@@ -3,7 +3,7 @@
 # dependencies = []
 # ///
 """Fails if a code line of the video is not a line (or the start of a line) of this video's measure/ program or of
-examples/effects_tour/spire.py and clocks.py, the examples the scheduling part of the video shows.
+examples/effects_tour/spire.py and clocks.py, the examples the card part of the video shows.
 
 Usage: uv run check_code.py   (indentation is not compared)
 """
