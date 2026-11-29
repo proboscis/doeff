@@ -774,7 +774,7 @@ const FRAMES: [number, number, string][] = [
 const PLAYED = 2.55;
 const reached = (seconds: number) => W4_STEPS.play.from + (seconds / PLAYED) * (W4_STEPS.play.to - W4_STEPS.play.from);
 // Where the kept k sits: just past turns()'s line that keeps it; and where poison's Hurt is.
-const KEPT_AT = {x: CLOCK.x + 372, y: codeMid(CLOCK.y, CLOCK.line, CLOCK.keeps)};
+const KEPT_AT = {x: CLOCK.x + 470, y: codeMid(CLOCK.y, CLOCK.line, CLOCK.keeps)};
 const HURT_Y = codeMid(LOOP.y, LOOP.line, ACTS);
 // The stack of clocks.py's in_real_time, innermost first: the turn clock inside, the seconds and the screen outside.
 const REAL_TIME: RingOf[] = [
