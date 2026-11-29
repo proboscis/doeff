@@ -152,3 +152,64 @@ fn a_change_names_what_it_touched_and_only_the_findings_it_added() {
     assert_eq!(kinds, vec!["carrier-branch"], "{}", entry["new_findings"]);
     assert_eq!(entry["before"]["counts"]["carrier_branches"], 0);
 }
+
+/// The kinds of the `new_findings` of one path changed from `base` (None = the base has no such file) to `after`.
+fn new_kinds(rel: &str, base: Option<&str>, after: &str) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    std::fs::write(root.join("keep.txt"), "").unwrap();
+    if let Some(base) = base {
+        std::fs::write(root.join(rel), base).unwrap();
+    }
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "base"]);
+    std::fs::write(root.join(rel), after).unwrap();
+    let outcome = measure(root, &["--base", "main", "--paths", rel]);
+    let entry = &outcome["modules"][0];
+    assert!(entry["error"].is_null(), "{}", entry["error"]);
+    entry["new_findings"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap().to_string()).collect()
+}
+
+fn fixture(name: &str) -> String {
+    std::fs::read_to_string(fixtures().join(name)).unwrap()
+}
+
+#[test]
+fn a_lowered_or_kept_count_is_not_new_and_a_raised_or_new_one_is() {
+    // k_mod*: dispatch_rules.hy has 5 islands; dropping the lone `load-text` leaves 4.
+    let rules = fixture("dispatch_rules.hy");
+    let fewer = rules.replace("\n(defk load-text [path]\n  \"Reads the text of a path.\"\n  (.read (open path)))\n", "\n");
+    assert_ne!(fewer, rules);
+    assert!(!new_kinds("rules.hy", Some(&rules), &fewer).contains(&"module-islands".to_string()), "a lowered k_mod* is new");
+    assert!(new_kinds("rules.hy", Some(&fewer), &rules).contains(&"module-islands".to_string()), "a raised k_mod* is not new");
+    let kept = rules.replace("\"Reads the text of a path.\"", "\"Reads the whole text of a path.\"");
+    assert!(!new_kinds("rules.hy", Some(&rules), &kept).contains(&"module-islands".to_string()), "a kept k_mod* is new");
+    assert!(new_kinds("rules.hy", None, &rules).contains(&"module-islands".to_string()), "the islands of a new module are not new");
+
+    // k_fn: split.rs's `report` has 2 unrelated outputs; a third (`log`) makes 3, and one alone makes 1.
+    let split = fixture("split.rs");
+    let three = split.replace(
+        "pub fn report(lending: &Lending, out: &mut Vec<String>, total: u32) -> u32 {\n    out.push(lending.holder().to_string());\n",
+        "pub fn report(lending: &Lending, out: &mut Vec<String>, log: &mut Vec<String>, total: u32) -> u32 {\n    out.push(lending.holder().to_string());\n    log.push(lending.note().to_string());\n",
+    );
+    let one = split.replace(
+        "pub fn report(lending: &Lending, out: &mut Vec<String>, total: u32) -> u32 {\n    out.push(lending.holder().to_string());\n    total + 1\n}",
+        "pub fn report(lending: &Lending, out: &mut Vec<String>) {\n    out.push(lending.holder().to_string());\n}",
+    );
+    assert!(three != split && one != split);
+    assert!(!new_kinds("split.rs", Some(&three), &split).contains(&"split-function".to_string()), "k_fn 3 -> 2 is new");
+    assert!(new_kinds("split.rs", Some(&split), &three).contains(&"split-function".to_string()), "k_fn 2 -> 3 is not new");
+    assert!(new_kinds("split.rs", Some(&one), &split).contains(&"split-function".to_string()), "k_fn 1 -> 2 is not new");
+
+    // k_type*: `Lending` has 3 islands; a method reading `paused` alone adds a fourth.
+    let paused = split.replace(
+        "    /// Copies every field of the lending.\n",
+        "    /// Reads whether the lending is paused.\n    fn paused(&self) -> bool {\n        self.paused\n    }\n\n    /// Copies every field of the lending.\n",
+    );
+    assert_ne!(paused, split);
+    assert!(!new_kinds("split.rs", Some(&paused), &split).contains(&"split-type".to_string()), "k_type* 4 -> 3 is new");
+    assert!(new_kinds("split.rs", Some(&split), &paused).contains(&"split-type".to_string()), "k_type* 3 -> 4 is not new");
+}
