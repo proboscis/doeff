@@ -1,0 +1,107 @@
+//! `cohesion --include-meso` — the meso measures (doeff-linter's `entity_cohesion::meso`) of each crate a change touches, at the base and after the change,
+//! and the findings the base did not have, added to the `new_findings` of the changed paths:
+//! - `meso-split-impl` (on `type:<name>`): a type whose inherent `impl` blocks are in two or more files, in a file the base did not have them in;
+//! - `meso-use-super-glob` (on `module:<path>`): a changed file holding `use super::*;` outside its inline modules, which it did not at the base;
+//! - `meso-depth-degraded` (on `module:<path>`): a changed module exposing `MIN_EXPOSED` definitions or more whose effective depth is under `SHALLOW_DEPTH`,
+//!   and lower than at the base (or the module is new) — a small module, or a shallow one the change did not make shallower, is not a finding.
+//!
+//! A crate is the `.rs` files under the first `src/` of a changed `.rs` path; test files (`tests.rs`, `test.rs`, `*_tests.rs`, `*_test.rs`, under a `tests/`
+//! dir) are not read. The files the change does not name are read once, at the base, for both sides; a file no reader can parse is left out of its side.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use doeff_linter::project::entity_cohesion::{self, measure_meso, MesoCohesion};
+
+use super::{Change, Finding};
+use crate::git::{BaseTree, FileRead};
+
+/// A module exposing fewer definitions than this is too small for its depth to say anything.
+const MIN_EXPOSED: usize = 10;
+/// The effective depth (code lines per exposed definition) under which a module boundary is shallow.
+const SHALLOW_DEPTH: f64 = 25.0;
+
+/// The meso findings of the change that the base did not have, by the changed path they are added to.
+pub(super) fn new_findings(tree: &BaseTree, changes: &[Change]) -> Result<BTreeMap<String, Vec<Finding>>, String> {
+    let mut out: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
+    let roots: BTreeSet<&str> = changes.iter().filter_map(|c| crate_root(&c.rel)).collect();
+    if roots.is_empty() {
+        return Ok(out);
+    }
+    let base_paths = tree.paths()?;
+    for root in roots {
+        let changed: BTreeMap<&str, &Change> = changes.iter().filter(|c| crate_root(&c.rel) == Some(root)).map(|c| (c.rel.as_str(), c)).collect();
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        for rel in base_paths.iter().filter(|rel| crate_root(rel) == Some(root) && !changed.contains_key(rel.as_str())) {
+            if let FileRead::Present(text) = tree.read(rel) {
+                if let Ok(ir) = entity_cohesion::read(rel, &text) {
+                    before.push(ir.clone());
+                    after.push(ir);
+                }
+            }
+        }
+        for change in changed.values() {
+            let read = |text: Option<&str>| text.and_then(|text| entity_cohesion::read(&change.rel, text).ok());
+            before.extend(read(change.was.as_deref()));
+            after.extend(read(change.now.as_deref()));
+        }
+        for (rel, finding) in compare(&measure_meso(&before), &measure_meso(&after), &changed) {
+            out.entry(rel).or_default().push(finding);
+        }
+    }
+    Ok(out)
+}
+
+/// The findings of `now` that `was` did not have, each with the changed path it is added to.
+fn compare(was: &MesoCohesion, now: &MesoCohesion, changed: &BTreeMap<&str, &Change>) -> Vec<(String, Finding)> {
+    let mut out = Vec::new();
+    for split in &now.split_impl_types {
+        // Matched by the type's name alone, so a change moving the definition between the files of an old split is not a new one.
+        let old: BTreeSet<&String> = was.split_impl_types.iter().filter(|s| s.type_name == split.type_name).flat_map(|s| &s.files).collect();
+        if split.files.iter().all(|f| old.contains(f)) {
+            continue;
+        }
+        let mut on: Vec<&str> = split.files.iter().map(String::as_str).filter(|f| changed.contains_key(f)).collect();
+        if on.is_empty() {
+            on.extend(changed.keys().next());
+        }
+        let detail = format!("inherent impls in {}", split.files.join(", "));
+        out.extend(on.into_iter().map(|rel| (rel.to_string(), Finding { entity: format!("type:{}", split.type_name), kind: "meso-split-impl", detail: detail.clone() })));
+    }
+    for rel in now.use_super_glob_files.iter().filter(|f| changed.contains_key(f.as_str()) && !was.use_super_glob_files.contains(f)) {
+        out.push((rel.clone(), Finding { entity: format!("module:{}", rel), kind: "meso-use-super-glob", detail: "use super::*;".to_string() }));
+    }
+    let shallow = now.boundaries.iter().filter(|b| changed.contains_key(b.path.as_str()) && b.exposed_items >= MIN_EXPOSED && b.effective_depth < SHALLOW_DEPTH);
+    for b in shallow {
+        let old = was.boundaries.iter().find(|o| o.path == b.path);
+        if old.is_some_and(|o| o.effective_depth <= b.effective_depth) {
+            continue;
+        }
+        let from = old.map_or_else(|| "new".to_string(), |o| format!("{:.1}", o.effective_depth));
+        let detail = format!("effective_depth {} → {:.1} (exposed_items={}, subtree_impl_lines={})", from, b.effective_depth, b.exposed_items, b.subtree_impl_lines);
+        out.push((b.path.clone(), Finding { entity: format!("module:{}", b.path), kind: "meso-depth-degraded", detail }));
+    }
+    out
+}
+
+/// The `src` dir a non-test `.rs` path is under (`packages/a/src/x/y.rs` → `packages/a/src`; None for a test file or a path under no `src/`).
+fn crate_root(rel: &str) -> Option<&str> {
+    if !rel.ends_with(".rs") || is_test(rel) {
+        return None;
+    }
+    let mut at = 0;
+    for part in rel.split('/') {
+        let end = at + part.len();
+        if part == "src" && end < rel.len() {
+            return Some(&rel[..end]);
+        }
+        at = end + 1;
+    }
+    None
+}
+
+fn is_test(rel: &str) -> bool {
+    let mut parts = rel.rsplit('/');
+    let file = parts.next().unwrap_or(rel);
+    let name = file.strip_suffix(".rs").unwrap_or(file);
+    matches!(name, "tests" | "test") || name.ends_with("_tests") || name.ends_with("_test") || parts.any(|dir| dir == "tests")
+}

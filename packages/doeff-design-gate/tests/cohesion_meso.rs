@@ -1,0 +1,205 @@
+//! `doeff-design-gate cohesion --base … --include-meso` over a small crate in a temporary git repo:
+//!   * without the flag the JSON is the flagged JSON less its `meso-*` findings, and no `meso-*` word is written;
+//!   * cutting `Doc` over `xml.rs` and a new `xml/scan.rs` (`use super::*;` and twelve `pub(super)` methods) gives `meso-split-impl` on both files and
+//!     `meso-use-super-glob` and `meso-depth-degraded` on `scan.rs`, read from the work tree and from a commit (`--head`);
+//!   * a change to a crate that already has that debt and does not deepen it gives no `meso-*` finding, and a test file's `use super::*;` is not one.
+
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::Value;
+
+const LIB: &str = "//! The crate.\npub mod xml;\n";
+
+const WHOLE_XML: &str = r#"//! Reads the elements of an XML text.
+pub struct Doc<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl<'a> Doc<'a> {
+    pub fn new(text: &'a str) -> Doc<'a> {
+        Doc { text, at: 0 }
+    }
+
+    pub fn elements(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Some(name) = self.next_element() {
+            out.push(name);
+        }
+        out
+    }
+
+    fn next_element(&mut self) -> Option<String> {
+        self.skip_until('<');
+        self.bump()?;
+        Some(self.read_name())
+    }
+METHODS}
+"#;
+
+const SPLIT_XML: &str = r#"//! Reads the elements of an XML text.
+mod scan;
+
+pub struct Doc<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl<'a> Doc<'a> {
+    pub fn new(text: &'a str) -> Doc<'a> {
+        Doc { text, at: 0 }
+    }
+
+    pub fn elements(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Some(name) = self.next_element() {
+            out.push(name);
+        }
+        out
+    }
+}
+"#;
+
+const SPLIT_SCAN: &str = r#"//! The scanning half of Doc.
+use super::*;
+
+impl<'a> Doc<'a> {
+    pub(super) fn next_element(&mut self) -> Option<String> {
+        self.skip_until('<');
+        self.bump()?;
+        Some(self.read_name())
+    }
+METHODS}
+"#;
+
+/// Twelve one-line cursor methods (`pub(super)` in the split file, private in the whole one).
+fn methods(vis: &str) -> String {
+    let names = ["peek", "bump", "skip_space", "skip_until", "read_name", "at_end", "rest", "mark", "back", "line", "column", "offset"];
+    names.iter().map(|n| format!("\n    {}fn {}(&mut self) -> Option<char> {{\n        self.text[self.at..].chars().next()\n    }}\n", vis, n)).collect()
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git").args(args).current_dir(dir).output().unwrap();
+    assert!(output.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&output.stderr));
+}
+
+fn write(root: &Path, files: &[(&str, &str)]) {
+    for (rel, text) in files {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+}
+
+fn repo_with(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    write(root, files);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "base"]);
+    dir
+}
+
+fn measure(root: &Path, args: &[&str]) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_doeff-design-gate")).arg("cohesion").args(args).current_dir(root).output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// The `(path, kind, entity)` of every `meso-*` finding.
+fn meso_findings(outcome: &Value) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for entry in outcome["modules"].as_array().unwrap() {
+        for f in entry["new_findings"].as_array().unwrap().iter().filter(|f| f["kind"].as_str().unwrap().starts_with("meso-")) {
+            out.push((entry["path"].as_str().unwrap().to_string(), f["kind"].as_str().unwrap().to_string(), f["entity"].as_str().unwrap().to_string()));
+        }
+    }
+    out.sort();
+    out
+}
+
+fn without_meso(mut outcome: Value) -> Value {
+    for entry in outcome["modules"].as_array_mut().unwrap() {
+        entry["new_findings"].as_array_mut().unwrap().retain(|f| !f["kind"].as_str().unwrap().starts_with("meso-"));
+    }
+    outcome
+}
+
+fn split_crate() -> Vec<(&'static str, String)> {
+    vec![("pkg/src/xml.rs", SPLIT_XML.to_string()), ("pkg/src/xml/scan.rs", SPLIT_SCAN.replace("METHODS", &methods("pub(super) ")))]
+}
+
+const PATHS: &[&str] = &["--paths", "pkg/src/xml.rs", "pkg/src/xml/scan.rs"];
+
+fn expected_cut() -> Vec<(String, String, String)> {
+    let at = |path: &str, kind: &str, entity: &str| (path.to_string(), kind.to_string(), entity.to_string());
+    vec![
+        at("pkg/src/xml.rs", "meso-split-impl", "type:Doc"),
+        at("pkg/src/xml/scan.rs", "meso-depth-degraded", "module:pkg/src/xml/scan.rs"),
+        at("pkg/src/xml/scan.rs", "meso-split-impl", "type:Doc"),
+        at("pkg/src/xml/scan.rs", "meso-use-super-glob", "module:pkg/src/xml/scan.rs"),
+    ]
+}
+
+#[test]
+fn a_type_cut_over_a_parent_and_a_new_shallow_child_gives_the_three_meso_findings_only_with_the_flag() {
+    let whole = WHOLE_XML.replace("METHODS", &methods(""));
+    let dir = repo_with(&[("pkg/src/lib.rs", LIB), ("pkg/src/xml.rs", &whole)]);
+    let root = dir.path();
+    let cut = split_crate();
+    write(root, &cut.iter().map(|(rel, text)| (*rel, text.as_str())).collect::<Vec<_>>());
+
+    let mut flagged = vec!["--base", "main", "--include-meso"];
+    flagged.extend(PATHS);
+    let with = measure(root, &flagged);
+    assert_eq!(meso_findings(&with), expected_cut(), "{}", with);
+    let depth = with["modules"][1]["new_findings"].as_array().unwrap().iter().find(|f| f["kind"] == "meso-depth-degraded").unwrap();
+    assert!(depth["detail"].as_str().unwrap().starts_with("effective_depth new → "), "{}", depth);
+
+    let mut plain = vec!["--base", "main"];
+    plain.extend(PATHS);
+    let without = measure(root, &plain);
+    assert!(meso_findings(&without).is_empty(), "{}", without);
+    assert_eq!(without, without_meso(with), "the flag only adds meso-* findings");
+
+    // The same change read from a commit.
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "cut"]);
+    let mut at_head = vec!["--base", "main~1", "--head", "main", "--include-meso"];
+    at_head.extend(PATHS);
+    assert_eq!(meso_findings(&measure(root, &at_head)), expected_cut());
+}
+
+#[test]
+fn a_change_that_keeps_the_debt_of_the_base_gives_no_meso_finding() {
+    let cut = split_crate();
+    let mut files: Vec<(&str, &str)> = cut.iter().map(|(rel, text)| (*rel, text.as_str())).collect();
+    files.push(("pkg/src/lib.rs", LIB));
+    let dir = repo_with(&files);
+    let root = dir.path();
+    // One more line of code behind the same surface (deeper, not shallower), and a test file taking its parent's names.
+    let scan = cut[1].1.replace("        self.skip_until('<');\n", "        self.skip_space();\n        self.skip_until('<');\n");
+    assert_ne!(scan, cut[1].1);
+    let tests = "use super::*;\n\n#[test]\nfn reads() {\n    assert!(Doc::new(\"<a>\").elements().is_empty());\n}\n";
+    write(root, &[("pkg/src/xml/scan.rs", &scan), ("pkg/src/xml/tests.rs", tests)]);
+
+    let outcome = measure(root, &["--base", "main", "--include-meso", "--paths", "pkg/src/xml/scan.rs", "pkg/src/xml/tests.rs"]);
+    assert!(meso_findings(&outcome).is_empty(), "{}", outcome);
+    assert_eq!(outcome["modules"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn the_flag_is_refused_without_a_base() {
+    let dir = repo_with(&[("pkg/src/lib.rs", LIB)]);
+    let output = Command::new(env!("CARGO_BIN_EXE_doeff-design-gate"))
+        .args(["cohesion", "--include-meso", "--files", "pkg/src/lib.rs"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--include-meso needs --base"));
+}
