@@ -164,6 +164,16 @@
 ;; この worker の Pod の metadata.uid(worker の雛形が downward API で置く)。在り、node の名(--node)も在る時だけ、
 ;; 置かれた常駐の job を自分の Pod の label に写す(worker/protocol/pod_labels)。Pod の外の worker には無い。
 (val POD-UID-VAR "POD_UID")
+;; 起動の時に機体の環境から 1 度読む名(子へ渡す --pass-env の名と版の識別の env のキーの外)の表。machine-env を読む所(.get machine-env <名>)は
+;; この表の名だけを読む — 表に無い名は machine-env に入らず、機体が宣言しても読みはいつも空になる(11-12 に入れた CLI-KEPT-FILE-VAR が
+;; 11-29 まで一度も効かなかった)。表と読む所の揃いは tests/test_worker_machine_env_names が守る。
+(val MACHINE-ENV-NAMES
+  (+ #(BOOT-FILE-VAR BOOT-STARTED-VAR BOOT-EXEC-VAR JOB-CGROUP-VAR LOAD-DIR-VAR SERVICE-CGROUP-VAR SERVICE-SHARES-VAR CGROUP-DIR-VAR
+       CGROUP-HOST-VAR CGROUP-LAYOUT-VAR WARM-SERVICES-VAR WARM-TABLE-CHILDREN-VAR POD-UID-VAR PREPARE-CGROUP-VAR PREPARE-ROOM-FILE-VAR
+       VERSION-FILE-VAR RETIRED-FILE-VAR EVICTION-MARGIN-VAR CLI-CEILING-VAR CLI-KEPT-FILE-VAR JOBS-CEILING-VAR CLI-TURN-BYTES-VAR
+       CLI-TURN-SLOTS-VAR LAYER-FLOORS-VAR TASK-RECORD-SERVICE-VAR)
+     ;; TASK-RECORD-ENV-NAMES の残りの名(job の log の送り先)はこの名の列に在る。
+     WORKER-LOG-ENV-NAMES))
 
 
 (defk pod-label-parts [pod-uid node]
@@ -844,11 +854,8 @@
         ;; 起動の時に要る機体の環境変数(子へ渡す名・世代の file の名・自分の行の送り先・自分の版)を在る分だけ 1 度読む(答え手 = subprocess-handler)。
         machine-env (run (with-handlers [subprocess-handler]
                            (machine-environment (+ (run (pass-env-names args.pass-env))
-                                                   #(BOOT-FILE-VAR BOOT-STARTED-VAR BOOT-EXEC-VAR JOB-CGROUP-VAR SERVICE-CGROUP-VAR SERVICE-SHARES-VAR CGROUP-DIR-VAR
-                                                     CGROUP-HOST-VAR CGROUP-LAYOUT-VAR WARM-SERVICES-VAR WARM-TABLE-CHILDREN-VAR POD-UID-VAR PREPARE-CGROUP-VAR
-                                                     PREPARE-ROOM-FILE-VAR VERSION-FILE-VAR RETIRED-FILE-VAR EVICTION-MARGIN-VAR CLI-CEILING-VAR JOBS-CEILING-VAR
-                                                     CLI-TURN-BYTES-VAR CLI-TURN-SLOTS-VAR LAYER-FLOORS-VAR TASK-RECORD-SERVICE-VAR commit-var)
-                                                   WORKER-LOG-ENV-NAMES))))
+                                                   MACHINE-ENV-NAMES
+                                                   #(commit-var)))))
         ;; service も待ちの子から分けるか(機体の配備が WARM-SERVICES-VAR か枠の file の自分の行の warmServices で
         ;; 入れる・無ければ今までどおり)。
         warm-services (run (with-handlers [os-file-handler]
