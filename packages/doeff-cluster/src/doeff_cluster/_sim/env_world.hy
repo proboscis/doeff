@@ -152,6 +152,10 @@
   (setv #^ frozenset mount-refused (frozenset))
   (setv #^ float cold-seconds 60.0)
   (setv #^ float warm-seconds 5.0)
+  ;; commit 1 つの fetch にかかる仮想の秒(0 = 即座 — 同じ mirror への準備を並べる検が、先の fetch の途中に後の準備を入れる)。
+  (setv #^ float fetch-seconds 0.0)
+  ;; git update-ref を断る(ref の書きの失敗 — 錠の残り・disk が満ちた等の代役)。
+  (setv #^ bool mark-refused False)
   ;; 組みの山の memory(byte — None = cgroup の memory.current と memory.peak を置かない台・#3748)。
   (setv #^ (| int None) build-memory None))
 
@@ -382,20 +386,34 @@
     (.startswith ref "+refs/") (do (<- (bump {"head-fetches" 1}))
                                    (ProcessOutcome :stdout "" :stderr "" :exit-code 0))
     (is commit None) (ProcessOutcome :stdout "" :stderr (.format "fatal: couldn't find remote ref {}\n" ref) :exit-code GIT-FATAL)
-    (in ref (.splitlines fetched)) (ProcessOutcome :stdout "" :stderr "" :exit-code 0)
-    True (do (<- (WriteText (posixpath.join mirror "fetched") (+ fetched ref "\n")))
-             (<- (bump {"fetches" 1}))
+    (in ref (.splitlines fetched)) (do (<- (bump {"fetches" 1}))
+                                       (ProcessOutcome :stdout "" :stderr "" :exit-code 0))
+    True (do (<- (bump {"fetches" 1}))
+             (when (> world.fetch-seconds 0)
+               (<- (Delay world.fetch-seconds)))
+             ;; 待った後に読み直す(並んだ別の fetch が同じ mirror に書いた行を消さない)。
+             (<- now str (read-or-empty (posixpath.join mirror "fetched")))
+             (<- (WriteText (posixpath.join mirror "fetched") (if (in ref (.splitlines now)) now (+ now ref "\n"))))
              (ProcessOutcome :stdout "" :stderr "" :exit-code 0))))
 
 
-(defk git-update-ref [argv args]
-  {:pre [(: argv tuple) (: args tuple)] :post [(: % ProcessOutcome)]}
+(defk git-count-objects [argv]
+  {:pre [(: argv tuple)] :post [(: % ProcessOutcome)]}
+  "git -C <mirror> count-objects -v に答えるため(取った commit 1 つを pack の object 1 つ・1 KiB と数える — fetch の取った量の記録の元)。"
+  (<- mirror str (required-option-of argv "-C"))
+  (<- fetched str (read-or-empty (posixpath.join mirror "fetched")))
+  (val n (len (.splitlines fetched)))
+  (ProcessOutcome :stdout (.format "count: 0\nsize: 0\nin-pack: {0}\npacks: 1\nsize-pack: {0}\n" n) :stderr "" :exit-code 0))
+
+
+(defk git-update-ref [world argv args]
+  {:pre [(: world EnvWorld) (: argv tuple) (: args tuple)] :post [(: % ProcessOutcome)]}
   "git -C <mirror> update-ref <ref> <sha> に答えるため(mirror に取った commit なら ref の先を mirror の file marked に書く・取っていない
    commit は本物と同じく失敗で終わる)。"
   (<- mirror str (required-option-of argv "-C"))
   (<- fetched str (read-or-empty (posixpath.join mirror "fetched")))
   (val sha (get args -1))
-  (if (in sha (.splitlines fetched))
+  (if (and (in sha (.splitlines fetched)) (not world.mark-refused))
       (do (<- (WriteText (posixpath.join mirror "marked") (+ (get args 1) " " sha "\n")))
           (<- (bump {"marks" 1}))
           (ProcessOutcome :stdout "" :stderr "" :exit-code 0))
@@ -467,7 +485,7 @@
 
 (defk git-script [world commands request]
   {:pre [(: world EnvWorld) (: commands tuple) (: request RunProcess)] :post [(: % ProcessOutcome)]}
-  "翻訳が出す git の問い(clone・cat-file・config・fetch・update-ref・archive・diff・ls-tree)に世界から答える台本。"
+  "翻訳が出す git の問い(clone・cat-file・config・fetch・update-ref・count-objects・archive・diff・ls-tree)に世界から答える台本。"
   (val argv (tuple request.argv))
   (val args (if (in "-C" argv) (cut argv 3 None) (cut argv 1 None)))
   (<- answer ProcessOutcome
@@ -476,7 +494,8 @@
         "cat-file" (git-cat-file argv args)
         "config" (git-config argv)
         "fetch" (git-fetch world argv args)
-        "update-ref" (git-update-ref argv args)
+        "update-ref" (git-update-ref world argv args)
+        "count-objects" (git-count-objects argv)
         "archive" (git-archive world args)
         "diff" (git-diff world argv args)
         "ls-tree" (git-ls-tree world argv args)
