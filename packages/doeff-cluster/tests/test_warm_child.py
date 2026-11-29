@@ -591,7 +591,7 @@ def test_a_task_that_hands_off_a_command_keeps_no_doeff_image_as_the_command_par
     try:
         readied(warm)
         seen, log, result = place / "command.json", place / "command.log", place / "result"
-        argv = (sys.executable, "-I", "-c", HANDOFF_COMMAND, str(seen), str(place / "gate"))
+        argv = (sys.executable, "-I", "-B", "-c", HANDOFF_COMMAND, str(seen), str(place / "gate"))
         program = place / "p.json"
         program.write_text(
             json.dumps(
