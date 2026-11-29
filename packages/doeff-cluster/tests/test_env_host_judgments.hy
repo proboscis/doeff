@@ -28,7 +28,7 @@
 (import doeff_core_effects [scheduled])
 (import doeff_core_effects [os-file-handler])
 (import doeff_core_effects [subprocess-handler])
-(import doeff_core_effects [ReadText WriteText MakeDirectory]
+(import doeff_core_effects [ReadText WriteText MakeDirectory RemoveTree CreatePromise CompletePromise Wait]
         doeff_core_effects._file_effects [file-done])
 (import doeff_core_effects [StartProcess PollProcess StopProcess RunProcess ProcessOutcome ProcessStarted ProcessRunning ProcessExited
                             ProcessSignalRefused])
@@ -45,7 +45,7 @@
 (import doeff_cluster._worker.protocol.env_translation [answer-json])
 (import doeff_cluster [env-host]
         doeff_cluster._worker.protocol.env_store [EnvSettings ENV-TOOL env-root WARM-REFUSED-LOG MEMORY-UNMEASURED-LOG
-                                                   WITHDRAWN-LOG WITHDRAW-UNSTOPPED-LOG])
+                                                   WITHDRAWN-LOG WITHDRAW-UNSTOPPED-LOG SWEPT-MARK])
 (import doeff_cluster._worker.core.env_upkeep [DEFAULT-ROOT-BYTES DEFAULT-BUILD-MEMORY-BYTES prepare-layer-dir])
 (import doeff_cluster._worker.core.job_cgroup [CLOSE-SCRIPT GROUP-SCRIPT PLACE-SCRIPT prepare-group-dir closing-argv])
 (import doeff_cluster._worker.protocol.code_store [PREPARE-TOOL])
@@ -56,7 +56,8 @@
         doeff_cluster._worker.intent.worker_model [WarmEnv WarmChildView WarmChildMark])
 (import doeff_cluster [plan])
 (import doeff_cluster._worker.core.policy [withdraw-env-actions])
-(import doeff_cluster._worker.intent.worker_model [DeclarationRead NotYetRead])
+(import doeff_cluster._worker.intent.worker_model [DeclarationRead NotYetRead EnvDisk])
+(import doeff_cluster._worker.protocol.observations [ObserveEnvDisk])
 (import doeff_cluster._shared.core.clock [now-epoch-ms])
 (import doeff_cluster [code-key])
 (import doeff_cluster [process-versions])
@@ -490,6 +491,67 @@
   (assert (not (.exists a)) "上限を越えた合計は、固定されていない最も古い root から消える")
   (assert (and (.exists b) (.exists c) (.exists d)) "上限の内へ戻ったら、それより新しい root は消さない")
   (assert (= (. (os.stat (/ d "lib.py")) st-nlink) 2) "共有の file は残る c と d の間で hardlink のまま"))
+
+
+;; 世代の受け渡しの待ち(2026-11-29 15:39 JST〜 の zeus-native): 前の世代と重なって起きた世代は最初の掃除の swept まで job を受け取らない。
+;; zeus-native の消しは 1 回 2〜7 時間かかり、消しの終わりを swept にした形では新しい世代が何時間も job を受け取らなかった。
+;; swept は数えの答えを読んで消しの task を起こした所で真になり、消しが終わらなくても、その後に失敗しても戻らない。
+;; 反例 = 直す前の形(swept = 消しの終わり)は、消しを止めた間の断言が赤。
+
+(defclass AsideGate []
+  "held-aside-removals の記録: promise = 脇の root の消しを止めておく Promise(筋書きが作る)・held = 止めた消しの path の列。"
+  (defn #^ None __init__ [self]
+    (setv self.promise None
+          #^ tuple self.held #())
+    None))
+
+
+(defhandler held-aside-removals [#^ AsideGate gate]
+  ;; 引数に残す理由: 検ごとに別の止めを並べる。脇へ退けた root(SWEPT-MARK を持つ path)の消しだけを、筋書きが Promise を満たすまで待たせる
+  ;; (本番の何時間もかかる消しの代役)。他の消しは外側の os-file-handler へ渡す。
+  (RemoveTree [path]
+    (when (and (in SWEPT-MARK path) (is-not gate.promise None))
+      (setv gate.held (+ gate.held #(path)))
+      (<- (Wait gate.promise.future)))
+    (<- answer effect)
+    (resume answer)))
+
+
+(defrecord HeldSweepSeen
+  "消しを止めた掃除の見え方: held = 消しを止めている間の EnvDisk・released = 消しを通した後の EnvDisk。"
+  (#^ EnvDisk held)
+  (#^ EnvDisk released))
+
+
+(defk sweep-held-at-removal [gate]
+  {:pre [(: gate AsideGate)] :post [(: % HeldSweepSeen)] :tags {:context "doeff-cluster-test" :role "program"}}
+  "脇の root の消しを止めたまま掃除を回して disk の観測を読み、消しを通してもう一度回して読むため。"
+  (<- promise (CreatePromise))
+  (setv gate.promise promise)
+  (<- (swept-rounds (frozenset)))
+  (<- held EnvDisk (ObserveEnvDisk))
+  (<- (CompletePromise promise None))
+  (<- (swept-rounds (frozenset)))
+  (<- released EnvDisk (ObserveEnvDisk))
+  (HeldSweepSeen :held held :released released))
+
+
+(deftest test-the-first-sweep-counts-as-swept-once-its-removal-task-starts [tmp-path]
+  ;; 上限 0 の置き場に root 2 つ(古い a・新しい b — 固定なし)。数えの後に a を脇へ退けて消しの task を起こし、消しは止めたまま。
+  (val runs (ToolRuns))
+  (val gate (AsideGate))
+  (<- settings EnvSettings (settings-at tmp-path :roots-cap-bytes 0))
+  (<- env-1 RuntimeEnv (declared 1))
+  (<- env-2 RuntimeEnv (declared 2))
+  (<- (made-root settings "aaaaaaaaaaaaaaaaaaaaaaaa" env-1 100 1000))
+  (<- (made-root settings "bbbbbbbbbbbbbbbbbbbbbbbb" env-2 200 2000))
+  (<- seen HeldSweepSeen
+      (scheduled (with-handlers [(state) (sync-time-handler) slog-handler os-file-handler (held-aside-removals gate) subprocess-handler
+                                 (inline-env-tool runs) (env-host settings)]
+                   (sweep-held-at-removal gate))))
+  (assert gate.held "前提: 脇へ退けた root の消しを止めた")
+  (assert seen.held.swept "消しの task を起こしたら、消しの終わりを待たずに swept")
+  (assert seen.released.swept "消しが終わった後も swept のまま"))
 
 
 (defk report-after-sweeps [key text]

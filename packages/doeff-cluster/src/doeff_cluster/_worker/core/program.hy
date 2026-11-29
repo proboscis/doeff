@@ -182,7 +182,7 @@
     _ (Undeclared)))
   (<- world WorldView (ObserveWorld))
   (<- observed-mono float (GetMonotonic))
-  ;; 前の世代がまだ走っている間に起きた世代(overlaps-elder)は、最初の掃除(SweepEnvs)を 1 周回し切るまで前の世代から job を奪わない
+  ;; 前の世代がまだ走っている間に起きた世代(overlaps-elder)は、最初の掃除(SweepEnvs)が消しの task を起こすまで前の世代から job を奪わない
   ;; (掃除の例外で落ちても前の世代の job を止めない)。掃除へ渡す declaration には宣言の全部を残すので必要な root は消さない。
   (val holding-for-sweep (and policy.overlaps-elder (not stopping) (is-not world.env-disk None) (not world.env-disk.swept)))
   (val desired (if (or stopping holding-for-sweep) #() jobs))

@@ -1514,6 +1514,8 @@
   (session var refused {})
   (session var pinned-roots (frozenset))
   (session var swept-ms 0)
+  ;; 起動から最初の掃除が、数えの答えを読んで消しの task を起こすまで進んだか(進んだら戻さない — EnvDisk.swept)。
+  (session var sweep-reached False)
   (session var sweeping None)
   (session var tally None)
   (session var prune (PruneState))
@@ -1581,7 +1583,10 @@
     (resume views))
   (ObserveEnvDisk []
     ;; 掃除の係が拍を求めているか(sweep-wanted)は最後の観測の完成した root の集合と最後の数えの結びと掃除の失敗の刻で判じる(#3732)。
-    ;; swept = 起動から最初の掃除を失敗無く 1 周回し切ったか(世代の入れ替えの確定点 committed の条件)。
+    ;; swept = 起動から最初の掃除が、数えの答えを読んで消しの task を起こすまで進んだか(世代の受け渡しと確定点 committed の条件)。
+    ;; 消しの終わりは待たない: 消しはループの外の task で走り、片づけの失敗は例外にせず記録するので worker を落とさない。zeus-native の
+    ;; 消しは 1 回 2〜7 時間かかり(2026-11-26〜29 の took_ms 8.4〜26.4 百万)、終わりを待つと新しい世代が job を受け取らないまま
+    ;; 前の世代と待ち合った(2026-11-29 15:39 JST〜)。一度真になったら戻さない(後の掃除の失敗で job を手放さない)。
     (<- free int (disk-free settings))
     (<- ready frozenset (ready-keys views))
     (<- now-ms int (now-epoch-ms))
@@ -1589,7 +1594,7 @@
     (<- wanted bool (sweep-wanted (is-not sweeping None) tally ready settings.roots-cap-bytes (< free settings.min-free-bytes)
                                   :failed-ms failed-ms :now-ms now-ms))
     (resume (EnvDisk :free free :sweep-wanted (or wanted (and pins-dirty (is failed-ms None))) :pinned pinned-roots
-                     :swept (and (> swept-ms 0) (is sweep-failure None)))))
+                     :swept sweep-reached)))
   (EnvReport []
     ;; heartbeat で名乗る root の姿(coordinator の置き先と温める表の読みが使う): 最後の観測(まだ無ければ今観測する)と disk の条件と
     ;; 掃除の失敗(形は env-report — sim の宿と同じ関数)。
@@ -1675,7 +1680,8 @@
                     (<- removing SweepRemoving
                         (start-removing settings measure-answer (| pinned-roots (frozenset pending) (frozenset waiting)) measure-answer.free
                                         pinned-roots remove-write-pins prune (bool (or pending waiting)) sweeping.started-ms))
-                    (:= sweeping removing))
+                    (:= sweeping removing)
+                    (:= sweep-reached True))
               None None))
       (SweepRemoving)
         (do (<- remove-answer (| SweepRemoved SweepFailed None) (sweep-answer sweeping))
