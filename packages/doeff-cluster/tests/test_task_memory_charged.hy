@@ -71,6 +71,9 @@
   (ObserveJobRoots []
     (resume #((JobRoot :name "task/1" :pid 20 :group GROUP) (JobRoot :name "task/2" :pid 30))))
   (SlogEffect []
+    ;; 見張りの 1 回の失敗(例外を 1 行にして次の回へ進む)は検を落とす — 黙って数えない回を通さない。
+    (when (in "失敗" effect.msg)
+      (raise (AssertionError (.format "{}: {}" effect.msg (dict effect.kwargs)))))
     (resume None))
   (DelayEffect []
     (<- now int (now-epoch-ms))
