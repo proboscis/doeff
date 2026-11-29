@@ -93,77 +93,85 @@ b7
 It could also keep k for later, or never resume it. Either way, k is resumed at most once.
 
 w1
-00:02:45.600 --> 00:02:50.200
-Keeping k for later is the third use: scheduling. Take a card game.
+00:02:45.600 --> 00:02:49.800
+Keeping k for later is the third use: waiting. Take a card game.
 
 w2.1
-00:02:51.350 --> 00:02:56.017
+00:02:51.100 --> 00:02:55.583
 A Poison card hurts the enemy at the end of each turn, for three turns.
 
 w2.2
-00:02:56.017 --> 00:03:02.450
-The fight spawns it as a task of its own: a plain loop that waits for the turn to end, then hurts.
+00:02:55.583 --> 00:03:01.950
+The fight hands it to the game with Lasting: a plain loop that waits for the turn to end, then hurts.
 
 w3.1
-00:03:03.600 --> 00:03:09.583
-TurnEnds is an effect. Its handler, the turn clock, makes a promise and waits on it.
+00:03:03.100 --> 00:03:07.733
+TurnEnds is an effect, and its handler is the game's own turn clock.
 
 w3.2
-00:03:09.583 --> 00:03:15.300
-So doeff's scheduler keeps k, the rest of poison, until the fight ends the turn.
+00:03:07.733 --> 00:03:11.417
+It keeps k, the rest of poison, and the fight goes on.
 
 w3.3
-00:03:15.300 --> 00:03:18.150
-Then k is resumed, and the poison hurts.
+00:03:11.417 --> 00:03:18.900
+When the fight yields EndTurn, the clock resumes each k it kept, in the order they came, and the poison hurts.
 
-w4
-00:03:19.300 --> 00:03:25.600
-A damage number that rises on screen is the same loop on another clock: it waits a tenth of a second.
+w4.1
+00:03:20.050 --> 00:03:25.483
+A damage number that rises on screen is another loop: it waits a tenth of a second.
 
-w5
-00:03:27.300 --> 00:03:32.000
-Two handlers, stacked: two kinds of time, with no locks and no events.
+w4.2
+00:03:25.483 --> 00:03:30.450
+That is time in seconds, so each number runs as a task of doeff's scheduler.
+
+w5.1
+00:03:31.750 --> 00:03:33.567
+The turn clock stays inside.
+
+w5.2
+00:03:33.567 --> 00:03:39.650
+The seconds and the screen are handlers stacked outside it, and battle does not change a line.
 
 s1.1
-00:03:33.850 --> 00:03:35.833
+00:03:41.500 --> 00:03:43.483
 The fourth use is swapping.
 
 s1.2
-00:03:35.833 --> 00:03:42.500
+00:03:43.483 --> 00:03:50.150
 Handlers stack around the function: swap the stack, and the same function runs another way.
 
 s2
-00:03:43.650 --> 00:03:50.300
+00:03:51.300 --> 00:03:57.950
 Tests, replay, a bot, many at once, production. order does not change a line.
 
 c1
-00:03:52.650 --> 00:03:58.100
+00:04:00.300 --> 00:04:05.750
 The article needs a bigger program, so it uses the whole card fight: battle.
 
 c2.1
-00:03:59.250 --> 00:04:02.033
+00:04:06.900 --> 00:04:09.683
 Each turn you draw a hand and play cards.
 
 c2.2
-00:04:02.033 --> 00:04:07.450
+00:04:09.683 --> 00:04:15.100
 At its end a Poison hurts, and the enemy hits back, until one side is out of HP.
 
 c3.1
-00:04:08.600 --> 00:04:12.933
+00:04:16.250 --> 00:04:20.583
 It is a good example: it needs five things from outside.
 
 c3.2
-00:04:12.933 --> 00:04:17.950
+00:04:20.583 --> 00:04:25.600
 Dice, a choice of card, a screen, a count, and the end of a turn.
 
 c4
-00:04:19.300 --> 00:04:25.450
+00:04:26.950 --> 00:04:33.100
 And they can be answered in many ways: by a script, a bot, a tape, or a person.
 
 e2
-00:04:27.000 --> 00:04:31.700
+00:04:34.650 --> 00:04:39.350
 The article runs battle under six stacks, and does not change a line of it.
 
 e1
-00:04:33.550 --> 00:04:41.000
+00:04:41.200 --> 00:04:48.650
 To start, pip install doeff. Then you need three things: @do, yield, and a handler.
