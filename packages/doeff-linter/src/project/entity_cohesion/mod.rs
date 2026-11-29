@@ -6,7 +6,8 @@
 //! - function: k_fn after Bag Unpacking and Helper Folding, branches on untransformed carriers, mode parameters (`function`);
 //! - type: LCOM4 (the number DOEFF217 judges), TCC, and k_type* without the hub methods (`types`);
 //! - module: k_mod over the top-level definitions and k_mod* with the Bag Hubs unpacked (`module`);
-//! - ResponsibilitySpec: the one-sentence, one-clause declaration of the module, each function, and each type (`responsibility`).
+//! - ResponsibilitySpec: the one-sentence, one-clause declaration of the module, each function, and each type (`responsibility`);
+//! - meso: across the modules of one crate, the types split over files, the `use super::*;`, and each boundary's effective depth (`meso::measure_meso`).
 //!
 //! `analyze` reads and measures one file; the gate (doeff-design-gate) compares the measures at the base and after the change for the changed paths.
 
@@ -15,6 +16,7 @@ pub(crate) mod graph;
 mod hy;
 mod hy_expr;
 pub mod ir;
+pub mod meso;
 mod module;
 mod python;
 mod python_expr;
@@ -26,7 +28,8 @@ mod types;
 use serde::Serialize;
 
 pub use function::{CarrierBranch, FunctionCohesion, ModeKind, ModeParam};
-pub use ir::{EntityKind, Language, ModuleIr};
+pub use ir::{EntityKind, Language, MesoFacts, ModuleIr, Visibility};
+pub use meso::{measure_meso, MesoCohesion, ModuleBoundaryDepth, SplitImpl};
 pub use module::{BagHub, ModuleGraph};
 pub use responsibility::{ResponsibilitySpec, SpecProblem};
 pub use types::TypeCohesion;

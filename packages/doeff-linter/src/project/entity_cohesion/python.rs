@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use rustpython_ast::{Constant, Expr, Mod, Ranged, Stmt};
 use rustpython_parser::{parse, Mode};
 
-use super::ir::{Access, Def, DefaultValue, EntityKind, FunctionBody, Language, Lines, Method, ModuleIr, Param, TypeShape, Unit, UnitKind};
+use super::ir::{Access, Def, DefaultValue, EntityKind, FunctionBody, Language, Lines, MesoFacts, Method, ModuleIr, Param, TypeShape, Unit, UnitKind, Visibility};
 use super::python_expr::{is_carrier_source, reads, Mentions, Reads};
 
 /// Reads one Python module (Err = it does not parse).
@@ -16,7 +16,7 @@ pub(crate) fn read(rel: &str, source: &str) -> Result<ModuleIr, String> {
     let parsed = parse(source, Mode::Module, rel).map_err(|error| format!("does not form a syntax tree: {}", error))?;
     let Mod::Module(module) = parsed else { return Err("not a module".to_string()) };
     let lines = Lines::new(source);
-    let mut ir = ModuleIr { rel: rel.to_string(), language: Language::Python, doc: docstring(&module.body), defs: Vec::new(), types: Vec::new() };
+    let mut ir = ModuleIr { rel: rel.to_string(), language: Language::Python, doc: docstring(&module.body), defs: Vec::new(), types: Vec::new(), meso: MesoFacts::default() };
     for stmt in &module.body {
         top_level(stmt, source, &lines, &mut ir);
     }
@@ -61,6 +61,7 @@ fn read_top_level(stmt: &Stmt, source: &str, lines: &Lines, ir: &mut ModuleIr) {
                 kind: EntityKind::Function,
                 line,
                 private: false,
+                visibility: Visibility::Pub,
                 doc: None,
                 names: mentions.names,
                 members: mentions.members,
@@ -90,6 +91,7 @@ fn value_defs(target: &Expr, value: Option<&Expr>, annotation: Option<&Expr>, li
     for name in names.into_iter().filter(|n| n != "__all__") {
         ir.defs.push(Def {
             private: name.starts_with('_'),
+            visibility: Visibility::of_private(name.starts_with('_')),
             name,
             kind: EntityKind::Value,
             line,
@@ -158,6 +160,7 @@ fn function(syntax: &FnSyntax<'_>, line: usize, source: &str, lines: &Lines, own
         kind: EntityKind::Function,
         line,
         private: name.starts_with('_') && !name.ends_with("__"),
+        visibility: Visibility::of_private(name.starts_with('_') && !name.ends_with("__")),
         doc: docstring(body),
         names: mentions.names,
         members: mentions.members,
@@ -242,6 +245,7 @@ fn class_def(stmt: &Stmt, class: &rustpython_ast::StmtClassDef, line: usize, sou
     }
     ir.defs.push(Def {
         private: name.starts_with('_'),
+        visibility: Visibility::of_private(name.starts_with('_')),
         name,
         kind: EntityKind::Type,
         line,
