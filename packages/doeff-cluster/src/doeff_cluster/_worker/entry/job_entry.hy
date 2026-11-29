@@ -44,6 +44,8 @@
 (import doeff_core_effects [os-file-handler])
 (import doeff_cluster._shared.intent.remote_model [TaskSucceeded TaskFailed VersionMismatch RemoteJobFailed ExecHandoff])
 (import doeff_cluster._shared.core.remote_rules [version-diffs diffs-text failed-from])
+;; exec の引き渡しの runner の組(標準の module だけを読む小さな module — 頭の註の exec の引き渡し)。
+(import doeff_cluster._worker.entry.exec_runner [RunPlan run-argv])
 (import doeff_cluster._shared.protocol.program_codec [decode-program encode-outcome])
 (import doeff_cluster._foundation.process_versions [this-process-versions])
 ;; 子の文脈の型と読みは入口でない module に 1 つだけ置く(shared/intent/run_context の頭の註 — ここは import して、今の名を引けるように残す)。
@@ -142,9 +144,8 @@
 
 
 (deff handoff-plan [#^ ExecHandoff handoff #^ str result-path]  ; cannot be a defk: process の入口(Program の外)が exec の組を作る
-  {:pre [(: handoff ExecHandoff) (: result-path str)] :post [(: % object)] :tags {:context "worker" :role "main"}}
+  {:pre [(: handoff ExecHandoff) (: result-path str)] :post [(: % RunPlan)] :tags {:context "worker" :role "main"}}
   "Program の返した exec の引き渡しを runner の組(worker/entry/exec_runner の RunPlan)にするため(結果は --result の file に書かせる)。"
-  (import doeff_cluster._worker.entry.exec_runner [RunPlan])
   (RunPlan :argv (tuple handoff.argv) :cwd handoff.cwd :env (dict handoff.env) :env-drop (tuple handoff.env-drop)
            :timeout-seconds handoff.timeout-seconds :stop-grace-seconds handoff.stop-grace-seconds :log-path handoff.log-path
            :tail-chars handoff.tail-chars :result-path result-path))
@@ -152,7 +153,6 @@
 
 (defn #^ TaskFailed exec-handed-off [#^ str job #^ ExecHandoff handoff #^ str result-path]  ; cannot be a defk: process の入口(Program の外)が exec する
   "doeff を読み込まない runner へ exec するため(頭の註の exec の引き渡し — 戻らない)。exec に失敗した時だけ、訳を TaskFailed にして返す。"
-  (import doeff_cluster._worker.entry.exec_runner [run-argv])
   (setv argv (run-argv (handoff-plan handoff result-path)))
   (print (.format "task: {} → 命令 {} を runner へ exec で渡す" job (get handoff.argv 0)) :file sys.stderr :flush True)
   (.flush sys.stdout)
