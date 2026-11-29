@@ -162,7 +162,7 @@
   (<- fresh (| tuple None) (task-uses-of uses 1000 (+ 1000 TASK-USES-FRESH-MS)))
   (<- stale (| tuple None) (task-uses-of uses 1000 (+ 1001 TASK-USES-FRESH-MS)))
   (<- never (| tuple None) (task-uses-of uses None 1000))
-  (assert (= #(fresh stale never) #(#((TaskMemory :id "t1" :mib 900)) None None)))
+  (assert (= #(fresh stale never) #(#((TaskMemory :id "t1" :mib 900 :tree-rss True)) None None)))
   (<- row dict (measured-json (MachineLoad :at-ms 0 :cpus 4 :cpu-busy 0.0 :memory-total-mib 100 :memory-available-mib 50
                                             :cpu-some-avg10 None :cpu-full-avg10 None :memory-some-avg10 None :memory-full-avg10 None
                                             :task-uses fresh)))
