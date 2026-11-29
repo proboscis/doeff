@@ -106,7 +106,7 @@
   (<- uses dict (mib-by-job cell.eviction.uses))
   (assert (= uses {"task/1" #(105 True) "task/2" #(710 False)}) uses)
   ;; 山(heartbeat の taskPeakMiB)も同じ数えの走り出しからの最大。
-  (<- peaks dict (dfor u cell.eviction.peaks u.job (// u.bytes MIB)))
+  (val peaks (dfor u cell.eviction.peaks u.job (// u.bytes MIB)))
   (assert (= peaks {"task/1" 105 "task/2" 710}) peaks)
   ;; heartbeat: taskMemoryMiB は同じ値、子の無い task だけを taskMemoryByTreeRss で名指す。
   (<- told tuple (task-uses-of cell.eviction.uses cell.eviction.uses-at-ms cell.eviction.uses-at-ms))
