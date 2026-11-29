@@ -8,7 +8,7 @@
 use doeff_indexer::hy_index::reader::{Delim, Form, Node, Reader};
 
 use super::hy_expr::{head, is_carrier_source, live, normal, reads, text, Mentions, Reads};
-use super::ir::{Access, Branch, Def, DefaultValue, EntityKind, FunctionBody, Language, Lines, ModuleIr, Param, Unit, UnitKind};
+use super::ir::{Access, Branch, Def, DefaultValue, EntityKind, FunctionBody, Language, Lines, MesoFacts, ModuleIr, Param, Unit, UnitKind, Visibility};
 
 const FUNCTION_HEADS: &[&str] = &["defn", "defn/a", "defk", "deff", "defp", "defh", "defhandler"];
 const TYPE_HEADS: &[&str] = &["defrecord", "defclass", "defdataclass"];
@@ -27,7 +27,7 @@ pub(crate) fn read(rel: &str, source: &str) -> Result<ModuleIr, String> {
         Some(Node::Str { body, .. }) => source.get(body.start..body.end).map(str::to_string),
         _ => leading_comment(source, first.map(|f| f.span.start).unwrap_or(source.len())),
     };
-    let mut ir = ModuleIr { rel: rel.to_string(), language: Language::Hy, doc, defs: Vec::new(), types: Vec::new() };
+    let mut ir = ModuleIr { rel: rel.to_string(), language: Language::Hy, doc, defs: Vec::new(), types: Vec::new(), meso: MesoFacts::default() };
     for form in &forms {
         if let Some(def) = top_level(source, &lines, form) {
             ir.defs.push(def);
@@ -99,6 +99,7 @@ fn top_level(source: &str, lines: &Lines, form: &Form) -> Option<Def> {
         kind,
         line: lines.line(form.span.start),
         private: name.starts_with('-') || name.starts_with('_'),
+        visibility: Visibility::of_private(name.starts_with('-') || name.starts_with('_')),
         doc: docstring.or_else(|| comment_above(source, form.span.start)),
         names: mentions.names,
         members: mentions.members,

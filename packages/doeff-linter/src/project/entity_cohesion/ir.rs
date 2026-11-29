@@ -42,6 +42,33 @@ pub enum EntityKind {
     Module,
 }
 
+/// How far a definition is seen (`pub(in path)` names an ancestor; Python and Hy have only Private and Pub).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Visibility {
+    Private,
+    PubSuper,
+    PubCrate,
+    PubIn,
+    Pub,
+}
+
+impl Visibility {
+    /// The visibility of a language that knows only private and public names.
+    pub fn of_private(private: bool) -> Visibility {
+        if private {
+            Visibility::Private
+        } else {
+            Visibility::Pub
+        }
+    }
+
+    /// Whether the definition is seen outside its own module (by the parent at least) — what a module boundary exposes.
+    pub fn exposed(self) -> bool {
+        self != Visibility::Private
+    }
+}
+
 /// One read of a name: the name alone, or one field of it (`x.f`, `x["f"]`, `(get x "f")`, `(:f x)`). Hy names are kept with `-` read as `_`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Access {
@@ -144,6 +171,8 @@ pub struct Def {
     pub line: usize,
     /// Not part of the module's surface (`_name` in Python, no `pub` in Rust, `-name`/`_name` in Hy).
     pub private: bool,
+    /// The spelling of `private` in full (`pub(super)`, `pub(crate)`, …).
+    pub visibility: Visibility,
     pub doc: Option<String>,
     /// Every name its text reads (the module's other definitions among them are its edges in k_mod).
     pub names: BTreeSet<String>,
@@ -182,6 +211,19 @@ pub struct ModuleIr {
     pub doc: Option<String>,
     pub defs: Vec<Def>,
     pub types: Vec<TypeShape>,
+    /// What the module adds to the module tree (read by `meso` across the modules of one crate; empty for Python and Hy).
+    pub meso: MesoFacts,
+}
+
+/// The facts of one module that only matter across modules.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MesoFacts {
+    /// The types the module has an inherent `impl Type` block for (`impl Trait for Type` is not one).
+    pub inherent_impls: BTreeSet<String>,
+    /// The `use super::*;` outside inline modules (`mod tests { … }` is not counted).
+    pub use_super_globs: usize,
+    /// The lines holding code outside inline modules (comments, attributes, and blank lines are not counted).
+    pub impl_lines: usize,
 }
 
 /// The 1-based line of a byte offset.

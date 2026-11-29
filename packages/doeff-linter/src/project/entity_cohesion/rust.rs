@@ -3,12 +3,13 @@
 //! Entities: the items at the top level (`fn`, `struct`, `enum`, `trait`, `type`, `const`, `static`) and the functions of `impl` blocks (owned by the impl's
 //! type); inline modules (`mod tests { … }`) are not read. A function body is read statement by statement: `let` binds, `return` and the tail expression
 //! return, and any other statement is an effect; `if` / `match` / `for` / `while` condition the blocks they hold. The types are read by srp_metrics, so LCOM4
-//! here is the number DOEFF217 judges.
+//! here is the number DOEFF217 judges. Alongside, the facts `meso` reads across files: each definition's visibility, the types of inherent `impl` blocks, the
+//! `use super::*;`, and the code lines (all outside inline modules).
 
 use std::collections::BTreeSet;
 
 use super::super::design_evidence::{tokenize_rust, TokenKind};
-use super::ir::{Def, EntityKind, FunctionBody, Language, Lines, ModuleIr};
+use super::ir::{Def, EntityKind, FunctionBody, Language, Lines, MesoFacts, ModuleIr, Visibility};
 use super::rust_body::{body_of, signature, Toks};
 
 const ITEM_KEYWORDS: &[&str] = &["fn", "struct", "enum", "trait", "type", "const", "static", "union"];
@@ -19,9 +20,31 @@ pub(crate) fn read(rel: &str, source: &str) -> Result<ModuleIr, String> {
     let toks = Toks { tokens: &tokens, source };
     let lines = Lines::new(source);
     let doc = module_doc(source);
-    let mut ir = ModuleIr { rel: rel.to_string(), language: Language::Rust, doc, defs: Vec::new(), types: Vec::new() };
+    let mut ir = ModuleIr { rel: rel.to_string(), language: Language::Rust, doc, defs: Vec::new(), types: Vec::new(), meso: MesoFacts::default() };
     items(&toks, &lines, 0, tokens.len(), None, &mut ir);
+    let (use_super_globs, impl_lines) = outside_inline_modules(&toks, &lines);
+    ir.meso.use_super_globs = use_super_globs;
+    ir.meso.impl_lines = impl_lines;
     Ok(ir)
+}
+
+/// The `use super::*;` and the lines holding a token, outside inline modules (`mod tests { … }`).
+fn outside_inline_modules(toks: &Toks<'_>, lines: &Lines) -> (usize, usize) {
+    let (mut globs, mut held) = (0, BTreeSet::new());
+    let mut i = 0;
+    while i < toks.tokens.len() {
+        if toks.ident(i) == Some("mod") && toks.ident(i + 1).is_some() && toks.punct(i + 2, '{') {
+            i = toks.close(i + 2) + 1;
+            continue;
+        }
+        let glob = toks.punct(i + 2, ':') && toks.punct(i + 3, ':') && toks.punct(i + 4, '*') && toks.punct(i + 5, ';');
+        if toks.ident(i) == Some("use") && toks.ident(i + 1) == Some("super") && glob {
+            globs += 1;
+        }
+        held.insert(lines.line(toks.tokens[i].start));
+        i += 1;
+    }
+    (globs, held.len())
 }
 
 /// The `//!` lines at the top of the file.
@@ -57,13 +80,16 @@ fn doc_above(source: &str, start: usize) -> Option<String> {
 fn items(toks: &Toks<'_>, lines: &Lines, from: usize, to: usize, owner: Option<&str>, ir: &mut ModuleIr) {
     let mut i = from;
     let mut public_at: Option<usize> = None;
+    let mut visibility = Visibility::Private;
     while i < to {
         match toks.ident(i) {
             Some("pub") => {
                 public_at.get_or_insert(i);
                 i += 1;
+                visibility = Visibility::Pub;
                 // `pub(crate)`
                 if toks.punct(i, '(') {
+                    visibility = restricted(toks.ident(i + 1));
                     i = toks.close(i) + 1;
                 }
                 continue;
@@ -75,6 +101,9 @@ fn items(toks: &Toks<'_>, lines: &Lines, from: usize, to: usize, owner: Option<&
                 let (target, open) = impl_target(toks, i);
                 match open {
                     Some(open) => {
+                        if let (Some(target), false) = (&target, names_a_trait(toks, i, open)) {
+                            ir.meso.inherent_impls.insert(target.clone());
+                        }
                         let end = toks.close(open);
                         items(toks, lines, open + 1, end, target.as_deref(), ir);
                         i = end + 1;
@@ -85,14 +114,41 @@ fn items(toks: &Toks<'_>, lines: &Lines, from: usize, to: usize, owner: Option<&
             Some(keyword) if ITEM_KEYWORDS.contains(&keyword) && toks.ident(i + 1).is_some() => {
                 let start = public_at.unwrap_or(i);
                 let end = item_end(toks, i, to);
-                let at = ItemAt { keyword, at: i, start, end, public: public_at.is_some() };
+                let at = ItemAt { keyword, at: i, start, end, public: public_at.is_some(), visibility };
                 ir.defs.push(item(toks, lines, &at, owner));
                 i = end + 1;
             }
             _ => i += 1,
         }
         public_at = None;
+        visibility = Visibility::Private;
     }
+}
+
+/// The visibility of `pub(<word> …)` (`pub(self)` is private).
+fn restricted(word: Option<&str>) -> Visibility {
+    match word {
+        Some("crate") => Visibility::PubCrate,
+        Some("super") => Visibility::PubSuper,
+        Some("in") => Visibility::PubIn,
+        _ => Visibility::Private,
+    }
+}
+
+/// Whether the `impl` header from `at` to its `{` at `open` implements a trait (`impl … Trait for Type`; a `for<'a>` bound after `where` is not one).
+fn names_a_trait(toks: &Toks<'_>, at: usize, open: usize) -> bool {
+    let mut angle = 0i32;
+    for j in at + 1..open {
+        match toks.tokens[j].kind {
+            TokenKind::Punct('<') => angle += 1,
+            TokenKind::Punct('>') if !toks.punct(j.saturating_sub(1), '-') => angle -= 1,
+            _ if angle != 0 => {}
+            _ if toks.ident(j) == Some("where") => return false,
+            _ if toks.ident(j) == Some("for") => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The type an `impl … {` block is for (`impl<T> Trait for Type<T>` → Type) and the index of its `{`.
@@ -145,10 +201,11 @@ struct ItemAt<'a> {
     start: usize,
     end: usize,
     public: bool,
+    visibility: Visibility,
 }
 
 fn item(toks: &Toks<'_>, lines: &Lines, place: &ItemAt<'_>, owner: Option<&str>) -> Def {
-    let ItemAt { keyword, at, start, end, public } = *place;
+    let ItemAt { keyword, at, start, end, public, visibility } = *place;
     let name = toks.text(at + 1).to_string();
     let mut names = BTreeSet::new();
     let mut members = BTreeSet::new();
@@ -178,6 +235,7 @@ fn item(toks: &Toks<'_>, lines: &Lines, place: &ItemAt<'_>, owner: Option<&str>)
         kind,
         line: lines.line(start_byte),
         private: !public,
+        visibility,
         doc: doc_above(toks.source, start_byte),
         names,
         members,
