@@ -34,7 +34,7 @@
 (import doeff [run])
 (import doeff_traverse [sequence])
 (import doeff_cluster._worker.intent.worker_model [Action CodeState CodeView ProcessView WorldView StopStage JobStop ProbeState ProbeView ProbeStatus ProgramGap
-  Outcome JobRecord JobNotStarted WorkerPolicy JobStatus PrepareCode PrepareEnv SweepEnvs StartJob SignalJob ReapJob RetireJob ReleaseLeases
+  Outcome JobRecord JobNotStarted WorkerPolicy JobStatus PrepareCode PrepareEnv SweepEnvs WithdrawEnvs StartJob SignalJob ReapJob RetireJob ReleaseLeases
   ProbeEntry ForgetProbes WarmChildView WarmLaunch StartWarmChild StopWarmChild ForgetWarmChild
   StopReason SpecChanged Undeclared HandoffAbandoned Retired StartHold NotYetRead DeclarationRead] doeff_cluster._shared.intent.job_model [JobSpec JobPhase] doeff_cluster._shared.core.job_rules [spec-hash] doeff_cluster._worker.core.worker_rules [code-key probed-job retired-name ready-path RETIRED-MARK ENV-KEY-PREFIX])
 (import doeff_cluster._shared.intent.runtime_env_model [EnvFailure EnvFailureKind])
@@ -741,6 +741,24 @@
     #((DeclarationRead :jobs jobs :warm warm) _)
       (do (<- pinned frozenset (pinned-env-keys jobs world warm))
           (if (or (!= pinned disk.pinned) disk.sweep-wanted) #((SweepEnvs pinned)) #()))))
+
+(defk withdraw-env-actions [declaration world]
+  {:pre [(: declaration (| NotYetRead DeclarationRead)) (: world WorldView)] :post [(: % tuple)] :tags {:context "worker" :role "judgment"}}
+  "宣言がもう求めない root の準備を取り下げる action を求めるため(準備中の観測に、今要るキーの外の root が在る拍だけ)。今要るキー =
+   最後に読めた宣言の実行環境の job・走っている実行環境の process・温める表。宣言をまだ一度も読めていない間は撃たない(要るキーが
+   分からない)。declaration は sweep-actions と同じ最後に読めた宣言(worker の停止や途絶で絞った拍の列で、要る準備を取り下げない)。
+   失敗ケース(2026-11-27 の zeus-native): 準備の列は頼まれた順に同時 2 本までで、宣言が替わっても古い版の準備を捨てず、混んだ機体で
+   古い版の準備が期限で止められては起こし直され、今の宣言の準備が待ち続けて版が入れ替わらなかった。"
+  (match declaration
+    (NotYetRead) #()
+    (DeclarationRead :jobs jobs :warm warm)
+      (do (val wanted (frozenset (+ (lfor spec jobs :if spec.runtime-env (code-key spec))
+                                    (lfor p world.processes :if p.spec.runtime-env (code-key p.spec))
+                                    (lfor w warm w.key))))
+          (if (any (gfor c world.codes (and (.startswith c.revision ENV-KEY-PREFIX) (= c.state CodeState.PREPARING)
+                                            (not-in c.revision wanted))))
+              #((WithdrawEnvs wanted))
+              #()))))
 
 (defk forget-probe-actions [desired world]
   {:pre [(: desired tuple) (: world WorldView)] :post [(: % tuple)] :tags {:context "worker" :role "judgment"}}

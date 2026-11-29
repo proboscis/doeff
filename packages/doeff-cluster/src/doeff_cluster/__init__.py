@@ -281,6 +281,7 @@ if TYPE_CHECKING:
     from doeff_cluster._worker.intent.worker_model import StartWarmChild as StartWarmChild
     from doeff_cluster._worker.intent.worker_model import StopWarmChild as StopWarmChild
     from doeff_cluster._worker.intent.worker_model import SweepEnvs as SweepEnvs
+    from doeff_cluster._worker.intent.worker_model import WithdrawEnvs as WithdrawEnvs
     from doeff_cluster._worker.intent.worker_model import WorkerWakes as WorkerWakes
     from doeff_cluster._worker.protocol.declared import declared_job_specs as declared_job_specs
     from doeff_cluster._worker.protocol.declared import (
@@ -1101,6 +1102,7 @@ _LAZY_EXPORTS: dict[str, str] = {
     "SubmitDetached": "doeff_cluster._shared.intent.detached_model",
     "SuppliedCluster": "doeff_cluster._sim.k8s_supplied",
     "SweepEnvs": "doeff_cluster._worker.intent.worker_model",
+    "WithdrawEnvs": "doeff_cluster._worker.intent.worker_model",
     "TakeHeldRequests": "doeff_cluster._sim.local",
     "TrackedSpawn": "doeff_cluster._sim.local",
     "WaitsOf": "doeff_cluster._sim.local",

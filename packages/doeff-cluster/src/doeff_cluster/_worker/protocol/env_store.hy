@@ -43,13 +43,13 @@
 (import doeff_core_effects [PathKind PathStat FileFailed StatPath ReadText WriteText ListDirectory WalkTree StatTree RenamePath MakeDirectory RemoveTree ReadDiskUsage MeasureTree
                            TryLock LockHeld LockBusy ReleaseLock]
         doeff_core_effects._file_effects [file-done])
-(import doeff_core_effects [EnvEntry EnvMode StartProcess PollProcess StopProcess ProcessNotStarted ProcessRunning ProcessExited AwaitProcessExit RunProcess ProcessOutcome])
+(import doeff_core_effects [EnvEntry EnvMode StartProcess PollProcess StopProcess ProcessNotStarted ProcessRunning ProcessExited ProcessNotChild AwaitProcessExit RunProcess ProcessOutcome])
 (import doeff_cluster._shared.core.clock [now-epoch-ms])
 (import doeff_cluster._shared.core.native_wheel [wheels-root])
 (import doeff_cluster._shared.intent.env_marker_model [ENV-MARKER ROOT-PYCACHE])
 (import doeff_cluster._shared.intent.runtime_env_model [EnvFailure RuntimeEnv RuntimeEnvInvalid])
 (import doeff_cluster._shared.core.runtime_env_rules [runtime-env-of-json dependency-key])
-(import doeff_cluster._worker.intent.worker_model [CodeState CodeView EnvDisk PrepareEnv SweepEnvs EnvReport WakeSet WorkerWakes])
+(import doeff_cluster._worker.intent.worker_model [CodeState CodeView EnvDisk PrepareEnv SweepEnvs WithdrawEnvs EnvReport WakeSet WorkerWakes])
 (import doeff_cluster._worker.core.worker_due [wakes-with prepare-stop-due sweep-interval-due])
 (import doeff_cluster._shared.core.due_policy [earliest-due])
 (import doeff_cluster._shared.intent.due_model [DueAt DueNow DueNever])
@@ -108,6 +108,10 @@
 (val GROUP-UNCLOSED-LOG "worker: 準備の子の cgroup を消せない")
 ;; 消すと選んだ root の中の mount で置いた木を外せず、root を退けなかった行の名(欄: key・left = 外せなかった mount 点と訳)。
 (val TREE-UNMOUNTED-LOG "worker: root の木の mount を外せない — root を消さずに残す")
+;; 宣言がもう求めない root の準備を取り下げた行の名(欄: key・state = waiting〔待ちを捨てた〕か running〔準備中を group ごと止めた〕・pid)。
+(val WITHDRAWN-LOG "worker: 宣言に無い版の準備を取り下げた")
+;; 取り下げた準備の止めを OS が断った・止めても回収できなかった行の名(欄: key・pid・answer = StopProcess の答えの型 — 枠からは外す)。
+(val WITHDRAW-UNSTOPPED-LOG "worker: 取り下げた準備を止め切れない — 枠から外す")
 ;; 準備の子の止めと消しを待つ秒の上限(止めの script は SIGKILL の後の退きを 5 秒まで待つ)。
 (val CLOSE-TIMEOUT-SECONDS 10.0)
 ;; 準備の層の memory の上限で殺された準備を、失敗にせず待ちへ戻した行の名(欄: key・oom-kills = 準備の子の memory.events の oom_kill —
@@ -369,8 +373,10 @@
   (when (and (is settings.prepare-procs None) service (is-not settings.service-procs None))
     (<- moved tuple (placed-argv settings.service-procs argv))
     (:= placed moved))
-  ;; 子は worker の環境を継ぐ(env = None)。出力は標準出力と標準エラーを同じ log の末尾へ。
-  (<- started (StartProcess :argv placed :stdout-path log :stderr-path log))
+  ;; 子は worker の環境を継ぐ(env = None)。出力は標準出力と標準エラーを同じ log の末尾へ。準備は自分の process group で起こし、止め
+  ;; (期限・取り下げ — StopProcess)は group へ送り、終わりの回収は group の残り(git・uv・焼く道具の子)も止める(reap-group)。頭の
+  ;; pid だけを止めると、準備の層の無い機体(closed-group が何もしない)で子が残り、CPU と memory を持ち続けた(2026-11-27 の zeus-native)。
+  (<- started (StartProcess :argv placed :stdout-path log :stderr-path log :process-group True :reap-group True))
   (when (isinstance started ProcessNotStarted)
     (raise (OSError started.detail)))
   (PendingEnv :pid started.pid :started-ms now-ms :result result :progress progress :warm warm :memory memory :group group
@@ -1404,6 +1410,30 @@
   #(left running))
 
 
+(defk withdrawn-envs [settings wanted waiting pending infos]
+  {:pre [(: settings EnvSettings) (: wanted frozenset) (: waiting dict) (: pending dict) (: infos tuple)] :post [(: % tuple)]}
+  "宣言がもう求めない root の準備(wanted の外のキー)を取り下げ、空いた枠に残りの待ちを起こすため(WithdrawEnvs — infos は
+   launch-waiting と同じ)。答え = #(残りの待ち 準備中)。待ちは捨て、準備中は process group ごと止め(猶予 0 — 準備は途中で止めても
+   次の準備が錠を取ってから脇へ退ける)、準備の子の cgroup も閉じる。止めを OS が断った・止めても回収できない準備も枠から外し
+   (古い版の準備に枠を持たせ続けない)、log に訳を warning で名指す。取り下げは 1 本ずつ log に 1 行書く(古い版のまま黙って
+   動き続けない)。"
+  (var left (dfor #(k v) (.items waiting) :if (in k wanted) k v))
+  (var running pending)
+  (for [key waiting]
+    (when (not-in key wanted)
+      (<- (slog WITHDRAWN-LOG :level "info" :key key :state "waiting"))))
+  (for [#(key p) (.items pending)]
+    (when (not-in key wanted)
+      (<- stopped (StopProcess :pid p.pid :stop-grace 0.0))
+      (<- (closed-group key p.group))
+      (:= running (dfor #(k v) (.items running) :if (!= k key) k v))
+      (if (isinstance stopped #(ProcessExited ProcessNotChild))
+          (<- (slog WITHDRAWN-LOG :level "info" :key key :state "running" :pid p.pid))
+          (<- (slog WITHDRAW-UNSTOPPED-LOG :level "warning" :key key :pid p.pid :answer (. (type stopped) __name__))))))
+  (<- launched tuple (launch-waiting settings left running infos))
+  launched)
+
+
 (defk observe-envs [settings waiting pending failed refused infos]
   {:pre [(: settings EnvSettings) (: waiting dict) (: pending dict) (: failed dict) (: refused dict) (: infos tuple)] :post [(: % tuple)]}
   "準備の子の終わりと期限を見て記録を進め、待ちを起こし、root の観測を返すため(refused = 先の組みの断りの記録 — 読むだけ・infos = 最後の
@@ -1534,6 +1564,13 @@
                   (do (<- launched tuple (launch-waiting settings (| waiting {key wanted}) pending measured-infos))
                       (:= waiting (get launched 0))
                       (:= pending (get launched 1)))))))
+    (resume None))
+  (WithdrawEnvs [wanted]
+    ;; 宣言がもう求めない root の準備を取り下げ(withdrawn-envs)、観測を次の ObserveEnvs で作り直させる。取り下げたキーの失敗と断りの
+    ;; 記録は残す(再び頼まれた時の扱いは PrepareEnv のまま)。
+    (<- withdrawn tuple (withdrawn-envs settings wanted waiting pending measured-infos))
+    (:= waiting (get withdrawn 0))
+    (:= pending (get withdrawn 1))
     (resume None))
   (ObserveEnvs []
     (<- observed tuple (observe-envs settings waiting pending failed refused measured-infos))

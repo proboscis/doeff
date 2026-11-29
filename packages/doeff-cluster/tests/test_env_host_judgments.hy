@@ -30,7 +30,8 @@
 (import doeff_core_effects [subprocess-handler])
 (import doeff_core_effects [ReadText WriteText MakeDirectory]
         doeff_core_effects._file_effects [file-done])
-(import doeff_core_effects [StartProcess PollProcess StopProcess RunProcess ProcessOutcome ProcessStarted ProcessRunning ProcessExited])
+(import doeff_core_effects [StartProcess PollProcess StopProcess RunProcess ProcessOutcome ProcessStarted ProcessRunning ProcessExited
+                            ProcessSignalRefused])
 (import doeff_time [Delay SetTime SimClock sim-time-handler sync-time-handler])
 (import doeff_cluster._shared.core.clock [datetime-of-epoch-ms])
 (import doeff_cluster._shared.intent.runtime_env_model [EnvFailureKind])
@@ -43,16 +44,20 @@
 (import doeff_cluster._worker.core.env_prepare [env-marker->json])
 (import doeff_cluster._worker.protocol.env_translation [answer-json])
 (import doeff_cluster [env-host]
-        doeff_cluster._worker.protocol.env_store [EnvSettings ENV-TOOL env-root WARM-REFUSED-LOG MEMORY-UNMEASURED-LOG])
+        doeff_cluster._worker.protocol.env_store [EnvSettings ENV-TOOL env-root WARM-REFUSED-LOG MEMORY-UNMEASURED-LOG
+                                                   WITHDRAWN-LOG WITHDRAW-UNSTOPPED-LOG])
 (import doeff_cluster._worker.core.env_upkeep [DEFAULT-ROOT-BYTES DEFAULT-BUILD-MEMORY-BYTES prepare-layer-dir])
 (import doeff_cluster._worker.core.job_cgroup [CLOSE-SCRIPT GROUP-SCRIPT PLACE-SCRIPT prepare-group-dir closing-argv])
 (import doeff_cluster._worker.protocol.code_store [PREPARE-TOOL])
 (import doeff_cluster [ObserveEnvs])
 (import doeff_cluster._worker.protocol.declared [task-spec])
 (import doeff_cluster [JobSpec])
-(import doeff_cluster [CodeState CodeView PrepareEnv SweepEnvs EnvReport StartJob WorkerPolicy WorldView]
+(import doeff_cluster [CodeState CodeView PrepareEnv SweepEnvs WithdrawEnvs EnvReport StartJob WorkerPolicy WorldView]
         doeff_cluster._worker.intent.worker_model [WarmEnv WarmChildView WarmChildMark])
 (import doeff_cluster [plan])
+(import doeff_cluster._worker.core.policy [withdraw-env-actions])
+(import doeff_cluster._worker.intent.worker_model [DeclarationRead NotYetRead])
+(import doeff_cluster._shared.core.clock [now-epoch-ms])
 (import doeff_cluster [code-key])
 (import doeff_cluster [process-versions])
 (import tests.program_rows [SAMPLE-TASK-PROGRAM])
@@ -83,6 +88,10 @@
     (setv #^ (get tuple #(tuple ...)) self.closes #())
     ;; memory の上限で殺された(答えを書かずに -9 で終わる)とする準備の偽の pid(検が立てる)。
     (setv #^ (get frozenset int) self.killed (frozenset))
+    ;; 起こした準備の道具の #(process-group reap-group)(起こした順 — 準備を group ごと止めるか)。
+    (setv #^ (get tuple #(tuple ...)) self.grouped #())
+    ;; 止めを OS が断る(ProcessSignalRefused で答える)とする準備の偽の pid(検が立てる)。
+    (setv #^ (get frozenset int) self.unstoppable (frozenset))
     None))
 
 
@@ -114,6 +123,7 @@
             (val progress (get argv (+ (.index argv "--progress") 1)))
             (setv runs.launches (+ runs.launches #(request)))
             (setv runs.argvs (+ runs.argvs #((tuple argv))))
+            (setv runs.grouped (+ runs.grouped #(#(process-group reap-group))))
             (setv runs.running (| runs.running {pid (ToolRun :request request :result result :progress progress)}))
             (resume (ProcessStarted :pid pid)))
         (do (<- answer (StartProcess :argv argv :cwd cwd :env env :env-mode env-mode :env-drop env-drop :stdout-path stdout-path
@@ -143,10 +153,15 @@
             (resume answer))))
   (StopProcess [pid stop-grace]
     ;; 期限で止めた準備を数え、終わった子として答える(SIGTERM の終わり)。ほかの子は外側の本物の答え手へ渡す。
-    (if (in pid runs.running)
+    (cond
+      (and (in pid runs.running) (in pid runs.unstoppable))
+        (do (setv runs.stopped (+ runs.stopped #(pid)))
+            (resume (ProcessSignalRefused :pid pid)))
+      (in pid runs.running)
         (do (setv runs.stopped (+ runs.stopped #(pid)))
             (setv runs.running (dfor #(k v) (.items runs.running) :if (!= k pid) k v))
             (resume (ProcessExited :pid pid :exit-code -15)))
+      True
         (do (<- answer (StopProcess :pid pid :stop-grace stop-grace))
             (resume answer)))))
 
@@ -1332,3 +1347,171 @@
                (= failed.failure.kind EnvFailureKind.MEMORY-KILLED))
           failed)
   (assert (= (get seen.launches 2) 3) seen.launches))
+
+
+;; --- 宣言がもう求めない版の準備の取り下げ(2026-11-27 の zeus-native)-------------------------------------------
+;; 準備の列は頼まれた順に同時 2 本まで。宣言が替わっても古い版の準備を捨てず、混んだ機体で古い版の準備が期限で止められては起こし直され、
+;; 今の宣言の準備が待ち続けて版が入れ替わらなかった。WithdrawEnvs は宣言に無いキーの待ちを捨て、準備中を group ごと止めて枠を空け、
+;; 同じ呼びの中で今の宣言の準備を起こす。反例 = 直す前の env-host(WithdrawEnvs を知らない — 古い 2 本が枠を持ち続ける)。
+
+(defclass WithdrawLines []
+  "noted-withdrawals の記録: lines = 取り下げの 2 つの行の #(名 欄の dict) の列(出た順)。"
+  (defn #^ None __init__ [self]
+    (setv #^ (get tuple #(tuple ...)) self.lines #())
+    None))
+
+
+(defhandler noted-withdrawals [#^ WithdrawLines notes]
+  ;; 引数に残す理由: 検ごとに別の記録を並べる。取り下げの 2 つの行だけを覚え、他の行は外側の slog-handler へ渡す。
+  (SlogEffect []
+    (if (in effect.msg #(WITHDRAWN-LOG WITHDRAW-UNSTOPPED-LOG))
+        (do (setv notes.lines (+ notes.lines #(#(effect.msg (dict effect.kwargs)))))
+            (resume None))
+        (do (<- answer effect)
+            (resume answer)))))
+
+
+(defrecord WithdrawSeen
+  "取り下げの筋書きの見え方: before = 3 つの版を頼んだ後の観測・after = 取り下げた後の観測・again = もう 1 拍観測した後の観測・
+   took-ms = WithdrawEnvs の呼びの頭から終わりまでの壁の時計の ms。"
+  (#^ tuple before)
+  (#^ tuple after)
+  (#^ tuple again)
+  (#^ int took-ms))
+
+
+(defk three-versions-then-withdraw [keys texts wanted]
+  {:pre [(: keys tuple) (: texts tuple) (: wanted frozenset)] :post [(: % WithdrawSeen)] :tags {:context "doeff-cluster-test" :role "program"}}
+  "3 つの版の準備を頼まれた順に頼み(同時 2 本 — 3 本目は待つ)、宣言が今の版だけを求めるとして取り下げ、もう 1 拍観測するため。"
+  (for [#(key text) (zip keys texts)]
+    (<- (PrepareEnv key text None :service True)))
+  (<- before tuple (ObserveEnvs))
+  (<- began int (now-epoch-ms))
+  (<- (WithdrawEnvs wanted))
+  (<- ended int (now-epoch-ms))
+  (<- after tuple (ObserveEnvs))
+  (<- again tuple (ObserveEnvs))
+  (WithdrawSeen :before before :after after :again again :took-ms (- ended began)))
+
+
+(defk run-withdraw [settings runs notes count]
+  {:pre [(: settings EnvSettings) (: runs ToolRuns) (: notes WithdrawLines) (: count int)] :post [(: % tuple)]
+   :tags {:context "doeff-cluster-test" :role "program"}}
+  "count 個の版の宣言を作り、最後の版だけを求める取り下げの筋書きを本物の file system の上の env-host で回すため。答え = #(キーの列 見え方)。"
+  (var keys #())
+  (var texts #())
+  (for [n (range 1 (+ count 1))]
+    (<- env RuntimeEnv (declared n))
+    (<- key str (env-key-of env))
+    (<- text str (declared-text env))
+    (:= keys (+ keys #(key)))
+    (:= texts (+ texts #(text))))
+  (<- seen WithdrawSeen (with-handlers [(state) (sync-time-handler) slog-handler (noted-withdrawals notes) os-file-handler subprocess-handler
+                                        (inline-env-tool runs) (env-host settings)]
+                          (three-versions-then-withdraw keys texts (frozenset #((get keys -1))))))
+  #(keys seen))
+
+
+(deftest test-withdrawing-old-versions-frees-the-slots-for-the-declared-version-at-once [tmp-path]
+  ;; 古い 2 つの版(1・2)が同時 2 本の枠を持ち、今の版(3)が待つ。取り下げで古い 2 本を group ごと止め、待ちの今の版を同じ呼びの中で
+  ;; 起こす(枠が空くまで 60 秒以下 — 呼びの中)。取り下げた版は観測から消え、次の拍にも起こし直さない(準備の始まりは版ごとに 1 回)。
+  ;; 取り下げは 1 本ずつ log に出る。
+  (val runs (ToolRuns))
+  (val notes (WithdrawLines))
+  (<- settings EnvSettings (settings-at tmp-path))
+  (<- #(keys seen) tuple (run-withdraw settings runs notes 3))
+  (val old-1 (get keys 0))
+  (val old-2 (get keys 1))
+  (val current (get keys 2))
+  (assert (= (len (set keys)) 3) keys)
+  (assert (= (len (lfor v seen.before :if (= v.state CodeState.PREPARING) v)) 3) seen.before)
+  (assert (= runs.stopped #(FIRST-PID (+ FIRST-PID 1))) runs.stopped)
+  (assert (<= seen.took-ms 60000) seen.took-ms)
+  (assert (= (len runs.launches) 3) runs.launches)
+  (assert (.endswith (get runs.launches 2) (+ (cut current (len "env-") None) ".json")) runs.launches)
+  (for [views #(seen.after seen.again)]
+    (assert (is (! (view-of views old-1)) None) #(keys views))
+    (assert (is (! (view-of views old-2)) None) #(keys views))
+    (<- view (| CodeView None) (view-of views current))
+    (assert (and (is-not view None) (= view.state CodeState.PREPARING)) views))
+  (assert (= (sorted (gfor #(name fields) notes.lines #(name (get fields "key") (get fields "state"))))
+             (sorted #(#(WITHDRAWN-LOG old-1 "running") #(WITHDRAWN-LOG old-2 "running"))))
+          notes.lines))
+
+
+(deftest test-withdrawing-drops-a-waiting-old-version-without-starting-it [tmp-path]
+  ;; 待ちの古い版(枠が埋まって起きていない)は起こさずに捨てる。走っている今の版は止めない(同じキーの準備を 2 本動かさない)。
+  (val runs (ToolRuns))
+  (val notes (WithdrawLines))
+  (<- base EnvSettings (settings-at tmp-path))
+  (val settings (replace base :max-parallel 1))
+  (<- current-env RuntimeEnv (declared 3))
+  (<- old-env RuntimeEnv (declared 1))
+  (<- current str (env-key-of current-env))
+  (<- old str (env-key-of old-env))
+  (<- current-text str (declared-text current-env))
+  (<- old-text str (declared-text old-env))
+  (val texts #(current-text old-text))
+  (<- seen WithdrawSeen (with-handlers [(state) (sync-time-handler) slog-handler (noted-withdrawals notes) os-file-handler subprocess-handler
+                                        (inline-env-tool runs) (env-host settings)]
+                          (three-versions-then-withdraw #(current old) texts (frozenset #(current)))))
+  (assert (= runs.stopped #()) runs.stopped)
+  (assert (= (len runs.launches) 1) runs.launches)
+  (assert (is (! (view-of seen.after old)) None) seen.after)
+  (assert (= (lfor #(name fields) notes.lines #(name (get fields "key") (get fields "state"))) [#(WITHDRAWN-LOG old "waiting")])
+          notes.lines))
+
+
+(deftest test-a-withdrawn-preparation-the-os-will-not-stop-still-leaves-the-slot-and-says-so [tmp-path]
+  ;; 止めを OS が断った古い版の準備(ProcessSignalRefused)も枠から外し、今の版を起こす。古い版のまま黙って枠を持たせず、warning の
+  ;; 行に答えの型を名指す。
+  (val runs (ToolRuns))
+  (setv runs.unstoppable (frozenset #(FIRST-PID)))
+  (val notes (WithdrawLines))
+  (<- settings EnvSettings (settings-at tmp-path))
+  (<- #(keys seen) tuple (run-withdraw settings runs notes 3))
+  (assert (= (len runs.launches) 3) runs.launches)
+  (assert (in #(WITHDRAW-UNSTOPPED-LOG (get keys 0) "ProcessSignalRefused")
+              (lfor #(name fields) notes.lines #(name (get fields "key") (.get fields "answer"))))
+          notes.lines))
+
+
+(deftest test-the-preparation-starts-in-its-own-process-group-and-reaps-the-group [tmp-path]
+  ;; 失敗ケース(2026-11-27 の zeus-native — 準備の層が無い機体): 期限の止めは頭の pid だけで、git・uv・焼く道具の子が残りうる。準備は
+  ;; 自分の process group で起こし(StopProcess は group へ送る)、終わりの回収で group の残りも止める(reap-group)。
+  (val runs (ToolRuns))
+  (<- settings EnvSettings (settings-at tmp-path))
+  (<- env RuntimeEnv (declared 1))
+  (<- key str (env-key-of env))
+  (<- text str (declared-text env))
+  (<- (with-handlers [(state) (sync-time-handler) slog-handler os-file-handler subprocess-handler (inline-env-tool runs) (env-host settings)]
+        (twice-then-release runs key text)))
+  (assert (= runs.grouped #(#(True True))) runs.grouped))
+
+
+(deftest test-the-worker-withdraws-only-preparations-the-last-read-declaration-no-longer-wants [tmp-path]
+  ;; 判断(policy.withdraw-env-actions): 準備中の観測に今要るキー(宣言の job・走っている job・温める表)の外の root が在る拍だけ撃つ。
+  ;; 宣言をまだ読めていない間は撃たない。温める表の準備・今の宣言の準備は取り下げない。
+  (val tasks (/ tmp-path "tasks"))
+  (<- current-env RuntimeEnv (declared 2))
+  (<- old-env RuntimeEnv (declared 1))
+  (<- warm-env RuntimeEnv (declared 4))
+  (<- current-json dict (runtime-env->json current-env))
+  (<- spec (task-spec {"id" "t1" "revision" "" "versions" (! (process-versions os.environ)) "program" SAMPLE-TASK-PROGRAM
+                       "runtimeEnv" current-json}
+                      tasks))
+  (<- current str (env-key-of current-env))
+  (<- old str (env-key-of old-env))
+  (<- warm-key str (env-key-of warm-env))
+  (<- warm-text str (declared-text warm-env))
+  (val warm (WarmEnv :key warm-key :runtime-env warm-text))
+  (val stale (WorldView #((CodeView old CodeState.PREPARING) (CodeView current CodeState.PREPARING) (CodeView warm-key CodeState.PREPARING)) #()))
+  (val clean (WorldView #((CodeView current CodeState.PREPARING) (CodeView warm-key CodeState.PREPARING) (CodeView old CodeState.READY :path "/roots/old")) #()))
+  (val read (DeclarationRead :jobs #(spec) :warm #(warm)))
+  (assert (= (code-key spec) current) #((code-key spec) current))
+  (<- fired tuple (withdraw-env-actions read stale))
+  (assert (= fired #((WithdrawEnvs (frozenset #(current warm-key))))) fired)
+  (<- quiet tuple (withdraw-env-actions read clean))
+  (assert (= quiet #()) quiet)
+  (<- unread tuple (withdraw-env-actions (NotYetRead) stale))
+  (assert (= unread #()) unread))

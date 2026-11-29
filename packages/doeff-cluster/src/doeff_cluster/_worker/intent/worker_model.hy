@@ -662,6 +662,13 @@
   (#^ (get frozenset str) pinned))
 
 
+(defclass [(dataclass :frozen True)] WithdrawEnvs [EffectBase]
+  "宣言がもう求めない root の準備(待ちと準備中)を取り下げる: wanted = 今要る root のキー(env-<キー> — 宣言の job・走っている job・
+   温める表)。待ちは捨て、準備中は process group ごと止めて枠を空け、今の宣言の準備を起こす。取り下げた準備は再び頼まれるまで
+   起こさない。同時の準備の枠を古い版の準備が埋め、今の宣言の準備が待ち続けた(2026-11-27 の zeus-native — 版の入れ替えが止まった)。"
+  (#^ (get frozenset str) wanted))
+
+
 (defclass [(dataclass :frozen True)] StartJob [EffectBase]
   "job の子を起こす。答え = JobStarted か JobNotStarted(起こせなかった — 例外にしない)。"
   (#^ JobSpec spec)
@@ -764,7 +771,7 @@
   "終わりを観測した待ちの子を観測の表から外す(もう要らない root の待ちの子 — 要る root は StartWarmChild が置き換える)。"
   (#^ str key))
 
-(setv Action (| PrepareCode PrepareEnv SweepEnvs StartJob SignalJob ReapJob RetireJob NoticeJob ReleaseLeases ProbeEntry ForgetProbes
+(setv Action (| PrepareCode PrepareEnv SweepEnvs WithdrawEnvs StartJob SignalJob ReapJob RetireJob NoticeJob ReleaseLeases ProbeEntry ForgetProbes
                 StartWarmChild StopWarmChild ForgetWarmChild))
 
 

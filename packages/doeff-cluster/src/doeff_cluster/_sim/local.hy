@@ -279,7 +279,7 @@
 (import doeff_cluster._worker.intent.worker_model [ProgramGap ProgramUnfetched])
 (import doeff_cluster._worker.intent.worker_model [WorkerPolicy WorkerState WorldView CodeView CodeState ProcessView ProbeView ProbeState EnvDisk
                        DesiredJobs DesiredUnreadable ReadDesired ObserveWorld PublishStatus
-                       PrepareCode PrepareEnv SweepEnvs StartJob JobStarted SignalJob ReapJob RetireJob ProbeEntry ForgetProbes
+                       PrepareCode PrepareEnv SweepEnvs WithdrawEnvs StartJob JobStarted SignalJob ReapJob RetireJob ProbeEntry ForgetProbes
                        ReleaseLeases EnvReport AwaitNextTick WakeSet WorkerWakes StopStage StopProgress WarmChildMark WarmChildView StartWarmChild StopWarmChild
                        ForgetWarmChild NoticeJob Retired HandoffAbandoned] doeff_cluster._shared.intent.job_model [JobSpec] doeff_cluster._shared.core.job_rules [spec-hash])
 (import doeff_cluster._worker.intent.retirement_model [AwaitRetirement])
@@ -2601,6 +2601,14 @@
     (when (is-not worker.sweep-crash None)
       (raise (RuntimeError worker.sweep-crash)))
     (<- (change-live-truth worker.name boot (fn [truth] (replace truth :swept True :pinned-roots pinned))))
+    (resume None))
+  ;; 宣言がもう求めない root の準備の取り下げの代役(本番の env-host の WithdrawEnvs と同じく、まだ揃っていない実行環境の root の準備で
+  ;; wanted に無い物を観測から外す — 揃った root と失敗の記録は残す)。
+  (WithdrawEnvs [wanted]
+    (<- now int (now-epoch-ms))
+    (<- (change-live-truth worker.name boot
+          (fn [truth] (replace truth :codes (dfor #(k v) (.items truth.codes)
+                                                  :if (or (in k wanted) (not v.env) (>= now v.ready-ms)) k v)))))
     (resume None))
   (ProbeEntry [spec code-path]
     (val key (spec-hash spec))

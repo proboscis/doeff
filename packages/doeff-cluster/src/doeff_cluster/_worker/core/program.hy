@@ -18,7 +18,7 @@
 (import doeff_cluster._worker.core.worker_due [plan-due wakes-with])
 (import doeff_cluster._worker.core.heartbeat_rules [silent-ms])
 (import doeff_cluster._worker.core.policy [plan ready-followups records-after statuses start-holds noted-holds held-records declared-jobs
-  declared-warm sweep-actions exit-notes])
+  declared-warm sweep-actions withdraw-env-actions exit-notes])
 
 ;; 拍の action の後に、同じ拍のうちに揃いを追う回数の上限(#2719・#3646): 1 回目 = 木が揃った job と root の待ちの子の起こし・2 回目 =
 ;; 起こした刻に揃った待ちの子から分ける task。揃いの連なりはこれより長くならない(3 回目に進める物の形が無い)。
@@ -191,7 +191,10 @@
   (<- planned tuple (plan now desired world state.records policy :warm warm :absent absent))
   ;; 掃除は最後に読めた宣言で判じる(まだ読めていない拍は撃たない・止まる拍も宣言の root を消さない — #3731)。
   (<- sweeping tuple (sweep-actions declaration world))
-  (val actions (+ planned sweeping))
+  ;; 宣言がもう求めない root の準備の取り下げも最後に読めた宣言で判じる(止まる拍・途絶で絞った拍に要る準備を取り下げない)。job の
+  ;; 準備より前に撃ち、空いた枠に今の宣言の準備が入る。
+  (<- withdrawing tuple (withdraw-env-actions declaration world))
+  (val actions (+ withdrawing planned sweeping))
   (<- not-started tuple (fired-not-started actions))
   (var fired (tuple actions))
   (<- counted dict (records-after now state.records actions policy not-started))
