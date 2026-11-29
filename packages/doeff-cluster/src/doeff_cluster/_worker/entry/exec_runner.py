@@ -119,7 +119,14 @@ def plan_of(text: str) -> RunPlan:
 def run_argv(plan: RunPlan) -> tuple[str, ...]:
     """B が exec する命令を組むため: B と同じ interpreter を -I(と、B が -B なら -B)で起こし、B の探し道と引き渡しの組を渡す。"""
     flags = ("-I", *(("-B",) if sys.flags.dont_write_bytecode else ()))
-    return (sys.executable, *flags, "-c", BOOT, json.dumps(sys.path), plan_text(plan))
+    return (interpreter(), *flags, "-c", BOOT, json.dumps(sys.path), plan_text(plan))
+
+
+def interpreter() -> str:
+    """B の python の interpreter の path を引くため: `hy -m` で起きた B の sys.executable は hy の script を指す(python の旗 -I を
+    読めない)ので、venv(sys.prefix)の bin/python が在ればそれを、無ければ sys.executable を使う(待ちの子から分かれた B は python)。"""
+    venv_python = os.path.join(sys.prefix, "bin", "python")
+    return venv_python if os.path.isfile(venv_python) else sys.executable
 
 
 @dataclass(frozen=True)

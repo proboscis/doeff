@@ -87,7 +87,8 @@
   "本物の見張りを偽の世界と仮想時計の下で 3 回ほど回し、入れ物を返すため(meminfo-path が None = 数えだけの回)。"
   (val cell (MemoryCell))
   (<- rows tuple (task-rows))
-  (<- (with-handlers [(state) (sim-time-handler :clock (SimClock)) (memory-file-handler (node-files stat)) (scripted-proc-table-handler rows)
+  (<- files MemoryFiles (node-files stat))
+  (<- (with-handlers [(state) (sim-time-handler :clock (SimClock)) (memory-file-handler files) (scripted-proc-table-handler rows)
                       (task-world cell 11000)]
         (memory-watch-loop (MemoryWatchSettings :meminfo-path meminfo-path) cell)))
   cell)
