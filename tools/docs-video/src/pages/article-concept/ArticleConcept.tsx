@@ -776,10 +776,10 @@ const reached = (seconds: number) => W4_STEPS.play.from + (seconds / PLAYED) * (
 // Where the kept k sits: just past turns()'s line that keeps it; and where poison's Hurt is.
 const KEPT_AT = {x: CLOCK.x + 470, y: codeMid(CLOCK.y, CLOCK.line, CLOCK.keeps)};
 const HURT_Y = codeMid(LOOP.y, LOOP.line, ACTS);
-// The stack of clocks.py's in_real_time, innermost first: the turn clock inside, the seconds and the screen outside.
+// The stack of clocks.py's in_real_time, innermost first, the handlers of one ring side by side: the turn clock
+// inside, the player and the dice, then the screen and its seconds outside.
 const REAL_TIME: RingOf[] = [
-  {label: 'turns()', color: K}, {label: 'thinking'}, {label: 'scripted'}, {label: 'dice'},
-  {label: 'animated', color: PROD}, {label: 'screen', color: PROD}, {label: 'sim_time_handler', color: PROD}, {label: 'scheduled', color: PROD},
+  {label: 'turns()', color: K}, {label: 'thinking · scripted · dice'}, {label: 'animated · screen', color: PROD}, {label: 'sim_time_handler · scheduled', color: PROD},
 ];
 
 const Clocks: React.FC = () => {
@@ -863,7 +863,7 @@ const Clocks: React.FC = () => {
       </Rise>
       {/* The run of clocks.py: the turns on the game's turn clock, the frames of the numbers on the seconds. */}
       <Rise at={W4_STEPS.rising.from} y={16}>
-        <div style={{position: 'absolute', left: secondX(0), top: TURN_Y - 46, fontFamily: CODE, fontSize: 17, fontWeight: 700, color: K, whiteSpace: 'nowrap'}}>
+        <div style={{position: 'absolute', left: secondX(0), top: TURN_Y - 58, fontFamily: CODE, fontSize: 17, fontWeight: 700, color: K, whiteSpace: 'nowrap'}}>
           turns()<span style={{fontFamily: DISPLAY, fontWeight: 600, color: MUTED}}>  — the game's turn clock: it keeps the poison's k until a turn ends</span>
         </div>
         <div style={{position: 'absolute', left: secondX(0), top: TURN_Y - 1, width: secondX(PLAYED) - secondX(0), height: 2, background: `${K}88`}} />
@@ -931,7 +931,7 @@ const Clocks: React.FC = () => {
       )}
       {/* The stack of the run: the turn clock inside, the seconds and the screen outside, around the same battle. */}
       <Rise at={W5_STEPS.stack.from} y={20} scale={0.94} origin={[640, 262]}>
-        <Rings cx={640} cy={262} core="battle()" rings={REAL_TIME} w={150} h={44} gap={13} font={11} />
+        <Rings cx={640} cy={262} core="battle()" rings={REAL_TIME} w={190} h={40} gap={26} font={13} />
       </Rise>
       <Rise at={W5_STEPS.inside.from} y={12}>
         <div style={{position: 'absolute', left: 40, top: 220, width: 390, textAlign: 'right', fontFamily: DISPLAY, fontSize: 19, fontWeight: 600, lineHeight: 1.5, color: TEXT}}>
