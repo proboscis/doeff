@@ -127,3 +127,23 @@
   (#^ (get list DeclarationRow) rows)
   (#^ (get dict #(str str)) programs)
   (setv #^ (get tuple #(GroupLimit ...)) limits #()))
+
+
+(defrecord WithheldField
+  "宣言の書きで、書いた先の coordinator が受けない欄 1 つ(系の宣言が coordinator より新しい doeff の欄を書くと、
+   以前は組の上限の書きが 400 で断られ、系の宣言の全部が当たらなかった)。kind = 資源の種類(今は GroupLimit)・name = 資源の名(組の名)・
+   field = 除いた欄の名・limit = 除く前の組の上限の全部(coordinator がその欄を受ける版に成った後に、除いた欄を含めて書き直す材料 —
+   declare.withheld-limit-written)。除いた欄は黙って捨てず、宣言の答え DeclarationApplied の withheld に載せて呼び手へ返す。"
+  (#^ str kind)
+  (#^ str name)
+  (#^ str field)
+  (#^ GroupLimit limit))
+
+
+(defrecord DeclarationApplied
+  "受けない欄を除いて書く宣言(declare.apply-declaration-withholding)の答え: ok = 除いた残りが全部通ったか・withheld = 書いた先の
+   coordinator が受けないので除いた欄(無ければ空 — 呼び手は除いた欄を知らせと負いに出す)・coordinator-commit = 書いた先の coordinator が
+   答えた自分の doeff の版(答えなければ None)。"
+  (#^ bool ok)
+  (#^ (get tuple #(WithheldField ...)) withheld)
+  (setv #^ (| str None) coordinator-commit None))

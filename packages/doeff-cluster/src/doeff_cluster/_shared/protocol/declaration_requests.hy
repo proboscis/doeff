@@ -11,7 +11,7 @@
 (import json)
 (import doeff_hy._json_value [OpaqueJson])
 (import doeff_cluster._shared.intent.cluster_control [RestartRefused])
-(import doeff_cluster._shared.intent.service_model [Declaration])
+(import doeff_cluster._shared.intent.service_model [Declaration WithheldField])
 (import doeff_cluster._shared.intent.detached_model [GroupLimit])
 (import doeff_cluster._shared.core.detached_rules [group-limit-spec])
 
@@ -144,14 +144,33 @@
   (tuple (sorted (sfor row declaration.rows :if (in (get row "name") written) (get (get row "run") "program")))))
 
 
-(defk group-limit-write [limit current]
-  {:pre [(: limit GroupLimit) (: current (| dict None))] :post [(: % (| dict None))]
+(defrecord SpecWithin
+  "資源の spec 1 つを書く先の coordinator が受ける欄に収めた答え(spec-within): spec = 書く spec・withheld = 除いた欄の名(名の順 —
+   無ければ空)。"
+  {:tags {:context "doeff-cluster" :role "protocol"}}
+  (#^ (get dict #(str object)) spec)
+  (#^ (get tuple #(str ...)) withheld))
+
+
+(defk spec-within [spec accepted]
+  {:pre [(: spec Mapping) (: accepted (| frozenset None))] :post [(: % SpecWithin)] :tags {:context "doeff-cluster" :role "protocol"}}
+  "資源の spec 1 つを、書く先の coordinator が受ける欄の組 accepted(GET /resources の specFields — None = 組を答えない古い coordinator で、
+   除かずにそのまま書く)に収めるため。除いた欄は呼び手が知らせと負いに出す(黙って捨てない)。"
+  (if (is accepted None)
+      (SpecWithin :spec (dict spec) :withheld #())
+      (SpecWithin :spec (dfor #(k v) (.items spec) :if (in k accepted) k v)
+                  :withheld (tuple (sorted (gfor k spec :if (not-in k accepted) k))))))
+
+
+(defk group-limit-write [limit current [accepted None]]
+  {:pre [(: limit GroupLimit) (: current (| dict None)) (: accepted (| frozenset None))] :post [(: % (| dict None))]
    :tags {:context "doeff-cluster" :role "protocol" :spells "json"}}
   "系の宣言の組の上限 1 つを資源 GroupLimit へ書く本文を、読んだ今の資源 current(GET の本文・無ければ None)から決めるため(declare の
    CLI と手元の sim-cluster で同じ形 — 送り手は current が None なら POST /resources/GroupLimit・在れば PUT /resources/GroupLimit/<名>):
    無ければ作る本文 {name spec}・spec が今と同じなら None(書かない)・違えば読んだ版つきの本文 {resourceVersion spec}(読んでから書く
-   までに誰かが書いていれば 409 で止まる — 資源 GroupLimit の版は spec の変化でだけ進むので、読み直して書き直さない)。"
-  (val spec (group-limit-spec limit))
+   までに誰かが書いていれば 409 で止まる — 資源 GroupLimit の版は spec の変化でだけ進むので、読み直して書き直さない)。accepted = 書く先が
+   受ける欄の組(spec-within — 受けない欄は除いて書き、比べるのも除いた spec)。"
+  (val spec (. (! (spec-within (group-limit-spec limit) accepted)) spec))
   (cond
     (is current None) {"name" limit.group "spec" spec}
     (= (get current "spec") spec) None
@@ -164,3 +183,38 @@
    :replicas)。"
   {"name" (get row "name")
    "spec" (dfor #(k v) (.items row) :if (!= k "name") k v)})
+
+
+(defrecord AcceptedFields
+  "書く先の coordinator が答えた、受ける spec の欄の組(GET /resources の答え — declare.accepted-fields): group-limit = 資源 GroupLimit の
+   spec が受ける欄(None = 組を答えない古い coordinator — 除かずに書く)・commit = その coordinator の process の doeff の版(答えなければ
+   None)。"
+  {:tags {:context "doeff-cluster" :role "protocol"}}
+  (#^ (| frozenset None) group-limit)
+  (setv #^ (| str None) commit None))
+
+
+(defk accepted-fields-of [status text]
+  {:pre [(: status int) (: text str)] :post [(: % AcceptedFields)] :tags {:context "doeff-cluster" :role "protocol" :spells "json"}}
+  "GET /resources の返事(番号と本文)を、受ける欄の組に読むため。200 でない返事(組を答えない古い coordinator は 404)と、欄の組の無い
+   本文は組を None にする(除かずに書く)。"
+  (when (!= status 200)
+    (return (AcceptedFields :group-limit None)))
+  (val answer (json.loads text))
+  (val fields (.get (.get answer "specFields" {}) "GroupLimit"))
+  (val commit (.get answer "coordinatorCommit"))
+  (AcceptedFields :group-limit (if (isinstance fields list) (frozenset (gfor f fields :if (isinstance f str) f)) None)
+                  :commit (if (isinstance commit str) commit None)))
+
+
+(defk withheld-of [declaration accepted]
+  {:pre [(: declaration Declaration) (: accepted (| frozenset None))] :post [(: % (get tuple #(WithheldField ...)))]
+   :tags {:context "doeff-cluster" :role "protocol"}}
+  "宣言の組の上限のうち、書く先が受けないので除く欄を 1 つずつ並べるため(組の順・欄の名の順)。除いた欄は宣言の答え DeclarationApplied の
+   withheld に載り、呼び手が知らせと負いに出す。"
+  (var withheld #())
+  (for [limit declaration.limits]
+    (val within (! (spec-within (group-limit-spec limit) accepted)))
+    (for [field within.withheld]
+      (:= withheld (+ withheld #((WithheldField :kind "GroupLimit" :name limit.group :field field :limit limit))))))
+  withheld)

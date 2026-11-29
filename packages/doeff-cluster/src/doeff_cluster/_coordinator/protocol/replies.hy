@@ -11,7 +11,7 @@
 (import collections.abc [Callable Iterable Mapping])
 (import doeff_cluster._shared.intent.job_model [JobSpec])
 (import doeff_cluster._coordinator.intent.cluster_model [EventsView StateReply StateView HeartbeatReply TaskOffer DrainPhase DrainProgress WorkerDrainView
-                                                       ServiceObserved UnplacedView WorkerObserved TaskObserved RolloutObserved ResourceView ResourceList VersionVerdict ErrorReply RowConflict
+                                                       ServiceObserved UnplacedView WorkerObserved TaskObserved RolloutObserved ResourceView ResourceList ResourceSchema VersionVerdict ErrorReply RowConflict
                                                        BoardUsage BoardRead BoardRow BoardWritten BoardConflict BoardRefused
                                                        TaskRecord TaskUnplacedKind TaskAccepted TaskProgress TaskMissing TaskResultTaken TaskDropped
                                                        DetachedSubmitted DetachedProgress DetachedUnknown DetachedWarming DetachedCancelled DetachedReleased DetachedRetargeted
@@ -468,7 +468,7 @@
                     LeaseAnswer WarmState ProgramStored ProgramRow TaskAccepted TaskProgress TaskMissing TaskResultTaken TaskDropped
                     DetachedSubmitted DetachedProgress DetachedUnknown DetachedWarming DetachedCancelled DetachedReleased DetachedRetargeted
                     DetachedOutbox DetachedOutboxAcked ResourceView
-                    ResourceList PlainText dict list tuple str int float bool None))]
+                    ResourceList ResourceSchema PlainText dict list tuple str int float bool None))]
    :post [(: % (| PlainText dict list tuple str int float bool None))] :tags {:context "coordinator" :role "protocol" :spells "json"}}
   "返事の本文の型の値を、外へ見せる JSON の形にする(#2595 の前に core が組んでいた形と同じ)。型にしていない本文(JSON の値と、文字のまま
    送る PlainText — byte にするのは shared/protocol/inbox の encoded-reply)はそのまま返す。"
@@ -496,6 +496,9 @@
     (isinstance body ResourceView) (! (resource-view-json body))
     (isinstance body ResourceList)
       {"kind" body.kind "revision" body.revision "items" (! (spelled-each resource-view-json body.items))}
+    (isinstance body ResourceSchema)
+      (| {"specFields" (dfor #(kind fields) (.items body.spec-fields) kind (list fields))}
+         (if (is body.coordinator-commit None) {} {"coordinatorCommit" body.coordinator-commit}))
     True body))
 
 

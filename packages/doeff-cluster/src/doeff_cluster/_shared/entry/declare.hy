@@ -27,9 +27,11 @@
 (import doeff_core_effects [slog])
 (import doeff_core_effects [HttpRequest HttpResponse])
 (import doeff_cluster._shared.protocol.declaration_requests [ServiceRead CONFLICT-REREADS service-read reread-after-conflict needed-programs body-of
-                                                            group-limit-write RestartPlan restart-read])
+                                                            group-limit-write RestartPlan restart-read AcceptedFields accepted-fields-of
+                                                            SpecWithin spec-within withheld-of])
+(import doeff_cluster._shared.core.detached_rules [group-limit-spec])
 (import doeff_cluster._shared.intent.cluster_control [ServiceRestarted RestartRefused])
-(import doeff_cluster._shared.intent.service_model [Declaration])
+(import doeff_cluster._shared.intent.service_model [Declaration DeclarationApplied WithheldField])
 (import doeff_cluster._shared.intent.detached_model [GroupLimit])
 
 
@@ -104,14 +106,25 @@
   written)
 
 
-(defk group-limit-written [base actor limit]
-  {:pre [(: base str) (: actor str) (: limit GroupLimit)] :post [(: % bool)]
+(defk accepted-fields [base actor]
+  {:pre [(: base str) (: actor str)] :post [(: % AcceptedFields)]
+   :tags {:context "doeff-cluster" :role "main"}}
+  "書く先の coordinator が受ける spec の欄の組と、その coordinator の doeff の版を GET /resources で読むため(組は coordinator が受け口の
+   検めと同じ値から答える — 宣言の側に手で写した表を持たない)。組を答えない古い coordinator は組を None で返す(除かずに書く)。"
+  (<- answer HttpResponse (declare-request "GET" (+ base "/resources") actor None))
+  (<- fields AcceptedFields (accepted-fields-of answer.status answer.text))
+  fields)
+
+
+(defk group-limit-written [base actor limit [accepted None]]
+  {:pre [(: base str) (: actor str) (: limit GroupLimit) (: accepted (| frozenset None))] :post [(: % bool)]
    :tags {:context "doeff-cluster" :role "main"}}
   "系の宣言の組の上限 1 つを資源 GroupLimit へ差分だけ書くため(無ければ作る・spec が同じなら書かない・違えば読んだ版つきで書き直す —
-   本文の判断は declaration_requests.group-limit-write)。返事を 1 行出す(slog)。答え = 通ったか。"
+   本文の判断は declaration_requests.group-limit-write)。accepted = 書く先が受ける欄の組(受けない欄は除いて書く — None は除かない)。
+   返事を 1 行出す(slog)。答え = 通ったか。"
   (val url (+ base "/resources/GroupLimit/" (url-quote limit.group :safe "")))
   (<- current (| dict None) (service-current url actor))
-  (<- body (| dict None) (group-limit-write limit current))
+  (<- body (| dict None) (group-limit-write limit current accepted))
   (when (is body None)
     (<- (slog (.format "GroupLimit {}: unchanged" limit.group)))
     (return True))
@@ -144,16 +157,57 @@
 
 (defk apply-declaration [url declaration actor]
   {:pre [(: url str) (: declaration Declaration) (: actor str)] :post [(: % bool)]
+   :tags {:context "doeff-cluster" :role "main"}}
+  "宣言の行を、欄を除かずに差分だけ資源の口で書くため(書く先が受けない欄を持つ組の上限は 400 で断られ、行も書かずに偽 — 除いて書くのは
+   apply-declaration-withholding)。答え = 全部が通ったか。"
+  (<- ok bool (declaration-written (.rstrip url "/") declaration actor None))
+  ok)
+
+
+(defk apply-declaration-withholding [url declaration actor]
+  {:pre [(: url str) (: declaration Declaration) (: actor str)] :post [(: % DeclarationApplied)]
+   :tags {:context "doeff-cluster" :role "main"}}
+  "宣言を、書く先の coordinator が受ける欄に収めて書くため: 先に受ける欄の組を coordinator から読み(accepted-fields)、組の上限の spec の
+   うち受けない欄だけを除いて残りを書く(以前は欄 1 つが受けられないだけで組の上限の書きが 400 で断られ、系の宣言の全部が当たらなかった)。
+   除いた欄は黙って捨てず、欄ごとに 1 行出し(slog)、答えの withheld に除く前の組の上限つきで載せる — 呼び手は知らせと負いに出し、
+   coordinator がその欄を受ける版に成った後に withheld-limit-written で書く。答え = DeclarationApplied。"
+  (val base (.rstrip url "/"))
+  (<- fields AcceptedFields (accepted-fields base actor))
+  (<- withheld (get tuple #(WithheldField ...)) (withheld-of declaration fields.group-limit))
+  (for [w withheld]
+    (<- (slog (.format "{} {}: 欄 {} は書く先の coordinator(版 {})が受けないので除いて書く — 受ける版に成った後に書く"
+                       w.kind w.name w.field (or fields.commit "不明")))))
+  (<- ok bool (declaration-written base declaration actor fields.group-limit))
+  (DeclarationApplied :ok ok :withheld withheld :coordinator-commit fields.commit))
+
+
+(defk withheld-limit-written [url actor limit]
+  {:pre [(: url str) (: actor str) (: limit GroupLimit)] :post [(: % (| bool None))]
+   :tags {:context "doeff-cluster" :role "main"}}
+  "除いて書いた組の上限 1 つ(除く前の全部 — WithheldField の limit)を、書く先の coordinator がその欄を全部受ける版に成っていれば
+   書くため(負いを閉じる回)。答え = 書いた・もう同じなら真・書きが断られたら偽・まだ受けない欄が在るか組を答えない coordinator なら
+   None(書かない — 負いは残る)。"
+  (val base (.rstrip url "/"))
+  (<- fields AcceptedFields (accepted-fields base actor))
+  (<- within SpecWithin (spec-within (group-limit-spec limit) fields.group-limit))
+  (when (or (is fields.group-limit None) within.withheld)
+    (return None))
+  (<- ok bool (group-limit-written base actor limit fields.group-limit))
+  ok)
+
+
+(defk declaration-written [base declaration actor accepted]
+  {:pre [(: base str) (: declaration Declaration) (: actor str) (: accepted (| frozenset None))] :post [(: % bool)]
    :tags {:context "doeff-cluster" :role "main" :spells "json"}}
   "宣言の行を差分だけ資源の口で書くため: 先に系の組の上限(資源 GroupLimit)を書き(新しい版の job と送り手が名乗る組を先に在らせる —
    coordinator は宣言に無い組を名乗る task を断る)、Service を全部読み、書く Service(無い・spec が変わった)が名指す Program だけを置いて
    から、書く Service だけを書く(spec の変わらない Service には書きを送らない — declaration_requests の頭注)。HTTP は汎用の effect
    (HttpRequest)で送り、要求ごとの返事を 1 行出す(slog)。答え = 全部が通ったか(組の上限か Program の置きが 1 つでも落ちれば行は
-   書かずに偽 — 入口が 1 で終わる)。系に無くなった組の資源は消さない(一覧に無い Service に触らないのと同じ)。"
-  (val base (.rstrip url "/"))
+   書かずに偽 — 入口が 1 で終わる)。系に無くなった組の資源は消さない(一覧に無い Service に触らないのと同じ)。accepted = 組の上限の
+   spec が受ける欄の組(受けない欄は除いて書く — None は除かない)。"
   ;; 組の上限の書きが 1 つ断られたら(例 別の系が宣言した組で 409)、残りの組も行も書かずに偽 — sim の宣言の書きと同じ所で止まる。
   (for [limit declaration.limits]
-    (<- ok bool (group-limit-written base actor limit))
+    (<- ok bool (group-limit-written base actor limit accepted))
     (when (not ok)
       (return False)))
   ;; job の無い宣言(組の上限だけ)は Program を置かないので、版の識別を読まない(以前は rows[0] を読んで IndexError — 盲検 A の観測 5)。

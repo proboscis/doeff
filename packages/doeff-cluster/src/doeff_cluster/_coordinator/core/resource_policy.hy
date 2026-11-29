@@ -35,7 +35,7 @@
 (import typing [NoReturn])
 (import doeff_hy._table [Table TableWrite draft-of])
 (import doeff_cluster._shared.intent.protocol [ClusterTiming BodyInvalid])
-(import doeff_cluster._coordinator.intent.cluster_model [ClusterJob ClusterState NeedsOverride ErrorReply RowConflict Placement HandoffPhase UnplacedKind NotReadyKind VersionState VersionVerdict LiveProcess ResourceMeta AuditEvent EventsView ServiceBody ServiceObserved WorkerObserved TaskObserved RolloutObserved ObservedDeployment ResourceView ResourceList LegacyJobRow RolloutRow RolloutStatus RolloutTarget RefusedJob WorkerInfo HandoverBlocker TaskRecord
+(import doeff_cluster._coordinator.intent.cluster_model [ClusterJob ClusterState NeedsOverride ErrorReply RowConflict Placement HandoffPhase UnplacedKind NotReadyKind VersionState VersionVerdict LiveProcess ResourceMeta AuditEvent EventsView ServiceBody ServiceObserved WorkerObserved TaskObserved RolloutObserved ObservedDeployment ResourceView ResourceList ResourceSchema LegacyJobRow RolloutRow RolloutStatus RolloutTarget RefusedJob WorkerInfo HandoverBlocker TaskRecord
                                                        ReportOrigin ReadinessReport MetricsReport WorkerReport GenerationRow JobCarrier])
 (import doeff_cluster._coordinator.core.cluster_rules [int-field])
 (import doeff_cluster._shared.core.job_rules [spec-hash spec-hash-matches] doeff_cluster._shared.intent.job_model [JobPhase])
@@ -48,7 +48,7 @@
 (import doeff_cluster._shared.core.readiness_report [reported-readiness])
 (import doeff_cluster._shared.intent.readiness_model [ReadinessClaim ROLE-ACTIVE])
 (import doeff_cluster._shared.intent.detached_model [GroupLimit])
-(import doeff_cluster._shared.core.detached_rules [group-limit-refusal group-limit-of group-limit-spec])
+(import doeff_cluster._shared.core.detached_rules [group-limit-refusal group-limit-of group-limit-spec GROUP-LIMIT-KEYS])
 (import doeff_cluster._shared.core.capabilities [capabilities-of])
 (import doeff_cluster._shared.intent.compartment_model [MachineCompartments])
 (import doeff_cluster._shared.core.compartment_rules [machine-compartments-refusal machine-compartments-of machine-compartments-spec
@@ -1100,6 +1100,13 @@
   (setv snap (snapshot state now timing))
   (ResourceList :kind kind :revision state.revision
                 :items (tuple (gfor key (sorted snap) :if (.startswith key (+ kind "/")) (resource-view state key snap now timing)))))
+
+
+(defk resource-schema [state]
+  {:pre [(: state ClusterState)] :post [(: % ResourceSchema)] :tags {:context "coordinator" :role "judgment"}}
+  "宣言の道具が書く前に、この coordinator の資源の spec が受ける欄の組を読めるようにするため(GET /resources)。組は受け口の検め
+   (group-limit-refusal)が読む GROUP-LIMIT-KEYS から答える — 宣言の側が版ごとの表を手で写さない。"
+  (ResourceSchema :spec-fields {"GroupLimit" (tuple (sorted GROUP-LIMIT-KEYS))} :coordinator-commit state.running-commit))
 
 
 (defn #^ ResourceView get-resource [#^ ClusterState state #^ str kind #^ str name #^ int now #^ ClusterTiming timing]

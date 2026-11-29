@@ -25,7 +25,7 @@
 (require doeff-hy.macros [defeffect])
 (require doeff-hy.record [defrecord])
 (import dataclasses [dataclass])
-(import doeff_cluster._shared.intent.service_model [System])
+(import doeff_cluster._shared.intent.service_model [System WithheldField])
 (import doeff_cluster._shared.intent.job_model [JobPhase])
 
 
@@ -49,6 +49,15 @@
    答え = 宣言した Service の名の tuple。"
   {:fields [(: system System) (: environ (| (get dict #(str (get dict #(str str)))) None) None) (: revision (| str None) None)]
    :answer (get tuple #(str ...))
+   :tags {:context "doeff-cluster" :role "intent"}})
+
+(defeffect DeclarationWithheld
+  "Redeclare の宣言を書いた先の coordinator が受けない欄を除いて書いた、と呼び手へ知らせる(配備の handler deployed-cluster が、除いた残りを
+   全部書けた後に出す)。services = 宣言した Service の名・withheld = 除いた欄(除く前の組の上限つき — coordinator がその欄を受ける版に
+   成った後に declare.withheld-limit-written で書く材料)・coordinator-commit = 書いた先の coordinator の doeff の版(答えなければ None)。
+   呼び手は知らせと負いに出す。答える handler の無い呼び手では答え手の無い effect として落ちる(除いた欄を黙って捨てない)。答え = None。"
+  {:fields [(: services (get tuple #(str ...))) (: withheld (get tuple #(WithheldField ...))) (: coordinator-commit (| str None) None)]
+   :answer None
    :tags {:context "doeff-cluster" :role "intent"}})
 
 (defrecord ServiceRestarted

@@ -1047,6 +1047,14 @@
   (#^ (| ServiceObserved WorkerObserved TaskObserved RolloutObserved None) observed))
 
 
+(defrecord ResourceSchema
+  "GET /resources の答え: 宣言の道具が書く前に読む、この coordinator の資源の spec が受ける欄の組。spec-fields = 種類の名 → 受ける欄の名
+   (名の順 — 今は GroupLimit。受け口の検めが読む同じ値から答え、手で写した表を持たない)・coordinator-commit = この process の doeff の版
+   (読めなければ None — JSON の欄を書かない)。宣言の道具は受けない欄を除いて書き、除いた欄を呼び手へ返す。"
+  (#^ (get dict #(str (get tuple #(str ...)))) spec-fields)
+  (setv #^ (| str None) coordinator-commit None))
+
+
 (defrecord ResourceList
   "GET /resources/<種類> の答え: kind・revision = coordinator 全体の版・items = 資源の画面の列(鍵の順)。"
   (#^ str kind)

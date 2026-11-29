@@ -4,6 +4,8 @@
 ;;; 「それを受けた調停の変化(送り手 = coordinator)」を分けて版と記録を付ける(resource_policy.stamp)。
 ;;;
 ;;; HTTP(資源の口・2026-09-24):
+;;;   GET    /resources                    資源の spec が受ける欄の組 {specFields: {<Kind>: [欄]}, coordinatorCommit?}(宣言の道具が書く前に読み、
+;;;                                         受けない欄を除いて書く — 今は GroupLimit)
 ;;;   GET    /resources/<Kind>             一覧(Kind = Service | Worker | Task | Rollout | GroupLimit | NeedsOverride | MachineCompartments)
 ;;;   GET    /resources/<Kind>/<名>        1 つ(resourceVersion・generation・所有者・作った / 書いた送り手・spec・status)
 ;;;   POST   /resources/<Kind>             作る {"name", "spec"}(Service・Rollout・GroupLimit — 組の同時数の上限・NeedsOverride — Service の置き先の
@@ -50,7 +52,7 @@
 (import doeff_cluster._coordinator.core.cluster_policy [reconcile register-heartbeat heartbeat-reply state-view submit-task poll-task absorb-task-result board-write board-written semaphore-rows-dated note-liveness note-unplaced
                          lease-write other-generation-boot alive remember-keep-marks liveness-due task-due sweep-due])
 (import doeff_cluster._coordinator.core.resource_policy [Refused refuse stamp require-actor valid-actor service-readiness service-stopped record-readiness
-                          running-process list-resources get-resource events-view create-resource update-resource delete-resource
+                          running-process list-resources resource-schema get-resource events-view create-resource update-resource delete-resource
                           legacy-put-jobs COORDINATOR ready-instances create-needs-override lift-needs-overrides needs-override-due])
 (import doeff_cluster._coordinator.core.drain_policy [advance-drains request-drain absorb-stopping cancel-drain worker-view superseded-worker-view drains-view])
 (import doeff_cluster._coordinator.core.handoff_policy [watch-handoffs handoff-due])
@@ -454,6 +456,8 @@
         head (get parts 0))
   (cond
     ;; --- 資源の口 ---
+    (and (= head "resources") (= (len parts) 1) (= method "GET"))
+      #(state 200 (! (resource-schema state)))
     (and (= head "resources") (= (len parts) 2) (= method "GET"))
       #(state 200 (list-resources state (get parts 1) now timing))
     (and (= head "resources") (= (len parts) 3) (= method "GET"))

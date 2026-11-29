@@ -9,10 +9,11 @@
 ;;; 止めない(配備してある物に話すだけ)。
 ;;;
 ;;; 筋書きが出せる effect(deployed-cluster-answers が答える):
-;;;;;;   Redeclare 系 環境            宣言の部品 system-declaration と apply-declaration で、配備の coordinator へ宣言を書く(版 = target の
+;;;;;;   Redeclare 系 環境            宣言の部品 system-declaration と apply-declaration-withholding で、配備の coordinator へ宣言を書く(版 = target の
 ;;;                              revision・実行環境 = target の runtime-env・版の識別 = target の versions-read の答え・中身の鍵 = target の
 ;;;                              contents の系の job の分・送り手 = target の actor —
 ;;;                              手元の 1 台と同じ組み立て・台数は各 job の :replicas が行に載る)。答え = 宣言した Service の名。
+;;;                              書く先が受けない欄は除いて残りを書き、除いた欄を effect DeclarationWithheld で呼び手へ知らせる。
 ;;;   RestartService 名           宣言を替えずに Service 1 つを重ねて起こし直す(spec の環境変数 RESTART_MARK を 1 つ進めて書く — 宣言の部品 declare の
 ;;;                              restart-service・送り手 = target の actor)。答え = ServiceRestarted か、書かなかった理由つきの RestartRefused。
 ;;;   ReadinessOf 名              GET /resources/Service/<名> の status の ready(無ければ Missing)。
@@ -35,11 +36,12 @@
 (import doeff_core_effects [http-production-handler])
 (import doeff_time [async-time-handler])
 (import doeff_cluster._foundation.process_versions [this-process-versions])
-(import doeff_cluster._shared.entry.declare [apply-declaration restart-service])
+(import doeff_cluster._shared.entry.declare [apply-declaration-withholding restart-service])
+(import doeff_cluster._shared.intent.service_model [DeclarationApplied])
 (import doeff_cluster._shared.entry.service_build [system-declaration])
 (import doeff_cluster._shared.intent.runtime_env_model [RuntimeEnv])
 (import doeff_cluster._shared.intent.cluster_control [ServiceReadiness ServiceFailed ReadinessOf ReadinessWaitExpired AwaitReadiness
-                                                     AwaitJobProcess JobProcessSeen JobProcessWaitExpired Redeclare
+                                                     AwaitJobProcess JobProcessSeen JobProcessWaitExpired Redeclare DeclarationWithheld
                                                      RestartService ServiceRestarted RestartRefused
                                                      Crash KillWorker StopWorker StopCoordinator CrashCoordinator])
 (import doeff_cluster._shared.protocol.coordinator_reads [readiness-read readiness-awaited job-process-awaited])
@@ -89,10 +91,15 @@
                                          :contents (if (is target.contents None)
                                                        None
                                                        (dfor #(name key) (.items target.contents) :if (in name names) name key))))
-    (<- placed bool (apply-declaration target.url declaration target.actor))
-    (when (not placed)
-      (raise (RuntimeError (+ "宣言を書けない(上の slog の行に返事)— " (.join "・" (lfor row declaration.rows (get row "name")))))))
-    (resume (tuple (lfor row declaration.rows (get row "name")))))
+    ;; 書く先の coordinator が受けない欄は除いて残りを書き、除いた欄を DeclarationWithheld で呼び手へ知らせる(欄 1 つで宣言の全部を
+    ;; 当てない形にしない・黙って捨てない)。
+    (<- applied DeclarationApplied (apply-declaration-withholding target.url declaration target.actor))
+    (val services (tuple (lfor row declaration.rows (get row "name"))))
+    (when (not applied.ok)
+      (raise (RuntimeError (+ "宣言を書けない(上の slog の行に返事)— " (.join "・" services)))))
+    (when applied.withheld
+      (<- (DeclarationWithheld services applied.withheld applied.coordinator-commit)))
+    (resume services))
   (RestartService [name]
     (<- restarted (| ServiceRestarted RestartRefused) (restart-service target.url target.actor name))
     (resume restarted))
