@@ -537,14 +537,17 @@
 
 
 (deftest test-the-first-sweep-counts-as-swept-once-its-removal-task-starts [tmp-path]
-  ;; 上限 0 の置き場に root 2 つ(古い a・新しい b — 固定なし)。数えの後に a を脇へ退けて消しの task を起こし、消しは止めたまま。
+  ;; 上限 0 の置き場に同じ project の root 3 つ(古い順に a・b・c — 固定なし・新しい 2 つは残る)。数えの後に a を脇へ退けて消しの
+  ;; task を起こし、消しは止めたまま。
   (val runs (ToolRuns))
   (val gate (AsideGate))
   (<- settings EnvSettings (settings-at tmp-path :roots-cap-bytes 0))
   (<- env-1 RuntimeEnv (declared 1))
   (<- env-2 RuntimeEnv (declared 2))
+  (<- env-3 RuntimeEnv (declared 3))
   (<- (made-root settings "aaaaaaaaaaaaaaaaaaaaaaaa" env-1 100 1000))
   (<- (made-root settings "bbbbbbbbbbbbbbbbbbbbbbbb" env-2 200 2000))
+  (<- (made-root settings "cccccccccccccccccccccccc" env-3 300 3000))
   (<- seen HeldSweepSeen
       (scheduled (with-handlers [(state) (sync-time-handler) slog-handler os-file-handler (held-aside-removals gate) subprocess-handler
                                  (inline-env-tool runs) (env-host settings)]
