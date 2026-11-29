@@ -1,5 +1,5 @@
 //! The deterministic facts of a change that the Tier 2 SRP review reads (`--format json`), the DOEFF217 hits drawn from them, and the classification of whether the
-//! change needs that review (`--classify-trigger`) — docs/design/srp-design-gate/artifacts/v1/design.md of agora-controllers, "機械可読出力とトリガー分類".
+//! change needs that review (`--classify-trigger`) — docs/design/srp-design-gate/artifacts/v1/design.md of agora-controllers, the section on machine-readable output and trigger classification.
 //!
 //! A fact is one type of a changed module of the population that the change made (absent at the base, another shape, or another LCOM4), or one changed design document
 //! of the shapes the review covers. The review is required when any of three conditions holds:

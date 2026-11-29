@@ -57,3 +57,33 @@ def test_fail_on_any_exits_1_only_when_the_total_is_not_zero(tmp_path: Path) -> 
     clean.mkdir()
     (clean / "a.py").write_text("x = 1\n", encoding="utf-8")
     assert count_japanese.main([str(clean), "--fail-on-any"]) == 0
+
+
+def test_exclude_leaves_out_a_prefix_and_fail_on_any_names_the_files(tmp_path: Path, capsys) -> None:
+    tree = _tree(tmp_path)
+    (tree / "leaving").mkdir()
+    (tree / "leaving" / "d.py").write_text(f"# {ARTICLE}\n", encoding="utf-8")
+    assert count_japanese.main([str(tree), "--exclude", "leaving/", "--fail-on-any"]) == 1
+
+    captured = capsys.readouterr()
+    assert "**Total: 2 lines in 1 files** (`publications/`, `leaving/` not counted)" in captured.out
+    assert "a.py:2: 2 lines" in captured.err
+    assert "leaving/d.py" not in captured.err
+
+    (tree / "a.py").write_text("x = 1\n", encoding="utf-8")
+    assert count_japanese.main([str(tree), "--exclude", "leaving/", "--fail-on-any"]) == 0
+
+
+def test_a_file_in_keep_files_is_not_counted(tmp_path: Path, monkeypatch) -> None:
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    (clean / "copy.json").write_text(f'{{"text": "{KANJI}"}}\n', encoding="utf-8")
+    assert count_japanese.main([str(clean), "--fail-on-any"]) == 1
+    monkeypatch.setitem(count_japanese.KEEP_FILES, "copy.json", "a copy of another repository's sample")
+    assert count_japanese.main([str(clean), "--fail-on-any"]) == 0
+
+
+def test_every_kept_file_has_a_reason_and_exists() -> None:
+    for rel, reason in count_japanese.KEEP_FILES.items():
+        assert reason.strip(), rel
+        assert (ROOT / rel).is_file(), rel

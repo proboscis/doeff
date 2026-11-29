@@ -13,7 +13,7 @@ Both are closed by the `:guard` of `:design-evidence` (DOEFF214, and the `Grew` 
 `packages/doeff-linter/tests/evidence_loopholes.rs` runs each way around under the declaration
 without `:guard` (it passes) and with `:guard` (it is red).
 
-## 照らした標準 (standards compared)
+## Standards compared
 
 - **Ratchet baselines** (ESLint's suppressions file, Betterer, RuboCop's `.rubocop_todo.yml`): a
   file of known findings that may only shrink. The ledgers follow this. The difference is that an

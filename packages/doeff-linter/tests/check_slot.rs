@@ -136,7 +136,7 @@ fn a_linter_beyond_the_slots_waits_names_the_holder_and_runs_when_one_frees() {
         .stderr(fs::File::create(&err_path).unwrap())
         .spawn()
         .unwrap();
-    wait_until("linter が待ちを名乗らない", || read(&err_path).contains("埋まっているので待つ"));
+    wait_until("the linter does not announce that it waits", || read(&err_path).contains("埋まっているので待つ"));
     let waiting = read(&err_path);
     assert!(
         waiting.contains(&format!("保持 pid {} long-check", holder.id())) && waiting.contains("待つのは doeff-linter lint repo"),
@@ -304,7 +304,7 @@ fn a_linter_inside_the_gate_or_without_a_canon_runs_directly() {
     let bare = linter_under(&bare_home, &repo).args(["--no-log", "."]).output().unwrap();
     assert_eq!(bare.status.code(), Some(1));
     let said = String::from_utf8_lossy(&bare.stderr);
-    assert!(!said.contains("machine check slot") && !said.contains("check-slot:"), "正本の無い機体で枠の名乗りを出した: {said}");
+    assert!(!said.contains("machine check slot") && !said.contains("check-slot:"), "a slot announcement on a machine without the canonical source: {said}");
 }
 
 /// The code of the linter's source with `//` comments removed.
@@ -345,7 +345,7 @@ fn the_linter_keeps_no_copy_of_the_slot_values() {
                 .map(|word| format!("{}: {word}", path.display()))
                 .collect::<Vec<_>>();
             let numbers = if *path == gate {
-                // 識別子の中の数字(from_utf8 の 8)を数えない — 語(英数字と _ と .)の単位で、値と同じ綴りの語を探す。
+                // Digits inside identifiers (the 8 of from_utf8) are not counted — look for words (ASCII letters, digits, _ and .) spelled the same as the value.
                 let tokens: Vec<&str> = code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')).collect();
                 [slots.clone(), format!("{wait}"), format!("{}", wait as u64)]
                     .into_iter()

@@ -1460,7 +1460,7 @@ pub fn reason_at(source: &str, line: usize, refetch: Refetch) -> ReasonRead {
         ),
         Ok(_) => ReasonRead::Accepted,
         Err(ReasonRefusal::OutsideVocabulary(word)) => ReasonRead::Rejected(format!(
-            "\"{}\" is outside the closed vocabulary ({} <party> {} <how it was verified> / 書くだけ: 生存の印・報告・期限の延長 / 届かない間だけの繋ぎ直し)",
+            "\"{}\" is outside the closed vocabulary ({} <party> {} <how it was verified> / 書くだけ: 生存の印 / 書くだけ: 報告 / 書くだけ: 期限の延長 / 届かない間だけの繋ぎ直し)",
             word, NO_CHANGE_NOTICE, EVIDENCE_SEPARATOR
         )),
         Err(ReasonRefusal::MissingPartyOrEvidence) => ReasonRead::Rejected(format!(

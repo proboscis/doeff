@@ -293,16 +293,16 @@ mod tests {
 
     #[test]
     fn a_line_that_only_copies_the_field_is_not_counted() {
-        // Lines that only copy a field 1:1 (a keyword key, a string key, a line preceded by a Japanese comment) are not counted.
+        // Lines that only copy a field 1:1 (a keyword key, a string key, a line preceded by a comment) are not counted.
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("glue")).unwrap();
         std::fs::write(
             dir.path().join("glue/rows.hy"),
             concat!(
-                ";; 宛先の会話を写す(判定は slice.hy)\n",
+                ";; copy the addressee's conversation (judged in slice.hy)\n",
                 "(.append requests (HoldingRequest :id ask-id :routed-to mail.routed-to :routed-at mail.routed-at))\n",
                 "{\"routedTo\" request.routed-to \"class\" request.request-class}\n",
-                "(Row :note \"宛先\" :routed-to d.routed-to)\n",
+                "(Row :note \"addressee\" :routed-to d.routed-to)\n",
             ),
         )
         .unwrap();

@@ -155,13 +155,14 @@ if TYPE_CHECKING:
     from doeff.cli.run_services import DoeffRunContext as DoeffRunContext
 
 if TYPE_CHECKING:
-    # 静的の読み手(pyright)にとって DoExpr は「program の node のどれか」の union。
-    # 実行時の DoExpr は下の virtual base class で、isinstance/issubclass の意味は
-    # 変わらない — 変わるのは型検査器が `-> Program` を verify できるかだけ。
-    # 段 7 lane 7c(agora-redesign 決定 1.3): driver 層が program を返す関数を
-    # 持つようになり、`Expand` を `Program` へ返せない静的な穴が実害になった。
-    # 総称の node の型引数は Any で明示する — 素のまま書くと pyright は Unknown(`Pure[Unknown]`)に読み、DoExpr を返す・受ける
-    # 関数(on_raise・maybe など)を呼ぶ側の strict の型検査が「部分的に不明」の赤になる。
+    # For the static reader (pyright), DoExpr is the union of "any program node".
+    # At run time DoExpr is the virtual base class below, so isinstance/issubclass keep
+    # their meaning — the only change is whether the type checker can verify `-> Program`.
+    # Once driver-layer functions began returning programs, the static gap where an
+    # `Expand` could not be returned as a `Program` started to cause real failures.
+    # The type arguments of the generic nodes are spelled as Any — left bare, pyright reads them as Unknown
+    # (`Pure[Unknown]`), and strict type checking of callers of functions that return or take DoExpr
+    # (on_raise, maybe, ...) fails with "partially unknown".
     DoExpr = (
         Pure[Any] | Perform[Any] | Resume | Transfer | Apply | Expand[Any, Any] | Pass
         | WithHandlerType[Any] | WithObserveRaw[Any] | ResumeThrow | TransferThrow
