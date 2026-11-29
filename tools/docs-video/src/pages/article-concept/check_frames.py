@@ -50,7 +50,9 @@ ran = {"FRAMES": frames, "TURN_ENDS": turn_ends, "POISON_HURTS": hurts, "POISON_
 played = float(re.search(r"const PLAYED = ([\d.]+);", tsx)[1])
 
 short = ["PLAYED"] if played < rows[-1][0] else []
-bad = [name for name in shown if shown[name] != ran[name]] + short
+# The video lists the frames number by number; clocks.py prints them in the order of the seconds.
+same = {name: sorted(value) if name == "FRAMES" else value for name, value in shown.items()}
+bad = [name for name in shown if same[name] != (sorted(ran[name]) if name == "FRAMES" else ran[name])] + short
 for name in bad:
     print(
         f"PLAYED: {played} s ends before clocks.py's last line at {rows[-1][0]} s" if name == "PLAYED"
