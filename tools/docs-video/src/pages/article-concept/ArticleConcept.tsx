@@ -11,9 +11,9 @@
 //    effect out, and order never says who answers.
 // 6. Handlers are rings around order. One of them gets k, the rest of order; it resumes it, keeps it or never resumes
 //    it, at most once.
-// 7. Keeping k for later is scheduling: the card fight spawns its Poison card as a task that waits for the end of a
-//    turn; the fight's turn clock waits on a promise, so doeff's scheduler keeps k. A number that rises on screen
-//    waits for seconds on another clock, stacked around the same kind of fight.
+// 7. Keeping k for later is waiting: the card fight hands its Poison card to the game, a loop that waits for the end
+//    of a turn; the game's own turn clock keeps k and resumes it when the fight ends the turn. A number that rises on
+//    screen waits for seconds on another clock, a task of doeff's scheduler, stacked outside around the same fight.
 // 8. Swapping: the same function, unchanged, in five stacks.
 // 9. The article's example before the article uses it: what battle does, and why it was chosen (it needs five things
 //    from outside, and they can be answered in many ways).
@@ -649,11 +649,13 @@ const Handling: React.FC = () => {
   );
 };
 
-// 7. Keeping k for later is scheduling, on the Poison card of the article's fight (examples/effects_tour/spire.py).
-// The fight spawns poison as a task of its own: a loop that waits for the end of a turn, then hurts. Its TurnEnds
-// goes out to the fight's turn clock, which waits on a promise, so doeff's scheduler keeps k until the fight ends
-// the turn. A number that rises on screen is the same kind of loop and waits 0.1 s on doeff-time's virtual clock.
-// The turns and the frames drawn are those examples/effects_tour/clocks.py prints.
+// 7. Keeping k for later is waiting, on the Poison card of the article's fight (examples/effects_tour/spire.py).
+// The fight hands poison to the game with Lasting: a loop that waits for the end of a turn, then hurts. Its TurnEnds
+// goes out to the game's own turn clock, turns(), which keeps k and lets the fight go on; when the fight yields
+// EndTurn, turns() resumes each k it kept, in the order they came. A number that rises on screen is another loop,
+// which waits 0.1 s: the seconds are doeff-time's virtual clock, and doeff's scheduler runs each number as a task
+// (examples/effects_tour/clocks.py). The turn clock is inside, the seconds and the screen are stacked outside, and
+// battle does not change. The turns and the frames drawn are those clocks.py prints (check_frames.py checks them).
 const W1 = 0;
 const W1_STEPS = chain(after(W1), [
   ['fates', 0.5],
@@ -661,9 +663,9 @@ const W1_STEPS = chain(after(W1), [
   ['card', 0.6],
 ]);
 const W2 = nextLine(heard(W1, 'w1'), W1_STEPS);
-// The line first says what the card does; the code comes in as it is said: the spawn, the loop, then its wait.
+// The line first says what the card does; the code comes in as it is said: battle hands it on, the loop, its wait.
 const W2_STEPS = chain(W2 + 4.6, [
-  ['spawn', 0.6],
+  ['lasting', 0.6],
   ['poison', 0.6],
   ['loop', 0.5, 1.5],
 ]);
@@ -671,38 +673,40 @@ const W3 = nextLine(heard(W2, 'w2'), W2_STEPS);
 const W3_STEPS = chain(after(W3), [
   ['clock', 0.5],
   ['wait', 0.9],
-  ['promise', 0.5],
   ['keep', 0.5],
-  // k stays kept while the line says so; the turn ends, k goes back and the poison hurts as the line says each.
-  ['ends', 0.5, 3.5],
-  ['back', 0.9, 1.5],
-  ['hurt', 0.4, 1.0],
+  // k stays kept while the line says so and the fight goes on; then the fight ends the turn, k goes back, it hurts.
+  ['ends', 0.9, 3.4],
+  ['back', 0.9, 1.6],
+  ['hurt', 0.4, 1.8],
 ]);
 const W4 = nextLine(heard(W3, 'w3'), W3_STEPS);
 const W4_STEPS = chain(after(W4), [
   ['rising', 0.6],
   ['seconds', 0.5],
-  ['play', 3.0],
+  ['spawn', 0.5, 2.0],
+  ['play', 4.2],
 ]);
 const W5 = nextLine(heard(W4, 'w4'), W4_STEPS);
 const W5_STEPS = chain(after(W5), [
-  ['stack', 0.5],
+  ['stack', 0.6],
+  ['inside', 0.5],
+  ['outside', 0.5],
+  ['same', 0.5],
   ['more', 0.5],
 ]);
 const CLOCKS_SAID: Said = [
-  [W1, [['Keep'], ['k', K], ['for later: that is'], ['scheduling', K]]],
-  [W2, [['Poison:'], ['a task of its own,', K], ['a plain loop']]],
-  [W3, [['A promise for the turn:'], ["doeff's scheduler"], ['keeps k', K]]],
-  [W4, [['The same loop on another clock:'], ['seconds', PROD]]],
-  [W5, [['Two clocks,'], ['stacked:', TEST], ['turns', K], ['and'], ['seconds', PROD]]],
+  [W1, [['Keep'], ['k', K], ['for later: that is'], ['waiting', K]]],
+  [W2, [['Poison:'], ['a plain loop', K], ['the game runs for three turns']]],
+  [W3, [['The game\'s turn clock'], ['keeps k', K], ['until the turn ends']]],
+  [W4, [['A rising number:'], ['seconds,', PROD], ['a task of the scheduler']]],
+  [W5, [['Turns inside,', K], ['seconds outside:', PROD], ['battle()'], ['unchanged', TEST]]],
 ];
 const CLOCKS = f(sceneEnd(heard(W5, 'w5'), W5_STEPS));
 // What a handler can do with k, as the scene before said; keeping it is the one this scene is about.
 const FATES = ['resume k now', 'keep k for later', 'never resume k'];
 const KEPT = 1;
-// The fight of spire.py when the card is played, the card's loop, and what the turn clock does with TurnEnds and
-// with the end of a turn; then the animation's loop of clocks.py.
-const SPAWN_CODE = ['yield Spawn(poison(3, turns=3), daemon=True)'];
+// The card's loop; the fight of spire.py when the card is played and when the turn ends; what the turn clock turns()
+// does with TurnEnds and with EndTurn; then the animation's loop of clocks.py and the handler that starts it.
 const POISON_CODE = [
   '@do',
   'def poison(n: int, turns: int):',
@@ -710,14 +714,19 @@ const POISON_CODE = [
   '        yield TurnEnds()',
   '        yield Hurt(n)',
 ];
-const TURNS_CODE = [
-  'if isinstance(effect, TurnEnds):',
-  '    if bell is None:',
-  '        bell = yield CreatePromise()',
-  '    yield Wait(bell.future)',
-  '    return (yield Resume(k, None))',
+const BATTLE_CODE = [
+  'if card == "Poison":',
+  '    yield Lasting(poison(3, turns=3))',
   '',
-  'yield CompletePromise(over, None)',
+  'poisoned = yield EndTurn()',
+];
+const TURNS_CODE = [
+  'def lasting(effect: TurnEnds | Hurt, k):',
+  '    waiting = (*waiting, k)',
+  '',
+  'def turn_clock(effect: Lasting | EndTurn, k):',
+  '    for card_effect in ready:',
+  '        yield Resume(card_effect, None)',
 ];
 const RISING_CODE = [
   '@do',
@@ -725,43 +734,65 @@ const RISING_CODE = [
   '    for height in range(4):',
   '        yield Draw(text, height)',
   '        yield Delay(0.1)',
+  '',
+  'yield Spawn(rising(f"-{effect.damage}"), daemon=True)',
 ];
-const LOOP = {y: 140, w: 560, size: 19, line: 34, poison: 60, rising: 660};
+const LOOP = {x: 60, y: 140, w: 560, size: 19, line: 34};
 const WAITS = 3;
 const ACTS = 4;
-// The turn clock's lines: TurnEnds comes in, the promise is made, the wait, the resume, and the end of the turn.
-const CLOCK = {x: 660, y: 140, w: 560, size: 16, line: 26, comes: 0, makes: 2, waits: 3, resumes: 4, says: 5, completes: 6};
+// battle's lines: the card is handed on, a line that says so, and the end of the turn.
+const FIGHT_AT = {x: 660, y: 384, w: 560, size: 17, line: 30, lasts: 1, says: 2, ends: 3};
+// turns()'s lines: TurnEnds comes in, its k is kept, a line that says so, EndTurn comes in, the loop, the resume.
+const CLOCK = {x: 660, y: 140, w: 560, size: 16, line: 26, comes: 0, keeps: 1, says: 2, ends: 3, resumes: 5};
+// clocks.py's lines: the loop, its wait, a line that says so, and animated()'s spawn of it on each hit.
+const RISE = {x: 650, y: 140, w: 580, size: 15, line: 26, waits: 4, says: 5, spawns: 6};
 // The run of clocks.py on its two clocks. Where a second sits on screen; the turn clock's line, the row a number
 // starts on, and the line of seconds.
-const secondX = (seconds: number) => 210 + seconds * 900;
-const TURN_Y = 438;
-const FRAME_Y = 554;
-const SECOND_Y = 572;
-// A turn ends each 0.25 s, the time the player takes to pick a card, and the poison hurts at the end of three.
-const TURN_ENDS = [0.25, 0.5, 0.75, 1.0];
-// The frames clocks.py draws: [the second, the height, the number]. A -3 is the poison's, a -6 a Strike's.
+const secondX = (seconds: number) => 210 + seconds * 380;
+const TURN_Y = 452;
+const FRAME_Y = 572;
+const SECOND_Y = 590;
+// The fight ends a turn at these seconds (the lines "enemy hits" and "enemy bellows" of clocks.py), and wins at 2.5 s.
+const TURN_ENDS = [0.5, 1.25, 1.75, 2.0];
+// The Poison is played at 0.75 s, the second turn's first card; turns() keeps its k from then, and resumes it at the
+// end of each of the next three turns ("poison deals 3").
+const POISON_FROM = 0.75;
+const POISON_HURTS = [1.25, 1.75, 2.0];
+const SECONDS = [0, 0.5, 1.0, 1.5, 2.0, 2.5];
+// The frames clocks.py draws: [the second, the height, the number]. A -3 is the poison's.
 const FRAMES: [number, number, string][] = [
-  [0.25, 0, '-3'], [0.35, 1, '-3'], [0.45, 2, '-3'], [0.55, 3, '-3'],
-  [0.5, 0, '-6'], [0.6, 1, '-6'], [0.7, 2, '-6'], [0.8, 3, '-6'],
-  [0.5, 0, '-3'], [0.6, 1, '-3'], [0.7, 2, '-3'], [0.8, 3, '-3'],
-  [0.75, 0, '-6'], [0.85, 1, '-6'], [0.95, 2, '-6'],
-  [0.75, 0, '-3'], [0.85, 1, '-3'], [0.95, 2, '-3'],
-  [1.0, 0, '-6'],
+  [0.25, 0, '-6'], [0.35, 1, '-6'], [0.45, 2, '-6'], [0.55, 3, '-6'],
+  [0.5, 0, '-8'], [0.6, 1, '-8'], [0.7, 2, '-8'], [0.8, 3, '-8'],
+  [1.0, 0, '-9'], [1.1, 1, '-9'], [1.2, 2, '-9'], [1.3, 3, '-9'],
+  [1.25, 0, '-3'], [1.35, 1, '-3'], [1.45, 2, '-3'], [1.55, 3, '-3'],
+  [1.5, 0, '-8'], [1.6, 1, '-8'], [1.7, 2, '-8'], [1.8, 3, '-8'],
+  [1.75, 0, '-3'], [1.85, 1, '-3'], [1.95, 2, '-3'], [2.05, 3, '-3'],
+  [2.0, 0, '-3'], [2.1, 1, '-3'], [2.2, 2, '-3'], [2.3, 3, '-3'],
+  [2.5, 0, '-8'],
 ];
 // The second of the run the playhead is at, and the scene time it reaches a second of the run.
-const PLAYED = 1.03;
+const PLAYED = 2.55;
 const reached = (seconds: number) => W4_STEPS.play.from + (seconds / PLAYED) * (W4_STEPS.play.to - W4_STEPS.play.from);
-// Where the promise of turn 1 and the k that waits on it sit: on the turn clock's line, either side of the end of the turn.
-const BELL = {x: secondX(0.25) - 58, k: secondX(0.25) + 34};
+// Where the kept k sits: just past turns()'s line that keeps it; and where poison's Hurt is.
+const KEPT_AT = {x: CLOCK.x + 372, y: codeMid(CLOCK.y, CLOCK.line, CLOCK.keeps)};
+const HURT_Y = codeMid(LOOP.y, LOOP.line, ACTS);
+// The stack of clocks.py's in_real_time, innermost first: the turn clock inside, the seconds and the screen outside.
+const REAL_TIME: RingOf[] = [
+  {label: 'turns()', color: K}, {label: 'thinking'}, {label: 'scripted'}, {label: 'dice'},
+  {label: 'animated', color: PROD}, {label: 'screen', color: PROD}, {label: 'sim_time_handler', color: PROD}, {label: 'scheduled', color: PROD},
+];
 
 const Clocks: React.FC = () => {
   const frame = useSceneFrame();
-  // The line of the turn clock that is at work.
   const at = (step: Step) => frame >= f(step.from);
-  const clockLine = at(W3_STEPS.back) ? CLOCK.resumes : at(W3_STEPS.ends) ? CLOCK.completes : at(W3_STEPS.keep) ? CLOCK.waits : at(W3_STEPS.promise) ? CLOCK.makes : frame >= f(W3_STEPS.wait.to) ? CLOCK.comes : undefined;
+  // The line of the turn clock that is at work, and the line of battle.
+  const clockLine = at(W3_STEPS.back) ? CLOCK.resumes : at(W3_STEPS.ends) ? CLOCK.ends : at(W3_STEPS.keep) ? CLOCK.keeps : frame >= f(W3_STEPS.wait.to) ? CLOCK.comes : undefined;
+  const fightLine = at(W3_STEPS.ends) ? FIGHT_AT.ends : at(W2_STEPS.lasting) ? FIGHT_AT.lasts : undefined;
+  const riseLine = at(W4_STEPS.spawn) ? RISE.spawns : at(W4_STEPS.seconds) ? RISE.waits : undefined;
+  const playhead = interpolate(frame, [f(W4_STEPS.play.from), f(W4_STEPS.play.to)], [0, PLAYED], clamp);
   return (
     <AbsoluteFill>
-      <Chapter n={7} of={SCENES} name="Scheduling: keep k" />
+      <Chapter n={7} of={SCENES} name="Waiting: keep k" />
       <Headline lines={CLOCKS_SAID} />
       {/* What a handler can do with k; then a card of the card fight, whose effect lasts three turns. */}
       <Rise at={W1_STEPS.fates.from} out={W2} y={20}>
@@ -789,84 +820,100 @@ const Clocks: React.FC = () => {
       <Rise at={W1_STEPS.card.from} out={W2} y={30}>
         <Note x={770} y={376} w={320} text="a card of a card game" color={MUTED} size={16} align="center" />
       </Rise>
-      {/* The fight spawns the card's loop as a task of its own. */}
-      <Rise at={W2_STEPS.spawn.from} out={W3} y={24} scale={0.96} origin={[940, 430]}>
-        <CodeWindow file="spire.py  ·  battle(), when the card is played" lines={SPAWN_CODE} x={LOOP.rising} y={384} w={LOOP.w} size={18} line={LOOP.line} />
+      {/* battle hands the card's loop to the game, and later ends the turn. */}
+      <Rise at={W2_STEPS.lasting.from} out={W4} y={24} scale={0.96} origin={[940, 470]}>
+        <CodeWindow file="spire.py  ·  battle()" lines={BATTLE_CODE} x={FIGHT_AT.x} y={FIGHT_AT.y} w={FIGHT_AT.w} size={FIGHT_AT.size} line={FIGHT_AT.line} scan={fightLine} />
+        <div style={{position: 'absolute', left: FIGHT_AT.x + 56, top: codeMid(FIGHT_AT.y, FIGHT_AT.line, FIGHT_AT.says) - 10, fontFamily: DISPLAY, fontSize: 15, fontWeight: 600, color: MUTED}}>and when the player ends the turn:</div>
       </Rise>
-      {/* The poison: its TurnEnds goes out to the turn clock, which waits on a promise; the scheduler keeps k until the turn ends. */}
-      <Rise at={W2_STEPS.poison.from} y={24} scale={0.96} origin={[340, 258]}>
+      {/* The poison: its TurnEnds goes out to the game's turn clock, which keeps k until the fight ends the turn. */}
+      <Rise at={W2_STEPS.poison.from} out={W5} y={24} scale={0.96} origin={[340, 258]}>
         <CodeWindow
-          file="spire.py" lines={POISON_CODE} x={LOOP.poison} y={LOOP.y} w={LOOP.w} size={LOOP.size} line={LOOP.line}
+          file="spire.py" lines={POISON_CODE} x={LOOP.x} y={LOOP.y} w={LOOP.w} size={LOOP.size} line={LOOP.line}
           scan={frame >= f(W2_STEPS.loop.from) ? WAITS + along(frame, W3_STEPS.back) : undefined}
           k={frame >= f(W3_STEPS.keep.from) && frame < f(W3_STEPS.back.from) ? [2, ACTS] : undefined}
         />
       </Rise>
       <Rise at={W3_STEPS.clock.from} out={W4} y={24} scale={0.96} origin={[940, 258]}>
-        <CodeWindow file="spire.py  ·  turns(), the turn clock" lines={TURNS_CODE} x={CLOCK.x} y={CLOCK.y} w={CLOCK.w} size={CLOCK.size} line={CLOCK.line} scan={clockLine} />
-        <div style={{position: 'absolute', left: CLOCK.x + 56, top: codeMid(CLOCK.y, CLOCK.line, CLOCK.says) - 10, fontFamily: DISPLAY, fontSize: 15, fontWeight: 600, color: MUTED}}>and when the fight ends the turn:</div>
+        <CodeWindow file="spire.py  ·  turns(), the game's turn clock" lines={TURNS_CODE} x={CLOCK.x} y={CLOCK.y} w={CLOCK.w} size={CLOCK.size} line={CLOCK.line} scan={clockLine} />
+        <div style={{position: 'absolute', left: CLOCK.x + 56, top: codeMid(CLOCK.y, CLOCK.line, CLOCK.says) - 10, fontFamily: DISPLAY, fontSize: 15, fontWeight: 600, color: MUTED}}>and when the fight yields EndTurn:</div>
       </Rise>
-      <Rise at={W3_STEPS.clock.from} y={16}>
+      <Travel id="c5-wait" d={arcOf(398, codeMid(LOOP.y, LOOP.line, WAITS), CLOCK.x + 30, codeMid(CLOCK.y, CLOCK.line, CLOCK.comes), -40)} color={K} step={W3_STEPS.wait} text="TurnEnds()" until={W3_STEPS.keep.from} size={18} leave />
+      <Rise at={W3_STEPS.keep.from} out={W3_STEPS.back.from} y={0} scale={0.7} origin={[KEPT_AT.x, KEPT_AT.y]}>
+        <Capsule x={KEPT_AT.x} y={KEPT_AT.y} text="k" color={K} size={18} />
+      </Rise>
+      <Rise at={W3_STEPS.keep.from} out={W4} y={16}>
+        <div style={{position: 'absolute', left: LOOP.x, top: 400, width: LOOP.w, fontFamily: DISPLAY, fontSize: 21, fontWeight: 600, lineHeight: 1.5, color: TEXT}}>
+          <span style={{fontFamily: CODE, fontWeight: 700, color: K}}>turns()</span> keeps <span style={{fontFamily: CODE, fontWeight: 700, color: K}}>k</span>, the rest of poison, and the fight goes on.
+        </div>
+      </Rise>
+      <Travel id="c5-ends" d={arcOf(FIGHT_AT.x + 300, codeMid(FIGHT_AT.y, FIGHT_AT.line, FIGHT_AT.ends), CLOCK.x + 470, codeMid(CLOCK.y, CLOCK.line, CLOCK.ends), -40)} color={LOOK} step={W3_STEPS.ends} text="EndTurn()" until={W3_STEPS.back.from} size={18} leave />
+      <Travel id="c5-back" d={arcOf(KEPT_AT.x, codeMid(CLOCK.y, CLOCK.line, CLOCK.resumes), 340, HURT_Y, -30)} color={K} step={W3_STEPS.back} text="k" until={W3_STEPS.hurt.from} size={18} leave />
+      <Rise at={W3_STEPS.hurt.from} out={W4} y={0} scale={0.7} origin={[470, HURT_Y]}>
+        <Capsule x={470} y={HURT_Y} text="enemy -3" color={FAIL} size={18} />
+      </Rise>
+      <Rise at={W3_STEPS.hurt.from} out={W4} y={12}>
+        <div style={{position: 'absolute', left: LOOP.x, top: 476, width: LOOP.w, fontFamily: DISPLAY, fontSize: 18, fontWeight: 600, lineHeight: 1.5, color: MUTED}}>
+          The game's own handler resumes each <span style={{fontFamily: CODE, fontWeight: 700, color: K}}>k</span> once, in the order they came.
+        </div>
+      </Rise>
+      {/* Then the number that rises: another loop, on doeff-time's seconds, which doeff's scheduler runs as a task. */}
+      <Rise at={W4_STEPS.rising.from} out={W5} y={24} scale={0.96} origin={[940, 258]}>
+        <CodeWindow file="clocks.py" lines={RISING_CODE} x={RISE.x} y={RISE.y} w={RISE.w} size={RISE.size} line={RISE.line} scan={riseLine} />
+        <div style={{position: 'absolute', left: RISE.x + 56, top: codeMid(RISE.y, RISE.line, RISE.says) - 10, fontFamily: DISPLAY, fontSize: 15, fontWeight: 600, color: MUTED}}>and animated(), on each hit:</div>
+      </Rise>
+      {/* The run of clocks.py: the turns on the game's turn clock, the frames of the numbers on the seconds. */}
+      <Rise at={W4_STEPS.rising.from} y={16}>
         <div style={{position: 'absolute', left: secondX(0), top: TURN_Y - 46, fontFamily: CODE, fontSize: 17, fontWeight: 700, color: K, whiteSpace: 'nowrap'}}>
-          turns()<span style={{fontFamily: DISPLAY, fontWeight: 600, color: MUTED}}>  — the fight's turn clock: a turn has a promise, and doeff's scheduler keeps the tasks that wait on it</span>
+          turns()<span style={{fontFamily: DISPLAY, fontWeight: 600, color: MUTED}}>  — the game's turn clock: it keeps the poison's k until a turn ends</span>
         </div>
         <div style={{position: 'absolute', left: secondX(0), top: TURN_Y - 1, width: secondX(PLAYED) - secondX(0), height: 2, background: `${K}88`}} />
         {TURN_ENDS.map((seconds, i) => {
-          const lit = frame >= f(i === 0 ? W3_STEPS.ends.from : reached(seconds));
+          const lit = frame >= f(reached(seconds)) && at(W4_STEPS.play);
           return (
             <React.Fragment key={seconds}>
               <div style={{position: 'absolute', left: secondX(seconds) - 2, top: TURN_Y - 11, width: 4, height: 22, borderRadius: 2, background: lit ? LOOK : K, boxShadow: lit ? `0 0 14px ${LOOK}` : undefined}} />
-              <div style={{position: 'absolute', left: secondX(seconds) - 60, top: TURN_Y + 13, width: 120, textAlign: 'center', fontFamily: DISPLAY, fontSize: 14, fontWeight: 600, color: lit ? TEXT : MUTED}}>turn {i + 1} ends</div>
+              <div style={{position: 'absolute', left: secondX(seconds) - 45, top: TURN_Y + 13, width: 90, textAlign: 'center', fontFamily: DISPLAY, fontSize: 14, fontWeight: 600, color: lit ? TEXT : MUTED}}>T{i + 1} ends</div>
             </React.Fragment>
           );
         })}
       </Rise>
-      <Travel id="c5-wait" d={arcOf(398, codeMid(LOOP.y, LOOP.line, WAITS), CLOCK.x + 30, codeMid(CLOCK.y, CLOCK.line, CLOCK.comes), -40)} color={K} step={W3_STEPS.wait} text="TurnEnds()" until={W3_STEPS.promise.from} size={18} leave />
-      <Rise at={W3_STEPS.promise.from} out={W3_STEPS.back.from} y={0} scale={0.7} origin={[BELL.x, TURN_Y]}>
-        <Capsule x={BELL.x} y={TURN_Y} text="promise" color={LOOK} size={15} mono={false} ghost={frame < f(W3_STEPS.ends.from)} />
-      </Rise>
-      <Rise at={W3_STEPS.keep.from} out={W3_STEPS.back.from} y={0} scale={0.7} origin={[BELL.k, TURN_Y]}>
-        <Capsule x={BELL.k} y={TURN_Y} text="k" color={K} size={18} />
-      </Rise>
-      <Rise at={W3_STEPS.keep.from} out={W4} y={16}>
-        <div style={{position: 'absolute', left: secondX(0), top: TURN_Y + 50, width: 760, fontFamily: DISPLAY, fontSize: 21, fontWeight: 600, lineHeight: 1.5, color: TEXT}}>
-          doeff's scheduler keeps <span style={{fontFamily: CODE, fontWeight: 700, color: K}}>k</span>, the rest of poison, until the fight ends the turn.
-        </div>
-      </Rise>
-      <Ping x={secondX(0.25)} y={TURN_Y} color={LOOK} at={W3_STEPS.ends.from} />
-      <Travel id="c5-back" d={arcOf(BELL.k, TURN_Y, 340, codeMid(LOOP.y, LOOP.line, ACTS), -30)} color={K} step={W3_STEPS.back} text="k" until={W3_STEPS.hurt.from} size={18} leave />
-      <Rise at={W3_STEPS.hurt.from} out={W4} y={0} scale={0.7} origin={[470, codeMid(LOOP.y, LOOP.line, ACTS)]}>
-        <Capsule x={470} y={codeMid(LOOP.y, LOOP.line, ACTS)} text="enemy -3" color={FAIL} size={18} />
-      </Rise>
-      {/* Then the number that rises: the same kind of loop on doeff-time's seconds, and the run of clocks.py on both clocks. */}
-      <Rise at={W4_STEPS.rising.from} y={24} scale={0.96} origin={[940, 258]}>
-        <CodeWindow file="clocks.py" lines={RISING_CODE} x={LOOP.rising} y={LOOP.y} w={LOOP.w} size={LOOP.size} line={LOOP.line} scan={frame >= f(W4_STEPS.seconds.from) ? ACTS : undefined} />
-      </Rise>
+      {/* The poison's k on the turn clock: kept from the card to each end of a turn, where it is resumed. */}
+      {at(W4_STEPS.play) && playhead > POISON_FROM && (
+        <div
+          style={{
+            position: 'absolute', left: secondX(POISON_FROM), top: TURN_Y - 22, width: secondX(Math.min(playhead, POISON_HURTS[POISON_HURTS.length - 1])) - secondX(POISON_FROM), height: 6, borderRadius: 3,
+            background: `${K}aa`, boxShadow: `0 0 12px ${K}88`,
+          }}
+        />
+      )}
+      {at(W4_STEPS.play) && playhead > POISON_FROM && playhead < POISON_HURTS[POISON_HURTS.length - 1] && (
+        <Capsule x={secondX(Math.min(playhead, POISON_HURTS[POISON_HURTS.length - 1]))} y={TURN_Y - 19} text="k" color={K} size={14} />
+      )}
+      {at(W4_STEPS.play) && POISON_HURTS.map((seconds) => <Ping key={seconds} x={secondX(seconds)} y={TURN_Y} color={K} at={reached(seconds)} />)}
       <Rise at={W4_STEPS.seconds.from} y={16}>
         <div style={{position: 'absolute', left: secondX(0), top: TURN_Y + 40, fontFamily: CODE, fontSize: 17, fontWeight: 700, color: PROD, whiteSpace: 'nowrap'}}>
           sim_time_handler<span style={{fontFamily: DISPLAY, fontWeight: 600, color: MUTED}}>  — seconds, from doeff-time: a virtual clock, so the fight runs in an instant</span>
         </div>
         <div style={{position: 'absolute', left: secondX(0), top: SECOND_Y - 1, width: secondX(PLAYED) - secondX(0), height: 2, background: `${PROD}88`}} />
-        {TURN_ENDS.map((seconds) => (
+        {SECONDS.map((seconds) => (
           <React.Fragment key={seconds}>
             <div style={{position: 'absolute', left: secondX(seconds) - 1, top: SECOND_Y - 5, width: 2, height: 10, background: PROD}} />
             <div style={{position: 'absolute', left: secondX(seconds) - 40, top: SECOND_Y + 7, width: 80, textAlign: 'center', fontFamily: CODE, fontSize: 13, color: MUTED}}>{seconds.toFixed(2)} s</div>
           </React.Fragment>
         ))}
-        <div style={{position: 'absolute', left: 40, top: FRAME_Y - 46, width: 150, textAlign: 'right', fontFamily: CODE, fontSize: 15, fontWeight: 700, lineHeight: 1.5}}>
-          <div style={{color: PROD}}>rising("-6")</div>
-          <div style={{color: K}}>rising("-3")</div>
+      </Rise>
+      <Rise at={W4_STEPS.spawn.from} y={10}>
+        <div style={{position: 'absolute', left: 20, top: FRAME_Y - 30, width: 170, textAlign: 'right', fontFamily: DISPLAY, fontSize: 14, fontWeight: 600, lineHeight: 1.3, color: PROD}}>
+          each number:<br />a task of <span style={{fontFamily: CODE, fontWeight: 700}}>scheduled</span>
         </div>
       </Rise>
-      {frame >= f(W4_STEPS.play.from) && TURN_ENDS.slice(1).map((seconds) => <Ping key={seconds} x={secondX(seconds)} y={TURN_Y} color={LOOK} at={reached(seconds)} />)}
-      {frame >= f(W4_STEPS.play.from) && FRAMES.map(([seconds, height, text], i) => {
-        const color = text === '-6' ? PROD : K;
-        // A -6 and a -3 drawn at the same second sit side by side.
-        const side = FRAMES.some(([s2, , t2]) => s2 === seconds && t2 !== text) ? (text === '-6' ? -15 : 15) : 0;
+      {at(W4_STEPS.play) && FRAMES.map(([seconds, height, text], i) => {
+        const color = text === '-3' ? K : PROD;
         return (
           <div
             key={i}
             style={{
-              position: 'absolute', left: secondX(seconds) + side - 20, top: FRAME_Y - height * 15 - 10, width: 40, textAlign: 'center', fontFamily: CODE, fontSize: 16, fontWeight: 700, color,
+              position: 'absolute', left: secondX(seconds) - 20, top: FRAME_Y - height * 15 - 10, width: 40, textAlign: 'center', fontFamily: CODE, fontSize: 16, fontWeight: 700, color,
               opacity: fadeAt(frame, reached(seconds), 0.12), textShadow: `0 0 10px ${color}88`,
             }}
           >
@@ -874,19 +921,33 @@ const Clocks: React.FC = () => {
           </div>
         );
       })}
-      {frame >= f(W4_STEPS.play.from) && (
+      {at(W4_STEPS.play) && (
         <div
           style={{
-            position: 'absolute', left: secondX(interpolate(frame, [f(W4_STEPS.play.from), f(W4_STEPS.play.to)], [0, PLAYED], clamp)) - 1, top: TURN_Y - 16, width: 2, height: SECOND_Y - TURN_Y + 22,
+            position: 'absolute', left: secondX(playhead) - 1, top: TURN_Y - 28, width: 2, height: SECOND_Y - TURN_Y + 34,
             background: LOOK, boxShadow: `0 0 12px ${LOOK}`, opacity: 1 - fadeAt(frame, W4_STEPS.play.to, 0.3),
           }}
         />
       )}
-      <Rise at={W5_STEPS.stack.from} y={12}>
-        <Note x={140} y={602} w={1000} text="two handlers, stacked around one fight  ·  no lock, no event" color={LOOK} size={20} align="center" />
+      {/* The stack of the run: the turn clock inside, the seconds and the screen outside, around the same battle. */}
+      <Rise at={W5_STEPS.stack.from} y={20} scale={0.94} origin={[640, 262]}>
+        <Rings cx={640} cy={262} core="battle()" rings={REAL_TIME} w={150} h={44} gap={13} font={11} />
+      </Rise>
+      <Rise at={W5_STEPS.inside.from} y={12}>
+        <div style={{position: 'absolute', left: 40, top: 220, width: 390, textAlign: 'right', fontFamily: DISPLAY, fontSize: 19, fontWeight: 600, lineHeight: 1.5, color: TEXT}}>
+          inside: <span style={{fontFamily: CODE, fontWeight: 700, color: K}}>turns()</span>, the game's turn clock, keeps <span style={{fontFamily: CODE, fontWeight: 700, color: K}}>k</span>
+        </div>
+      </Rise>
+      <Rise at={W5_STEPS.outside.from} y={12}>
+        <div style={{position: 'absolute', left: 850, top: 220, width: 390, fontFamily: DISPLAY, fontSize: 19, fontWeight: 600, lineHeight: 1.5, color: TEXT}}>
+          outside: the seconds and the screen; <span style={{fontFamily: CODE, fontWeight: 700, color: PROD}}>scheduled</span> runs each number
+        </div>
+      </Rise>
+      <Rise at={W5_STEPS.same.from} y={12}>
+        <Note x={140} y={618} w={1000} text="handlers stacked around one fight  ·  battle() does not change a line" color={LOOK} size={20} align="center" />
       </Rise>
       <Rise at={W5_STEPS.more.from} y={12}>
-        <Note x={140} y={634} w={1000} text="the same loop can wait for a click in a UI, or for a fill in a trading strategy" color={TEXT} size={18} align="center" />
+        <Note x={140} y={650} w={1000} text="the same loop can wait for a click in a UI, or for a fill in a trading strategy" color={TEXT} size={18} align="center" />
       </Rise>
     </AbsoluteFill>
   );
@@ -1054,7 +1115,7 @@ const NEEDS: [Step, string, string, string[], Step, number, [number, number], nu
   [C3_STEPS.choose, 'Choose(...)', 'which card?', ['scripted', 'random_bot', 'monte_carlo', 'human'], C4_STEPS.card, 800, [752, 372], 300, true],
   [C3_STEPS.show, 'Show(text)', 'a screen', ['printed', 'silent'], C4_STEPS.screen, 40, [528, 412], 480, false],
   [C3_STEPS.played, 'Played(card, damage)', 'a count', ['quiet_stats', 'damage_stats'], C4_STEPS.count, 800, [752, 412], 480, false],
-  [C3_STEPS.turn, 'EndTurn()', 'the end of a turn', ['turns()', 'scheduled'], C4_STEPS.clock, 420, [640, 438], 500, false],
+  [C3_STEPS.turn, 'EndTurn()', 'the end of a turn', ['turns()'], C4_STEPS.clock, 420, [640, 438], 500, false],
 ];
 
 const Side: React.FC<{x: number; name: string; hp: number; color: string; children: React.ReactNode}> = ({x, name, hp, color, children}) => (
