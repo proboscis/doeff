@@ -78,7 +78,7 @@ def test_the_compiled_module_does_not_rebuild_the_body_models() -> None:
 def test_the_body_text_is_carried_packed_and_reads_back_whole() -> None:
     # The text is placed packed (zlib of its UTF-8): a body with one non-ASCII character would otherwise be held at 2 bytes per character for life.
     namespace: dict[str, object] = {"__name__": "quoted_forms_packed_probe"}
-    note = "本文の文字列は畳んで持つ。" * 40
+    note = "The body string is held packed — " * 40
     hy.eval(hy.read_many(SOURCE + f'\n(defk noted [x] {{:pre [(: x int)] :post [(: % int)]}} (setv message "{note}") (+ x (len message)))\n'), namespace)
     body = namespace["noted"].__doeff_body__
     assert isinstance(body, QuotedForms)

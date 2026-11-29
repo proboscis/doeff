@@ -47,37 +47,39 @@ _MISSING = object()
 
 @dataclass(frozen=True)
 class McpJsonType:
-    """JSON Schema の型 1 つの、Python の側の意味(表 ``MCP_JSON_TYPES`` の 1 行)。
+    """What one JSON Schema type means on the Python side (one row of the table ``MCP_JSON_TYPES``).
 
-    handler の引数の型の注記(defmcp-tool の展開が書く文字)と、tool の server が受けた値の検め
-    (``McpParamSchema.decode``)の両方がこの行を読む。写しを 2 つ持つと、server の検めと注記が別の判断に
-    なった — 例: number を ``float`` の isinstance で検めると正しい JSON の整数 ``2`` を断り、integer を ``int`` の
-    isinstance で検めると ``true`` を通す(設計検証の盲検 B)。
+    Both the type annotation of a handler parameter (the text the defmcp-tool expansion writes) and the check of
+    the values the tool server receives (``McpParamSchema.decode``) read this row. With two copies, the server's
+    check and the annotation came to different judgements — for example, checking number with an ``isinstance``
+    of ``float`` refuses the valid JSON integer ``2``, and checking integer with an ``isinstance`` of ``int`` lets
+    ``true`` through (blind case B of the design validation).
     """
 
     name: str
-    #: handler の引数の注記(文字の注記 — 実行の時は評価しない)
+    #: the annotation of the handler parameter (a string annotation — not evaluated at run time)
     annotation: str
-    #: JSON を解いた値のうち受ける Python の型(bool はここに bool を書いた型だけが受ける)
+    #: the Python types accepted among the decoded JSON values (bool is accepted only by a type that lists bool here)
     accepts: tuple[type, ...]
-    #: 受けた整数を float にして渡すか(number — 注記の float と、契約の isinstance を実行の時にも真にする)
+    #: whether a received integer is passed on as a float (number — so that the float annotation and the
+    #: contract's isinstance also hold at run time)
     as_float: bool = False
 
     def admits(self, value: object) -> bool:
-        """JSON を解いた値 ``value`` がこの型の値か(bool は int の仲間として数えない)。"""
+        """Whether the decoded JSON value ``value`` is a value of this type (bool does not count as an int)."""
         if isinstance(value, bool) and bool not in self.accepts:
             return False
         return isinstance(value, self.accepts)
 
     def to_python(self, value: object) -> object:
-        """受けた値を handler へ渡す値にする(number の整数だけ float にする)。"""
+        """Turn a received value into the value passed to the handler (only an integer for number becomes a float)."""
         if self.as_float and isinstance(value, int):
             return float(value)
         return value
 
 
-#: JSON Schema の型 → Python の側の意味の表(唯一の定義元)。defmcp-tool の注記・server の検め・
-#: ``McpParamSchema`` の型の名の検めがここから読む。
+#: The table from a JSON Schema type to its meaning on the Python side (the single source). The defmcp-tool
+#: annotations, the server's check and the type-name check of ``McpParamSchema`` read it.
 MCP_JSON_TYPES: tuple[McpJsonType, ...] = (
     McpJsonType("string", "str", (str,)),
     McpJsonType("integer", "int", (int,)),
@@ -89,19 +91,20 @@ MCP_JSON_TYPES: tuple[McpJsonType, ...] = (
 
 
 def mcp_json_type(name: str) -> McpJsonType | None:
-    """表 ``MCP_JSON_TYPES`` の名 ``name`` の行(知らない名は None)。"""
+    """The row of the table ``MCP_JSON_TYPES`` named ``name`` (None for an unknown name)."""
     return next((json_type for json_type in MCP_JSON_TYPES if json_type.name == name), None)
 
 
 def mcp_json_type_names() -> tuple[str, ...]:
-    """表 ``MCP_JSON_TYPES`` の型の名の並び(誤りの文に出す — 呼ぶたびに表を読む)。"""
+    """The type names of the table ``MCP_JSON_TYPES`` (shown in error messages — the table is read on each call)."""
     return tuple(json_type.name for json_type in MCP_JSON_TYPES)
 
 
 def mcp_param_annotation(type_name: str, required: bool) -> str | None:
-    """handler の引数の型の注記(文字)— 知らない型の名は None。
+    """The type annotation (a string) of a handler parameter — None for an unknown type name.
 
-    必須でない引数は ``| None``: server は、送られず既定値も無い引数に None を渡す(``McpParamSchema.decode``)。
+    A parameter that is not required gets ``| None``: the server passes None for an argument that was not sent
+    and has no default (``McpParamSchema.decode``).
     """
     json_type = mcp_json_type(type_name)
     if json_type is None:
@@ -111,7 +114,8 @@ def mcp_param_annotation(type_name: str, required: bool) -> str | None:
 
 @dataclass(frozen=True)
 class McpDecodedArgument:
-    """引数 1 つを検めた結果 — handler へ渡す値か、断る訳(problem が None でなければ断る)。"""
+    """The result of checking one argument — the value to pass to the handler, or the reason to refuse it
+    (refused when problem is not None)."""
 
     value: object
     problem: str | None
@@ -119,7 +123,8 @@ class McpDecodedArgument:
 
 @dataclass(frozen=True)
 class McpArguments:
-    """tool の呼び 1 つの引数を検めた結果 — schema の順の値と、断る訳の並び(空なら handler を呼べる)。"""
+    """The result of checking the arguments of one tool call — the values in schema order and the reasons to
+    refuse (when empty, the handler can be called)."""
 
     values: tuple[object, ...]
     problems: tuple[str, ...]
@@ -149,10 +154,11 @@ class McpParamSchema:
             )
 
     def decode(self, arguments: Mapping[str, object]) -> McpDecodedArgument:
-        """tool の呼びの引数(JSON を解いた object)から、この引数の値を取り出して検める。
+        """Take this parameter's value from the arguments of a tool call (the decoded JSON object) and check it.
 
-        送られない引数: 既定値が在ればそれ、必須なら断る、どちらでもなければ None。送られた値は表の型と enum で検め、
-        number の整数は float にする。
+        An argument that was not sent: its default if there is one, refused if it is required, otherwise None. A
+        value that was sent is checked against the table's type and the enum, and an integer for number becomes a
+        float.
         """
         if self.name not in arguments or arguments[self.name] is None:
             if self.default is not _MISSING:
@@ -220,11 +226,13 @@ class McpToolDef:
         return tuple(p.name for p in self.params)
 
     def decode_arguments(self, arguments: Mapping[str, object]) -> McpArguments:
-        """tool の呼びの引数を schema の順に検める — 断る訳が 1 つでもあれば handler を呼ばない(server が断る)。
+        """Check the arguments of a tool call in schema order — if there is any reason to refuse, the handler is
+        not called (the server refuses the call).
 
-        handler の引数の注記(defmcp-tool の展開)が約束する型を、server の側でも真にする所。検めずに渡していた頃は、
-        ``int`` と注記した引数に ``"100"`` が届いて ``(* qty 2)`` が ``'100100'`` を成功として返し、省いた必須の引数に
-        None が届いていた(設計検証の盲検 A)。
+        This is where the types promised by the handler's parameter annotations (the defmcp-tool expansion) are
+        made true on the server side as well. When arguments were passed on unchecked, ``"100"`` reached a
+        parameter annotated ``int`` and ``(* qty 2)`` returned ``'100100'`` as a success, and None reached an
+        omitted required parameter (blind case A of the design validation).
         """
         decoded = tuple(p.decode(arguments) for p in self.params)
         return McpArguments(

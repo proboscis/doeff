@@ -1099,8 +1099,9 @@ mod tests {
 
     #[test]
     fn words_stand_alone_and_rule_lines_are_skipped() {
-        let group = words(&["mail", "席", "auth home"], &[], WordPlace::Lines, &["使わない"]);
-        let source = "email address\nmail を送る\n使わない語 = mail\n席へ届ける\nmailbox と mail-box\nauth home は退役\n";
+        let group = words(&["mail", "席", "auth home"], &[], WordPlace::Lines, &["do not use"]);
+        // 席 next to other CJK letters: a word with no ASCII word boundary still stands alone.
+        let source = "email address\nsend mail\nwords we do not use = mail\n席へ届ける\nmailbox and mail-box\nauth home is retired\n";
         let (hits, _) = judge("a.txt", source, &[group], &[], &PartCalls::default());
         let found: Vec<(&str, &str)> = hits.iter().map(|h| (&source[h.start..h.end], h.detail.as_str())).collect();
         assert_eq!(found, vec![("mail", "mail"), ("席", "席"), ("auth home", "auth home")]);
@@ -1108,8 +1109,8 @@ mod tests {
 
     #[test]
     fn patterns_hit_once_per_line_and_key_by_group() {
-        let group = words(&[], &[r"会話\s*[（(]\s*(?:意味は|=)\s*agent", r"(?i)semantically\s+agent"], WordPlace::Lines, &[]);
-        let (hits, _) = judge("a.txt", "会話(意味は agent)と 会話(= agent)は semantically agent\n会話は agent の手番の列を持つ\n", &[group], &[], &PartCalls::default());
+        let group = words(&[], &[r"conversation\s*\(\s*(?:meaning|=)\s*agent", r"(?i)semantically\s+agent"], WordPlace::Lines, &[]);
+        let (hits, _) = judge("a.txt", "conversation (meaning agent) and conversation (= agent) are semantically agent\nconversation holds the agent's turns\n", &[group], &[], &PartCalls::default());
         assert_eq!(hits.len(), 1, "two patterns matching the same line still count as one line");
         assert_eq!(hits[0].detail, "g");
     }

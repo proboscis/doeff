@@ -252,11 +252,12 @@ def _analyze_resume_yields(fn: Callable[..., Any], *, non_tail: bool) -> tuple[i
     return _remember(tuple(sorted(visitor.tail_resume_lines)))
 
 
-# 生成器の関数は上の overload に先に当たり(overload は上から順に選ばれる)、下の overload は yield の無い関数だけに
-# 当たる。Python の型には「生成器でない関数」を書く口が無いので、pyright は 2 つが重なると見る — 重なりは順で解ける
-# (検 = tests/test_static_typing.py・packages/doeff-hy/tests/test_static_check_for_do.py)。
+# A generator function matches the overload above first (overloads are tried from the top), so the overload below
+# only matches functions without yield. Python's types have no way to spell "a function that is not a generator",
+# so pyright sees the two as overlapping — the order resolves the overlap
+# (tests: tests/test_static_typing.py, packages/doeff-hy/tests/test_static_check_for_do.py).
 @overload
-def do(fn: Callable[P, Generator[_E, Any, _T]], /) -> Callable[P, Expand[_T, _E]]: ...  # pyright: ignore[reportOverlappingOverload]  # 順で解ける重なり(上の註)
+def do(fn: Callable[P, Generator[_E, Any, _T]], /) -> Callable[P, Expand[_T, _E]]: ...  # pyright: ignore[reportOverlappingOverload]  # overlap resolved by order (comment above)
 
 
 @overload
@@ -310,12 +311,12 @@ def do(
 
 
 def _is_generator_function(fn: Callable[..., Any]) -> bool:
-    """``inspect.isgeneratorfunction(fn)`` の答え — 素の関数は code の旗を直に読む。
+    """The answer of ``inspect.isgeneratorfunction(fn)`` — for a plain function, read the code flags directly.
 
-    ``@do`` は handler の閉包にも呼びごとに当たる(例ごとに作る handler — 測りで 1 検 1811 回)。
-    ``inspect.isgeneratorfunction`` は partialmethod・method・partial を剥がしてから同じ旗を読むので、剥がす物の無い素の
-    関数(型が ``FunctionType`` ちょうどで、partialmethod の印 ``__partialmethod__`` を持たない)では答えが同じ。それ以外は
-    ``inspect`` に任せる。
+    ``@do`` is also applied to handler closures on every call (handlers built per instance — measured at 1,811 times
+    in one test). ``inspect.isgeneratorfunction`` unwraps partialmethod, method and partial before reading the same
+    flag, so for a plain function with nothing to unwrap (its type is exactly ``FunctionType`` and it has no
+    partialmethod mark ``__partialmethod__``) the answer is the same. Anything else is left to ``inspect``.
     """
     if type(fn) is FunctionType and "__partialmethod__" not in fn.__dict__:
         return bool(fn.__code__.co_flags & inspect.CO_GENERATOR)
@@ -323,12 +324,14 @@ def _is_generator_function(fn: Callable[..., Any]) -> bool:
 
 
 def _refuse_async_function(fn: Callable[..., Any]) -> None:
-    """``async def`` の関数(coroutine の関数・async generator の関数)を、``@do`` を付けた所で TypeError にする。
+    """Make an ``async def`` function (a coroutine function or an async generator function) a TypeError where
+    ``@do`` is applied.
 
-    呼ぶと coroutine か async generator が返り、program でないので VM はそれを値として返す — 誰も await せず、
-    出るのは Python の「coroutine '…' was never awaited」の警告だけだった(誤りの表の 13)。
-    素の関数は ``_is_generator_function`` と同じく code の旗を直に読み、飾りの費用を増やさない。それ以外は ``inspect``
-    に任せる(partial・method を剥がす)。文は断った時にだけ作る。
+    Calling one gives a coroutine or an async generator, which is not a program, so the VM returns it as the value —
+    nobody awaits it, and the only sign was Python's "coroutine '…' was never awaited" warning (entry 13 of the
+    error table). For a plain function the code flags are read directly, as in ``_is_generator_function``, so the
+    decoration costs nothing more; anything else is left to ``inspect`` (which unwraps partial and method). The
+    message is built only when the function is refused.
     """
     if type(fn) is FunctionType and "__partialmethod__" not in fn.__dict__:
         flags = fn.__code__.co_flags
@@ -344,8 +347,9 @@ def _refuse_async_function(fn: Callable[..., Any]) -> None:
 
 
 def _async_function_message(fn: Callable[..., Any], *, async_generator: bool) -> str:
-    """``@do`` が断った ``async def`` の関数 ``fn`` の文 — ``yield Await(coro)`` の書き方と、``await_handler`` を
-    ``scheduled()`` の内に付ける run の 1 行(README の handler の表・UnhandledEffect の hint と同じ形)を言う。"""
+    """The message for an ``async def`` function ``fn`` that ``@do`` refused — it shows how to write
+    ``yield Await(coro)`` and the one ``run`` line that installs ``await_handler`` inside ``scheduled()`` (the same
+    form as the handler table of the README and the UnhandledEffect hint)."""
     target: object = fn
     while isinstance(target, partial):
         target = target.func

@@ -268,9 +268,8 @@ def _as_do_function(raw_handler: object, caller: str) -> Callable[..., object]:
     ``def`` written under ``@handler`` made one here.
 
     ``@handler`` makes the ``def`` under it a ``@do`` function, so ``@do`` is not written
-    under it (ADR-DOE-CORE-003 R1 — the owner's decisions 2026-10-20 13:07 JST "@doがついて
-    いない関数をdoeffは基本的に受け付けるべきではない" and 16:26 JST "@handlerだけを許可して、
-    @handler def...と書けるようにして、@handler@doはdeprecatedにしよう"). A ``@do`` function,
+    under it (ADR-DOE-CORE-003 R1 — doeff should not, as a rule, accept functions without
+    ``@do``; ``@handler def ...`` is the one form, and ``@handler @do`` is deprecated). A ``@do`` function,
     or a partial or bound method of one, is taken as it is. A lambda, a callable instance and
     any other callable are refused with a TypeError: a handler is a ``def``.
     """

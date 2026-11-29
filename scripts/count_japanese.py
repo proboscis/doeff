@@ -10,18 +10,22 @@ over every line of every tracked text file, the lines with at least one hiragana
 letter. It only counts; it translates and changes nothing.
 
 Left out: binary files (a NUL byte in the first 8 KiB, which covers images), ``publications/``
-(moving to another repository) and the directories in ``EXCLUDED_DIRS``. Words in ``KEEP`` (proper
-nouns that stay Japanese) are removed from a line before it is tested, and so are the words in
-``KEEP_IN`` within the one file named for them.
+(moving to another repository), the directories in ``EXCLUDED_DIRS``, the files in ``KEEP_FILES``
+(kept Japanese as a whole, each with its reason) and the paths under each ``--exclude`` prefix. Words
+in ``KEEP`` (proper nouns that stay Japanese) are removed from a line before it is tested, and so are
+the words in ``KEEP_IN`` within the one file named for them.
 
 Usage::
 
-    uv run --script scripts/count_japanese.py [ROOT] [--depth N] [--top N] [--table FILE] [--fail-on-any]
+    uv run --script scripts/count_japanese.py [ROOT] [--depth N] [--top N] [--table FILE]
+        [--exclude PREFIX]... [--fail-on-any]
 
 The summary is markdown on stdout: the total, then lines and files per directory (to ``--depth``
 path parts, default 1; ``--top`` rows, default all) and per extension, in a form that pastes into a
 card. ``--table FILE`` writes ``file<TAB>line count<TAB>first line number`` for every file with a
-hit (``-`` for stdout). ``--fail-on-any`` exits 1 when the total is not 0. Standard library only.
+hit (``-`` for stdout). ``--exclude PREFIX`` (repeatable) leaves out the paths that start with PREFIX
+(packages that are leaving the repository). ``--fail-on-any`` exits 1 when the total is not 0 and
+names every file with a hit on stderr (``path:first line: N lines``). Standard library only.
 """
 
 from __future__ import annotations
@@ -52,6 +56,21 @@ _VERBATIM_WORDS: tuple[str, ...] = ("逐語", "原文")  # "verbatim", "original
 # The earlier spelling of the deff reason marker ("cannot be a defk"). doeff-linter still reads it beside the configured
 # marker (LEGACY_REASON_MARKER), so its source, its docs and the test inputs that check that the earlier spelling is read spell it.
 _LEGACY_DEFF_MARKER: tuple[str, ...] = ("defk にできない",)
+# The words of "ditto" that DOEFF111 refuses as a deff reason ("ditto", "same as above", "same as above", "same as
+# before", "ditto"): the rule matches the Japanese words themselves, so its source, its docs and its test inputs spell them.
+_DITTO_WORDS: tuple[str, ...] = ("同上", "上と同じ", "上に同じ", "前と同じ", "同前")
+# The closed vocabulary of DOEFF209's reason comment, which repositories write in their Hy comments and the code matches
+# as written: the marker ("reason for refetching on time"), "the other party has no change notification", "write
+# only" (with: liveness mark, report, lease extension), "reconnect only while unreachable", and two spellings of the
+# records service's change signal ("records service", "records change signal").
+_TIMED_REFETCH_VOCABULARY: tuple[str, ...] = (
+    "時間で取り直す理由", "相手に変更の知らせが無い",
+    "書くだけ: 生存の印", "書くだけ: 報告", "書くだけ: 期限の延長", "書くだけ",
+    "届かない間だけの繋ぎ直し", "記録のservice", "記録の service", "記録の変更の合図",
+)
+# The messages of the machine check slot (a tool outside this repository) that doeff-linter's slot tests read from its
+# stderr: "full, so waiting", "holding", "waiting is", "took", "not run".
+_CHECK_SLOT_MESSAGES: tuple[str, ...] = ("埋まっているので待つ", "保持", "待つのは", "を取った", "は未実行")
 KEEP_IN: dict[str, tuple[str, ...]] = {
     "scripts/check_no_operator_quotes.py": (*_PROVENANCE_SPEAKERS, *_VERBATIM_WORDS),
     "tests/misc/test_check_no_operator_quotes.py": (*_PROVENANCE_SPEAKERS, *_VERBATIM_WORDS),
@@ -68,16 +87,52 @@ KEEP_IN: dict[str, tuple[str, ...]] = {
         # personal TODO words: later (twice), to be checked, memo, myself, to remember, forget
         "あとで", "後で", "要確認", "メモ", "自分", "覚え", "忘れ",
     ),
-    "packages/doeff-linter/docs/SPECIFICATION.md": _LEGACY_DEFF_MARKER,
-    "packages/doeff-linter/src/project/defn_to_defk.rs": _LEGACY_DEFF_MARKER,
-    "packages/doeff-linter/src/project/mod.rs": _LEGACY_DEFF_MARKER,
+    "packages/doeff-linter/docs/SPECIFICATION.md": (
+        *_LEGACY_DEFF_MARKER, *_DITTO_WORDS, *_TIMED_REFETCH_VOCABULARY,
+    ),
+    "packages/doeff-linter/src/project/defn_to_defk.rs": (
+        *_LEGACY_DEFF_MARKER,
+        "defn のまま",  # "stays a defn": the other spelling of the keep-a-defn marker, written in existing comments
+    ),
+    "packages/doeff-linter/src/project/explain.rs": _DITTO_WORDS,
+    "packages/doeff-linter/src/project/mod.rs": (*_LEGACY_DEFF_MARKER, *_DITTO_WORDS),
+    "packages/doeff-linter/src/project/rule.rs": _TIMED_REFETCH_VOCABULARY,
     "packages/doeff-linter/src/project/settings.rs": _LEGACY_DEFF_MARKER,
+    "packages/doeff-linter/src/project/timed_refetch.rs": _TIMED_REFETCH_VOCABULARY,
+    "packages/doeff-linter/tests/check_slot.rs": _CHECK_SLOT_MESSAGES,
     "packages/doeff-linter/tests/fixtures/program_sleep/waits.hy": _LEGACY_DEFF_MARKER,
-    "packages/doeff-linter/tests/layer_rules.rs": _LEGACY_DEFF_MARKER,
-    "packages/doeff-linter/tests/semantic_rules.rs": _LEGACY_DEFF_MARKER,
+    "packages/doeff-linter/tests/layer_rules.rs": (
+        *_LEGACY_DEFF_MARKER, *_DITTO_WORDS, *_TIMED_REFETCH_VOCABULARY,
+        # Test inputs on Japanese text, which the linter reads in the repositories it checks: a module tag ("billing")
+        # and a module name ("Japanese") whose UTF-16 positions are checked, the CJK retired word "seat" (no ASCII
+        # word boundary) and the Japanese form of a semantic pattern ("conversation", "meaning").
+        "請求", "日本.語", "席", "会話", "意味は",
+    ),
+    "packages/doeff-linter/tests/semantic_rules.rs": (*_LEGACY_DEFF_MARKER, *_DITTO_WORDS),
+    # Test inputs on Japanese text: a line of the letter "day" truncated without splitting a letter, and a short line.
+    "packages/doeff-linter/src/logging.rs": ("日", "短い"),
+    # Test inputs on Japanese text: UTF-16 columns of "name", "outer.world" and "no newline at the end".
+    "packages/doeff-linter/src/position.rs": ("名前", "外.世界", "末尾に改行なし"),
+    # Test input: the CJK retired word "seat" next to other CJK letters ("deliver to the seat") still stands alone.
+    "packages/doeff-linter/src/project/retired.rs": ("席へ届ける", "席"),
+    # Test inputs of a layer description ("translation", "how the other party talks", "real or simulated", "only a
+    # rewording?"): the cache keys pinned beside them were computed from these words.
+    "packages/doeff-linter/src/project/semantic.rs": ("翻訳", "相手の話し方", "本物か模擬か", "言い換えだけか"),
 }
 # This file spells every word above.
 KEEP_IN["scripts/count_japanese.py"] = tuple(dict.fromkeys(word for words in KEEP_IN.values() for word in words))
+
+# Files that stay Japanese as a whole, each with the reason it cannot be translated.
+KEEP_FILES: dict[str, str] = {
+    "packages/doeff-linter/tests/proxy_key_contract.json": (
+        "a byte-for-byte copy of the jev proxy's key-rule sample (tests/key_contract.json of that repository); each key is"
+        " the sha256 of its body, so the text cannot change in one repository only"
+    ),
+    "packages/doeff-linter/data/semantic_calibration.json": (
+        "copies of definitions from a downstream repository whose answer probabilities were measured as written;"
+        " translating the sources would change what the calibration watch measures"
+    ),
+}
 
 # Moving to another repository, so not counted here.
 EXCLUDED_PREFIXES: tuple[str, ...] = ("publications/",)
@@ -85,8 +140,8 @@ EXCLUDED_DIRS = frozenset({".git", ".venv", "node_modules", "target", "__pycache
 SNIFF_BYTES = 8192
 
 
-def tree_files(root: Path) -> list[str]:
-    """Return the files to look at, as POSIX paths relative to ``root``."""
+def tree_files(root: Path, excluded: tuple[str, ...] = ()) -> list[str]:
+    """Return the files to look at, as POSIX paths relative to ``root`` (none under an ``excluded`` prefix)."""
     listed = subprocess.run(
         ["git", "-C", str(root), "ls-files", "-z"], capture_output=True, check=False
     )
@@ -98,7 +153,9 @@ def tree_files(root: Path) -> list[str]:
     return sorted(
         n
         for n in names
-        if not n.startswith(EXCLUDED_PREFIXES) and not set(n.split("/")[:-1]) & EXCLUDED_DIRS
+        if not n.startswith((*EXCLUDED_PREFIXES, *excluded))
+        and n not in KEEP_FILES
+        and not set(n.split("/")[:-1]) & EXCLUDED_DIRS
     )
 
 
@@ -149,12 +206,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--depth", type=int, default=1)
     parser.add_argument("--top", type=int, default=0)
     parser.add_argument("--table", metavar="FILE")
+    parser.add_argument("--exclude", metavar="PREFIX", action="append", default=[])
     parser.add_argument("--fail-on-any", action="store_true")
     args = parser.parse_args(argv)
     root = Path(args.root)
+    excluded = tuple(args.exclude)
 
     per_file = {}
-    for rel in tree_files(root):
+    for rel in tree_files(root, excluded):
         hits = japanese_lines(root, rel)
         if hits:
             per_file[rel] = hits
@@ -172,10 +231,11 @@ def main(argv: list[str] | None = None) -> int:
             rows[key] += len(hits)
             files[key] += 1
 
+    not_counted = ", ".join(f"`{prefix}`" for prefix in (*EXCLUDED_PREFIXES, *excluded))
     report = [
         "## Lines with Japanese letters",
         "",
-        f"**Total: {total_lines:,} lines in {len(per_file):,} files** (`publications/` not counted)",
+        f"**Total: {total_lines:,} lines in {len(per_file):,} files** ({not_counted} not counted)",
         "",
         *table("Directory", by_dir, dir_files, args.top),
         *table("Extension", by_ext, ext_files, args.top),
@@ -191,6 +251,8 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.table).write_text(text, encoding="utf-8")
 
     if args.fail_on_any and total_lines:
+        for rel, hits in sorted(per_file.items()):
+            print(f"{rel}:{hits[0]}: {len(hits)} lines", file=sys.stderr)
         print(f"count_japanese: {total_lines} lines in {len(per_file)} files", file=sys.stderr)
         return 1
     return 0

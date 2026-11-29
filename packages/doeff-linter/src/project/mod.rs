@@ -2470,7 +2470,7 @@ impl<'a> LayerJudge<'a> {
             .into_iter()
             .map(|spot| {
                 let WorldSpot { owner, spelling, allowed, range } = spot;
-                let definition = owner.map(|i| definition_label(&definitions[i])).unwrap_or_else(|| "module の top level".to_string());
+                let definition = owner.map(|i| definition_label(&definitions[i])).unwrap_or_else(|| "module top level".to_string());
                 let shown = owner.map(|i| definitions[i].name.clone()).unwrap_or_else(|| "module top level".to_string());
                 self.draft(
                     ProjectRule::WorldHandlerNamedOutsideList,
@@ -4768,7 +4768,7 @@ fn judge_unplaced_world(
         }
         if enabled.contains(&ProjectRule::WorldHandlerNamedOutsideList) {
             for spot in world_handler_spots(file, architecture).into_iter().filter(|s| !s.owner.is_some_and(in_test)) {
-                let label = spot.owner.map(|i| definition_label(&definitions[i])).unwrap_or_else(|| "module の top level".to_string());
+                let label = spot.owner.map(|i| definition_label(&definitions[i])).unwrap_or_else(|| "module top level".to_string());
                 let shown = spot.owner.map(|i| definitions[i].name.clone()).unwrap_or_else(|| "module top level".to_string());
                 drafts.push(draft(
                     ProjectRule::WorldHandlerNamedOutsideList,
@@ -6673,12 +6673,12 @@ mod reason_comment_tests {
     fn reads_kind_and_detail_in_half_and_full_width() {
         let marker = "defk にできない:";
         assert_eq!(
-            parse_reason_comment("(deff k [x] x)  ; defk にできない(library-callback): sorted の key", marker),
-            Some(ReasonComment { kind: Some("library-callback".into()), detail: "sorted の key".into() })
+            parse_reason_comment("(deff k [x] x)  ; defk にできない(library-callback): the sorted key", marker),
+            Some(ReasonComment { kind: Some("library-callback".into()), detail: "the sorted key".into() })
         );
         assert_eq!(
-            parse_reason_comment("; defk にできない\u{ff08}process-entry\u{ff09}\u{ff1a}argparse の入口", marker),
-            Some(ReasonComment { kind: Some("process-entry".into()), detail: "argparse の入口".into() })
+            parse_reason_comment("; defk にできない\u{ff08}process-entry\u{ff09}\u{ff1a}the argparse entry", marker),
+            Some(ReasonComment { kind: Some("process-entry".into()), detail: "the argparse entry".into() })
         );
         assert_eq!(parse_reason_comment("; defk にできない: 同上", marker), Some(ReasonComment { kind: None, detail: "同上".into() }));
         assert_eq!(parse_reason_comment("(deff k [x] x)", marker), None);

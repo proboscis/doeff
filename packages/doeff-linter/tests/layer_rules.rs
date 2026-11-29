@@ -1179,15 +1179,15 @@ fn reason_repo(source: &str, registry: &str) -> tempfile::TempDir {
 
 #[test]
 fn deff_reasons_are_free_text_and_only_missing_empty_or_ditto_is_an_error() {
-    let source = r#"(deff by-key [row] (get row "k"))  ; defk にできない: sorted の key が素の関数で呼ぶ
-(deff kinded [row] row)  ; defk にできない(library-callback): dataclass の __post_init__ が呼ぶ
-(deff odd-kind [row] row)  ; defk にできない(handler-assembly): handler の組を組む
+    let source = r#"(deff by-key [row] (get row "k"))  ; defk にできない: sorted calls the key as a plain function
+(deff kinded [row] row)  ; defk にできない(library-callback): the dataclass __post_init__ calls it
+(deff odd-kind [row] row)  ; defk にできない(handler-assembly): assembles the handler set
 (deff same [row] row)  ; defk にできない: 同上
-(deff same2 [row] row)  ; defk にできない: 上と同じ(sorted の key)
+(deff same2 [row] row)  ; defk にできない: 上と同じ(the sorted key)
 (deff empty [row] row)  ; defk にできない:
 (deff registered-same [row] row)  ; defk にできない: 同上
 (deff bare [row] row)
-(defn main [] 1)  ; defk にできない(library-callback): sorted の key
+(defn main [] 1)  ; defk にできない(library-callback): the sorted key
 (defn helper [] 1)
 "#;
     let dir = reason_repo(source, "app/core/x.hy::DOEFF111::registered_same\n");
@@ -3633,9 +3633,9 @@ fn timed_refetch_repo(declared: bool) -> tempfile::TempDir {
                    (defk poll-helper []\n  (while True\n    (<- (arm-next 5.0))\n    (<- (WaitForEvent TimerFired))\n    (<- (ReadQueue))))\n\
                    (defk poll-lib [holder]\n  (SemaphoreSession holder :ttl-seconds 15.0 :poll-seconds 1.0))\n\
                    (defk reconnect-always []\n  (while True\n    ;; 時間で取り直す理由: 届かない間だけの繋ぎ直し\n    (<- (Delay INTERVAL))\n    (<- (Ping))))\n\
-                   (defk poll-excuse []\n  (while True\n    (<- (Delay 5.0)) ; 時間で取り直す理由: 仕方ない\n    (<- (ReadQueue))))\n\
-                   (defk poll-kube []\n  (while True\n    (<- (Delay 5.0)) ; 時間で取り直す理由: 相手に変更の知らせが無い: Kubernetes — 試した\n    (<- (ReadPods))))\n\
-                   (defk poll-unproven []\n  (while True\n    (<- (Delay 5.0)) ; 時間で取り直す理由: 相手に変更の知らせが無い: 預かり所\n    (<- (ReadCustody))))\n",
+                   (defk poll-excuse []\n  (while True\n    (<- (Delay 5.0)) ; 時間で取り直す理由: no other way\n    (<- (ReadQueue))))\n\
+                   (defk poll-kube []\n  (while True\n    (<- (Delay 5.0)) ; 時間で取り直す理由: 相手に変更の知らせが無い: Kubernetes — tried it\n    (<- (ReadPods))))\n\
+                   (defk poll-unproven []\n  (while True\n    (<- (Delay 5.0)) ; 時間で取り直す理由: 相手に変更の知らせが無い: custody-store\n    (<- (ReadCustody))))\n",
         ),
         (
             // Does not hit: a deadline derived from a row, the upper-limit seconds for waiting for change (DOEFF208's side), a one-time deadline, a write-only loop (with a reason),
@@ -3648,7 +3648,7 @@ fn timed_refetch_repo(declared: bool) -> tempfile::TempDir {
                    (defk long-poll [c]\n  (while True\n    (<- (WatchChanges #(\"t\") c :timeout 30))\n    (<- (ReadQueue))))\n\
                    (defk once []\n  (<- now (GetTime))\n  (<- (ArmTimer TAG (+ now (timedelta :seconds 5))))\n  (<- (WaitForEvent TimerFired)))\n\
                    (defk beat []\n  (while True\n    ;; 時間で取り直す理由: 書くだけ: 生存の印\n    (<- (arm-next 5.0))\n    (<- (WaitForEvent TimerFired))\n    (<- (WriteBeat))))\n\
-                   (defk custody []\n  (while True\n    (<- (Delay 60.0)) ; 時間で取り直す理由: 相手に変更の知らせが無い: 預かり所 — custody の API の文書に変更の知らせの節が無い\n    (<- (ReadCustody))))\n\
+                   (defk custody []\n  (while True\n    (<- (Delay 60.0)) ; 時間で取り直す理由: 相手に変更の知らせが無い: custody-store — custody's API documentation has no section on change notifications\n    (<- (ReadCustody))))\n\
                    (defk reconnect [url]\n  (while True\n    (<- answer (Ping url))\n    (match answer\n      (Unreachable) (do\n        ;; 時間で取り直す理由: 届かない間だけの繋ぎ直し\n        (<- (Delay 2.0)))\n      _ (return answer))))\n\
                    (defk spawner []\n  (while True\n    (<- (Spawn (arm-next 5.0)))\n    (<- (WaitForEvent Moved))))\n\
                    (defk yields [due]\n  (while True\n    (<- now (GetTime))\n    (<- (Delay 0.0))\n    (<- (Delay (- due now)))\n    (<- (HttpRequest URL :timeout 5.0))))\n",
@@ -4448,22 +4448,23 @@ fn intent_fakes_in_verification_are_not_lowered_by_the_registry() {
     assert_eq!(found["registered"], false, "{}", found);
 }
 
-/// DOEFF150・151 の宣言を architecture.hy に足した一時の repo。語・呼びは agora-controllers の宣言(#1193 の移し元 check_vocabulary・
-/// check_controller_clock が数えていた物)と同じ綴りを検の材料として書く — linter の本体は語の表を持たない。
+/// A temporary repo with DOEFF150 and DOEFF151 declarations added to architecture.hy. The words and calls are test material in the shape of a
+/// downstream repo's declarations — the linter itself holds no table of words. The CJK word 席 and the Japanese form of the
+/// conversation-means-agent pattern check that a word with no ASCII word boundary stands alone and that a Japanese-form pattern hits.
 fn retired_repo(files: &[(&str, String)]) -> tempfile::TempDir {
     let dir = world_repo_with(files, "", "[\"DOEFF150\", \"DOEFF151\"]");
     let arch_path = dir.path().join("architecture.hy");
     let declarations = r#":foundation foundation
-  :retired-words [(retired-words "vocabulary" :words ["席" "mailbox" "letter" "auth home" "mail" "掃引"]
+  :retired-words [(retired-words "vocabulary" :words ["席" "mailbox" "letter" "auth home" "mail" "sweep"]
                     :files ["README.md" "app/**/*.hy" "app/**/*.md" "app/**/*.json" "app/**/*.py" "app/**/*.sh"] :except ["app/terms.json"]
-                    :rule-lines ["使わない" "置かない"] :instead "chat・agent・器 / Message / 退役 / 見回り")
+                    :rule-lines ["do not use" "do not place"] :instead "chat, agent / Message / retired / reconcile")
                   (retired-words "conversation-means-agent"
                     :patterns [r"会話\s*[（(]\s*(?:意味は|=)\s*agent" r"(?i)\bconversation\s+(?:means|is|=)\s+(?:an?\s+|one\s+)?agent\b"]
-                    :files ["docs/**/*.md" "docs/**/*.txt"] :instead "会話の id は chat の id、参加者は agent と書く")
+                    :files ["docs/**/*.md" "docs/**/*.txt"] :instead "write the chat id for a conversation id, and agent for a participant")
                   (retired-words "conversation-names" :patterns [r"(?i)conversation"] :files ["app/chat/**/*.hy" "app/chat/**/*.py"]
                     :in names :instead "chat・agent・participation")]
   :retired-calls [(retired-calls "clock" :calls ["Now" "Elapsed" "EpochMillis" "ReadClock" "time.time"]
-                    :files ["app/**/*.hy"] :except ["app/**/tests/**"] :instead "(GetMonotonic) か (GetTime)(doeff-time)")]"#;
+                    :files ["app/**/*.hy"] :except ["app/**/tests/**"] :instead "(GetMonotonic) or (GetTime) (doeff-time)")]"#;
     let text = std::fs::read_to_string(&arch_path).unwrap().replace(":foundation foundation", declarations);
     std::fs::write(&arch_path, text).unwrap();
     dir
@@ -4473,16 +4474,16 @@ fn retired_repo(files: &[(&str, String)]) -> tempfile::TempDir {
 /// file in :except do not hit. A semantic spelling is a regular expression, and the group of definition names looks only at definition names. New hits are critical.
 #[test]
 fn retired_words_hit_once_per_word_and_skip_rule_lines() {
-    let words = ["席", "mailbox", "letter", "auth home", "mail", "掃引"];
+    let words = ["席", "mailbox", "letter", "auth home", "mail", "sweep"];
     let mut files: Vec<(String, String)> = words.iter().enumerate().map(|(i, w)| (format!("app/billing/w{}.hy", i), format!(";; heading\n(setv note \"write {} in the body\")\n", w))).collect();
     files.extend([
-        ("README.md".to_string(), "郵便は Message と書く。email address と mail-box は別の語。\n使わない語 = 席 / mail\n".to_string()),
+        ("README.md".to_string(), "Write Message for the post. email address and mail-box are different words.\nwords we do not use = 席 / mail\n".to_string()),
         ("docs/README.md".to_string(), "mail is not the root README, so it is outside the declaration\n".to_string()),
         ("app/terms.json".to_string(), "{\"terms\": [{\"term\": \"mail\"}]}\n".to_string()),
-        ("docs/design/turns.txt".to_string(), "会話(意味は agent)が chat を受ける\nconversation means agent\n会話は agent の手番の列を持つ\n".to_string()),
+        ("docs/design/turns.txt".to_string(), "会話(意味は agent) receives the chat\nconversation means agent\n会話 holds the agent's turns\n".to_string()),
         (
             "app/chat/rows.hy".to_string(),
-            "(defrecord ConversationSlice (#^ str chat))\n(setv CHAT-KIND \"conversation\") ; conversation の綴りは値と註だけ\n(defk chat-of [row] row.chat)\n"
+            "(defrecord ConversationSlice (#^ str chat))\n(setv CHAT-KIND \"conversation\") ; the spelling conversation is only in values and comments\n(defk chat-of [row] row.chat)\n"
                 .to_string(),
         ),
     ]);
@@ -4499,7 +4500,7 @@ fn retired_words_hit_once_per_word_and_skip_rule_lines() {
     expected.sort();
     assert_eq!(keys(&report, "DOEFF150"), expected, "{}", report);
     let turns: Vec<&Value> = report["violations"].as_array().unwrap().iter().filter(|v| v["key"] == "docs/design/turns.txt::DOEFF150::conversation-means-agent").collect();
-    assert_eq!(turns.len(), 2, "意味の綴りは行ごとに 1 件: {:?}", turns);
+    assert_eq!(turns.len(), 2, "one hit per line for a semantic spelling: {:?}", turns);
     let mail = violation(&report, "app/billing/w4.hy::DOEFF150::mail");
     assert_eq!(mail["level"], "critical", "{}", mail);
     assert_eq!(mail["range"]["start"]["line"], 1);
@@ -4521,7 +4522,7 @@ fn retired_words_count_code_not_comments_docstrings_or_markdown() {
         (
             "app/billing/quiet.hy",
             ";;; head comment on mail\n(defk send [x]\n  \"to send mail\"\n  x) ; letter is a comment\n(defclass Box [] \"the mail box\" (setv n 1))\n\
-             (setv note \"email address and mail-box are different words\")\n(setv rule \"mail\") ; 使わない語の例\n"
+             (setv note \"email address and mail-box are different words\")\n(setv rule \"mail\") ; an example of a word we do not use\n"
                 .to_string(),
         ),
         ("app/billing/prose.md", "# mail\nmail and letter in the body\n```sh\nexec mail -s hi\n```\n".to_string()),

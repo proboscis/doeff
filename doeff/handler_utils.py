@@ -27,7 +27,7 @@ def reinstaller(captured: Callable[..., object]) -> Callable[[object], object]:
     the program, as ``with_handlers`` calls it.
     """
     if getattr(captured, "_doeff_is_handler_fn", False) is True:
-        return cast(Callable[[object], object], captured)  # 印を確かめた installer は program だけを取る
+        return cast(Callable[[object], object], captured)  # an installer whose marker was checked takes only the program
 
     def install(body: object) -> object:
         return WithHandler(captured, body)
