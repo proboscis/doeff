@@ -12,8 +12,12 @@
 //! `--format json` writes the verdict, the hits, and the facts of the changed types (width, gained fields, fields the defining module never touches, LCOM4 before and
 //! after) as one JSON object on stdout, with the same exit code; `--classify-trigger` adds whether the change needs the Tier 2 SRP review and why
 //! (`srp_review_required`, `triggers`). DOEFF217 (LCOM4 rose) refuses by default; `--disable DOEFF217` keeps it to the facts (the way back without a pin change).
+//!
+//! `doeff-design-gate cohesion …` writes the EntityCohesionIR measures (k_fn, LCOM4 + TCC, k_mod / k_mod*, carrier branches, ResponsibilitySpec) of files or of
+//! the changed paths as one JSON object (src/cohesion.rs) — facts only, read from the source alone.
 #![forbid(unsafe_code)]
 
+mod cohesion;
 mod declaration;
 mod facts;
 mod git;
@@ -209,7 +213,11 @@ fn run(args: Args, lcom4: Lcom4) -> (Verdict, Vec<Fact>) {
 }
 
 fn main() -> ExitCode {
-    let (verdict, facts, format) = match args(std::env::args().skip(1)) {
+    let mut given = std::env::args().skip(1).peekable();
+    if given.peek().map(String::as_str) == Some("cohesion") {
+        return cohesion::main(given.skip(1));
+    }
+    let (verdict, facts, format) = match args(given) {
         Ok((args, report)) => {
             let (verdict, facts) = run(args, report.lcom4);
             (verdict, facts, report.format)

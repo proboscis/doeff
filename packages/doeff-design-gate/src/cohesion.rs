@@ -1,0 +1,242 @@
+//! `doeff-design-gate cohesion` — the EntityCohesionIR measures (doeff-linter's `entity_cohesion`) as one JSON object on stdout, read from the source alone.
+//!
+//! - `cohesion --files <path>…` measures files of the work tree (relative to `--repo`, default the current dir): `{"modules": [<ModuleCohesion>…]}`;
+//! - `cohesion --base <commit> [--index | --head <commit>] --paths <path>…` measures each changed .py/.hy/.rs path at the base and after the change, and names
+//!   the entities the change touched (new, or their text differs) and the findings on them the base did not have.
+//!
+//! The measures are facts: the exit code is 0 when they were written, 2 when the trees or the arguments cannot be read (a file one reader cannot parse is
+//! an `error` of its entry, not a failure of the run). Whether a finding refuses a change is the review's decision (srp-design-gate v2), not this command's.
+//! The JSON of the gate's own run (`--format json`) is unchanged: its readers refuse fields they do not know.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use doeff_linter::project::entity_cohesion::{self, EntityKind, Language, ModuleCohesion, ModuleIr, SpecProblem};
+use serde::Serialize;
+
+use crate::git::{BaseTree, ChangedTree, FileRead, ReadSource};
+
+const USAGE: &str = "usage: doeff-design-gate cohesion [--repo <dir>] (--files <path>… | --base <commit> [--index | --head <commit>] --paths <path>…)";
+
+/// One finding of the measures on one entity.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+struct Finding {
+    entity: String,
+    kind: &'static str,
+    detail: String,
+}
+
+/// One file of `--files`.
+#[derive(Serialize)]
+struct FileEntry {
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    measures: Option<ModuleCohesion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// One changed path of `--base`.
+#[derive(Serialize)]
+struct ChangedEntry {
+    path: String,
+    /// The measures after the change (None = the file is gone or cannot be read).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after: Option<ModuleCohesion>,
+    /// The k_mod* and the counts at the base (None = the base has no such file, or it cannot be read).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    before: Option<BeforeCounts>,
+    /// The entities the change touched: `<kind>:<name>` (the module is `module:<path>`).
+    touched: Vec<String>,
+    /// The findings on the touched entities that the base did not have.
+    new_findings: Vec<Finding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct BeforeCounts {
+    k_mod_star: usize,
+    counts: entity_cohesion::ViolationCounts,
+}
+
+#[derive(Serialize)]
+struct FilesOutcome {
+    modules: Vec<FileEntry>,
+}
+
+#[derive(Serialize)]
+struct ChangeOutcome {
+    base: String,
+    modules: Vec<ChangedEntry>,
+}
+
+fn kind_name(kind: EntityKind) -> &'static str {
+    match kind {
+        EntityKind::Function => "function",
+        EntityKind::Type => "type",
+        EntityKind::Value => "value",
+        EntityKind::Module => "module",
+    }
+}
+
+/// The findings of a module's measures, keyed by the entity they are on.
+fn findings(m: &ModuleCohesion) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let at = |kind: EntityKind, name: &str| format!("{}:{}", kind_name(kind), name);
+    for f in m.functions.iter().filter(|f| f.folded_into.is_none()) {
+        let entity = at(EntityKind::Function, &f.name);
+        if f.k_fn >= 2 {
+            out.push(Finding { entity: entity.clone(), kind: "split-function", detail: format!("k_fn={}", f.k_fn) });
+        }
+        out.extend(f.carrier_branches.iter().map(|b| Finding { entity: entity.clone(), kind: "carrier-branch", detail: b.read.clone() }));
+        out.extend(f.mode_params.iter().map(|p| Finding { entity: entity.clone(), kind: "mode-param", detail: p.name.clone() }));
+    }
+    for t in m.types.iter().filter(|t| t.k_type_star >= 2) {
+        out.push(Finding { entity: at(EntityKind::Type, &t.name), kind: "split-type", detail: format!("k_type*={}", t.k_type_star) });
+    }
+    for spec in &m.responsibility {
+        let kind = match spec.problem {
+            Some(SpecProblem::Missing) => "missing-spec",
+            Some(SpecProblem::Compound) => "compound-spec",
+            Some(SpecProblem::Vague) => "vague-spec",
+            None => continue,
+        };
+        out.push(Finding { entity: at(spec.entity, &spec.name), kind, detail: spec.detail.clone().unwrap_or_default() });
+    }
+    if m.module.k_mod_star >= 2 {
+        out.push(Finding { entity: at(EntityKind::Module, &m.path), kind: "module-islands", detail: format!("k_mod*={}", m.module.k_mod_star) });
+    }
+    out
+}
+
+/// The entities of a module with their text (methods as `Type.method`).
+fn entity_texts(ir: &ModuleIr) -> BTreeMap<String, String> {
+    ir.defs
+        .iter()
+        .filter(|d| matches!(d.kind, EntityKind::Function | EntityKind::Type))
+        .map(|d| {
+            let name = match &d.owner {
+                Some(owner) => format!("{}.{}", owner, d.name),
+                None => d.name.clone(),
+            };
+            (format!("{}:{}", kind_name(d.kind), name), d.text.split_whitespace().collect::<Vec<_>>().join(" "))
+        })
+        .collect()
+}
+
+fn changed_entry(rel: &str, was: Option<String>, now: Option<String>) -> ChangedEntry {
+    let mut entry = ChangedEntry { path: rel.to_string(), after: None, before: None, touched: Vec::new(), new_findings: Vec::new(), error: None };
+    let before = was.as_deref().and_then(|text| entity_cohesion::read(rel, text).ok());
+    let Some(now) = now else { return entry };
+    let after_ir = match entity_cohesion::read(rel, &now) {
+        Ok(ir) => ir,
+        Err(reason) => {
+            entry.error = Some(reason);
+            return entry;
+        }
+    };
+    let after = entity_cohesion::measure(&after_ir);
+    let before_measures = before.as_ref().map(entity_cohesion::measure);
+    let (was_texts, now_texts) = (before.as_ref().map(entity_texts).unwrap_or_default(), entity_texts(&after_ir));
+    let mut touched: BTreeSet<String> = now_texts.iter().filter(|(k, t)| was_texts.get(*k) != Some(*t)).map(|(k, _)| k.clone()).collect();
+    if was.as_deref() != Some(now.as_str()) {
+        touched.insert(format!("module:{}", rel));
+    }
+    let old: BTreeSet<Finding> = before_measures.as_ref().map(findings).unwrap_or_default().into_iter().collect();
+    entry.new_findings = findings(&after).into_iter().filter(|f| touched.contains(&f.entity) && !old.contains(f)).collect();
+    entry.before = before_measures.map(|m| BeforeCounts { k_mod_star: m.module.k_mod_star, counts: m.counts });
+    entry.touched = touched.into_iter().collect();
+    entry.after = Some(after);
+    entry
+}
+
+fn text_of(read: FileRead) -> Result<Option<String>, String> {
+    match read {
+        FileRead::Present(text) => Ok(Some(text)),
+        FileRead::Absent => Ok(None),
+        FileRead::Unreadable(reason) => Err(reason),
+    }
+}
+
+enum Mode {
+    Files(Vec<String>),
+    Change { base: String, source: ReadSource, paths: Vec<String> },
+}
+
+fn parse(given: impl Iterator<Item = String>) -> Result<(PathBuf, Mode), String> {
+    let (mut repo, mut base, mut source, mut files, mut paths) = (PathBuf::from("."), None, ReadSource::Worktree, None::<Vec<String>>, Vec::new());
+    let mut given = given.peekable();
+    while let Some(word) = given.next() {
+        match word.as_str() {
+            "--repo" => repo = PathBuf::from(given.next().ok_or("--repo needs a dir")?),
+            "--base" => base = Some(given.next().ok_or("--base needs a commit")?),
+            "--index" => source = ReadSource::Index,
+            "--head" => source = ReadSource::Commit(given.next().ok_or("--head needs a commit")?),
+            "--files" => files = Some(given.by_ref().collect()),
+            "--paths" => paths.extend(given.by_ref()),
+            other => return Err(format!("unknown argument {} ({})", other, USAGE)),
+        }
+    }
+    match (files, base) {
+        (Some(files), None) => Ok((repo, Mode::Files(files))),
+        (None, Some(base)) => Ok((repo, Mode::Change { base, source, paths })),
+        _ => Err(format!("give --files or --base, one of them ({})", USAGE)),
+    }
+}
+
+fn write<T: Serialize>(outcome: &T) -> ExitCode {
+    match serde_json::to_string(outcome) {
+        Ok(text) => {
+            println!("{}", text);
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("doeff-design-gate cohesion: cannot write the JSON outcome — {}", error);
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run(repo: PathBuf, mode: Mode) -> Result<ExitCode, String> {
+    match mode {
+        Mode::Files(files) => {
+            let modules = files
+                .iter()
+                .map(|rel| match std::fs::read_to_string(repo.join(rel)).map_err(|e| e.to_string()).and_then(|text| entity_cohesion::analyze(rel, &text)) {
+                    Ok(measures) => FileEntry { path: rel.clone(), measures: Some(measures), error: None },
+                    Err(reason) => FileEntry { path: rel.clone(), measures: None, error: Some(reason) },
+                })
+                .collect();
+            Ok(write(&FilesOutcome { modules }))
+        }
+        Mode::Change { base, source, paths } => {
+            let tree = BaseTree::open(&repo, &base)?;
+            let now = ChangedTree::open(&tree, source)?;
+            let mut modules = Vec::new();
+            for rel in paths.iter().filter(|rel| Language::of(rel).is_some()) {
+                // A base that cannot be read counts as no base: every entity is then touched (more findings, never fewer).
+                let was = text_of(tree.read(rel)).unwrap_or(None);
+                let after = text_of(now.read(rel))?;
+                modules.push(changed_entry(rel, was, after));
+            }
+            Ok(write(&ChangeOutcome { base, modules }))
+        }
+    }
+}
+
+/// The `cohesion` subcommand (the words after it).
+pub(crate) fn main(given: impl Iterator<Item = String>) -> ExitCode {
+    let started = Instant::now();
+    let code = match parse(given).and_then(|(repo, mode)| run(repo, mode)) {
+        Ok(code) => code,
+        Err(reason) => {
+            eprintln!("doeff-design-gate cohesion: cannot measure — {}", reason);
+            ExitCode::from(2)
+        }
+    };
+    eprintln!("doeff-design-gate cohesion: {} ms", started.elapsed().as_millis());
+    code
+}

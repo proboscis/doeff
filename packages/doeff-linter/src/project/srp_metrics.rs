@@ -11,14 +11,18 @@
 //! - LCOM4(T) is the number of connected groups that touch at least one field of T (a function that touches no field and joins nothing says nothing about how the
 //!   fields cluster, so it is not a group of its own). 0 = the file has no function of T; 1 = cohesive; 2 or more = the fields fall into unrelated groups.
 //!
+//! The grouping itself is entity_cohesion's `lcom4_groups` — the one LCOM4 the EntityCohesionIR's type granularity also reports.
+//!
 //! A change degrades T (DOEFF217) when LCOM4 after the change is above max(1, LCOM4 at the base) — a new type counts its base as 0. Enums are not judged: their
 //! "fields" are cases of a sum, not facts of a record.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use doeff_indexer::hy_index::reader::{Form, Node, Reader};
 
 use super::design_evidence::{shapes_of, tokenize_rust, RecordShape, ShapeKind, Token, TokenKind};
+use super::entity_cohesion::graph::{lcom4_groups, MethodRef};
+use super::entity_cohesion::ir::{Method, TypeShape};
 
 /// The heads of the Hy forms that define a function.
 const HY_FUNCTION_HEADS: &[&str] = &["defn", "defn/a", "defk", "deff", "defp", "defh", "defhandler"];
@@ -94,57 +98,41 @@ fn cohesion(shape: &RecordShape, functions: &[Function]) -> Cohesion {
     } else {
         fields.iter().filter(|(_, n)| !functions.iter().any(|f| f.members.contains(n))).map(|(name, _)| name.clone()).collect()
     };
-    let of_type: Vec<&Function> = functions.iter().filter(|f| f.types.contains(&shape.name)).collect();
-    let touched: Vec<BTreeSet<&str>> =
-        of_type.iter().map(|f| f.members.iter().map(String::as_str).filter(|m| field_names.contains(m)).collect()).collect();
-    // Union-find over the functions of the type.
-    let mut parent: Vec<usize> = (0..of_type.len()).collect();
-    fn root(parent: &mut [usize], mut i: usize) -> usize {
-        while parent[i] != i {
-            parent[i] = parent[parent[i]];
-            i = parent[i];
-        }
-        i
-    }
-    let mut owner: BTreeMap<&str, usize> = BTreeMap::new();
-    for (i, fields) in touched.iter().enumerate() {
-        for field in fields {
-            match owner.get(field) {
-                Some(&j) => {
-                    let (a, b) = (root(&mut parent, i), root(&mut parent, j));
-                    parent[a] = b;
-                }
-                None => {
-                    owner.insert(field, i);
-                }
-            }
-        }
-    }
-    let index: BTreeMap<&str, usize> = of_type.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect();
-    for (i, f) in of_type.iter().enumerate() {
-        for j in f.calls.iter().filter_map(|c| index.get(c.as_str())) {
-            let (a, b) = (root(&mut parent, i), root(&mut parent, *j));
-            parent[a] = b;
-        }
-    }
-    let mut groups: BTreeMap<usize, (bool, Vec<String>)> = BTreeMap::new();
-    for (i, f) in of_type.iter().enumerate() {
-        let r = root(&mut parent, i);
-        let group = groups.entry(r).or_default();
-        group.0 |= !touched[i].is_empty();
-        group.1.push(f.name.clone());
-    }
-    let mut groups: Vec<Vec<String>> = groups
-        .into_values()
-        .filter(|(touches, _)| *touches)
-        .map(|(_, mut names)| {
-            names.sort();
-            names.dedup();
-            names
-        })
-        .collect();
-    groups.sort();
+    let groups = lcom4_groups(&methods_of(shape, &field_names, functions));
     Cohesion { type_name: shape.name.clone(), lcom4: groups.len(), groups, unused_fields }
+}
+
+/// The functions of a type as LCOM4 reads them: those that name it, with the fields of it they touch and the names they call.
+fn methods_of<'a>(shape: &RecordShape, field_names: &BTreeSet<&'a str>, functions: &'a [Function]) -> Vec<MethodRef<'a>> {
+    functions
+        .iter()
+        .filter(|f| f.types.contains(&shape.name))
+        .map(|f| MethodRef {
+            name: &f.name,
+            fields: f.members.iter().map(String::as_str).filter(|m| field_names.contains(m)).collect(),
+            calls: &f.calls,
+        })
+        .collect()
+}
+
+/// The records and structs of a .hy or .rs file with the functions of each, as the EntityCohesionIR's type granularity reads them (one reading with DOEFF217).
+pub(crate) fn type_shapes(rel: &str, source: &str) -> Result<Vec<TypeShape>, String> {
+    let shapes = shapes_of(rel, source)?;
+    let functions = if rel.ends_with(".rs") { rust_functions(source) } else { hy_functions(source)? };
+    let lines = |at: usize| source[..at.min(source.len())].matches('\n').count() + 1;
+    Ok(shapes
+        .iter()
+        .filter(|s| s.kind != ShapeKind::Enum)
+        .map(|shape| {
+            let fields: Vec<String> = shape.fields.iter().map(|f| normal(&f.name)).collect();
+            let field_names: BTreeSet<&str> = fields.iter().map(String::as_str).collect();
+            let methods = methods_of(shape, &field_names, &functions)
+                .into_iter()
+                .map(|m| Method { name: m.name.to_string(), fields: m.fields.iter().map(|f| f.to_string()).collect(), calls: m.calls.clone() })
+                .collect();
+            TypeShape { name: shape.name.clone(), line: lines(shape.start), fields: fields.clone(), methods }
+        })
+        .collect())
 }
 
 // ---- Hy ----

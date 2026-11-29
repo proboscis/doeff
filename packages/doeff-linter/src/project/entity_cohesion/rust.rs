@@ -1,0 +1,188 @@
+//! The Rust reader of the EntityCohesionIR (design_evidence's tokens — no rustc, no cargo, no macro expansion).
+//!
+//! Entities: the items at the top level (`fn`, `struct`, `enum`, `trait`, `type`, `const`, `static`) and the functions of `impl` blocks (owned by the impl's
+//! type); inline modules (`mod tests { … }`) are not read. A function body is read statement by statement: `let` binds, `return` and the tail expression
+//! return, and any other statement is an effect; `if` / `match` / `for` / `while` condition the blocks they hold. The types are read by srp_metrics, so LCOM4
+//! here is the number DOEFF217 judges.
+
+use std::collections::BTreeSet;
+
+use super::super::design_evidence::{tokenize_rust, TokenKind};
+use super::ir::{Def, EntityKind, FunctionBody, Language, Lines, ModuleIr};
+use super::rust_body::{body_of, signature, Toks};
+
+const ITEM_KEYWORDS: &[&str] = &["fn", "struct", "enum", "trait", "type", "const", "static", "union"];
+
+/// Reads one Rust module.
+pub(crate) fn read(rel: &str, source: &str) -> Result<ModuleIr, String> {
+    let tokens = tokenize_rust(source);
+    let toks = Toks { tokens: &tokens, source };
+    let lines = Lines::new(source);
+    let doc = module_doc(source);
+    let mut ir = ModuleIr { rel: rel.to_string(), language: Language::Rust, doc, defs: Vec::new(), types: Vec::new() };
+    items(&toks, &lines, 0, tokens.len(), None, &mut ir);
+    Ok(ir)
+}
+
+/// The `//!` lines at the top of the file.
+fn module_doc(source: &str) -> Option<String> {
+    let block: Vec<&str> = source
+        .lines()
+        .map(str::trim)
+        .take_while(|l| l.starts_with("//!") || l.is_empty() || l.starts_with("#!["))
+        .filter_map(|l| l.strip_prefix("//!"))
+        .map(str::trim)
+        .collect();
+    let first: Vec<&str> = block.into_iter().skip_while(|l| l.is_empty()).take_while(|l| !l.is_empty()).collect();
+    (!first.is_empty()).then(|| first.join(" "))
+}
+
+/// The `///` lines right above the item starting at `start` (attribute lines between them are skipped).
+fn doc_above(source: &str, start: usize) -> Option<String> {
+    let line_start = source[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let mut block: Vec<&str> = Vec::new();
+    for line in source[..line_start].lines().rev().map(str::trim) {
+        if let Some(doc) = line.strip_prefix("///") {
+            block.push(doc.trim());
+        } else if !(line.starts_with("#[") || line.ends_with(")]") || line.ends_with(']')) {
+            break;
+        }
+    }
+    block.reverse();
+    let first: Vec<&str> = block.into_iter().skip_while(|l| l.is_empty()).take_while(|l| !l.is_empty()).collect();
+    (!first.is_empty()).then(|| first.join(" "))
+}
+
+/// Reads the items of `[from, to)`; `owner` is the impl's type when inside an impl block.
+fn items(toks: &Toks<'_>, lines: &Lines, from: usize, to: usize, owner: Option<&str>, ir: &mut ModuleIr) {
+    let mut i = from;
+    let mut public_at: Option<usize> = None;
+    while i < to {
+        match toks.ident(i) {
+            Some("pub") => {
+                public_at.get_or_insert(i);
+                i += 1;
+                // `pub(crate)`
+                if toks.punct(i, '(') {
+                    i = toks.close(i) + 1;
+                }
+                continue;
+            }
+            Some("mod") if toks.ident(i + 1).is_some() && toks.punct(i + 2, '{') => {
+                i = toks.close(i + 2) + 1;
+            }
+            Some("impl") => {
+                let (target, open) = impl_target(toks, i);
+                match open {
+                    Some(open) => {
+                        let end = toks.close(open);
+                        items(toks, lines, open + 1, end, target.as_deref(), ir);
+                        i = end + 1;
+                    }
+                    None => i += 1,
+                }
+            }
+            Some(keyword) if ITEM_KEYWORDS.contains(&keyword) && toks.ident(i + 1).is_some() => {
+                let start = public_at.unwrap_or(i);
+                let end = item_end(toks, i, to);
+                let at = ItemAt { keyword, at: i, start, end, public: public_at.is_some() };
+                ir.defs.push(item(toks, lines, &at, owner));
+                i = end + 1;
+            }
+            _ => i += 1,
+        }
+        public_at = None;
+    }
+}
+
+/// The type an `impl … {` block is for (`impl<T> Trait for Type<T>` → Type) and the index of its `{`.
+fn impl_target(toks: &Toks<'_>, at: usize) -> (Option<String>, Option<usize>) {
+    let mut j = at + 1;
+    let (mut angle, mut target) = (0i32, None::<String>);
+    while j < toks.tokens.len() && !(angle == 0 && toks.punct(j, '{')) && !toks.punct(j, ';') {
+        match &toks.tokens[j].kind {
+            TokenKind::Punct('<') => angle += 1,
+            TokenKind::Punct('>') if !toks.punct(j.saturating_sub(1), '-') => angle -= 1,
+            TokenKind::Ident(name) if angle == 0 && name == "for" => target = None,
+            TokenKind::Ident(name) if angle == 0 && name != "dyn" && name != "where" && target.is_none() => target = Some(name.clone()),
+            TokenKind::Punct(':') if angle == 0 && toks.punct(j + 1, ':') => target = None,
+            _ => {}
+        }
+        j += 1;
+    }
+    (target, toks.punct(j, '{').then_some(j))
+}
+
+/// The last token of the item starting at `at` (its `;` at depth 0, or the `}` closing its body).
+fn item_end(toks: &Toks<'_>, at: usize, to: usize) -> usize {
+    let mut j = at;
+    let mut depth = 0i32;
+    while j < to {
+        match &toks.tokens[j].kind {
+            TokenKind::Punct('(' | '[') => depth += 1,
+            TokenKind::Punct(')' | ']') => depth -= 1,
+            TokenKind::Punct('<') if depth == 0 => {}
+            TokenKind::Punct(';') if depth == 0 => return j,
+            TokenKind::Punct('{') if depth == 0 => {
+                let end = toks.close(j);
+                // `const X: T = S { … };` continues after the literal.
+                if toks.punct(end + 1, ';') {
+                    return end + 1;
+                }
+                return end;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    to.saturating_sub(1)
+}
+
+/// Where an item is: its keyword's token, its first token (`pub` included), its last token, and whether it is public.
+struct ItemAt<'a> {
+    keyword: &'a str,
+    at: usize,
+    start: usize,
+    end: usize,
+    public: bool,
+}
+
+fn item(toks: &Toks<'_>, lines: &Lines, place: &ItemAt<'_>, owner: Option<&str>) -> Def {
+    let ItemAt { keyword, at, start, end, public } = *place;
+    let name = toks.text(at + 1).to_string();
+    let mut names = BTreeSet::new();
+    let mut members = BTreeSet::new();
+    for j in at + 2..=end.min(toks.tokens.len().saturating_sub(1)) {
+        if let Some(ident) = toks.ident(j) {
+            names.insert(if ident == "Self" { owner.unwrap_or("Self").to_string() } else { ident.to_string() });
+            if toks.punct(j.wrapping_sub(1), '.') {
+                members.insert(ident.to_string());
+            }
+        }
+    }
+    let kind = match keyword {
+        "fn" => EntityKind::Function,
+        "struct" | "enum" | "trait" | "type" | "union" => EntityKind::Type,
+        _ => EntityKind::Value,
+    };
+    let body: Option<FunctionBody> = (kind == EntityKind::Function).then(|| {
+        let (params, returns, open) = signature(toks, at + 2, end);
+        match open {
+            Some(open) => body_of(toks, lines, params, returns, open),
+            None => FunctionBody { params, returns, ..FunctionBody::default() },
+        }
+    });
+    let start_byte = toks.tokens[start].start;
+    Def {
+        name,
+        kind,
+        line: lines.line(start_byte),
+        private: !public,
+        doc: doc_above(toks.source, start_byte),
+        names,
+        members,
+        body,
+        owner: owner.map(str::to_string),
+        text: toks.source.get(start_byte..toks.tokens[end.min(toks.tokens.len() - 1)].end).unwrap_or("").to_string(),
+    }
+}

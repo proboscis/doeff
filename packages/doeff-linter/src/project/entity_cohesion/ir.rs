@@ -1,0 +1,205 @@
+//! The language-neutral reading of one module (`EntityCohesionIR`): what the Python, Hy, and Rust readers produce and what every measure reads.
+//!
+//! An entity is a function, a type, a top-level value, or the module itself. A function's body is a list of units — one binding, one output it returns, or one
+//! effect it causes — each with the names it reads (`Access`), the calls it makes, and the conditions it runs under. The readers decide only the spelling; the
+//! measures (k_fn, LCOM4 + TCC, k_mod / k_mod*, ResponsibilitySpec) are written once over this reading.
+
+use std::collections::BTreeSet;
+
+use serde::Serialize;
+
+/// The language a module is written in (decided by the file's extension).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Language {
+    Python,
+    Hy,
+    Rust,
+}
+
+impl Language {
+    /// The language of a path (None = not a source the linter reads).
+    pub fn of(rel: &str) -> Option<Language> {
+        if rel.ends_with(".py") {
+            Some(Language::Python)
+        } else if rel.ends_with(".hy") {
+            Some(Language::Hy)
+        } else if rel.ends_with(".rs") {
+            Some(Language::Rust)
+        } else {
+            None
+        }
+    }
+}
+
+/// What an entity is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EntityKind {
+    Function,
+    Type,
+    Value,
+    Module,
+}
+
+/// One read of a name: the name alone, or one field of it (`x.f`, `x["f"]`, `(get x "f")`, `(:f x)`). Hy names are kept with `-` read as `_`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Access {
+    pub root: String,
+    pub field: Option<String>,
+}
+
+impl Access {
+    pub fn name(root: &str) -> Access {
+        Access { root: root.to_string(), field: None }
+    }
+
+    pub fn field(root: &str, field: &str) -> Access {
+        Access { root: root.to_string(), field: Some(field.to_string()) }
+    }
+
+    /// The spelling in the output (`args.dry_run`).
+    pub fn spelled(&self) -> String {
+        match &self.field {
+            Some(field) => format!("{}.{}", self.root, field),
+            None => self.root.clone(),
+        }
+    }
+}
+
+/// One call in a unit: the callee's last name and the reads of each argument (a keyword argument carries its keyword).
+#[derive(Debug, Clone, Default)]
+pub struct CallSite {
+    pub callee: String,
+    pub args: Vec<(Option<String>, Vec<Access>)>,
+}
+
+/// What a unit of a function body does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitKind {
+    /// Binds local names (`x = …`, `(setv x …)`, `let x = …;`) — not an output.
+    Bind,
+    /// One part of what the function returns (a returned tuple or dict literal is one unit per element).
+    Return,
+    /// An effect the function causes (a call whose value is dropped, a write to a field or a subscript, a yield).
+    Effect,
+    /// A refusal the function raises — an output like a return, and not an effect (a converter that refuses a bad input is still pure).
+    Raise,
+}
+
+/// One unit of a function body.
+#[derive(Debug, Clone)]
+pub struct Unit {
+    pub kind: UnitKind,
+    pub line: usize,
+    /// The local names a Bind unit binds.
+    pub binds: Vec<String>,
+    /// The reads outside the arguments of its calls.
+    pub uses: Vec<Access>,
+    pub calls: Vec<CallSite>,
+    /// The reads of the conditions the unit runs under (enclosing branches, loops, and earlier guards that return).
+    pub conds: Vec<Access>,
+}
+
+/// One branch of a function body: where it is and what its condition reads.
+#[derive(Debug, Clone)]
+pub struct Branch {
+    pub line: usize,
+    pub reads: Vec<Access>,
+}
+
+/// The default value of a parameter, as far as the measures read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultValue {
+    Bool,
+    None,
+    Other,
+}
+
+/// One parameter of a function.
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    /// The annotation's spelling (`argparse.Namespace`, `bool`, `Option<u32>`, `(| str None)`).
+    pub annotation: Option<String>,
+    pub default: Option<DefaultValue>,
+}
+
+/// The body of a function.
+#[derive(Debug, Clone, Default)]
+pub struct FunctionBody {
+    pub params: Vec<Param>,
+    pub returns: Option<String>,
+    pub units: Vec<Unit>,
+    pub branches: Vec<Branch>,
+    /// Local names bound from a carrier source (`parse_args()`, `os.environ`, `vars(…)`, a dict literal, `json.loads(…)`).
+    pub carriers: BTreeSet<String>,
+}
+
+/// One top-level definition (or a method, which names its type in `owner`).
+#[derive(Debug, Clone)]
+pub struct Def {
+    pub name: String,
+    pub kind: EntityKind,
+    pub line: usize,
+    /// Not part of the module's surface (`_name` in Python, no `pub` in Rust, `-name`/`_name` in Hy).
+    pub private: bool,
+    pub doc: Option<String>,
+    /// Every name its text reads (the module's other definitions among them are its edges in k_mod).
+    pub names: BTreeSet<String>,
+    /// Every name it reads as a field (`x.f`, `:f`, `T { f }`).
+    pub members: BTreeSet<String>,
+    pub body: Option<FunctionBody>,
+    /// The type a method belongs to (Python class body, Rust `impl T`).
+    pub owner: Option<String>,
+    /// The definition's source text (the gate compares it with the base to know which entities the change touched).
+    pub text: String,
+}
+
+/// One function of a type, as LCOM4 and TCC read it.
+#[derive(Debug, Clone)]
+pub struct Method {
+    pub name: String,
+    /// The fields of the type it reads or writes.
+    pub fields: BTreeSet<String>,
+    pub calls: BTreeSet<String>,
+}
+
+/// One record, struct, or class with the functions of it.
+#[derive(Debug, Clone)]
+pub struct TypeShape {
+    pub name: String,
+    pub line: usize,
+    pub fields: Vec<String>,
+    pub methods: Vec<Method>,
+}
+
+/// The reading of one module.
+#[derive(Debug, Clone)]
+pub struct ModuleIr {
+    pub rel: String,
+    pub language: Language,
+    pub doc: Option<String>,
+    pub defs: Vec<Def>,
+    pub types: Vec<TypeShape>,
+}
+
+/// The 1-based line of a byte offset.
+pub(crate) struct Lines {
+    starts: Vec<usize>,
+}
+
+impl Lines {
+    pub(crate) fn new(source: &str) -> Lines {
+        let mut starts = vec![0];
+        starts.extend(source.match_indices('\n').map(|(at, _)| at + 1));
+        Lines { starts }
+    }
+
+    pub(crate) fn line(&self, offset: usize) -> usize {
+        match self.starts.binary_search(&offset) {
+            Ok(i) => i + 1,
+            Err(i) => i,
+        }
+    }
+}
