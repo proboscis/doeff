@@ -147,10 +147,13 @@
 
 (defrecord TaskMemory
   "走っている task 1 本の memory の今の使い(heartbeat の measured の欄 taskMemoryMiB の 1 つ): id = task の id(job の名 task/<id> の
-   頭を外した物)・mib = 見張りの最後の読みの task の木の rss の和(MiB — 切り捨て)。"
+   頭を外した物)・mib = 見張りの最後の読みの task の使い(MiB — 切り捨て。job の名の子 cgroup の anon + shmem か、子の無い task は木の
+   rss の和 — worker/core/memory_rules の頭の註の task の今の使いの数え)・tree-rss = mib を木の rss の和で数えたか(heartbeat の欄
+   taskMemoryByTreeRss に名乗る印)。"
   {:check [(>= mib 0)]}
   (#^ str id)
-  (#^ int mib))
+  (#^ int mib)
+  (setv #^ bool tree-rss False))
 
 
 (defrecord MachineLoad
@@ -348,7 +351,7 @@
    読む。古い(TASK-USES-FRESH-MS を越えた)・刻の無い・壁の時計が戻った読みは None(名乗らない — 古い小さな使いで予約を減らさない)。"
   (if (and (is-not uses-at-ms None) (<= 0 (- now-ms uses-at-ms) TASK-USES-FRESH-MS))
       (tuple (gfor u uses :if (.startswith u.job TASK-PREFIX)
-                   (TaskMemory :id (cut u.job (len TASK-PREFIX) None) :mib (// u.bytes MIB))))
+                   (TaskMemory :id (cut u.job (len TASK-PREFIX) None) :mib (// u.bytes MIB) :tree-rss (not u.charged))))
       None))
 
 

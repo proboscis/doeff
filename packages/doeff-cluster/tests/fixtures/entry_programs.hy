@@ -18,6 +18,7 @@
 ;; (型は job_context にだけ在る)の反例(test_job_context)に使うので、あえて入口の本体から import する。
 (import doeff_cluster [runtime-env-of-context])
 (import doeff_cluster [RuntimeEnv])
+(import doeff_cluster._shared.intent.remote_model [ExecHandoff])
 
 
 (defhandler answer-base
@@ -88,3 +89,11 @@
   (<- ctx (Ask HOST-CONTRACT.run-context-key))
   (<- path str (Ask HOST-CONTRACT.program-key))
   #(ctx path))
+
+
+(defk handoff-program [argv cwd log env drop timeout grace]
+  {:pre [(: argv tuple) (: cwd str) (: log str) (: env dict) (: drop tuple) (: timeout (| float None)) (: grace float)] :post [(: % ExecHandoff)]
+   :tags {:context "doeff-cluster-test" :role "entry"}}
+  "命令 1 本を exec の引き渡し(ADR-DOE-CLUSTER-001 R3c)として返す見本: 入口は結果を書かずに runner へ exec し、runner が命令の終わりを
+   ProcessRan として書く。"
+  (ExecHandoff :argv argv :cwd cwd :log-path log :env env :env-drop drop :timeout-seconds timeout :stop-grace-seconds grace))

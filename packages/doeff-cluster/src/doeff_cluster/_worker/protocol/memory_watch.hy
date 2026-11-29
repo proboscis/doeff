@@ -16,6 +16,8 @@
 ;;; task ごとの山(2026-11-15): 回ごとに、走っている job の最大と、終わってから ENDED-PEAK-KEEP-MS の内の job の最大(JOB-PEAK-LOG と同じ値)を
 ;;; 入れ物 eviction の peaks に置き、heartbeat の測りが task の分を欄 taskPeakMiB として名乗る。coordinator はこの値で task の行の山を書く
 ;;; (前は heartbeat の今の使いの最大を山にし、heartbeat の間の短い山と終わる前の最後の伸びを取り逃がした — 行の山が log の山より最大 274 MiB 小さい)。
+;;; job の名の子 cgroup に置いた task の今の使いと山は、回ごとに子の memory.stat を読んだ anon + shmem(counted-uses — 2026-11-30)。子の
+;;; 無い task だけ木の rss の和(worker/core/memory_rules の頭の註の task の今の使いの数え — 木の rss の和は待ちの子と分け合う頁を数え過ぎた)。
 ;;;   MEMORY-LEVEL-LOG   機体の様子(CALM・TIGHT・DANGER)が変わった時に 1 行: 機体の空き・PSI・大きい単位の上位。
 ;;;   MEMORY-KILL-LOG    止めた時に 1 行: job・単位の頭の pid と命令の名・単位の memory・送った process の数・機体の空き。
 ;;;   MEMORY-SWARM-KILL-LOG  止める候補の単位が無く、1 つの job の木が機体の大きな割合を持つ時に、その job の小さい単位をまとめて止めた
@@ -67,7 +69,7 @@
 (import doeff_cluster._shared.core.clock [now-epoch-ms datetime-of-epoch-ms])
 (import doeff_cluster._worker.protocol.observations [ObserveJobRoots])
 (import doeff_cluster._worker.core.memory_rules [MIB TASK-PREFIX MemoryLevel MemoryLimits NodeMemory ContainerMemory LayerMemory KillUnit JobUse
-                                                JobSteady UnitKind node-memory-of cgroup-bytes-of memory-level _job-walks _uses-of _units-of
+                                                JobSteady UnitKind node-memory-of cgroup-bytes-of memory-level _job-walks _uses-of _units-of charged-bytes-of charged-uses
                                                 largest-outside steady-sizes spared-steady victim-of swarm-of resident-walks job-meters-of
                                                 pss-bytes-of anonymous-bytes-of _JobWalk declared-roots spared-declared
                                                 WARM-LAUNCHER WARM-JOB-NAME warm-launcher? warm-members warm-meter-of JobMeter])
@@ -195,6 +197,30 @@
   "file を 1 つ読み、読めなければ None にするため(PSI の無い機体・memory.peak の無い kernel の file — 呼び手が None の意味を決める)。"
   (<- text (| str FileFailed) (ReadText path))
   (if (isinstance text str) text None))
+
+
+(defk group-charges [roots]
+  {:pre [(: roots tuple)] :post [(: % dict)] :tags {:context "worker" :role "protocol"}}
+  "job の名の子 cgroup に置いた根(JobRoot.group)ごとに子の memory.stat を読み、#(job の名 根の pid) → anon + shmem の byte にするため
+   (worker/core/memory_rules の頭の註の task の今の使いの数え)。読めない子は入れない(木の rss の和のまま数える)。"
+  (var charged {})
+  (for [root roots]
+    (when (is-not root.group None)
+      (<- text (| str None) (text-or-none (+ root.group "/memory.stat")))
+      (<- bytes (| int None) (charged-bytes-of text))
+      (when (is-not bytes None)
+        (:= charged (| charged {#(root.name root.pid) bytes})))))
+  charged)
+
+
+(defk counted-uses [walks roots]
+  {:pre [(: walks tuple) (: roots tuple)] :post [(: % tuple)] :tags {:context "worker" :role "protocol"}}
+  "job ごとの memory の今(JobUse の列 — 大きい順)を数えるため: 木の rss の和(_uses-of)を、子 cgroup を読めた task だけ子の
+   anon + shmem で置き換える(worker/core/memory_rules の charged-uses)。"
+  (<- tree tuple (_uses-of walks))
+  (<- charged dict (group-charges roots))
+  (<- uses tuple (charged-uses tree charged))
+  uses)
 
 
 (defk memory-reading [settings]
@@ -549,7 +575,7 @@
   (<- roots tuple (declared-roots observed cell.eviction.declared))
   (<- rows tuple (ReadProcTable))
   (<- walks tuple (_job-walks rows roots))
-  (<- uses tuple (_uses-of walks))
+  (<- uses tuple (counted-uses walks roots))
   (setv cell.eviction.uses uses cell.eviction.uses-at-ms now-ms)
   (<- (noted-peaks cell uses roots now-ms))
   (<- (noted-meters settings cell rows walks now-ms))
@@ -582,7 +608,7 @@
   (val reading (replace read :node line-node :roots roots))
   ;; 表を並べ直して木をたどるのは 1 回の読みに 1 度(job ごとの memory と止める単位で分けて使う)。
   (<- walks tuple (_job-walks reading.rows reading.roots))
-  (<- uses tuple (_uses-of walks))
+  (<- uses tuple (counted-uses walks reading.roots))
   ;; heartbeat の測りが task ごとの今の使いとして名乗る(coordinator の置き先の予約 — load_rules.task-uses-of・2026-11-02)。
   (setv cell.eviction.uses uses cell.eviction.uses-at-ms now-ms)
   (<- (noted-peaks cell uses reading.roots now-ms))

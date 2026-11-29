@@ -11,6 +11,8 @@
 (import json)
 (import os)
 (import re)
+(import select)
+(import signal)
 (import subprocess)
 (import sys)
 (import pathlib [Path])
@@ -19,6 +21,10 @@
 (import doeff_cluster [process-versions])
 (import tests.fixtures.envs [plain-foundation])
 (import tests.fixtures.services [tally-program bare-program self-contained-program])
+(import tests.fixtures.entry_programs [handoff-program])
+(import doeff_cluster [TaskSucceeded])
+(import doeff_cluster._shared.intent.remote_model [ProcessRan])
+(import doeff_cluster._shared.protocol.program_codec [decode-outcome])
 
 (val ROOT (str (. (Path __file__) (resolve) parent parent)))   ; この package の根(見本の module は tests.* の名)
 (val HY (str (/ (. (Path sys.executable) parent) "hy")))
@@ -139,3 +145,89 @@
   (assert (in "版が違うので Program を解かない" refused.stderr) refused.stderr)
   (assert (in "cloudpickle: 送り手 0.0.1" refused.stderr) refused.stderr)
   (assert (not (.exists out)) "版の合わない時は報告を書かない"))
+
+
+;; exec の引き渡し(ADR-DOE-CLUSTER-001 R3c — 2026-11-30): Program が ExecHandoff を返した task は、入口が結果を書かずに doeff を読み込まない
+;; runner(worker/entry/exec_runner)へ exec し、runner が命令の rc・timed-out・tail・seconds を ProcessRan として TaskSucceeded の形で
+;; --result に書く。前の形では入口は ExecHandoff を値のまま書き(命令は走らない)、ProcessRan の型も無かった。
+(defk handoff-task [tmp-path argv env drop timeout grace extra]
+  {:pre [(: tmp-path Path) (: argv tuple) (: env dict) (: drop tuple) (: timeout (| float None)) (: grace float) (: extra dict)]
+   :post [(: % tuple)] :tags {:context "doeff-cluster-test" :role "entry"}}
+  "handoff-program を詰めた task を入口で走らせ、#(終わり 結果の値か None log の path) を返す(extra = 子の環境に足す変数)。"
+  (val log (str (/ tmp-path "out" "command.log")))
+  (val result (/ tmp-path "result"))
+  (<- path (program-file (/ tmp-path "p.json") (handoff-program argv (str tmp-path) log env drop timeout grace)
+                         (! (process-versions os.environ))))
+  (val done (subprocess.run [HY "-m" "doeff_cluster._worker.entry.job_entry" "task" "--program" path "--result" (str result)]
+                            :cwd ROOT :env (| (dict os.environ) {"PYTHONPATH" ROOT "DOEFF_WORKER_JOB" "entry-probe"} extra)
+                            :capture-output True :text True :timeout 120))
+  #(done (if (.exists result) (decode-outcome (.read-text result)) None) log))
+
+
+(deftest test-a-task-that-returns-an-exec-handoff-runs-the-command-in-a-runner-and-writes-process-ran [tmp-path]
+  (val argv #("sh" "-c" "echo out-$HANDOFF_ADDED; echo err >&2; echo dropped=${HANDOFF_DROPPED:-gone}; exit 3"))
+  (<- seen tuple (handoff-task tmp-path argv {"HANDOFF_ADDED" "yes"} #("HANDOFF_DROPPED") 60.0 1.0 {"HANDOFF_DROPPED" "present"}))
+  (val done (get seen 0))
+  (val outcome (get seen 1))
+  (val log (get seen 2))
+  (assert (= done.returncode 0) done.stderr)
+  (assert (in "runner へ exec で渡す" done.stderr) done.stderr)
+  (assert (in "exec_runner: 命令が終わった rc=3" done.stderr) done.stderr)
+  (assert (isinstance outcome TaskSucceeded) outcome)
+  (val ran outcome.value)
+  (assert (isinstance ran ProcessRan) ran)
+  (assert (= #(ran.argv ran.rc ran.timed-out ran.log ran.start-error) #(argv 3 False log None)) ran)
+  (assert (= ran.tail "out-yes\nerr\ndropped=gone\n") ran.tail)
+  (assert (= (.read-text (Path log)) ran.tail))
+  (assert (>= ran.seconds 0.0) ran))
+
+
+(deftest test-the-runner-stops-the-command-group-at-the-time-limit [tmp-path]
+  ;; 命令は自分の process group の先頭: 上限秒で group へ TERM が届き、背景の孫も止まる。
+  (val pid-file (/ tmp-path "bg.pid"))
+  (val argv #("sh" "-c" (.format "sleep 60 & echo $! > {}; wait" pid-file)))
+  (<- seen tuple (handoff-task tmp-path argv {} #() 1.0 2.0 {}))
+  (val done (get seen 0))
+  (val outcome (get seen 1))
+  (assert (= done.returncode 0) done.stderr)
+  (val ran outcome.value)
+  (assert (= #(ran.timed-out ran.rc) #(True -15)) ran)
+  (val grandchild (int (.strip (.read-text pid-file))))
+  (val stat (Path (.format "/proc/{}/stat" grandchild)))
+  (assert (or (not (.exists stat)) (in ") Z " (.read-text stat))) (.format "背景の孫 {} が止まっていない" grandchild)))
+
+
+(deftest test-a-command-that-cannot-start-is-written-with-its-reason [tmp-path]
+  (<- seen tuple (handoff-task tmp-path #("/nonexistent/handoff-command") {} #() None 1.0 {}))
+  (val done (get seen 0))
+  (val outcome (get seen 1))
+  (assert (= done.returncode 0) done.stderr)
+  (val ran outcome.value)
+  (assert (= ran.rc 127) ran)
+  (assert (in "FileNotFoundError" ran.start-error) ran)
+  (assert (in "命令を起こせない" ran.tail) ran))
+
+
+(deftest test-a-stop-sent-to-the-runner-stops-the-command-and-writes-no-result [tmp-path]
+  ;; worker の止め(TERM)は runner が命令の group へ渡し、結果を書かずに 128 + 15 で終わる(入口が既定の扱いで止まった時と同じ)。
+  (val fifo (/ tmp-path "started"))
+  (os.mkfifo fifo)
+  (val log (str (/ tmp-path "command.log")))
+  (val result (/ tmp-path "result"))
+  (<- path (program-file (/ tmp-path "p.json")
+                         (handoff-program #("sh" "-c" (.format "echo up > {}; exec sleep 60" fifo)) (str tmp-path) log {} #() None 2.0)
+                         (! (process-versions os.environ))))
+  (val reader (os.open fifo (| os.O-RDONLY os.O-NONBLOCK)))
+  (val child (subprocess.Popen [HY "-m" "doeff_cluster._worker.entry.job_entry" "task" "--program" path "--result" (str result)]
+                               :cwd ROOT :env (| (dict os.environ) {"PYTHONPATH" ROOT "DOEFF_WORKER_JOB" "entry-probe"})
+                               :stderr subprocess.PIPE :text True))
+  (try
+    (assert (get (select.select [reader] [] [] 60) 0) "命令が 60 秒の内に起きない")
+    (.send-signal child signal.SIGTERM)
+    (val err (get (.communicate child :timeout 30) 1))
+    (assert (= child.returncode 143) err)
+    (assert (in "止めを受けて命令を止めた" err) err)
+    (assert (not (.exists result)) "止めた task の結果が書かれた")
+    (finally
+      (os.close reader)
+      (when (is (.poll child) None) (.kill child)))))

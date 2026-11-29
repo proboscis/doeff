@@ -90,3 +90,43 @@
 
 
 (setv TaskOutcome (| TaskSucceeded TaskFailed))
+
+
+;; exec の引き渡し(ADR-DOE-CLUSTER-001 R3c — 2026-11-30): task の Program は、外の命令 1 本を走らせて終わりを待つだけの仕事を、自分の
+;; doeff の VM の中で待たずに、値 ExecHandoff として返せる。入口(worker/entry/job_entry)は結果を書かずに、doeff を読み込まない標準
+;; library だけの runner(worker/entry/exec_runner)へ exec し、runner が命令を走らせて、終わりを ProcessRan として TaskSucceeded の形で
+;; --result に書く。訳: 待ちの子から分かれた入口は、待ちの子が読み込んだ module と heap の写し(数百 MB)を持ったまま命令の親に残った
+;; (fork-server の子は exec する — 読み込んだ image を持つのは server だけ)。
+(defclass [(dataclass :frozen True)] ExecHandoff []
+  "task の Program が返す、命令 1 本の exec の引き渡し: argv = 命令(頭は PATH で引く名か path)・cwd = 作業 dir・env = 継ぐ環境へ
+   重ねる環境変数(名 → 値)・env-drop = 継ぐ環境から落とす名・timeout-seconds = 上限秒(None = 上限なし — 越えたら止める)・
+   stop-grace-seconds = 止める時の TERM から KILL までの猶予・log-path = 命令の標準出力と標準エラーを足す file・tail-chars = 結果に
+   載せる log の末尾の字数。"
+  (#^ (get tuple #(str ...)) argv)
+  (#^ str cwd)
+  (#^ str log-path)
+  (setv #^ (get dict #(str str)) env (field :default-factory (fn [] {})))
+  (setv #^ (get tuple #(str ...)) env-drop #())
+  (setv #^ (| float None) timeout-seconds None)
+  (setv #^ float stop-grace-seconds 10.0)
+  (setv #^ int tail-chars 1500)
+  (defn #^ None __post-init__ [self]
+    "作る時に形を検める(空の命令・負の秒・負の字数を断る — runner は検め直さない)。"
+    (when (not self.argv) (raise (TypeError "ExecHandoff.argv が空")))
+    (when (and (is-not self.timeout-seconds None) (<= self.timeout-seconds 0))
+      (raise (TypeError "ExecHandoff.timeout-seconds は正の秒か None")))
+    (when (< self.stop-grace-seconds 0) (raise (TypeError "ExecHandoff.stop-grace-seconds が負")))
+    (when (< self.tail-chars 0) (raise (TypeError "ExecHandoff.tail-chars が負")))))
+
+
+(defclass [(dataclass :frozen True)] ProcessRan []
+  "exec の引き渡しの結末(runner が TaskSucceeded の値として --result に書く): argv = 走らせた命令・rc = 終了 code(signal で終わったなら
+   負の番号・起こせなければ 127)・timed-out = 上限秒で止めた・tail = log の末尾・seconds = かかった秒(0.1 秒に丸めた)・log = log の
+   path・start-error = 起こせなかった訳(None = 起こせた)。"
+  (#^ (get tuple #(str ...)) argv)
+  (#^ int rc)
+  (#^ bool timed-out)
+  (#^ str tail)
+  (#^ float seconds)
+  (#^ str log)
+  (setv #^ (| str None) start-error None))

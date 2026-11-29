@@ -46,6 +46,14 @@
 ;;; 子を減らして、job そのものと残りの子を生かす。worker の外の使用量より小さい job を止めない訳は平常の大きさの止めと同じ(不足が
 ;;; worker の外から来た時に、job の子を止めても戻らない)。平常の大きさは問わない(群れの job は止める単位を小さく割るので、平常の
 ;;; 大きさの比べでは止める候補にならず、DANGER のまま機体が止まる)。宣言の内の job(上の宣言の内)には当てない。
+;;; task の今の使いの数え(charged-uses — 2026-11-30): job の名の子 cgroup に置いた task(JobRoot.group)の今の使いは、木の rss の和でなく
+;;; 子の memory.stat の anon + shmem(charged-bytes-of)で数える。訳: 待ちの子から分かれた task の木は、待ちの子が読み込んだ module と heap
+;;; の頁を copy-on-write で分け合い、rss はその頁を process ごとに数える — 木の rss の和は PSS の和の約 3.1 倍で(955/304・799/181 MiB)、
+;;; 書いて写した頁の無い待ちの B だけで 685〜702 MiB を名乗り、task の今の使いと山と coordinator の学ぶ要りを押し上げた。cgroup は頁を
+;;; 最初に触った cgroup に課金するので、待ちの子(共有の子)の頁は task に数わらず、task が書いて写した頁だけが数わる(ADR-DOE-CLUSTER-006 が
+;;; Pod の run に定めた学びの値と同じ数え方 — page cache は数えない)。子の無い task(job の子へ置き分けない worker・子を作れなかった・
+;;; 頼みの cgroup を受けない版の待ちの子から分けた)と、memory.stat を読めない子だけは木の rss の和のまま数え、JobUse.charged が偽になる
+;;; (heartbeat が欄 taskMemoryByTreeRss に名乗る)。止める単位の大きさは今までどおり木の rss で数える(止めの選びは process の木の単位)。
 (require doeff-hy.macros [defk val])
 (require doeff-hy.record [defrecord defenum])
 (val MODULE-TAGS {:context "worker" :role "judgment"})
@@ -110,12 +118,14 @@
   "worker が起こした job の根の process 1 つ(name = job の名・pid = 根の pid — shim か待ちの子から分けた子 A・started-ms = 根を起こした刻
    〔worker の壁の時計の epoch ms — None = 知らない〕・retired-from = 退いた世代の process の退く前の job の名〔退いた process は名を
    変えて走り続ける — None = 退いていない〕・declared-bytes = job の宣言の memory の山〔byte — None = 宣言の外の process。見張りが
-   declared-roots で添える — 頭の註の宣言の内〕)。"
+   declared-roots で添える — 頭の註の宣言の内〕・group = task を置いた job の名の子の cgroup の dir〔None = 子に置いていない — 頭の註の
+   task の今の使いの数え〕)。"
   (#^ str name)
   (#^ int pid)
   (setv #^ (| int None) started-ms None)
   (setv #^ (| str None) retired-from None)
-  (setv #^ (| int None) declared-bytes None))
+  (setv #^ (| int None) declared-bytes None)
+  (setv #^ (| str None) group None))
 
 
 (defk declared-roots [roots declared]
@@ -133,13 +143,15 @@
 
 
 (defrecord JobUse
-  "job 1 つの memory の今(job = job の名・pid = 根の pid・bytes = 根の木の rss の和・processes = 木の process の数・declared-bytes = 根の
-   宣言の memory の山〔JobRoot.declared-bytes — None = 宣言なし〕)。"
+  "job 1 つの memory の今(job = job の名・pid = 根の pid・bytes = 根の木の rss の和か、charged が真なら job の子 cgroup の anon + shmem・
+   processes = 木の process の数・declared-bytes = 根の宣言の memory の山〔JobRoot.declared-bytes — None = 宣言なし〕・charged = bytes を
+   子の cgroup で数えたか〔頭の註の task の今の使いの数え〕)。"
   (#^ str job)
   (#^ int pid)
   (#^ int bytes)
   (#^ int processes)
-  (setv #^ (| int None) declared-bytes None))
+  (setv #^ (| int None) declared-bytes None)
+  (setv #^ bool charged False))
 
 
 (defk within-declared? [job uses]
@@ -403,6 +415,30 @@
   "job ごとの memory の今(JobUse)を、根の木の rss の和で数えるため(walks = _job-walks の答え)。大きい順。"
   (tuple (sorted (gfor w walks (JobUse :job w.root.name :pid w.root.pid :bytes (get w.walk.sizes 0) :processes (get w.walk.counts 0)
                                        :declared-bytes w.root.declared-bytes))
+                 :key (fn [use] #((- use.bytes) use.job)))))
+
+
+(defk charged-bytes-of [text]
+  {:pre [(: text (| str None))] :post [(: % (| int None))] :tags {:context "worker" :role "judgment"}}
+  "cgroup v2 の memory.stat の綴り text(None = 読めない)から anon + shmem の byte を数えるため(頭の註の task の今の使いの数え)。
+   anon の行が無い・数でない時は None(呼び手は木の rss の和に戻る)。shmem の行の無い kernel は anon だけ。"
+  (when (is text None)
+    (return None))
+  (val fields (dfor line (.splitlines text) :setv words (.split line) :if (= (len words) 2) (get words 0) (get words 1)))
+  (val anon (.get fields "anon"))
+  (val shmem (.get fields "shmem" "0"))
+  (if (and (is-not anon None) (.isdigit anon) (.isdigit shmem))
+      (+ (int anon) (int shmem))
+      None))
+
+
+(defk charged-uses [uses charged]
+  {:pre [(: uses tuple) (: charged dict)] :post [(: % tuple)] :tags {:context "worker" :role "judgment"}}
+  "job ごとの memory の今(uses = _uses-of の答え — 木の rss の和)を、job の子 cgroup で数えた byte(charged = #(job の名 根の pid) →
+   anon + shmem — 子を読めた task だけ)で置き換えるため(頭の註の task の今の使いの数え)。置き換えた行は charged が真。大きい順。"
+  (tuple (sorted (gfor use uses
+                       (let [bytes (.get charged #(use.job use.pid))]
+                         (if (is bytes None) use (replace use :bytes bytes :charged True))))
                  :key (fn [use] #((- use.bytes) use.job)))))
 
 

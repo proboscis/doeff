@@ -220,9 +220,11 @@
    置く cgroup の層の CPU の PSI の some の avg10(%— None = 層の無い・読めない・前の版の worker)・cli-cpu-some-avg10 = 上に載る系の
    会話の CLI を置く cgroup の層(clis)の CPU の PSI の some の avg10(%— None = 層の無い・読めない・前の版の worker。task の置き先は
    読まない — 上に載る系の会話の置き先が GET /state で読む)・task-memory-MiB =
-   走っている task ごとの memory の今の使い(task の id → MiB — 見張りの最後の読みの task の木の rss の和。None = 名乗らない〔見張りの
-   読みが古い・測りの前の版の worker〕— 置き先は名乗られない task の要りの全部を予約する)・task-peak-MiB = task ごとの memory の山
-   (task の id → MiB — 見張りの 5 秒ごとの読みの task の木の rss の和の、走り出しからの最大。worker の log の「job の memory の最大」と同じ値で、
+   走っている task ごとの memory の今の使い(task の id → MiB — 見張りの最後の読みの task の job の名の子 cgroup の anon + shmem、子の無い
+   task は木の rss の和。None = 名乗らない〔見張りの読みが古い・測りの前の版の worker〕— 置き先は名乗られない task の要りの全部を
+   予約する)・task-memory-by-tree-rss = その内で木の rss の和で数えた task の id(None = 全部を子 cgroup で数えたか前の版の worker —
+   置き先は読まず GET /state に写す・2026-11-30)・task-peak-MiB = task ごとの memory の山
+   (task の id → MiB — 見張りの 5 秒ごとの読みの task の使い〔task-memory-MiB と同じ数え〕の、走り出しからの最大。worker の log の「job の memory の最大」と同じ値で、
    終わった task も終わりから暫く名乗る。None = 名乗らない〔見張りの読みが古い・前の版の worker〕— core/cluster_policy の task-peaks-noted が
    task の行の山を書く・2026-11-15)・jobs-room-MiB = task を置く cgroup の層
    (jobs)の今の空き(MiB — 層の memory.max − memory.current・負もありうる。None = 名乗らない〔層の無い・線の古い・前の版の worker〕—
@@ -264,6 +266,7 @@
   (setv #^ (| float None) task-cpu-some-avg10 None)
   (setv #^ (| float None) cli-cpu-some-avg10 None)
   (setv #^ (| dict None) task-memory-MiB None)
+  (setv #^ (| (get tuple #(str ...)) None) task-memory-by-tree-rss None)
   (setv #^ (| dict None) task-peak-MiB None)
   (setv #^ (| int None) jobs-room-MiB None)
   (setv #^ (| int None) prepare-wait-MiB None)

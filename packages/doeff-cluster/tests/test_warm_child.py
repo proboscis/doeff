@@ -545,3 +545,85 @@ def test_a_forked_service_relays_notices_moves_to_its_cgroup_and_stops_when_the_
         assert isinstance(refused, Refused) and "fd" in refused.detail, refused
     finally:
         stopped(warm)
+
+
+# 命令が見え方を書いてから関所で待つ小さな script(標準の module だけ — exec の引き渡しの検の命令)。
+HANDOFF_COMMAND = (
+    "import json, os, socket, sys; "
+    "open(sys.argv[1], 'w').write(json.dumps({'pid': os.getpid(), 'ppid': os.getppid()})); "
+    "gate = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); gate.connect(sys.argv[2]); gate.sendall(b'inspected'); "
+    "gate.recv(1); print('handoff command done')"
+)
+
+
+def session_members(leader: int) -> tuple[int, ...]:
+    """session の先頭 leader(分かれた子 A)の session に居る process の pid を並べるため(/proc/<pid>/stat の 6 つ目の欄)。"""
+    members = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            fields = Path(f"/proc/{name}/stat").read_text().rsplit(")", 1)[1].split()
+        except OSError:
+            continue
+        if int(fields[3]) == leader:
+            members.append(int(name))
+    return tuple(sorted(members))
+
+
+def maps_doeff_vm(pid: int) -> bool:
+    """pid の process が doeff の VM(Rust の拡張 doeff_vm)を読み込んでいるか(/proc/<pid>/maps)。"""
+    return "doeff_vm" in Path(f"/proc/{pid}/maps").read_text()
+
+
+@pytest.mark.skipif(not LINUX, reason="/proc の maps と session で木を読む")
+def test_a_task_that_hands_off_a_command_keeps_no_doeff_image_as_the_command_parent(place: Path, start_warm_child: StartWarmChild) -> None:
+    """失敗ケース(ADR-DOE-CLUSTER-001 R3c): 待ちの子から分かれた入口 B は、読み込んだ module と heap の写しを持つ。前の形では B が命令の
+    終わりを自分の doeff の VM の中で待ち、doeff を読み込んだ python が命令の親に残った(本番の task で rss 約 700 MiB)。Program が
+    ExecHandoff を返すと、B は doeff を読み込まない runner へ exec し、命令が走る間の A の session に doeff の VM を読み込んだ process は
+    1 つも無く、命令の親は runner。命令が終わると runner は ProcessRan を TaskSucceeded の形で --result に書く。"""
+    from doeff_cluster import encode_program, process_versions
+    from doeff_cluster._shared.intent.remote_model import ProcessRan, TaskSucceeded
+    from doeff_cluster._shared.protocol.program_codec import decode_outcome
+    from tests.fixtures.entry_programs import handoff_program
+
+    warm = started(place, start_warm_child)
+    try:
+        readied(warm)
+        seen, log, result = place / "command.json", place / "command.log", place / "result"
+        argv = (sys.executable, "-I", "-c", HANDOFF_COMMAND, str(seen), str(place / "gate"))
+        program = place / "p.json"
+        program.write_text(
+            json.dumps(
+                {
+                    "blob": encode_program(handoff_program(argv, str(place), str(log), {}, (), 60.0, 1.0)),
+                    "versions": run(process_versions(os.environ)),
+                }
+            )
+        )
+        gate = gate_opened(place, "gate")
+        request = request_line("h", place, ["task", "--program", str(program), "--result", str(result)], {"DOEFF_WORKER_JOB": "warm-handoff"})
+        answer = asked(warm, request | {"entry": "doeff_cluster._worker.entry.job_entry"})
+        assert isinstance(answer, Forked), answer
+        try:
+            connection = reached(gate)
+            command = json.loads(seen.read_text())
+            members = session_members(answer.pid)
+            assert command["pid"] in members and answer.pid in members, (members, command)
+            runner_cmdline = Path(f"/proc/{command['ppid']}/cmdline").read_bytes()
+            assert b"exec_runner" in runner_cmdline, runner_cmdline
+            loaded = [pid for pid in members if maps_doeff_vm(pid)]
+            assert loaded == [], f"doeff の VM を読み込んだ process が命令の木に残った: {loaded}"
+            connection.close()
+        finally:
+            gate.close()
+        ended(answer)
+        assert (place / "h.exit").read_text() == "0", (place / "h.log").read_text()
+        outcome = decode_outcome(result.read_text())
+        assert isinstance(outcome, TaskSucceeded), outcome
+        ran = outcome.value
+        assert isinstance(ran, ProcessRan), ran
+        assert (ran.argv, ran.rc, ran.timed_out, ran.start_error) == (argv, 0, False, None), ran
+        assert "handoff command done" in ran.tail, ran.tail
+    finally:
+        stopped(warm)

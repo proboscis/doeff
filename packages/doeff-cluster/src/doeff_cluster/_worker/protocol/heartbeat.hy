@@ -140,6 +140,9 @@
    #** (if (is load.prepare-wait-mib None) {} {"prepareWaitMiB" load.prepare-wait-mib})
    ;; task ごとの memory の今の使い(名乗る時だけ — 2026-11-02)。
    #** (if (is load.task-uses None) {} {"taskMemoryMiB" (dfor u load.task-uses u.id u.mib)})
+   ;; 子 cgroup が無く木の rss の和で数えた task の id(在る時だけ — 2026-11-30・worker/core/memory_rules の頭の註の task の今の使いの数え)。
+   #** (let [tree (if (is load.task-uses None) [] (lfor u load.task-uses :if u.tree-rss u.id))]
+         (if tree {"taskMemoryByTreeRss" tree} {}))
    ;; task ごとの memory の山(名乗る時だけ — 2026-11-15。終わった task の最後の山も載る)。
    #** (if (is load.task-peaks None) {} {"taskPeakMiB" (dfor u load.task-peaks u.id u.mib)})
    ;; 常駐の job ごとの CPU の累計と memory の今(名乗る時だけ — 2026-11-10。jobUsesAtMs = 見張りの読みの刻・pssMiB・pssAtMs・

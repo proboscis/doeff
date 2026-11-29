@@ -21,6 +21,11 @@
 ;;; file に書いた後、終わる前に結果を coordinator の POST /tasks/<id>/result へ直に届ける(shared/protocol/task_result の delivered-task-result — #1387:
 ;;; worker の次の heartbeat だけが運ぶ形では、exit 0 から heartbeat までに worker が死ぬと結果が届かず task が 2 度走った)。
 ;;; 届かなければ今までどおり worker が file を読んで heartbeat で運ぶ(coordinator は 2 度目の結果を冪等に受ける)。
+;;; exec の引き渡し(ADR-DOE-CLUSTER-001 R3c — 2026-11-30): task の Program が値 ExecHandoff(shared/intent/remote_model)を返したら、
+;;; 結果を書かず、直の届けもせずに、doeff を読み込まない runner(worker/entry/exec_runner — 標準の module だけ)へ exec する。runner が
+;;; 命令を走らせ、終わりを ProcessRan として TaskSucceeded の形で --result に書いて 0 で終わる(届けは worker の heartbeat が file を
+;;; 運ぶ道)。訳: 待ちの子から分かれた入口が、読み込んだ module と heap の写しを持ったまま命令の終わりまで親に残った。exec に失敗したら、
+;;; その訳を TaskFailed として書く(命令は走らせていない)。
 ;;; 版の違い・file の欠け・解けない Program は、task では TaskFailed(VersionMismatch / RemoteJobFailed)として結果の file に書き、
 ;;; service と probe では理由の 1 行を出して止まる。
 ;;;
@@ -37,7 +42,7 @@
 (import doeff_core_effects [FileFailed ReadText WriteText]
         doeff_core_effects._file_effects [file-done])
 (import doeff_core_effects [os-file-handler])
-(import doeff_cluster._shared.intent.remote_model [TaskSucceeded TaskFailed VersionMismatch RemoteJobFailed])
+(import doeff_cluster._shared.intent.remote_model [TaskSucceeded TaskFailed VersionMismatch RemoteJobFailed ExecHandoff])
 (import doeff_cluster._shared.core.remote_rules [version-diffs diffs-text failed-from])
 (import doeff_cluster._shared.protocol.program_codec [decode-program encode-outcome])
 (import doeff_cluster._foundation.process_versions [this-process-versions])
@@ -136,16 +141,42 @@
   (print (.format "probe: {} を解けた" args.program) :file sys.stderr :flush True))
 
 
+(deff handoff-plan [#^ ExecHandoff handoff #^ str result-path]  ; cannot be a defk: process の入口(Program の外)が exec の組を作る
+  {:pre [(: handoff ExecHandoff) (: result-path str)] :post [(: % object)] :tags {:context "worker" :role "main"}}
+  "Program の返した exec の引き渡しを runner の組(worker/entry/exec_runner の RunPlan)にするため(結果は --result の file に書かせる)。"
+  (import doeff_cluster._worker.entry.exec_runner [RunPlan])
+  (RunPlan :argv (tuple handoff.argv) :cwd handoff.cwd :env (dict handoff.env) :env-drop (tuple handoff.env-drop)
+           :timeout-seconds handoff.timeout-seconds :stop-grace-seconds handoff.stop-grace-seconds :log-path handoff.log-path
+           :tail-chars handoff.tail-chars :result-path result-path))
+
+
+(defn #^ TaskFailed exec-handed-off [#^ str job #^ ExecHandoff handoff #^ str result-path]  ; cannot be a defk: process の入口(Program の外)が exec する
+  "doeff を読み込まない runner へ exec するため(頭の註の exec の引き渡し — 戻らない)。exec に失敗した時だけ、訳を TaskFailed にして返す。"
+  (import doeff_cluster._worker.entry.exec_runner [run-argv])
+  (setv argv (run-argv (handoff-plan handoff result-path)))
+  (print (.format "task: {} → 命令 {} を runner へ exec で渡す" job (get handoff.argv 0)) :file sys.stderr :flush True)
+  (.flush sys.stdout)
+  (.flush sys.stderr)
+  (try
+    (os.execv (get argv 0) argv)
+    (except [error OSError]
+      (failed-from (RemoteJobFailed (.format "runner へ exec できない(命令は走らせていない): {}" error))))))
+
+
 (defn #^ None run-task [#^ argparse.Namespace args]  ; cannot be a defk: process の入口(Program の外)
   "task の入口: 結果を必ず file に書き、終わる前に coordinator へ直に届けてから 0 で終わる(届かなければ worker の heartbeat が file の
    結果を運ぶ)。"
   (setv ctx (context-from-env))
   ;; 待ちの子(warm_child)が fork の前に読み込んだ分は、この process の分と分けて数える。
   (setv compiled-before (hy-compile-count))
-  (setv outcome (task-outcome args.program ctx))
+  (setv ran (task-outcome args.program ctx))
   (print (.format "task: {} の Hy module: 読んだ数 {}・task の compile {}・fork 前の compile {}" ctx.job (hy-module-count)
                   (- (hy-compile-count) compiled-before) compiled-before)
          :file sys.stderr :flush True)
+  ;; exec の引き渡し(頭の註)は戻らない — 戻った時は exec に失敗した訳の TaskFailed。
+  (setv outcome (if (and (isinstance ran TaskSucceeded) (isinstance ran.value ExecHandoff))
+                    (exec-handed-off ctx.job ran.value args.result)
+                    ran))
   (setv encoded (encode-outcome outcome))
   ;; 別名に書いてから置き換える(書きかけを worker に読ませない)— effect WriteText :replace True(答え手 = os-file-handler・#3014)。
   (run (with_handlers [os-file-handler] (file-done (WriteText args.result encoded :replace True))))
