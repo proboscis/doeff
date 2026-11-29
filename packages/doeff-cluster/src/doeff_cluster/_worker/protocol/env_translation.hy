@@ -63,7 +63,7 @@
 (import doeff_core_effects [Ask])
 (import doeff_core_effects [EnvEntry EnvMode ProcessOutcome ReadEnvironment RunProcess StartProcess PollProcess StopProcess ProcessStarted ProcessNotStarted ProcessRunning ProcessExited]
         doeff_core_effects._process_effects [NOT_STARTED_CODE :as _NOT-STARTED-CODE])
-(import doeff_core_effects [PathKind FileFailed PathStat DirEntry LockHeld StatPath ReadText ReadBytes WriteText WriteBytes AppendText MakeDirectory ListDirectory WalkTree LinkFile LinkFiles MakeSymlink RenamePath RemoveTree AcquireLock ReleaseLock ReadDiskFree])
+(import doeff_core_effects [PathKind FileFailed PathStat DirEntry LockHeld StatPath ReadText ReadBytes WriteText WriteBytes AppendText MakeDirectory ListDirectory WalkTree LinkFile LinkFiles MakeSymlink RenamePath RemoveTree AcquireLock TryLock LockBusy ReleaseLock ReadDiskFree])
 ;; uv の子に継がせない変数の型(UV-DROP)・足す変数・native の wheel の錠と build の口の報告の読みは、起動の script(worker/entry/boot_wheel)と
 ;; 共有する定義点 native_wheel の物。
 (import doeff_cluster._shared.core.native_wheel [UV-DROP WHEEL-REPORT-ENV NotReported reported-built uv-environment :as uv-variables wheel-lock])
@@ -334,7 +334,7 @@
 
 (defk locked [path body]
   {:pre [(: path str) (: body Program)] :post [(: % (| MirrorReady WheelReady EnvFailure))]}
-  "錠 path を取って body(Program)を走らせ、放してから body の答えを返すため(mirror は URL ごと・wheel は package ごとの排他)。"
+  "錠 path を取って body(Program)を走らせ、放してから body の答えを返すため(wheel は package ごとの排他 — mirror は mirror-locked)。"
   (<- (MakeDirectory (posixpath.dirname path)))
   (<- got (| LockHeld FileFailed) (AcquireLock path))
   (<- held LockHeld (settled got "錠を取れない"))
@@ -425,14 +425,17 @@
   None)
 
 
-(defk mirror-of [url mirror env]
-  {:pre [(: url str) (: mirror str) (: env tuple)] :post [(: % (| MirrorReady EnvFailure))]}
-  "url の bare mirror を用意する(在ればそのまま・無ければ clone して置き換える)。clone できなければ一時の repo-unreachable。"
+(defk mirror-of [url mirror env notes]
+  {:pre [(: url str) (: mirror str) (: env tuple) (: notes str)] :post [(: % (| MirrorReady EnvFailure))]}
+  "url の bare mirror を用意する(在ればそのまま・無ければ clone して置き換える)。clone できなければ一時の repo-unreachable。
+   clone は repo の全部を取る遅い道なので、始める前に準備の記録へ訳・url・mirror の 1 行を出す。在る mirror の中が壊れていても
+   作り直さない(壊れは fetch と木の置きの失敗として返る — 黙って全部を取り直さない)。"
   (<- kind PathKind (kind-at mirror))
   (if (!= kind PathKind.MISSING)
       (do (<- (touched-mirror mirror))
           (MirrorReady :path mirror))
       (do (<- (MakeDirectory (posixpath.dirname mirror)))
+          (<- (AppendText notes (.format "env: mirror が無いので clone --bare で全部を取る: url={} mirror={}\n" url mirror)))
           (val tmp (+ mirror ".tmp"))
           (<- (remove-if-present tmp))
           (<- cloned CommandResult (git #("clone" "--bare" "--quiet" url tmp) env))
@@ -451,35 +454,119 @@
 (val FETCHED-REF "refs/doeff-env/last-fetched")
 
 
-(defk fetch-commit [mirror commit repo-keys]
-  {:pre [(: mirror str) (: commit str) (: repo-keys dict)] :post [(: % (| FetchState EnvFailure))]}
-  "commit を mirror に揃える(在れば PRESENT・fetch して在れば FETCHED・remote に無ければ MISSING・届かなければ一時の repo-unreachable)。
+(defk mirror-locked [path body notes what]
+  {:pre [(: path str) (: body Program) (: notes str) (: what str)] :post [(: % (| MirrorReady FetchState EnvFailure))]}
+  "mirror の錠 path を取って body を走らせ、放してから答えを返すため(EnsureMirror の clone と FetchCommit の fetch — 同じ mirror への
+   git の書きを 1 本に並べる)。錠を別の準備が持つ時は、待つ前に準備の記録へ訳と what(mirror と commit か url)の 1 行を出す — 黙って
+   別の準備の fetch の終わりまで待たない。"
+  (<- (MakeDirectory (posixpath.dirname path)))
+  (<- tried (| LockHeld LockBusy FileFailed) (TryLock path))
+  (var got tried)
+  (when (isinstance tried LockBusy)
+    (<- (AppendText notes (.format "env: mirror の錠を別の準備が持つので待つ: {}\n" what)))
+    (<- waited (| LockHeld FileFailed) (AcquireLock path))
+    (:= got waited))
+  (<- held LockHeld (settled got "mirror の錠を取れない"))
+  (try
+    (<- answer (| MirrorReady FetchState EnvFailure) body)
+    (finally (<- (ReleaseLock held))))
+  answer)
+
+
+(defk mirror-lock-path [shared-dir mirror]
+  {:pre [(: shared-dir str) (: mirror str)] :post [(: % str)]}
+  "mirror(shared-dir/mirrors/<名>.git)の錠の path を返すため — EnsureMirror が clone を守る url の錠と同じ file(locks/mirror-<名>)。"
+  (posixpath.join shared-dir "locks" (+ "mirror-" (.removesuffix (posixpath.basename mirror) ".git"))))
+
+
+(defk object-count [text]
+  {:pre [(: text str)] :post [(: % tuple)]}
+  "git count-objects -v の出力から #(object の数 byte) を読むため(loose と pack の和 — size は KiB)。読めない欄は 0。"
+  (val fields (dfor line (.splitlines text) :setv parts (.split line ":" 1) :if (= (len parts) 2)
+                    (.strip (get parts 0)) (.strip (get parts 1))))
+  (val n (dfor name #("count" "in-pack" "size" "size-pack") name (if (.isdigit (.get fields name "")) (int (get fields name)) 0)))
+  #((+ (get n "count") (get n "in-pack")) (* 1024 (+ (get n "size") (get n "size-pack")))))
+
+
+(defk mirror-objects [mirror]
+  {:pre [(: mirror str)] :post [(: % tuple)]}
+  "mirror の object の #(数 byte) を読むため(fetch の前と後の差が、その fetch の取った量)。"
+  (<- counted CommandResult (git #("-C" mirror "count-objects" "-v") None))
+  (<- seen tuple (object-count (if (= counted.code 0) counted.stdout "")))
+  seen)
+
+
+(defk measured-fetch [mirror refspec env notes what]
+  {:pre [(: mirror str) (: refspec str) (: env tuple) (: notes str) (: what str)] :post [(: % CommandResult)]}
+  "mirror へ git fetch origin refspec を 1 回打ち、取った量(objects と byte)と秒を準備の記録へ 1 行出すため(what = 行の頭の語)。"
+  (<- before tuple (mirror-objects mirror))
+  (<- started datetime (GetTime))
+  (<- result CommandResult (git #("-C" mirror "fetch" "--quiet" "origin" refspec) env))
+  (<- ended datetime (GetTime))
+  (<- after tuple (mirror-objects mirror))
+  (<- (AppendText notes (.format "env: {}: mirror={} ref={} code={} objects={} bytes={} seconds={:.1f}\n" what mirror refspec result.code
+                                 (- (get after 0) (get before 0)) (- (get after 1) (get before 1))
+                                 (- (.timestamp ended) (.timestamp started)))))
+  result)
+
+
+(defk has-commit [mirror commit]
+  {:pre [(: mirror str) (: commit str)] :post [(: % bool)]}
+  "mirror が commit を持つか。"
+  (<- seen CommandResult (git #("-C" mirror "cat-file" "-e" (+ commit "^{commit}")) None))
+  (= seen.code 0))
+
+
+(defk fetched-under-lock [mirror commit repo-keys notes]
+  {:pre [(: mirror str) (: commit str) (: repo-keys dict) (: notes str)] :post [(: % (| FetchState EnvFailure))]}
+  "mirror の錠を持つ間に commit を揃えるため(fetch-commit の中身)。錠を待つ間に別の準備が同じ commit を取っていれば fetch を打たない。
    先に commit 1 つを fetch し、それで取れれば終える。取れない時だけ全部の head を取り直す(commit で引けない remote のため)— 前は取れても
    全部の head を取り、head の多い repo(1 万 5 千本)の新しい版の度に網の往復と ref の書きが 1 回増えた。
    commit 1 つの fetch は ref を動かさないので、取れた commit を FETCHED-REF で指す。git の交渉は ref の先から have を出すので、指さないと
    mirror の ref は最後に全部の head を取った時のまま古くなり、fetch の度にその時からの歴史を取り直した(head 1 万 5 千本の repo で
    ref が 1 週間古い mirror — 1 commit の fetch が 35,099 objects・75 MB・114 秒。指すと次の fetch は 3 秒)。指せなくても fetch は
-   済んでいるので準備は止めない。"
-  (<- first CommandResult (git #("-C" mirror "cat-file" "-e" (+ commit "^{commit}")) None))
-  (if (= first.code 0)
-      FetchState.PRESENT
-      (do (<- url-read CommandResult (git #("-C" mirror "config" "--get" "remote.origin.url") None))
-          (val url (.strip url-read.stdout))
-          (<- env tuple (git-environment (.get repo-keys url "")))
-          (<- (git #("-C" mirror "fetch" "--quiet" "origin" commit) env))
-          (<- by-commit CommandResult (git #("-C" mirror "cat-file" "-e" (+ commit "^{commit}")) None))
-          (if (= by-commit.code 0)
-              (do (<- (git #("-C" mirror "update-ref" FETCHED-REF commit) None))
-                  FetchState.FETCHED)
-              (do (<- all-heads CommandResult (git #("-C" mirror "fetch" "--quiet" "origin" "+refs/heads/*:refs/heads/*") env))
-                  (<- again CommandResult (git #("-C" mirror "cat-file" "-e" (+ commit "^{commit}")) None))
-                  (<- detail str (tail-of all-heads))
-                  (cond
-                    (= again.code 0) FetchState.FETCHED
-                    (and (!= all-heads.code 0) (.search NETWORK-PATTERN detail))
-                    (EnvFailure :kind EnvFailureKind.REPO-UNREACHABLE :retryable True
-                                :detail (.format "{} から fetch できない: {}" url detail))
-                    True FetchState.MISSING))))))
+   済んでいるので準備は止めないが、次の fetch が古い have から取り直すので記録の行に出す。全部の head の fetch も始める前に行を出す。"
+  (<- present bool (has-commit mirror commit))
+  (when present
+    (<- (AppendText notes (.format "env: fetch しない(錠を待つ間に別の準備が取った): mirror={} commit={}\n" mirror commit)))
+    (return FetchState.PRESENT))
+  (<- url-read CommandResult (git #("-C" mirror "config" "--get" "remote.origin.url") None))
+  (val url (.strip url-read.stdout))
+  (<- env tuple (git-environment (.get repo-keys url "")))
+  (<- (measured-fetch mirror commit env notes "fetch"))
+  (<- by-commit bool (has-commit mirror commit))
+  (if by-commit
+      (do (<- marked CommandResult (git #("-C" mirror "update-ref" FETCHED-REF commit) None))
+          (when (!= marked.code 0)
+            (<- detail str (tail-of marked))
+            (<- (AppendText notes (.format "env: {} を進められない(次の fetch は古い ref の have から取り直す): mirror={} commit={} {}\n"
+                                           FETCHED-REF mirror commit detail))))
+          FetchState.FETCHED)
+      (do (<- (AppendText notes (.format "env: commit 1 つの fetch で取れないので全部の head を取り直す: mirror={} commit={}\n" mirror commit)))
+          (<- all-heads CommandResult (measured-fetch mirror "+refs/heads/*:refs/heads/*" env notes "全部の head の fetch"))
+          (<- again bool (has-commit mirror commit))
+          (<- detail str (tail-of all-heads))
+          (cond
+            again FetchState.FETCHED
+            (and (!= all-heads.code 0) (.search NETWORK-PATTERN detail))
+            (EnvFailure :kind EnvFailureKind.REPO-UNREACHABLE :retryable True
+                        :detail (.format "{} から fetch できない: {}" url detail))
+            True FetchState.MISSING))))
+
+
+(defk fetch-commit [mirror commit repo-keys lock notes]
+  {:pre [(: mirror str) (: commit str) (: repo-keys dict) (: lock str) (: notes str)] :post [(: % (| FetchState EnvFailure))]}
+  "commit を mirror に揃える(在れば PRESENT・fetch して在れば FETCHED・remote に無ければ MISSING・届かなければ一時の repo-unreachable)。
+   在れば錠も fetch も無しで答える(記録に fetch しない行を出す)。無ければ mirror の錠 lock(EnsureMirror の url の錠と同じ)を取って
+   fetched-under-lock — 同じ mirror への fetch は 1 本に並び、同じ commit を待つ準備は先の fetch の取った commit を使う(2026-11-17 —
+   HDD の上の mirror への fetch が並んで disk を取り合い、準備が上限で止められた)。錠を別の準備が持つ時は、待つ前に記録へ行を出す。"
+  (<- present bool (has-commit mirror commit))
+  (if present
+      (do (<- (AppendText notes (.format "env: fetch しない(commit は mirror に在る): mirror={} commit={}\n" mirror commit)))
+          FetchState.PRESENT)
+      (do (<- answer (| FetchState EnvFailure)
+              (mirror-locked lock (fetched-under-lock mirror commit repo-keys notes) notes (.format "mirror={} commit={}" mirror commit)))
+          answer)))
 
 
 (defrecord PathChange
@@ -1524,13 +1611,14 @@
     (<- name str (digest16 chosen))
     (<- env tuple (git-environment (.get repo-keys chosen "")))
     (<- answer (| MirrorReady EnvFailure)
-        (locked (posixpath.join shared-dir "locks" (+ "mirror-" name))
-                (mirror-of chosen (posixpath.join shared-dir "mirrors" (+ name ".git")) env)))
+        (mirror-locked (posixpath.join shared-dir "locks" (+ "mirror-" name))
+                       (mirror-of chosen (posixpath.join shared-dir "mirrors" (+ name ".git")) env notes) notes (.format "url={}" chosen)))
     (resume answer))
 
   (FetchCommit [mirror commit]
     (<- (touched-mirror mirror))
-    (<- answer (| FetchState EnvFailure) (fetch-commit mirror commit repo-keys))
+    (<- lock str (mirror-lock-path shared-dir mirror))
+    (<- answer (| FetchState EnvFailure) (fetch-commit mirror commit repo-keys lock notes))
     (resume answer))
 
   (MaterializeTree [mirror commit dest source]

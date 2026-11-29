@@ -22,7 +22,7 @@
 (import doeff_cluster._worker.protocol.env_translation [editable-dirs hy-dist-version SHARED-SCRIPT-HEAD])
 (import posixpath)
 (import doeff_core_effects [ReadMemoryFiles MemoryFiles])
-(import doeff_core_effects [ListDirectory WriteText RemoveTree MakeDirectory FileFailed])
+(import doeff_core_effects [ListDirectory WriteText ReadText RemoveTree MakeDirectory FileFailed AcquireLock ReleaseLock LockHeld])
 (import doeff_core_effects [state])
 (import doeff_core_effects [Spawn Task Gather])
 (import doeff_time [SimClock sim-time-handler GetMonotonic Delay])
@@ -1466,3 +1466,163 @@
     (<- overdue bool (prepare-overdue before after limits))
     (assert (not overdue) (.format "印の間が {} 秒空いた" (- after before))))
   (assert after-tree))
+
+
+;; --- mirror の fetch を 1 本に並べる・取った量の記録・遅い道の行(2026-11-17 — HDD の上の mirror へ fetch が並んで disk を取り合い、
+;; 準備が上限で止められた)---------------------------------------------------------------------------------------------------
+;; 同じ mirror への commit の fetch は mirror の錠の中で 1 本ずつ打ち、錠を待つ間に同じ commit を取った準備の後の準備は fetch を打たない。
+;; commit が mirror に在る準備は fetch を 0 回打つ。fetch ごとに取った量と秒、fetch を打たずに済んだ準備、遅い道(clone・全部の head の
+;; fetch・ref を進められない・錠を待つ)を、git の命令を始める前に準備の記録の 1 行に出す。反例 = 直す前の形(錠の外で fetch・記録の
+;; 行なし)は、並んだ 2 つの準備が同じ commit を 2 回 fetch して赤。
+
+(defk notes-with [notes words]
+  {:pre [(: notes tuple) (: words str)] :post [(: % tuple)]}
+  "記録の行のうち words を含む物。"
+  (tuple (gfor n notes :if (in words n) n)))
+
+
+(defk mirror-path-of [url]
+  {:pre [(: url str)] :post [(: % str)]}
+  "url の模擬の mirror の dir(mirror の remote-url の file から引く)。"
+  (<- mirrors dict (files-under "/state/mirrors"))
+  (posixpath.dirname (next (gfor [path text] (.items mirrors) :if (and (.endswith path "/remote-url") (= text url)) path))))
+
+
+(defk fetching-holder [mirror commit seconds]
+  {:pre [(: mirror str) (: commit str) (: seconds float)] :post [(: % None)]}
+  "別の準備の fetch の代役: mirror の錠を取り、後の準備が錠を待ち始める(待つ行を記録に出す)まで fetch を続け(seconds ごとに記録を
+   読む・仮想の時間)、commit を mirror に取って錠を放す。"
+  (<- held LockHeld (AcquireLock (posixpath.join "/state/locks" (+ "mirror-" (.removesuffix (posixpath.basename mirror) ".git")))))
+  (var waiting False)
+  (var rounds 0)
+  (while (and (not waiting) (< rounds 1000))
+    (:= rounds (+ rounds 1))
+    (<- (Delay seconds))
+    (<- log EnvWorldLog (read-world-log))
+    (<- told tuple (notes-with log.notes "mirror の錠を別の準備が持つので待つ"))
+    (:= waiting (bool told)))
+  (<- fetched (| str FileFailed) (ReadText (posixpath.join mirror "fetched")))
+  (<- (WriteText (posixpath.join mirror "fetched") (+ fetched commit "\n")))
+  (<- (ReleaseLock held))
+  None)
+
+
+(defk concurrent-fetch-scenario []
+  {:pre [] :post [(: % bool)] :tags {:context "runtime-env" :role "program"}}
+  "mirror を作った後に、別の準備が mirror の錠を持って app-2 を fetch している間に、app-2 を待つ準備を始める筋: 後の準備は錠を待つ前に
+   行を出し(mirror を揃える所で — 錠は clone と fetch で同じ)、錠を取った後に commit を読み直して fetch を打たない。"
+  (<- env-1 RuntimeEnv (env-of "app-1" "lib-1" LOCK))
+  (<- first (prepare env-1 #()))
+  (assert (isinstance first EnvReady) first)
+  (<- before EnvWorldLog (read-world-log))
+  (<- app-2 str (sha-of "app-2"))
+  (<- mirror str (mirror-path-of APP-URL))
+  (<- env-2 RuntimeEnv (env-of "app-2" "lib-1" LOCK))
+  (<- holder Task (Spawn (fetching-holder mirror app-2 1.0)))
+  (<- waiter Task (Spawn (prepare env-2 #())))
+  (<- results list (Gather holder waiter))
+  (<- after EnvWorldLog (read-world-log))
+  (assert (isinstance (get results 1) EnvReady) results)
+  (val notes (cut after.notes (len before.notes) None))
+  (assert (= (- after.fetches before.fetches) 0) #("錠の中で別の準備が取った commit は fetch しない" notes))
+  (<- waited tuple (notes-with notes (.format "mirror の錠を別の準備が持つので待つ: url={}" APP-URL)))
+  (assert (= (len waited) 1) #("後の準備は錠を待つ前に行を出す" notes))
+  (<- shared tuple (notes-with notes (.format "fetch しない(commit は mirror に在る): mirror={} commit={}" mirror app-2)))
+  (assert (= (len shared) 1) #("後の準備は先の fetch が取った commit を使う" notes))
+  (assert (< (.index notes (get waited 0)) (.index notes (get shared 0))) notes)
+  True)
+
+
+(defk fetch-lines-scenario []
+  {:pre [] :post [(: % bool)] :tags {:context "runtime-env" :role "program"}}
+  "fetch ごとに取った量と秒の 1 行を出す筋(mirror を作った後に新しい app の commit を取る)。"
+  (<- env-1 RuntimeEnv (env-of "app-1" "lib-1" LOCK))
+  (<- first (prepare env-1 #()))
+  (assert (isinstance first EnvReady) first)
+  (<- before EnvWorldLog (read-world-log))
+  (<- app-2 str (sha-of "app-2"))
+  (<- env-2 RuntimeEnv (env-of "app-2" "lib-1" LOCK))
+  (<- second (prepare env-2 #()))
+  (assert (isinstance second EnvReady) second)
+  (<- after EnvWorldLog (read-world-log))
+  (val notes (cut after.notes (len before.notes) None))
+  (assert (= (- after.fetches before.fetches) 1) notes)
+  (<- mirror str (mirror-path-of APP-URL))
+  (<- lines tuple (notes-with notes (.format "fetch: mirror={} ref={} code=0 objects=1 bytes=1024 seconds=30.0" mirror app-2)))
+  (assert (= (len lines) 1) #("fetch の行は取った量と秒を持つ" notes))
+  True)
+
+
+(deftest test-each-fetch-is-logged-with-what-it-took
+  (<- world EnvWorld (base-world))
+  (<- ok bool (run-in-world (replace world :fetch-seconds 30.0) (fetch-lines-scenario)))
+  (assert ok))
+
+
+(deftest test-two-preparations-waiting-for-one-commit-fetch-it-once
+  (<- world EnvWorld (base-world))
+  (<- ok bool (run-in-world world (concurrent-fetch-scenario)))
+  (assert ok))
+
+
+(defk present-commits-scenario []
+  {:pre [] :post [(: % bool)] :tags {:context "runtime-env" :role "program"}}
+  "mirror を clone する準備の後に、同じ commit を持つ別の root の準備をする筋: clone は 1 回目だけで、2 回目は fetch を 0 回打つ。"
+  (<- env-1 RuntimeEnv (env-of "app-1" "lib-1" LOCK))
+  (<- first (prepare env-1 #()))
+  (assert (isinstance first EnvReady) first)
+  (<- middle EnvWorldLog (read-world-log))
+  (<- clones tuple (notes-with middle.notes "mirror が無いので clone --bare で全部を取る"))
+  (assert (= (len clones) 2) #("clone の前に repo ごとに 1 行" middle.notes))
+  (assert (in (.format "url={} mirror=" APP-URL) (get clones 0)) clones)
+  (<- env-2 RuntimeEnv (env-of "app-1" "lib-1" LOCK :roots #("app/.")))
+  (<- second (prepare env-2 #()))
+  (assert (isinstance second EnvReady) second)
+  (<- after EnvWorldLog (read-world-log))
+  (val notes (cut after.notes (len middle.notes) None))
+  (assert (= #((- after.fetches middle.fetches) (- after.clones middle.clones)) #(0 0)) notes)
+  (<- skipped tuple (notes-with notes "fetch しない(commit は mirror に在る)"))
+  (assert (= (len skipped) 2) #("fetch を打たずに済んだ repo ごとに 1 行" notes))
+  (<- cloned tuple (notes-with notes "clone --bare"))
+  (assert (not cloned) notes)
+  True)
+
+
+(deftest test-a-preparation-whose-commits-are-in-the-mirror-fetches-nothing
+  (<- world EnvWorld (base-world))
+  (<- ok bool (run-in-world world (present-commits-scenario)))
+  (assert ok))
+
+
+(defk slow-paths-scenario []
+  {:pre [] :post [(: % bool)] :tags {:context "runtime-env" :role "program"}}
+  "遅い道の行: ref を進められない時と、commit 1 つの fetch で取れずに全部の head を取り直す時に、それぞれ訳・mirror・commit の行を
+   その git の命令の前に出す。"
+  (<- env-1 RuntimeEnv (env-of "app-1" "lib-1" LOCK))
+  (<- first (prepare env-1 #()))
+  (assert (isinstance first EnvReady) first)
+  (<- marks EnvWorldLog (read-world-log))
+  (<- refused tuple (notes-with marks.notes "refs/doeff-env/last-fetched を進められない(次の fetch は古い ref の have から取り直す)"))
+  (assert (= (len refused) 2) #("ref を書けない fetch ごとに 1 行" marks.notes))
+  (<- app-1 str (sha-of "app-1"))
+  (assert (in app-1 (get refused 0)) refused)
+  (<- unpushed RuntimeEnv (env-of "app-unpushed" "lib-1" LOCK))
+  (<- failure EnvFailure (failure-of unpushed))
+  (assert (= failure.kind EnvFailureKind.COMMIT-MISSING) failure)
+  (<- after EnvWorldLog (read-world-log))
+  (val notes (cut after.notes (len marks.notes) None))
+  (assert (= (- after.head-fetches marks.head-fetches) 1) notes)
+  (<- told tuple (notes-with notes (.format "commit 1 つの fetch で取れないので全部の head を取り直す: mirror=")))
+  (assert (= (len told) 1) notes)
+  (<- unpushed-sha str (sha-of "app-unpushed"))
+  (assert (in unpushed-sha (get told 0)) told)
+  (<- measured tuple (notes-with notes "全部の head の fetch: mirror="))
+  (assert (= (len measured) 1) notes)
+  (assert (< (.index notes (get told 0)) (.index notes (get measured 0))) #("行は全部の head の fetch を始める前" notes))
+  True)
+
+
+(deftest test-each-slow-fetch-path-is-told-before-it-starts
+  (<- world EnvWorld (base-world))
+  (<- ok bool (run-in-world (replace world :mark-refused True) (slow-paths-scenario)))
+  (assert ok))
