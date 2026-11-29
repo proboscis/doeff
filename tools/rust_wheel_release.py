@@ -9,6 +9,7 @@ An asset with the same name is never overwritten (if it exists, nothing is uploa
 After uploading, if the assets exceed KEEP_ASSETS, the oldest are deleted (a release holds at most 1000 assets).
 
 Usage: python tools/rust_wheel_release.py --tag rust-wheels --python 3.14t packages/doeff-vm packages/doeff-linter ...
+(the workflow runs it once per consuming ABI -- 3.14t and 3.14; a built or fetched wheel whose CPython ABI tag differs from --python stops the run before uploading)
 (requires env GH_TOKEN and GITHUB_REPOSITORY, which Actions provides)
 """
 
@@ -73,6 +74,25 @@ def _build(package: Path, python: str, store: Path) -> tuple[Reported, ...]:
     return tuple(Reported(project=row["project"], wheel=Path(row["wheel"]), source=row["source"]) for row in rows)
 
 
+def _wanted_abi(python: str) -> str:
+    """The CPython ABI tag a `--python` request must build (`3.14t` -> `cp314t`, `3.14` -> `cp314`)."""
+    threaded = python.endswith("t")
+    version = python.removesuffix("t").split(".")
+    return f"cp{version[0]}{version[1]}{'t' if threaded else ''}"
+
+
+def _abi_mismatch(reported: Reported, python: str) -> str | None:
+    """Say in one line whether a reported wheel carries a CPython ABI other than the requested one (uv can resolve `--python 3.14` to an
+    installed 3.14t; a 3.14t wheel reported as the cp314 run's result would be uploaded or reported as "already in the store" under the wrong
+    ABI, and the cp314 consumers would keep getting 404). Wheels with no CPython ABI (`none`, `abi3`) are accepted. None = matches."""
+    abis = set(reported.wheel.name.removesuffix(".whl").split("-")[-2].split("."))
+    cpython = {abi for abi in abis if abi.startswith("cp")}
+    wanted = _wanted_abi(python)
+    if not cpython or wanted in cpython:
+        return None
+    return f"{reported.wheel.name} has ABI {'.'.join(sorted(abis))}, not {wanted} requested by --python {python}"
+
+
 def _upload(repo: str, tag: str, reported: Reported) -> None:
     """Upload the wheel the backend built under its asset name. If the same name already exists, report it without overwriting (another run with the same key uploaded first)."""
     with tempfile.TemporaryDirectory(prefix="rust-wheel-asset-") as work:
@@ -102,13 +122,16 @@ def _prune(repo: str, tag: str) -> None:
 def main(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(description="Upload doeff Rust package wheels to the store (release rust-wheels)")
     parser.add_argument("--tag", required=True, help="tag of the store release (rust-wheels)")
-    parser.add_argument("--python", required=True, help="Python to build with (same ABI as the consuming venv, 3.14t)")
+    parser.add_argument("--python", required=True, help="Python to build with (one consuming ABI per run: 3.14t or 3.14 -- the workflow runs both)")
     parser.add_argument("packages", nargs="+", type=Path, help="package dirs to run through the build backend")
     args = parser.parse_args(argv)
     repo = os.environ["GITHUB_REPOSITORY"]
     _ensure_release(repo, args.tag)
     with tempfile.TemporaryDirectory(prefix="rust-wheel-store-") as store:
         reported = tuple(row for package in args.packages for row in _build(package, args.python, Path(store)))
+        mismatched = [problem for row in reported if (problem := _abi_mismatch(row, args.python)) is not None]
+        if mismatched:
+            sys.exit("rust_wheel_release: not uploading - " + "; ".join(mismatched))
         for row in reported:
             if row.source == "built":
                 _upload(repo, args.tag, row)

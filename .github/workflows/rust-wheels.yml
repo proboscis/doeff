@@ -1,8 +1,10 @@
 # Uploads wheels of doeff's Rust packages to off-machine storage (the public release rust-wheels) — this workflow is the only writer
 # of that storage (addendum to ADR-DOE-BUILD-001 R5; design docs/design/rust-wheel-distribution). The reader is the build backend
-# tools/doeff_cargo_backend.py (before building, it fetches wheels whose key is not in the local cache). Builds target the same
-# Python 3.14t as the consuming venv, Linux x86_64, ubuntu-24.04 (glibc 2.39 — the key includes the libc version, so machines with a
-# different glibc do not fetch and build locally instead).
+# tools/doeff_cargo_backend.py (before building, it fetches wheels whose key is not in the local cache). Builds target both consuming
+# Pythons -- 3.14t (doeff's own venv) and 3.14 / cp314 (consumers on a non-free-threaded 3.14, which got 404 from this store while only
+# 3.14t was built) -- Linux x86_64, ubuntu-24.04 (glibc 2.39 -- the key includes the libc
+# version and the Python ABI, so the two ABIs are separate keys and machines with a different glibc build locally instead). One matrix job
+# per ABI with fail-fast off: a failed ABI fails the run, and the other ABI's upload still finishes with its own log.
 name: Rust wheels to the build store
 
 on:
@@ -29,6 +31,10 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.14t", "3.14"]
     steps:
       # Full history: doeff-linter's key and `--version` hold the last commit that changed its key files (ADR-DOE-BUILD-001 R4d), which a
       # shallow checkout cannot see (it would name HEAD, and the wheel's key would match no checkout with history).
@@ -41,5 +47,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
-          uv run --no-project --python 3.14t python tools/rust_wheel_release.py --tag rust-wheels --python 3.14t
+          uv run --no-project --python ${{ matrix.python }} python tools/rust_wheel_release.py --tag rust-wheels --python ${{ matrix.python }}
           packages/doeff-vm packages/doeff-linter packages/doeff-indexer packages/doeff-effect-analyzer
