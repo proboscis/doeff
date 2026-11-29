@@ -2,7 +2,8 @@
 //!
 //! - `cohesion --files <path>…` measures files of the work tree (relative to `--repo`, default the current dir): `{"modules": [<ModuleCohesion>…]}`;
 //! - `cohesion --base <commit> [--index | --head <commit>] --paths <path>…` measures each changed .py/.hy/.rs path at the base and after the change, and names
-//!   the entities the change touched (new, or their text differs) and the findings on them the base did not have;
+//!   the entities the change touched (new, or their text differs) and the findings on them the base did not have (a k of `split-function`,
+//!   `split-type` or `module-islands` counts only when it rose above the base's or the base had none: a kept or lowered k is not new);
 //! - `--include-meso` (before `--paths`) adds the meso findings of the crates the changed .rs paths are in to the same `new_findings` (`meso`): without it the
 //!   JSON and the `kind` words are what they were, so a reader that refuses unknown words is not broken by the flag existing.
 //!
@@ -62,7 +63,7 @@ struct ChangedEntry {
     before: Option<BeforeCounts>,
     /// The entities the change touched: `<kind>:<name>` (the module is `module:<path>`).
     touched: Vec<String>,
-    /// The findings on the touched entities that the base did not have.
+    /// The findings on the touched entities that the base did not have (a count finding: only a k above the base's, or one the base had not).
     new_findings: Vec<Finding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -94,20 +95,21 @@ fn kind_name(kind: EntityKind) -> &'static str {
     }
 }
 
-/// The findings of a module's measures, keyed by the entity they are on.
-fn findings(m: &ModuleCohesion) -> Vec<Finding> {
+/// The findings of a module's measures, keyed by the entity they are on, each with the count it reads (the k of `split-function`, `split-type` and
+/// `module-islands`; None for the other kinds, which are compared whole).
+fn findings(m: &ModuleCohesion) -> Vec<(Finding, Option<usize>)> {
     let mut out = Vec::new();
     let at = |kind: EntityKind, name: &str| format!("{}:{}", kind_name(kind), name);
     for f in m.functions.iter().filter(|f| f.folded_into.is_none()) {
         let entity = at(EntityKind::Function, &f.name);
         if f.k_fn >= 2 {
-            out.push(Finding { entity: entity.clone(), kind: "split-function", detail: format!("k_fn={}", f.k_fn) });
+            out.push((Finding { entity: entity.clone(), kind: "split-function", detail: format!("k_fn={}", f.k_fn) }, Some(f.k_fn)));
         }
-        out.extend(f.carrier_branches.iter().map(|b| Finding { entity: entity.clone(), kind: "carrier-branch", detail: b.read.clone() }));
-        out.extend(f.mode_params.iter().map(|p| Finding { entity: entity.clone(), kind: "mode-param", detail: p.name.clone() }));
+        out.extend(f.carrier_branches.iter().map(|b| (Finding { entity: entity.clone(), kind: "carrier-branch", detail: b.read.clone() }, None)));
+        out.extend(f.mode_params.iter().map(|p| (Finding { entity: entity.clone(), kind: "mode-param", detail: p.name.clone() }, None)));
     }
     for t in m.types.iter().filter(|t| t.k_type_star >= 2) {
-        out.push(Finding { entity: at(EntityKind::Type, &t.name), kind: "split-type", detail: format!("k_type*={}", t.k_type_star) });
+        out.push((Finding { entity: at(EntityKind::Type, &t.name), kind: "split-type", detail: format!("k_type*={}", t.k_type_star) }, Some(t.k_type_star)));
     }
     for spec in &m.responsibility {
         let kind = match spec.problem {
@@ -116,12 +118,23 @@ fn findings(m: &ModuleCohesion) -> Vec<Finding> {
             Some(SpecProblem::Vague) => "vague-spec",
             None => continue,
         };
-        out.push(Finding { entity: at(spec.entity, &spec.name), kind, detail: spec.detail.clone().unwrap_or_default() });
+        out.push((Finding { entity: at(spec.entity, &spec.name), kind, detail: spec.detail.clone().unwrap_or_default() }, None));
     }
     if m.module.k_mod_star >= 2 {
-        out.push(Finding { entity: at(EntityKind::Module, &m.path), kind: "module-islands", detail: format!("k_mod*={}", m.module.k_mod_star) });
+        let finding = Finding { entity: at(EntityKind::Module, &m.path), kind: "module-islands", detail: format!("k_mod*={}", m.module.k_mod_star) };
+        out.push((finding, Some(m.module.k_mod_star)));
     }
     out
+}
+
+/// Whether a finding after the change is one the base did not have: a count finding is new when the base had no count for its entity and kind or a
+/// smaller one (kept or lowered counts pass, so a change that lowers a k is not refused for the k it left); any other finding is new when the base had
+/// no equal one.
+fn added(old: &[(Finding, Option<usize>)], finding: &Finding, count: Option<usize>) -> bool {
+    match count {
+        Some(k) => !old.iter().any(|(f, was)| f.entity == finding.entity && f.kind == finding.kind && was.is_some_and(|was| k <= was)),
+        None => !old.iter().any(|(f, _)| f == finding),
+    }
 }
 
 /// The entities of a module with their text (methods as `Type.method`).
@@ -159,8 +172,9 @@ fn changed_entry(change: &Change) -> ChangedEntry {
     if was != Some(now) {
         touched.insert(format!("module:{}", rel));
     }
-    let old: BTreeSet<Finding> = before_measures.as_ref().map(findings).unwrap_or_default().into_iter().collect();
-    entry.new_findings = findings(&after).into_iter().filter(|f| touched.contains(&f.entity) && !old.contains(f)).collect();
+    let old = before_measures.as_ref().map(findings).unwrap_or_default();
+    entry.new_findings =
+        findings(&after).into_iter().filter(|(f, k)| touched.contains(&f.entity) && added(&old, f, *k)).map(|(f, _)| f).collect();
     entry.before = before_measures.map(|m| BeforeCounts { k_mod_star: m.module.k_mod_star, counts: m.counts });
     entry.touched = touched.into_iter().collect();
     entry.after = Some(after);
