@@ -59,7 +59,7 @@
 ;; the derivation lists the factory.
 (import doeff_core_effects [subprocess-handler metered-offloaded-subprocess-handler])
 (import doeff_core_effects [scripted-process-handler])
-(import doeff_core_effects [ForkFromWarm PollWarmChild SignalWarmChild WriteWarmChildInput])
+(import doeff_core_effects [ForkFromWarm PollWarmChild SignalWarmChild TakeWarmChild WriteWarmChildInput])
 (import doeff_core_effects [os-warm-process-handler])
 (import doeff_core_effects [scripted-warm-process-handler])
 (import doeff_core_effects [ReadProcTable SignalPid])
@@ -278,10 +278,10 @@
 
 (defdomain doeff-warm-process
   :title "Warm-child vocabulary - asking an already-loaded child process to work, and reading its end"
-  :effects [ForkFromWarm PollWarmChild SignalWarmChild WriteWarmChildInput]
+  :effects [ForkFromWarm PollWarmChild SignalWarmChild TakeWarmChild WriteWarmChildInput]
   :handlers [os-warm-process-handler scripted-warm-process-handler]
   :adrs ["ADR-DOE-DOMAIN-001"]
-  :docs "os-warm-process-handler (real - asks the warm child through its unix socket, and reads / sends after checking against the /proc start-ticks) and scripted-warm-process-handler (no I/O, scripted) answer all 4 effects (WriteWarmChildInput writes to the input pipe of a child requested with hold-input). A requested child is not a child of the requester, so its end cannot be read with PollProcess of the child-process vocabulary (doeff-process) - read it with this vocabulary.")
+  :docs "os-warm-process-handler (real - asks the warm child through its unix socket, and reads / sends after checking against the /proc start-ticks) and scripted-warm-process-handler (no I/O, scripted) answer all 5 effects (WriteWarmChildInput writes to the input pipe of a child requested with hold-input or taken over with TakeWarmChild). A requested child is not a child of the requester, so its end cannot be read with PollProcess of the child-process vocabulary (doeff-process) - read it with this vocabulary.")
 
 
 (defdomain doeff-proc-table

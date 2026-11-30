@@ -19,6 +19,8 @@
 ;;;                      notice-env   = the name of the environment variable that passes to the entry point the fd number of the read end of the notice pipe through which A relays input lines (None = no relay).
 ;;;                      orphan-seconds = the seconds to wait for the entry point to end by itself, treating EOF on A's input (requester gone) as a retreat (None = stop immediately on EOF --
 ;;;                                     the same function as --orphan-seconds of the container shim).
+;;;                      owner-socket = the unix socket path child A's watch serves besides its input, so that a later requester can take the child over
+;;;                                     with TakeWarmChild (None = no owner socket).
 ;;;   WriteWarmChildInput Writes text to the input pipe of a child asked with hold-input, and returns without waiting. Answer = WarmInputWritten (delivered = whether it was written --
 ;;;                    nothing is written for an ended child, a reused pid, a child whose pipe is not held, a pipe with no reader, or a full pipe).
 ;;;   PollWarmChild    Asks about the requested child's state exactly once. Answer = WarmRunning (a process with the same start-ticks exists and has not ended),
@@ -27,6 +29,12 @@
 ;;;                    never sent to someone else's process), or ProcessSignalRefused (process_effects.hy -- the OS refused the send, EPERM. The child keeps running.
 ;;;                    Example = a machine where AppArmor denies signals between processes inside a container). The end is read with PollWarmChild: TERM is not caught by child A, which writes the entry point's end (-15) to the exit
 ;;;                    file; KILL takes A down with it, so there is no exit file and the result is WarmLost.
+;;;   TakeWarmChild    Take over a running child that a previous requester started and that serves an owner socket of its own (the doeff-cluster
+;;;                    worker's next generation adopting a job — the containerd-shim form). Only when the pair of pid and start-ticks still runs, the requester
+;;;                    makes a new input pipe, sends line with the read end attached (fd passing over the unix socket, as a hold-input request), and on the
+;;;                    answer TAKE-ACCEPTED holds the write end as for hold-input: WriteWarmChildInput, PollWarmChild, SignalWarmChild and AwaitWarmChildExit then
+;;;                    name the child as if this requester had asked for it. Answer = WarmTaken, or WarmRefused (the child is gone, no socket, connection
+;;;                    refused, another answer, the deadline WARM-ANSWER-SECONDS expired).
 ;;;   AwaitWarmChildExit Waits until the requested child ends (#3871 -- consumer = the wait between rounds of the doeff-cluster worker). Answer = ProcessEnded
 ;;;                    (process_effects.hy -- ended, reused, or gone. The exit code is read later by PollWarmChild). The child is named by the pair of pid and start-ticks.
 ;;;                    The answerer is process-exit-handler of process_exit.hy (how to open an fd that becomes readable on exit varies per machine -- Linux = pidfd, macOS = kqueue). await-handler and scheduled are needed outside.
@@ -42,6 +50,8 @@
 
 ;; Deadline in seconds until the warm child answers (all of connecting, sending, and receiving the one-line answer).
 (val WARM-ANSWER-SECONDS 5.0)
+;; The one line a child answers to an accepted TakeWarmChild (any other answer is a refusal).
+(val TAKE-ACCEPTED b"took")
 ;; Shape of the exit file's contents (a single signed integer).
 (val EXIT-CODE-PATTERN "-?[0-9]+")
 
@@ -111,7 +121,23 @@
   #^ (| str None) notice-env
   (setv notice-env None)
   #^ (| float None) orphan-seconds
-  (setv orphan-seconds None))
+  (setv orphan-seconds None)
+  #^ (| str None) owner-socket
+  (setv owner-socket None))
+
+
+(defrecord WarmTaken
+  "The running child accepted the take: the requester now holds the write end of its new input pipe (the pair of pid and start-ticks names the child as for WarmForked)."
+  (#^ int pid)
+  (#^ int start-ticks))
+
+
+(defclass [(dataclass :frozen True :kw-only True)] TakeWarmChild [(get EffectBase (| WarmTaken WarmRefused))]
+  "Take over a running child that serves an owner socket (header comment). Answer = WarmTaken or WarmRefused."
+  #^ str socket-path
+  #^ int pid
+  #^ int start-ticks
+  #^ str line)
 
 
 (defclass [(dataclass :frozen True :kw-only True)] WriteWarmChildInput [(get EffectBase WarmInputWritten)]
@@ -163,6 +189,12 @@
   {:pre [(: socket-path str)] :post [(: % str)] :tags {:context "process" :role "judgment"}}
   "To build the refusal text for when the warm child's answer is not in the promised shape (one JSON line)."
   (.format "The warm child's answer is unreadable: {}" socket-path))
+
+
+(defk warm-take-refused [socket-path pid answer]
+  {:pre [(: socket-path str) (: pid int) (: answer str)] :post [(: % WarmRefused)] :tags {:context "process" :role "judgment"}}
+  "To build the refusal of a take: the child of pid answered something other than TAKE-ACCEPTED (answer = its line, or the reason the take did not reach it)."
+  (WarmRefused :detail (.format "The child of pid {} did not accept the take on {}: {}" pid socket-path answer)))
 
 
 (defk warm-lost [pid exit-path]

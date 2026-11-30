@@ -502,6 +502,8 @@ if TYPE_CHECKING:
     )
     from doeff_core_effects._warm_effects import AwaitWarmChildExit as AwaitWarmChildExit
     from doeff_core_effects._warm_effects import ForkFromWarm as ForkFromWarm
+    from doeff_core_effects._warm_effects import TakeWarmChild as TakeWarmChild
+    from doeff_core_effects._warm_effects import WarmTaken as WarmTaken
     from doeff_core_effects._warm_effects import PollWarmChild as PollWarmChild
     from doeff_core_effects._warm_effects import SignalWarmChild as SignalWarmChild
     from doeff_core_effects._warm_effects import WarmExited as WarmExited
@@ -809,6 +811,8 @@ _LAZY_EXPORTS = {
     "scripted_proc_table_handler": "doeff_core_effects._scripted_proc_table",
     "AwaitWarmChildExit": "doeff_core_effects._warm_effects",
     "ForkFromWarm": "doeff_core_effects._warm_effects",
+    "TakeWarmChild": "doeff_core_effects._warm_effects",
+    "WarmTaken": "doeff_core_effects._warm_effects",
     "PollWarmChild": "doeff_core_effects._warm_effects",
     "SignalWarmChild": "doeff_core_effects._warm_effects",
     "WarmExited": "doeff_core_effects._warm_effects",

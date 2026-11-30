@@ -20,9 +20,9 @@
 (import dataclasses [dataclass replace])
 (import enum [StrEnum])
 (import doeff_core_effects._process_effects [ProcessSignal])
-(import doeff_core_effects._warm_effects [ForkFromWarm PollWarmChild SignalWarmChild WriteWarmChildInput WarmInputWritten WarmForked WarmRefused WarmRunning WarmExited
-                                         WarmLost WarmSignaled WarmGone warm-socket-missing warm-answer-late warm-lost warm-gone
-                                         signal-number-of])
+(import doeff_core_effects._warm_effects [ForkFromWarm PollWarmChild SignalWarmChild TakeWarmChild WriteWarmChildInput WarmInputWritten WarmForked
+                                         WarmRefused WarmRunning WarmExited WarmLost WarmSignaled WarmGone WarmTaken warm-socket-missing
+                                         warm-answer-late warm-lost warm-gone warm-take-refused signal-number-of])
 
 ;; Starting values for the pid and start-ticks handed out in the script's world (sized so as not to mix with real values).
 (val SCRIPTED-WARM-FIRST-PID 60000)
@@ -98,25 +98,34 @@
 
 
 (defhandler scripted-warm-process-handler [#^ WarmScript script]
-  "A mock handler that answers the warm-child effects (ForkFromWarm, PollWarmChild, WriteWarmChildInput, SignalWarmChild) from the script SCRIPT (sockets and jobs)."
+  "A mock handler that answers the warm-child effects (ForkFromWarm, TakeWarmChild, PollWarmChild, WriteWarmChildInput, SignalWarmChild) from the script SCRIPT (sockets and jobs)."
   ;; Why it stays an argument: the script of sockets and jobs is a different value per scenario (not a setting but the mock world itself).
   ;; Table of accepted children (pid -> WarmChildState), and the next number to hand out.
   (session val children ((get dict #(int WarmChildState))))
   (session var forks 0)
-  (ForkFromWarm [socket-path entry args cwd env log-path exit-path grace-seconds hold-input cgroup-procs notice-env orphan-seconds]
+  (ForkFromWarm [socket-path entry args cwd env log-path exit-path grace-seconds hold-input cgroup-procs notice-env orphan-seconds owner-socket]
     (val pid (+ SCRIPTED-WARM-FIRST-PID forks))
     (val ticks (+ SCRIPTED-WARM-FIRST-TICKS forks))
     (<- decided (| WarmChildState WarmRefused)
         (scripted-fork script (ForkFromWarm :socket-path socket-path :entry entry :args args :cwd cwd :env env
                                             :log-path log-path :exit-path exit-path :grace-seconds grace-seconds
                                             :hold-input hold-input :cgroup-procs cgroup-procs :notice-env notice-env
-                                            :orphan-seconds orphan-seconds)
+                                            :orphan-seconds orphan-seconds :owner-socket owner-socket)
                        pid ticks))
     (if (isinstance decided WarmRefused)
         (resume decided)
         (do (:= forks (+ forks 1))
             (setv (get children pid) decided)
             (resume (WarmForked :pid pid :start-ticks ticks)))))
+  (TakeWarmChild [socket-path pid start-ticks line]
+    ;; A take is accepted by a running child this handler started (the same pair of pid and start-ticks); it then holds the input pipe.
+    (val state (.get children pid))
+    (<- gone WarmGone (warm-gone pid))
+    (if (or (is state None) (!= state.start-ticks start-ticks) state.ended)
+        (do (<- refused WarmRefused (warm-take-refused socket-path pid gone.detail))
+            (resume refused))
+        (do (setv (get children pid) (replace state :holds-input True))
+            (resume (WarmTaken :pid pid :start-ticks start-ticks)))))
   (PollWarmChild [pid start-ticks exit-path]
     (val state (.get children pid))
     (<- lost WarmLost (warm-lost pid exit-path))
