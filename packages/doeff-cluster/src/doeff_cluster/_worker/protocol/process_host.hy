@@ -17,7 +17,7 @@
 ;;; file・3.4 GiB に育ち、回収の拍が消しの終わりを 40〜250 秒待って、ほかの job の起動・止め・状態の報告を道連れに止めた)。消しの task は
 ;;; 同時に 1 つで、置き場の中身を全部消す(前の process が残した物も拾う)。走っている間に退けた物は、task の終わりの後の拍が次の task に渡す。
 (require doeff-hy.macros [defhandler defk <- val var])
-(require doeff-hy.record [defrecord defenum])
+(require doeff-hy.record [defrecord defenum defwire])
 (val MODULE-TAGS {:context "worker" :role "protocol"})
 (import dataclasses [dataclass replace])
 (import enum [StrEnum])  ; defenum の展開が名指す
@@ -31,11 +31,17 @@
 (import doeff_core_effects [HttpRequest HttpResponse HttpFailed])
 (import doeff_time [WaitWithin])
 (import doeff_core_effects [EnvEntry ProcessOutcome ReadEnvironment ReadInterpreter RunProcess StartProcess PollProcess StopProcess SignalProcess ProcessSignal ProcessStarted ProcessNotStarted ProcessRunning ProcessExited ProcessNotChild ProcessSignalRefused WriteProcessInput ProcessInputWritten])
+(import doeff_core_effects [ChildLifetime ReadProcTable TakeWarmChild WarmTaken])
+(import doeff_hy._wire [Malformed parse-json dump-json])
+(import doeff_cluster._worker.intent.worker_model [DesiredJobs DesiredUnreadable ReadDesired])
+(import doeff_cluster._worker.core.job_owners [JobOwnerRecord RECORD-SUFFIX owners-dir-of owner-record-path owner-socket-dir-of owner-socket-of
+                                               take-line adoptable-spec])
+(import doeff_cluster._shared.core.job_rules [spec-hash])
 (import doeff_cluster._worker.intent.worker_model [NoticeJob])
 (import doeff_cluster._shared.core.clock [now-epoch-ms])
 (import doeff_cluster._worker.intent.worker_model [CodeLayout ProcessView StartJob JobStarted JobNotStarted SignalJob ReapJob RetireJob StopStage
                                                  StopReason SpecChanged Undeclared HandoffAbandoned Retired CutOff WorkerStopping])
-(import doeff_cluster._worker.protocol.observations [ObserveProcesses ObserveJobRoots])
+(import doeff_cluster._worker.protocol.observations [ObserveProcesses ObserveJobRoots ObserveEnvDisk])
 (import doeff_cluster._worker.core.memory_rules [JobRoot])
 (import doeff_cluster._shared.intent.job_model [JobSpec])
 (import doeff_cluster._worker.core.job_cgroup [job-subgroup-name layer-subgroup-procs placed-argv share-procs shares-argv swept-groups sweep-argv])
@@ -97,7 +103,11 @@
   ;; task の終わりの行の送り先解決の土台になる container の env(#(名 値) の並び — 設定の file に無い key のフォールバック)。
   (setv #^ (get tuple #((get tuple #(str str)) ...)) task-record-env #())
   ;; task の終わりの行が名乗る解決済みの機体の名(resource の host.name と欄 node)。
-  (setv #^ str task-record-node ""))
+  (setv #^ str task-record-node "")
+  ;; 常駐の job の持ち主の記録と引き取り(ADR-DOE-CLUSTER-007 R1-R4): 真 = 常駐の job の shim に持ち主の socket を持たせて記録を書き、
+  ;; 観測ごとに記録を読んで前の世代の job を引き取り、次の世代に引き取られた job を手放す。偽(既定 — 入口 main が旗 --no-job-adoption
+  ;; の無い時に真を渡す)= 今までどおり世代ごとに起こす。
+  (setv #^ bool adopt-jobs False))
 
 
 (defrecord ForkedFrom
@@ -126,7 +136,10 @@
   (#^ ProcessView view)
   (#^ (| ForkedFrom None) fork)
   (setv #^ (| StopAsked None) stop None)
-  (setv #^ (| str None) group None))
+  (setv #^ (| str None) group None)
+  ;; 持ち主の記録(ADR-DOE-CLUSTER-007 R2 — worker/core/job_owners): 常駐の job を起こした・引き取った世代が書いた記録。回収の時に消し、
+  ;; 次の世代が引き取った(記録の持ち主が替わった)時は合図なしに表から外す。None = 記録を持たない子。
+  (setv #^ (| JobOwnerRecord None) owner None))
 
 
 ;; 止めの計時の行(#3713)の段: TERM / KILL = 止めの合図を送った刻・REAPED = 終わった子を回収した刻。
@@ -591,12 +604,23 @@
     (:= venv root-venv))
   (<- place (| str None) (child-entry-place spec.runtime-env root-place))
   (val entry (.entry-at spec place))
+  (<- stem str (job-log-stem settings spec.name action.attempt))
+  ;; 常駐の job を shim の下で起こす時は、次の世代が引き取る持ち主の socket と終了コードの file を shim に持たせる(ADR-DOE-CLUSTER-007
+  ;; R1 — 引き取った世代は shim を回収できないので、終わりを file で読む)。socket の path が上限を越える job は持たせない(引き取れない)。
+  (var owner-socket None)
+  (when (and settings.adopt-jobs (not spec.once) (is action.warm-key None))
+    (<- found (| str None) (owner-socket-of settings.log-dir instance))
+    (:= owner-socket found)
+    (when (is-not found None)
+      (<- folder str (owner-socket-dir-of settings.log-dir))
+      (<- (MakeDirectory folder :mode 0o700))))
+  (val shim-exit (if (is owner-socket None) None (+ stem ".exit")))
   (<- plan JobLaunch (job-launch spec action.code-path instance action.attempt :entry entry :venv venv :python settings.python :hy-command settings.hy-command
                                  :extra-env (dfor e settings.extra-env e.name e.value) :layout settings.layout
                                  :allowed-env (dfor e allowed e.name e.value) :worker-pid facts.pid
                                  :program-path program-path
                                  :program-env settings.program-env :work-dir work :shim-grace-ms settings.shim.shim-grace-ms
-                                 :notice-env settings.notice-env))
+                                 :notice-env settings.notice-env :owner-socket owner-socket :exit-path shim-exit))
 
   (when plan.last-used
     ;; 使った印(掃除は最後に使った時刻の古い root から消す — env_upkeep.sweep-choice)。
@@ -604,7 +628,6 @@
   ;; 前の job の作業 dir は、呼び手(process-host の StartJob の節)が置き場へ退けた後なので、ここでは空の dir を作るだけ。
   (when plan.work-dir
     (<- (file-done (MakeDirectory plan.work-dir))))
-  (<- stem str (job-log-stem settings spec.name action.attempt))
   (val log (+ stem ".log"))
   ;; task を置く job の名の子の dir(回収の時に使いを読む — Started.group): shim の道は job-procs へ移す task・待ちの子の道は頼みの cgroup を
   ;; 受ける版の待ちの子から分ける task だけ(下の cgroup-procs と同じ条件)。
@@ -640,12 +663,17 @@
                                    :fork (ForkedFrom :start-ticks forked.start-ticks :exit-path exit-path :holds-input held)
                                    :group group))))
       (do (<- argv tuple (shim-argv settings spec plan.argv job-procs))
+          ;; 持ち主の socket を持つ shim は起こした worker より長く生きうる(次の世代が引き取る — 起こした worker の消失は shim が標準入力の
+          ;; EOF で知り、引き取られていなければ今までどおり止める)ので、worker の終わりで group を止める lifeline に載せない。
           (<- answer (StartProcess :argv argv :cwd plan.cwd :env plan.env :env-mode plan.env-mode :stdout-path log :stderr-path log
-                                   :process-group True :hold-stdin True :reap-group True))
-          (:= started (if (isinstance answer ProcessNotStarted)
-                          (JobNotStarted :name spec.name :warm-key None :detail (+ "子を起こせない: " answer.detail) :at-ms started-ms)
-                          (Started :view (ProcessView spec.name spec action.attempt answer.pid started-ms :instance instance) :fork None
-                                   :group group)))))
+                                   :process-group True :hold-stdin True :reap-group True
+                                   :lifetime (if (is owner-socket None) ChildLifetime.WITH-STARTER ChildLifetime.OUTLIVES-STARTER)))
+          (if (isinstance answer ProcessNotStarted)
+              (:= started (JobNotStarted :name spec.name :warm-key None :detail (+ "子を起こせない: " answer.detail) :at-ms started-ms))
+              (do (<- owner (| JobOwnerRecord None) (owner-recorded settings spec instance action.attempt answer.pid started-ms owner-socket
+                                                                    shim-exit))
+                  (:= started (Started :view (ProcessView spec.name spec action.attempt answer.pid started-ms :instance instance) :fork None
+                                       :group group :owner owner))))))
   (val via (if (is action.warm-key None) "shim" (+ "warm:" action.warm-key)))
   (match started
     (JobNotStarted) (<- (slog JOB-NOT-STARTED-LOG :level "warning" :job spec.name :via via :detail started.detail))
@@ -654,6 +682,182 @@
     (Started) (<- (slog (.format "worker: job-start name={} revision={} tree={} pid={} worker-pid={} via={} log={}"
                                  spec.name spec.revision action.code-path started.view.pid facts.pid via log))))
   started)
+
+
+;; --- 常駐の job の持ち主の記録と引き取り(ADR-DOE-CLUSTER-007 R1-R4)--------------------------------------
+
+;; 引き取りの行の名(名 + 欄 job・instance・pid・from = 前の持ち主の世代)。
+(val JOB-ADOPTED-LOG "worker: job-adopted")
+;; 次の世代に引き取られて表から外した行の名(名 + 欄 job・instance・pid・to = 次の持ち主の世代)。
+(val JOB-RELEASED-LOG "worker: job-released")
+;; 引き取らなかった行の名(R6 — 名 + 欄 job・instance・reason・detail)。
+(val JOB-NOT-ADOPTED-LOG "worker: job-not-adopted")
+;; 持ち主の記録を書けなかった行の名(名 + 欄 job・instance・detail)。job はそのまま走り、次の世代は引き取らずに今までの入れ替えへ進む。
+(val OWNER-RECORD-FAILED-LOG "worker: job の持ち主の記録を書けない")
+
+
+(defwire JobOwnerRecordWire
+  "持ち主の記録の file(worker/core/job_owners の置き場の <instance>.json)の綴り。"
+  {:tags {:context "worker" :role "protocol" :reads "json"} :names :camel :unknown :ignore}
+  (#^ str job)
+  (#^ str instance)
+  (#^ int attempt)
+  (#^ str spec-hash)
+  (setv #^ (| int None) placement None)
+  (#^ int pid)
+  (#^ int start-ticks)
+  (#^ str socket)
+  (#^ str exit-path)
+  (#^ int started-ms)
+  (#^ str generation))
+
+
+(defk owner-record-text [record]
+  {:pre [(: record JobOwnerRecord)] :post [(: % str)] :tags {:context "worker" :role "protocol"}}
+  "持ち主の記録を file の中身にするため。"
+  (<- text str (dump-json (JobOwnerRecordWire :job record.job :instance record.instance :attempt record.attempt :spec-hash record.spec-hash
+                                              :placement record.placement :pid record.pid :start-ticks record.start-ticks
+                                              :socket record.socket :exit-path record.exit-path :started-ms record.started-ms
+                                              :generation record.generation)))
+  text)
+
+
+(defk owner-record-of [text]
+  {:pre [(: text str)] :post [(: % (| JobOwnerRecord Malformed))] :tags {:context "worker" :role "protocol"}}
+  "持ち主の記録の file の中身を型に読むため。"
+  (<- wire (| JobOwnerRecordWire Malformed) (parse-json JobOwnerRecordWire text))
+  (if (isinstance wire Malformed)
+      wire
+      (JobOwnerRecord :job wire.job :instance wire.instance :attempt wire.attempt :spec-hash wire.spec-hash :placement wire.placement
+                      :pid wire.pid :start-ticks wire.start-ticks :socket wire.socket :exit-path wire.exit-path
+                      :started-ms wire.started-ms :generation wire.generation)))
+
+
+(defk owner-record-written [settings record]
+  {:pre [(: settings HostSettings) (: record JobOwnerRecord)] :post [(: % bool)] :tags {:context "worker" :role "protocol"}}
+  "持ち主の記録を置き換えで書くため(置き場が無ければ作る)。答え = 書けたか(書けなければ訳の行を出す — job は止めない)。"
+  (<- folder str (owners-dir-of settings.log-dir))
+  (<- (MakeDirectory folder :mode 0o700))
+  (<- path str (owner-record-path folder record.instance))
+  (<- body str (owner-record-text record))
+  (<- written (| FileFailed None) (WriteText path body :replace True))
+  (when (isinstance written FileFailed)
+    (<- (slog OWNER-RECORD-FAILED-LOG :level "warning" :job record.job :instance record.instance :detail written.detail))
+    (return False))
+  True)
+
+
+(defk owner-recorded [settings spec instance attempt pid started-ms socket exit-path]
+  {:pre [(: settings HostSettings) (: spec JobSpec) (: instance str) (: attempt int) (: pid int) (: started-ms int) (: socket (| str None))
+         (: exit-path (| str None))]
+   :post [(: % (| JobOwnerRecord None))] :tags {:context "worker" :role "protocol"}}
+  "起こした常駐の job の持ち主の記録を書くため(R2)。答え = 書いた記録(持ち主の socket を持たない子・すぐ終わった子・書けなかった子は None —
+   次の世代は引き取らない)。"
+  (when (or (is socket None) (is exit-path None))
+    (return None))
+  (<- ticks (| int None) (start-ticks-of pid))
+  (when (is ticks None)
+    (return None))
+  (val record (JobOwnerRecord :job spec.name :instance instance :attempt attempt :spec-hash (spec-hash spec) :placement spec.placement
+                              :pid pid :start-ticks ticks :socket socket :exit-path exit-path :started-ms started-ms
+                              :generation settings.generation))
+  (<- written bool (owner-record-written settings record))
+  (if written record None))
+
+
+(defk owner-record-removed [settings record]
+  {:pre [(: settings HostSettings) (: record JobOwnerRecord)] :post [(: % None)] :tags {:context "worker" :role "protocol"}}
+  "回収した job の持ち主の記録と、見張りが消し損ねた持ち主の socket を消すため(消せなくても回収は進む — 次の世代は印の違う pid を
+   引き取らない)。"
+  (<- folder str (owners-dir-of settings.log-dir))
+  (<- path str (owner-record-path folder record.instance))
+  (<- (RemoveTree path))
+  (<- (RemoveTree record.socket))
+  None)
+
+
+(defk start-ticks-of [pid]
+  {:pre [(: pid int)] :post [(: % (| int None))] :tags {:context "worker" :role "protocol"}}
+  "起こした見張りの start-ticks を machine の process の表から読むため(None = もう居ない — hosted_host の同じ名の読みと同じ形)。"
+  (<- rows tuple (ReadProcTable))
+  (next (gfor row rows :if (= row.pid pid) row.start-ticks) None))
+
+
+(defk owner-records [settings]
+  {:pre [(: settings HostSettings)] :post [(: % tuple)] :tags {:context "worker" :role "protocol"}}
+  "置き場の持ち主の記録を全部読むため(置き場が無い・読めない = 空。読めない記録は飛ばす — 書きかけは置き換えで書くので残らない)。"
+  (<- folder str (owners-dir-of settings.log-dir))
+  (<- seen (| PathStat FileFailed) (StatPath folder))
+  (when (or (isinstance seen FileFailed) (= seen.kind PathKind.MISSING))
+    (return #()))
+  (<- listed (| tuple FileFailed) (ListDirectory folder))
+  (when (isinstance listed FileFailed)
+    (return #()))
+  (var found #())
+  (for [entry (sorted listed :key (fn [e] e.name))]
+    (when (.endswith entry.name RECORD-SUFFIX)
+      (<- text (| str FileFailed) (ReadText (+ folder "/" entry.name)))
+      (when (isinstance text str)
+        (<- record (| JobOwnerRecord Malformed) (owner-record-of text))
+        (when (isinstance record JobOwnerRecord)
+          (:= found (+ found #(record)))))))
+  found)
+
+
+(defk adopted-job [settings record spec]
+  {:pre [(: settings HostSettings) (: record JobOwnerRecord) (: spec JobSpec)] :post [(: % (| Started None))]
+   :tags {:context "worker" :role "protocol"}}
+  "記録 record の job を引き取るため(R3): 見張りの持ち主の socket へ、この世代の入力の pipe を添えた引き取りの頼みを送り、受けられたら
+   記録の持ち主をこの世代へ書き替えて、待ちの子から分けた子と同じ印(起こした刻・exit の file・入力の pipe)で表に載せる子を返す。
+   受けられなければ訳の行を出し、見張りがもう居なければ記録を消して None。"
+  (<- line str (take-line settings.generation))
+  (<- answer (| WarmTaken WarmRefused) (TakeWarmChild :socket-path record.socket :pid record.pid :start-ticks record.start-ticks :line line))
+  (when (isinstance answer WarmRefused)
+    (<- (slog JOB-NOT-ADOPTED-LOG :level "warning" :job record.job :instance record.instance :reason "refused" :detail answer.detail))
+    (return None))
+  (val owned (replace record :generation settings.generation))
+  (<- (owner-record-written settings owned))
+  (<- (slog JOB-ADOPTED-LOG :level "info" :job record.job :instance record.instance :pid record.pid :from record.generation))
+  (Started :view (ProcessView spec.name spec record.attempt record.pid record.started-ms :instance record.instance)
+           :fork (ForkedFrom :start-ticks record.start-ticks :exit-path record.exit-path :holds-input True)
+           :owner owned))
+
+
+(defk owners-observed [settings table wanted]
+  {:pre [(: settings HostSettings) (: table dict) (: wanted (| tuple None))] :post [(: % dict)] :tags {:context "worker" :role "protocol"}}
+  "観測の頭で持ち主の記録を読み、子の表を受け渡しの後の表にするため(R3・R4): 記録の持ち主が別の世代へ替わった子は合図なしに外し
+   (手放し)、wanted(この世代の最後に読めた宣言の job — 止まり始めた・退いた・途絶で絞った拍は None)に同じ指紋と割り当てで在る、
+   別の世代の記録の job を引き取る。前の世代が並ぶ間に起きた世代が最初の掃除を済ませる前(実行環境の root の置き場の観測が掃除の前)は
+   引き取らない — その拍の判断は宣言を空として読み、引き取った job を止める(worker/core/program の holding-for-sweep)。"
+  (when (not settings.adopt-jobs)
+    (return table))
+  (<- records tuple (owner-records settings))
+  (when (not records)
+    (return table))
+  ;; 手放す子 = 自分が持つ記録の子のうち、記録の持ち主が別の世代へ替わった物(job の名 → 次の持ち主の記録)。
+  (val taken (dfor #(name started) (.items table)
+                   :if (is-not started.owner None)
+                   :setv record (next (gfor r records :if (= r.instance started.view.instance) r) None)
+                   :if (and (is-not record None) (!= record.generation settings.generation))
+                   name record))
+  (for [#(name record) (.items taken)]
+    (<- (slog JOB-RELEASED-LOG :level "info" :job name :instance record.instance :pid record.pid :to record.generation)))
+  (var kept (dfor #(name started) (.items table) :if (not-in name taken) name started))
+  (when (is wanted None)
+    (return kept))
+  (var swept None)
+  (for [record records]
+    (<- spec (| JobSpec None) (adoptable-spec record wanted settings.generation (frozenset kept)))
+    (when (is-not spec None)
+      (when (is swept None)
+        (<- disk (ObserveEnvDisk))
+        (:= swept (or (is disk None) disk.swept)))
+      (when (not swept)
+        (return kept))
+      (<- started (| Started None) (adopted-job settings record spec))
+      (when (is-not started None)
+        (:= kept (| kept {spec.name started})))))
+  kept)
 
 
 (defhandler process-host [#^ HostSettings settings]
@@ -667,6 +871,9 @@
   (session var shares-read-ms None)
   ;; 設定の file から最後に正常に解決できた task の終わりの行の送り先(file が一時的に読めない・崩れた時のフォールバック)。
   (session var last-task-record settings.task-record)
+  ;; この世代の最後に読めた宣言の job(ADR-DOE-CLUSTER-007 R3 — 引き取る job の選びの材料)。None = 引き取らない拍(まだ読めていない・
+  ;; 止まり始めた・退いた世代・途絶で絞った宣言)。
+  (session var wanted None)
   (StartJob [spec attempt code-path warm-key warm-places]
     (when (in spec.name table) (raise (RuntimeError f"{spec.name} は既に動いています")))
     ;; 実行環境の job は空の作業 dir で起こす — 前の job の作業 dir が残っていれば置き場へ退ける(消しは拍の外)。
@@ -740,6 +947,9 @@
         (<- work str (job-work-dir settings name))
         (<- moved SetAside (work-dir-set-aside settings work aside))
         (:= aside moved))
+      ;; 持ち主の記録(R2)は回収した子の分を消す(次の世代が終わった job を引き取りに行かない)。
+      (when (is-not started.owner None)
+        (<- (owner-record-removed settings started.owner)))
       (:= table (dfor #(k v) (.items table) :if (!= k name) k v)))
     (resume None))
   (RetireJob [name pid new-name]
@@ -761,7 +971,17 @@
       (<- told Started (tell-retirement started notice))
       (:= table (| table {name told})))
     (resume None))
+  (ReadDesired [env-report stopping]
+    ;; 拍の宣言の読みを外側へ渡し、引き取る job の選びの材料に覚える(R3 — hosted_host と同じ挟み方)。読めない回は前の宣言のまま。
+    (<- desired (| DesiredJobs DesiredUnreadable) effect)
+    (cond
+      (or stopping (and (isinstance desired DesiredJobs) (or desired.superseded (is-not desired.cut-off None)))) (:= wanted None)
+      (isinstance desired DesiredJobs) (:= wanted desired.jobs))
+    (resume desired))
   (ObserveProcesses []
+    ;; 持ち主の記録の受け渡し(R3・R4): 次の世代に引き取られた子を外し、前の世代の子を引き取る。
+    (<- owned dict (owners-observed settings table wanted))
+    (:= table owned)
     (when (not shares-ready)
       (<- now int (now-epoch-ms))
       (when (or (is shares-read-ms None) (< now shares-read-ms) (>= now (+ shares-read-ms SHARES-RETRY-MS)))

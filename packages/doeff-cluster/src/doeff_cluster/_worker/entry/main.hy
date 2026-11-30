@@ -751,6 +751,8 @@
   (.add-argument parser "--provides" :default "" :help "提供する能力の名(a,b)")
   (.add-argument parser "--exclusive" :default "" :help "専用の能力(provides の一部・a,b)— このどれかを要る仕事だけを受ける")
   (.add-argument parser "--node" :default "" :help "この worker の置かれた k8s の node の名(coordinator が node の label から能力を導く)")
+  (.add-argument parser "--no-job-adoption" :action "store_true"
+                 :help "常駐の job を次の世代へ引き取らせない(ADR-DOE-CLUSTER-007 の戻し — 持ち主の socket と記録を置かず、記録も読まない)")
   (.add-argument parser "--pod-ip" :default ""
                  :help "この worker の Pod の IP(k8s の downward API の status.podIP — coordinator が job の Service の振り先に書く)")
   (.add-argument parser "--pinned-to-node" :action "store_true"
@@ -926,7 +928,9 @@
                            :task-record (if (isinstance task-record TaskRecordTarget) task-record None)
                            :settings-file settings-file
                            :task-record-env task-record-env
-                           :task-record-node task-record-node)
+                           :task-record-node task-record-node
+                           ;; 常駐の job の持ち主の記録と引き取り(ADR-DOE-CLUSTER-007 — 旗 --no-job-adoption で外す)。
+                           :adopt-jobs (not args.no-job-adoption))
         ;; root ごとの待ちの子の置き場と起こし方(worker/protocol/warm_host の言い換えが読む — #3646)。
         warm (WarmSettings :warm-dir warm-dir :log-dir places.logs :generation places.generation :uv args.uv
                            ;; service だけが分かれる root の待ちの子を置く cgroup(版の切り替えの道を task の層の CPU の枠に置かない)。

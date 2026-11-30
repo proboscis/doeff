@@ -73,6 +73,7 @@
           "packages/doeff-cluster/src/doeff_cluster/_worker/entry/warm_child.py"
           "packages/doeff-cluster/src/doeff_cluster/_worker/protocol/process_host.hy"
           "packages/doeff-cluster/src/doeff_cluster/_worker/core/launch.hy"
+          "packages/doeff-cluster/src/doeff_cluster/_worker/core/job_owners.hy"
           "packages/doeff-cluster/src/doeff_cluster/_sim/local.hy"
           "packages/doeff-cluster/src/doeff_cluster/_sim/child_processes.hy"
           "docs/adr/defadr_doeff_cluster_007_a_new_worker_generation_adopts_running_jobs.hy"]
@@ -113,14 +114,16 @@
        :counterexamples
          [(counterexample "The swap starts a second copy and retires the first - a swap of every handoff job leaves 2-3 GiB (2026-11-19)")
           (counterexample "The new generation adopts while the old one keeps signalling - the old one's drain stops a job the new one reports running")]
-       :enforced-by ["planned: packages/doeff-cluster/tests/test_worker_swap_adopts_running_jobs.hy::test-a-swap-of-a-worker-with-ten-handoff-jobs-keeps-each-pid"]
-       :wiring "Unwired (2026-12-01) - wired with the adoption")
+       :enforced-by ["packages/doeff-cluster/tests/test_worker_swap_adopts_running_jobs.hy::test-a-swap-of-a-worker-with-ten-handoff-jobs-keeps-each-pid"
+                     "packages/doeff-cluster/tests/test_worker_swap_adopts_running_jobs.hy::test-a-job-taken-by-the-next-generation-leaves-the-old-generation-without-a-signal"
+                     "packages/doeff-cluster/tests/test_worker_swap_adopts_running_jobs.hy::test-a-job-whose-declaration-changed-is-not-adopted"]
+       :wiring "Wired (2026-12-01) for the shim path; a warm fork's watch is planned")
      (law a-job-has-one-process-through-a-swap
        :statement "for_all swap of worker w and job j adopted by it: at no time do two processes of j run ∧ the peak of w's memory use during the swap ≤ 1.1 × its use before the swap"
        :counterexamples
          [(counterexample "Capping the copies a swap overlaps - each job still has two processes during its overlap")]
-       :enforced-by ["planned: packages/doeff-cluster/tests/test_worker_swap_adopts_running_jobs.hy::test-a-swap-never-runs-two-processes-of-one-job"]
-       :wiring "Unwired (2026-12-01) - wired with the adoption")
+       :enforced-by ["packages/doeff-cluster/tests/test_worker_swap_adopts_running_jobs.hy::test-a-swap-of-a-worker-with-ten-handoff-jobs-keeps-each-pid"]
+       :wiring "Wired (2026-12-01) for the shim path: the process trees of the jobs keep their count and their RSS sum stays within 1.1 times")
      (law an-unadopted-job-is-named
        :statement "for_all swap and resident job j not adopted by the new generation: j's kind is in SWAP-KINDS ∧ (j never had two processes ∨ the worker logged worker: job-not-adopted with j and the reason)"
        :counterexamples
@@ -132,9 +135,9 @@
        :statement "for_all watcher s whose current owner ends without a take: s stops its job with the grace and cleanup it uses today ∧ no lines of a superseded owner change s"
        :counterexamples
          [(counterexample "Waiting for a new owner after any end of file - a crashed worker's jobs outlive the coordinator's reassignment and run twice on two machines")]
-       :enforced-by ["planned: packages/doeff-cluster/tests/test_shim_owner_socket.py::test_the_end_of_the_current_owner_stops_the_job"
-                     "planned: packages/doeff-cluster/tests/test_shim_owner_socket.py::test_a_superseded_owner_is_ignored"]
-       :wiring "Unwired (2026-12-01) - wired with the watcher")]
+       :enforced-by ["packages/doeff-cluster/tests/test_shim_owner_socket.py::test_the_end_of_the_current_owner_stops_the_job"
+                     "packages/doeff-cluster/tests/test_shim_owner_socket.py::test_a_superseded_owner_is_ignored"]
+       :wiring "Wired (2026-12-01)")]
   :enforcement
     [(deftest test-adr-doe-cluster-007-every-kind-has-an-outcome
        ;; Every row names a kind, a known outcome and what happens instead (R6); only the adopted rows have nothing instead.

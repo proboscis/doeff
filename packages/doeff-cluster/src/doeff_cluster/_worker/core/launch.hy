@@ -180,8 +180,9 @@
       None))
 
 
-(defk shim-argv [python grace-ms * stamp-lines notice-env [orphan-seconds None]]
-  {:pre [(: python str) (: grace-ms int) (: stamp-lines bool) (: notice-env (| str None)) (: orphan-seconds (| float None))]
+(defk shim-argv [python grace-ms * stamp-lines notice-env [orphan-seconds None] [owner-socket None] [exit-path None]]
+  {:pre [(: python str) (: grace-ms int) (: stamp-lines bool) (: notice-env (| str None)) (: orphan-seconds (| float None))
+         (: owner-socket (| str None)) (: exit-path (| str None))]
    :post [(: % (get tuple #(str ...)))]
    :tags {:context "worker" :role "judgment"}}
   "job の子と入口の検めを shim の下で起こす命令の頭を 1 つの形にするため(猶予は shim が秒の小数で読む — 値は worker の方針から
@@ -189,12 +190,15 @@
    log は人が刻で読むので True・入口の検めは worker が stdout の行を読んで判じるので False)。notice-env = 退きの知らせの pipe の読み口の
    fd の番号を job へ渡す環境変数の名(#3672 — 宿の契約 HOST-CONTRACT の notice-env・呼び手が名を渡す。shim は worker が標準入力へ
    書いた行をその pipe へ中継する)— 入口の検めは知らせを受けないので None。orphan-seconds = worker の消失の後に job が自分で終わるのを
-   待つ秒(orphan-seconds-of — None = 消失ですぐ止める)。"
+   待つ秒(orphan-seconds-of — None = 消失ですぐ止める)。owner-socket と exit-path = 次の世代が引き取る持ち主の socket と、終了コードを
+   書く file(ADR-DOE-CLUSTER-007 R1 — 常駐の job だけ・None = 渡さない)。"
   (+ #(python "-B")
      #("-m" (+ WORKER-ENTRY-PLACE ".shim") (str (/ grace-ms 1000)))
      (if stamp-lines #("--stamp-lines") #())
      (if (is notice-env None) #() #("--notice-env" notice-env))
      (if (is orphan-seconds None) #() #("--orphan-seconds" (str orphan-seconds)))
+     (if (is owner-socket None) #() #("--owner-socket" owner-socket))
+     (if (is exit-path None) #() #("--exit-path" exit-path))
      #("--")))
 
 
@@ -221,10 +225,10 @@
 
 
 (defk job-launch [spec code-path instance attempt * entry venv python hy-command extra-env layout allowed-env worker-pid program-path program-env work-dir
-                  shim-grace-ms notice-env]
+                  shim-grace-ms notice-env [owner-socket None] [exit-path None]]
   {:pre [(: spec JobSpec) (: code-path str) (: instance str) (: attempt int) (: entry str) (: venv (| str None)) (: python str) (: hy-command str)
          (: extra-env dict) (: layout CodeLayout) (: allowed-env dict) (: worker-pid int) (: program-path (| str None)) (: program-env str) (: work-dir str)
-         (: shim-grace-ms int) (: notice-env str)]
+         (: shim-grace-ms int) (: notice-env str) (: owner-socket (| str None)) (: exit-path (| str None))]
    :post [(: % JobLaunch)] :tags {:context "worker" :role "judgment"}}
   "job の子 process の起こし方を、渡された値だけから決めるため(ProcessHost と、後の言い換えの handler が同じ形で起こす)。
    子の文脈の環境変数は sim の宿(local.run-context-of)と同じ関数 process-context-environ で作る(実行環境の job だけが DOEFF_RUNTIME_ENV・
@@ -239,7 +243,8 @@
    entry = `-m` へ渡す子の入口の名(spec.entry-at を child-entry-place の置き場で — 実行環境の job は root の完成の印の置き場・
    木の job は WORKER-ENTRY-PLACE。呼び手が選ぶ)。venv = 実行環境の job の root の venv の path(呼び手が root の完成の印から
    venv-of-marker で読む — 木の job は読まず None)。root の .pyc の置き場は環境に載せない(root の venv の起動の口が venv の file から
-   読む — _foundation/pycache_scope)。"
+   読む — _foundation/pycache_scope)。owner-socket と exit-path = shim の持ち主の socket と終了コードの file(shim-argv — 呼び手が常駐の
+   job にだけ渡す・ADR-DOE-CLUSTER-007 R1)。"
   (<- context dict (process-context-environ spec instance attempt))
   (val worker-env (| context {"DOEFF_WORKER_PID" (str worker-pid)}
                      (if program-path {program-env program-path} {})))
@@ -249,7 +254,8 @@
   ;; job は退きの知らせの pipe を受ける(shim が worker の標準入力の行を中継する — #3672)。
   ;; 退きの寿命を宣言した handoff の service は、worker の消失を退きとして寿命の上限まで回す(orphan-seconds-of)。
   (<- orphan (| float None) (orphan-seconds-of spec))
-  (<- shim (get tuple #(str ...)) (shim-argv python shim-grace-ms :stamp-lines True :notice-env notice-env :orphan-seconds orphan))
+  (<- shim (get tuple #(str ...)) (shim-argv python shim-grace-ms :stamp-lines True :notice-env notice-env :orphan-seconds orphan
+                                             :owner-socket owner-socket :exit-path exit-path))
   (if spec.runtime-env
       (do (val declared (json.loads spec.runtime-env))
           (<- child-env dict (child-environment allowed-env extra-env (| (dfor v (.get declared "envVars" []) (get v "name") (get v "value")) environ)
