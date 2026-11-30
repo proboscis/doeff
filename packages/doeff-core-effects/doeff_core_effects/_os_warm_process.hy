@@ -35,9 +35,10 @@
 (import doeff_core_effects._process_effects [ProcessSignal ProcessSignalRefused])
 (import doeff_core_effects._process_stat [ProcStat ENDED-STATES])
 (import doeff_core_effects._darwin_proc [darwin-proc-stat darwin-thread-count])
-(import doeff_core_effects._warm_effects [ForkFromWarm PollWarmChild SignalWarmChild WriteWarmChildInput WarmInputWritten WarmForked WarmRefused WarmRunning WarmExited
-                                         WarmLost WarmSignaled WarmGone WARM-ANSWER-SECONDS warm-socket-missing warm-socket-refused
-                                         warm-answer-late warm-answer-unreadable warm-lost warm-gone warm-exit-answer signal-number-of])
+(import doeff_core_effects._warm_effects [ForkFromWarm PollWarmChild SignalWarmChild TakeWarmChild WriteWarmChildInput WarmInputWritten WarmForked WarmRefused
+                                         WarmRunning WarmExited WarmLost WarmSignaled WarmGone WarmTaken TAKE-ACCEPTED WARM-ANSWER-SECONDS
+                                         warm-socket-missing warm-socket-refused warm-answer-late warm-answer-unreadable warm-lost warm-gone
+                                         warm-exit-answer warm-take-refused signal-number-of])
 
 ;; Root for reading process status (Linux procfs).
 (val PROC-ROOT "/proc")
@@ -285,6 +286,38 @@
         (except [PermissionError] (ProcessSignalRefused :pid pid)))))
 
 
+(defk os-take-warm-child [request input-fd]
+  {:pre [(: request TakeWarmChild) (: input-fd int)] :post [(: % (| WarmTaken WarmRefused))] :tags {:context "process" :role "foundation"}}
+  "Take over the running child request.pid (header comment of _warm_effects): only when the same child still runs, send request.line to its owner
+   socket with the read end input-fd attached to the first byte, and read one answer line. TAKE-ACCEPTED = WarmTaken; anything else, or no answer, = WarmRefused."
+  (val path request.socket-path)
+  (<- running bool (same-child-running request.pid request.start-ticks))
+  (when (not running)
+    (<- gone WarmGone (warm-gone request.pid))
+    (<- refused WarmRefused (warm-take-refused path request.pid gone.detail))
+    (return refused))
+  (<- missing str (warm-socket-missing path))
+  (<- unreachable str (warm-socket-refused path))
+  (<- late str (warm-answer-late path))
+  (<- unreadable str (warm-answer-unreadable path))
+  (val line (.encode request.line "utf-8"))
+  (val received (with [connection (socket.socket socket.AF-UNIX socket.SOCK-STREAM)]
+                  (.settimeout connection WARM-ANSWER-SECONDS)
+                  (try
+                    (do (.connect connection path)
+                        (socket.send-fds connection #((cut line 0 1)) #(input-fd))
+                        (.sendall connection (cut line 1 None))
+                        (<- answered (| bytes None) (received-line connection))
+                        (if (is answered None) unreadable answered))
+                    (except [FileNotFoundError] missing)
+                    (except [ConnectionRefusedError] unreachable)
+                    (except [TimeoutError] late))))
+  (cond
+    (= received TAKE-ACCEPTED) (WarmTaken :pid request.pid :start-ticks request.start-ticks)
+    (isinstance received str) (do (<- refused WarmRefused (warm-take-refused path request.pid received)) refused)
+    True (do (<- refused WarmRefused (warm-take-refused path request.pid (.decode received "utf-8" "replace"))) refused)))
+
+
 (defk input-written [fd text]
   {:pre [(: fd int) (: text str)] :post [(: % bool)] :tags {:context "process" :role "foundation"}}
   "Write text to the held input pipe. Answer = whether it was written (a pipe with no reader or a full pipe is not written -- a line is shorter than PIPE_BUF, so a write is
@@ -295,7 +328,7 @@
 
 
 (defhandler os-warm-process-handler
-  "Answer the warm-child effects (ForkFromWarm, PollWarmChild, WriteWarmChildInput, SignalWarmChild) with the real warm child and the per-machine process status readers."
+  "Answer the warm-child effects (ForkFromWarm, TakeWarmChild, PollWarmChild, WriteWarmChildInput, SignalWarmChild) with the real warm child and the per-machine process status readers."
   ;; The real warm child and the per-machine process status readers (header note).
   ;; Table of write ends of the input pipes of children requested with hold-input (pid -> HeldInput). Closed and removed when the child's end is read.
   ;; The table lives in the session (needs state or a session-store outside -- the production worker places it inside the session-store). The dict is mutated, not replaced.
@@ -317,6 +350,19 @@
                     (setv (get inputs answer.pid) (HeldInput :start-ticks answer.start-ticks :fd (get pipe 1))))
                 (os.close (get pipe 1)))
             (resume answer))))
+  (TakeWarmChild [socket-path pid start-ticks line]
+    ;; The same holding as a hold-input request: the read end goes to the child and our copy is closed; the write end is held only when taken.
+    ;; A write end already held for the same child (taken twice by one requester) is closed first — the child reads only its newest owner.
+    (val pipe (os.pipe))
+    (<- answer (os-take-warm-child (TakeWarmChild :socket-path socket-path :pid pid :start-ticks start-ticks :line line) (get pipe 0)))
+    (os.close (get pipe 0))
+    (if (isinstance answer WarmTaken)
+        (do (val previous (.get inputs pid))
+            (when (is-not previous None) (os.close previous.fd))
+            (os.set-blocking (get pipe 1) False)
+            (setv (get inputs pid) (HeldInput :start-ticks start-ticks :fd (get pipe 1))))
+        (os.close (get pipe 1)))
+    (resume answer))
   (PollWarmChild [pid start-ticks exit-path]
     (<- answer (os-poll-warm-child pid start-ticks exit-path))
     ;; Close the write end of the input pipe of an ended child (only the one belonging to a child with the same start-ticks).

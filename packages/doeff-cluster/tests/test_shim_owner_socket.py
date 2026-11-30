@@ -1,19 +1,19 @@
 """入れ物 shim の持ち主の socket(worker/entry/shim の --owner-socket・--exit-path — ADR-DOE-CLUSTER-007 R1)を本物の process で確かめる。
 
-worker の世代の入れ替えで、新しい世代は前の世代が起こした job の shim へ持ち主の socket で繋ぎ、行 take <世代> で引き取る。引き取った後は
-前の世代(起こした worker の標準入力)が消えても job は止まらず、今の持ち主(引き取った接続)の行だけが job へ届き、今の持ち主が消えた時は
-今までどおり止める。検は worker の代わりに shim を起こし(stdin を pipe で持つ = 起こした worker と同じ持ち方)、socket へ繋いで次の世代を
-演じる。job は知らせの pipe から 1 行を読むまで止まり、読んだ行を file に書いて 0 で終わる小さな script。
+worker の世代の入れ替えで、新しい世代は前の世代が起こした job の shim へ持ち主の socket で繋ぎ、自分の握る入力の pipe の読み口を添えた
+行 take <世代> で引き取る(doeff-core-effects の TakeWarmChild と同じ頼み)。引き取った後は前の世代(起こした worker の標準入力)が消えても
+job は止まらず、今の持ち主(引き取った世代の pipe)の行だけが job へ届き、今の持ち主が消えた時は今までどおり止める。検は worker の代わりに
+shim を起こし(stdin を pipe で持つ = 起こした worker と同じ持ち方)、socket へ繋いで次の世代を演じる。job は知らせの pipe から 1 行を読むまで止まり、読んだ行を file に書いて 0 で終わる小さな script。
 
 守る事と、その失敗ケース:
 - 引き取った後に起こした worker の標準入力が EOF になっても job は止まらず、引き取った持ち主の知らせの行で job が自分で終わり、終了コードが
   exit の file に残る(失敗ケース = 標準入力だけが持ち主の shim — EOF で job が止まり、file を書かない)
 - 引き取った持ち主が消えたら job を止める(law a-vanished-owner-still-stops-the-job — 失敗ケース = どの EOF の後も次の持ち主を待つ shim)
-- 次の持ち主に引き取られた接続は taken を受け、その後の行と EOF は job に届かない(失敗ケース = 退いた世代の止めが job を止める)
-- 形の違う最初の行は refused で断る
+- 次の持ち主に引き取られた持ち主の行と EOF は job に届かない(失敗ケース = 退いた世代の消失が job を止める)
+- fd の無い頼みと形の違う行は refused で断り、持ち主は替わらない
 """
 
-import contextlib
+import os
 import socket
 import subprocess
 import sys
@@ -25,7 +25,6 @@ from doeff_cluster._worker.entry.shim import (
     OWNER_LISTENING,
     REFUSED_LINE,
     RETIRED_LINE,
-    TAKEN_LINE,
     TOOK_LINE,
     shim_flags,
 )
@@ -75,12 +74,31 @@ def connected(path: str) -> socket.socket:
     return connection
 
 
-def taken_over(path: str, generation: str) -> socket.socket:
-    """次の世代を演じて行 take <世代> を送り、行 took を受けた接続を返すため。"""
-    connection = connected(path)
-    connection.sendall(f"take {generation}\n".encode())
-    assert connection.makefile("rb").readline() == TOOK_LINE
-    return connection
+@dataclass(frozen=True)
+class Owner:
+    """引き取った世代を演じる握り: input_fd = shim へ渡した入力の pipe の書き口(閉じると持ち主の消失)。"""
+
+    input_fd: int
+
+    def says(self, line: bytes) -> None:
+        """持ち主の 1 行を shim へ書くため。"""
+        os.write(self.input_fd, line)
+
+    def vanishes(self) -> None:
+        """持ち主の消失(握った書き口を閉じる — worker の kill -9 と同じ EOF)を作るため。"""
+        os.close(self.input_fd)
+
+
+def taken_over(path: str, generation: str) -> Owner:
+    """次の世代を演じて、入力の pipe の読み口を添えた行 take <世代> を送り、行 took を受けて書き口を握るため。"""
+    read_fd, write_fd = os.pipe()
+    with connected(path) as connection:
+        line = f"take {generation}\n".encode()
+        socket.send_fds(connection, [line[:1]], [read_fd])
+        connection.sendall(line[1:])
+        assert connection.makefile("rb").readline() == TOOK_LINE
+    os.close(read_fd)
+    return Owner(input_fd=write_fd)
 
 
 def starter_gone(process: subprocess.Popen[bytes]) -> None:
@@ -109,7 +127,7 @@ def test_a_taken_job_outlives_its_starter_and_hears_its_new_owner(tmp_path: Path
     owner = taken_over(listening(process), "g2")
     # 起こした worker の EOF で止められた job は知らせを読まずに終わる(下の notice と終了コードが違う)。
     starter_gone(process)
-    owner.sendall(RETIRED_LINE)
+    owner.says(RETIRED_LINE)
     end = ended(process)
     code, stderr = end.code, end.stderr
     assert code == 0, stderr
@@ -123,7 +141,7 @@ def test_the_end_of_the_current_owner_stops_the_job(tmp_path: Path) -> None:
     process = shim(tmp_path)
     owner = taken_over(listening(process), "g2")
     starter_gone(process)
-    owner.close()
+    owner.vanishes()
     end = ended(process)
     code, stderr = end.code, end.stderr
     assert code == 128 + 15, stderr
@@ -133,18 +151,16 @@ def test_the_end_of_the_current_owner_stops_the_job(tmp_path: Path) -> None:
 
 
 def test_a_superseded_owner_is_ignored(tmp_path: Path) -> None:
-    """次の持ち主に引き取られた接続は taken を受け、その後の行と EOF は job に届かない。今の持ち主の行だけが届く。"""
+    """次の持ち主に引き取られた持ち主の行と EOF は job に届かない。今の持ち主の行だけが届く。"""
     process = shim(tmp_path)
     path = listening(process)
     first = taken_over(path, "g2")
     second = taken_over(path, "g3")
-    assert first.makefile("rb").readline() == TAKEN_LINE
-    # 退いた持ち主の行(shim が閉じた後なので届かないか捨てられる)と EOF・起こした worker の EOF の後も、job は今の持ち主の行を待つ。
-    with contextlib.suppress(OSError):
-        first.sendall(b"stale\n")
-    first.close()
+    # 退いた持ち主の行(job が読めば notice が stale になる)と EOF・起こした worker の EOF の後も、job は今の持ち主の行を待つ。
+    first.says(b"stale\n")
+    first.vanishes()
     starter_gone(process)
-    second.sendall(RETIRED_LINE)
+    second.says(RETIRED_LINE)
     end = ended(process)
     code, stderr = end.code, end.stderr
     assert code == 0, stderr
@@ -152,11 +168,19 @@ def test_a_superseded_owner_is_ignored(tmp_path: Path) -> None:
 
 
 def test_a_malformed_take_is_refused(tmp_path: Path) -> None:
-    """形の違う最初の行は refused で断り、持ち主は替わらない(起こした worker の EOF で今までどおり止まる)。"""
+    """fd の無い頼みと形の違う行は refused で断り、持ち主は替わらない(起こした worker の EOF で今までどおり止まる)。"""
     process = shim(tmp_path)
-    connection = connected(listening(process))
-    connection.sendall(b"hello\n")
-    assert connection.makefile("rb").readline() == REFUSED_LINE
+    path = listening(process)
+    with connected(path) as bare:
+        bare.sendall(b"take g2\n")
+        assert bare.makefile("rb").readline() == REFUSED_LINE
+    read_fd, write_fd = os.pipe()
+    with connected(path) as odd:
+        socket.send_fds(odd, [b"h"], [read_fd])
+        odd.sendall(b"ello\n")
+        assert odd.makefile("rb").readline() == REFUSED_LINE
+    os.close(read_fd)
+    os.close(write_fd)
     starter_gone(process)
     end = ended(process)
     code, stderr = end.code, end.stderr

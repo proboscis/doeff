@@ -78,10 +78,9 @@ SWEEP_IDLE_SECONDS = 0.05
 # worker の消失を退きとして扱う時に job の知らせの pipe へ書く 1 行(worker/protocol/process_host の retirement-line が Retired に書く行と同じ
 # 綴り — 語は stop-reason-word の 1 か所。この入口は Hy の層を読み込まないので写しを置き、tests/test_shim_orphan.py が突き合わせる)。
 RETIRED_LINE = b"retired\n"
-# 持ち主の socket の行(ADR-DOE-CLUSTER-007 R1): 引き取った接続への答え・前の持ち主への知らせ・断り。綴りは worker の引き取りの側
-# (worker/protocol/job_owners)が読む物と同じで、tests/test_shim_owner_socket.py が突き合わせる。
+# 持ち主の socket の答えの行(ADR-DOE-CLUSTER-007 R1): 引き取った・断った。引き取った行は doeff-core-effects の TakeWarmChild が読む
+# TAKE-ACCEPTED と同じ綴り(この入口は Hy の層を読み込まないので写しを置き、tests/test_shim_owner_socket.py が突き合わせる)。
 TOOK_LINE = b"took\n"
-TAKEN_LINE = b"taken\n"
 REFUSED_LINE = b"refused\n"
 # 持ち主の socket の待ち受けを始めた時に標準エラーへ書く行の頭(後ろに path)。
 OWNER_LISTENING = "shim: 持ち主の socket で待ち受けを始めた"
@@ -357,15 +356,15 @@ def orphan_expired(leads_group: bool, orphan_seconds: float) -> None:
 
 
 class OwnerBoard:
-    """今の持ち主(ADR-DOE-CLUSTER-007 R1): 番号 0 = 標準入力(起こした worker)、1 から = 持ち主の socket で引き取った接続の順。読みの
-    thread が持ち主ごとに 1 本ずつ在るので、錠の下で読み書きする。gone = 今の持ち主が引き取りを経ずに消えた(以後の引き取りは断る —
-    消えた持ち主の job は今までどおり止める・law a-vanished-owner-still-stops-the-job)。"""
+    """今の持ち主(ADR-DOE-CLUSTER-007 R1): 番号 0 = 標準入力(起こした worker)、1 から = 持ち主の socket で引き取った世代の入力の pipe の
+    順。読みの thread が持ち主ごとに 1 本ずつ在るので、錠の下で読み書きする。gone = 今の持ち主が引き取りを経ずに消えた(以後の引き取りは
+    断る — 消えた持ち主の job は今までどおり止める・law a-vanished-owner-still-stops-the-job)。前の持ち主へは何も送らない: 前の世代は
+    job の記録の持ち主の欄で引き取りを知る(R4)。"""
 
     def __init__(self) -> None:
         """標準入力を持ち主として始めるため。"""
         self._lock = threading.Lock()
         self._mut_owner = 0
-        self._mut_connection: socket.socket | None = None
         self._mut_gone = False
 
     def is_current(self, owner: int) -> bool:
@@ -381,21 +380,13 @@ class OwnerBoard:
             self._mut_gone = True
             return True
 
-    def took(self, connection: socket.socket) -> int | None:
-        """接続 connection を次の持ち主にする。答え = その番号(今の持ち主が既に消えていれば None — 引き取らない)。前の持ち主が接続なら
-        行 taken を送って閉じる(前の持ち主の worker は、その job を合図なしに表から外す — R4)。"""
+    def took(self) -> int | None:
+        """次の持ち主の番号を振るため(今の持ち主が既に消えていれば None — 引き取らない)。"""
         with self._lock:
             if self._mut_gone:
                 return None
-            previous = self._mut_connection
             self._mut_owner += 1
-            self._mut_connection = connection
-            owner = self._mut_owner
-        if previous is not None:
-            with contextlib.suppress(OSError):
-                previous.sendall(TAKEN_LINE)
-                previous.shutdown(socket.SHUT_RDWR)
-        return owner
+            return self._mut_owner
 
 
 @dataclass(frozen=True)
@@ -430,37 +421,63 @@ def watch_parent(board: OwnerBoard, loss: OwnerLoss) -> None:
     owned_lines(0, board, sys.stdin.buffer, loss)
 
 
-def take_of(connection: socket.socket) -> BufferedReader | None:
-    """引き取りの接続の最初の 1 行を読み、行 take <世代> なら残りを読む口を返すため(違う行・期限までに来ない行は None)。"""
+@dataclass(frozen=True)
+class Take:
+    """引き取りの頼み: input_fd = 次の持ち主が握る入力の pipe の読み口(頼みの最初の byte に添えて届いた fd)。"""
+
+    input_fd: int
+
+
+@dataclass(frozen=True)
+class NoTake:
+    """引き取りの頼みでない接続: reason = 断りの訳(shim の標準エラーの 1 行に載せる)。"""
+
+    reason: str
+
+
+def take_of(connection: socket.socket) -> Take | NoTake:
+    """引き取りの接続の頼みを読むため: 最初の byte に入力の pipe の読み口が 1 つ添えて届き(fd の受け渡し — 待ちの子の hold-input の頼みと
+    同じ形)、改行までの行が take <世代>。fd の無い頼み・2 つ以上の fd・違う行・期限までに来ない行は NoTake(添えた fd は閉じる)。"""
     connection.settimeout(TAKE_SECONDS)
-    stream = connection.makefile("rb")
     try:
-        first = stream.readline()
-    except OSError:
-        return None
-    connection.settimeout(None)
-    match first.decode("utf-8", "replace").split():
-        case ["take", _generation]:
-            return stream
+        head, fds, _flags, _address = socket.recv_fds(connection, 1, 2)
+        rest = connection.makefile("rb").readline() if head else b""
+    except OSError as failed:
+        return NoTake(f"頼みを読めない: {failed}")
+    words = (head + rest).decode("utf-8", "replace").split()
+    match (words, fds):
+        case (["take", _generation], [fd]):
+            return Take(input_fd=fd)
         case _:
-            return None
+            for fd in fds:
+                os.close(fd)
+            return NoTake(f"引き取りの頼みの形でない(語 {len(words)} 個・fd {len(fds)} 個)")
 
 
 def owner_served(listener: socket.socket, board: OwnerBoard, loss: OwnerLoss) -> None:
-    """持ち主の socket で引き取りを受ける thread の本体(R1): 接続ごとに行 take <世代> を読み、今の持ち主が居る間だけその接続を次の
-    持ち主にして行 took を答え、その接続を読む thread を起こす。消えた持ち主の後の引き取りと形の違う行は行 refused で断って閉じる。"""
+    """持ち主の socket で引き取りを受ける thread の本体(R1): 接続ごとに頼みを読み、今の持ち主が居る間だけ、添えて届いた入力の pipe を
+    次の持ち主にして行 took を答え、その pipe を読む thread を起こす。消えた持ち主の後の引き取りと形の違う頼みは行 refused で断る。"""
     while True:
         connection, _ = listener.accept()
-        stream = take_of(connection)
-        owner = None if stream is None else board.took(connection)
-        if stream is None or owner is None:
-            with contextlib.suppress(OSError):
-                connection.sendall(REFUSED_LINE)
-                connection.close()
-            continue
-        with contextlib.suppress(OSError):
-            connection.sendall(TOOK_LINE)
-        threading.Thread(target=owned_lines, args=(owner, board, stream, loss), daemon=True).start()
+        with connection:
+            take = take_of(connection)
+            match take:
+                case Take(input_fd=fd):
+                    owner = board.took()
+                    if owner is None:
+                        os.close(fd)
+                        with contextlib.suppress(OSError):
+                            connection.sendall(REFUSED_LINE)
+                        continue
+                    with contextlib.suppress(OSError):
+                        connection.sendall(TOOK_LINE)
+                    print(f"shim: 持ち主 {owner} が引き取った", file=sys.stderr, flush=True)
+                    stream = os.fdopen(fd, "rb")
+                    threading.Thread(target=owned_lines, args=(owner, board, stream, loss), daemon=True).start()
+                case NoTake(reason=reason):
+                    print(f"shim: 引き取りを断った({reason})", file=sys.stderr, flush=True)
+                    with contextlib.suppress(OSError):
+                        connection.sendall(REFUSED_LINE)
 
 
 def owner_listener(path: str) -> socket.socket:
