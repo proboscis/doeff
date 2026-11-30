@@ -45,12 +45,14 @@ import ctypes
 import os
 import select
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from io import BufferedReader
 from types import FrameType
 
 from doeff_cluster._foundation.process_environ import child_environ, named_environ
@@ -76,6 +78,15 @@ SWEEP_IDLE_SECONDS = 0.05
 # worker の消失を退きとして扱う時に job の知らせの pipe へ書く 1 行(worker/protocol/process_host の retirement-line が Retired に書く行と同じ
 # 綴り — 語は stop-reason-word の 1 か所。この入口は Hy の層を読み込まないので写しを置き、tests/test_shim_orphan.py が突き合わせる)。
 RETIRED_LINE = b"retired\n"
+# 持ち主の socket の行(ADR-DOE-CLUSTER-007 R1): 引き取った接続への答え・前の持ち主への知らせ・断り。綴りは worker の引き取りの側
+# (worker/protocol/job_owners)が読む物と同じで、tests/test_shim_owner_socket.py が突き合わせる。
+TOOK_LINE = b"took\n"
+TAKEN_LINE = b"taken\n"
+REFUSED_LINE = b"refused\n"
+# 持ち主の socket の待ち受けを始めた時に標準エラーへ書く行の頭(後ろに path)。
+OWNER_LISTENING = "shim: 持ち主の socket で待ち受けを始めた"
+# 引き取りの接続が最初の行を送るまで待つ上限(秒)— 行を送らない接続で受けの thread を止めない。
+TAKE_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -114,11 +125,15 @@ class NoticeVariable:
 @dataclass(frozen=True)
 class ShimFlags:
     """猶予と「--」の間の旗の読み: stamp_lines = job の出力の 1 行ごとに刻を付けるか・notice_env = 知らせの pipe の fd を渡す環境変数の名
-    (None = 中継しない)・orphan_seconds = worker の消失の後に job が自分で終わるのを待つ秒(None = 消失ですぐ止める — 頭の註の (b))。"""
+    (None = 中継しない)・orphan_seconds = worker の消失の後に job が自分で終わるのを待つ秒(None = 消失ですぐ止める — 頭の註の (b))・
+    owner_socket = 持ち主の socket の path(None = 標準入力だけが持ち主 — 頭の註の持ち主の受け渡し)・exit_path = 終了コードを置き換えで
+    書く file(None = 書かない — 起こした worker が回収して読む)。"""
 
     stamp_lines: bool
     notice_env: str | None
     orphan_seconds: float | None = None
+    owner_socket: str | None = None
+    exit_path: str | None = None
 
 
 def open_relay(env_name: str) -> NoticeRelay:
@@ -341,16 +356,136 @@ def orphan_expired(leads_group: bool, orphan_seconds: float) -> None:
         signalled(target, signal.SIGTERM)
 
 
-def watch_parent(leads_group: bool, relay: NoticeRelay | None, orphan_seconds: float | None) -> None:
-    """worker の標準入力を行ごとに読み、退きの知らせの行を job の知らせの pipe へ中継し(#3672)、worker の消失(stdin の EOF — kill -9 を
-    含む)で止めの合図を自分へ送る(orphan_seconds が在れば退きとして待ってから — worker_gone)。読みと EOF の合図は、StartProcess の
-    見張りと同じ本体(doeff-core-effects の doeff_lifeline._watch の watched_until_eof — #3866)。期限と片づけは main thread が受け持つ
-    (この thread は回収しない)。"""
-    watched_until_eof(
-        sys.stdin.buffer,
-        lambda line: relayed(relay, line),
-        lambda: worker_gone(leads_group, relay, orphan_seconds),
-    )
+class OwnerBoard:
+    """今の持ち主(ADR-DOE-CLUSTER-007 R1): 番号 0 = 標準入力(起こした worker)、1 から = 持ち主の socket で引き取った接続の順。読みの
+    thread が持ち主ごとに 1 本ずつ在るので、錠の下で読み書きする。gone = 今の持ち主が引き取りを経ずに消えた(以後の引き取りは断る —
+    消えた持ち主の job は今までどおり止める・law a-vanished-owner-still-stops-the-job)。"""
+
+    def __init__(self) -> None:
+        """標準入力を持ち主として始めるため。"""
+        self._lock = threading.Lock()
+        self._mut_owner = 0
+        self._mut_connection: socket.socket | None = None
+        self._mut_gone = False
+
+    def is_current(self, owner: int) -> bool:
+        """持ち主 owner が今の持ち主か(退いた持ち主の行と EOF は読み捨てる)。"""
+        with self._lock:
+            return self._mut_owner == owner
+
+    def vanished(self, owner: int) -> bool:
+        """持ち主 owner の EOF を読んだ: 今の持ち主なら消えたと記して真(止めの道へ進む)、退いた持ち主なら偽(何もしない)。"""
+        with self._lock:
+            if self._mut_owner != owner:
+                return False
+            self._mut_gone = True
+            return True
+
+    def took(self, connection: socket.socket) -> int | None:
+        """接続 connection を次の持ち主にする。答え = その番号(今の持ち主が既に消えていれば None — 引き取らない)。前の持ち主が接続なら
+        行 taken を送って閉じる(前の持ち主の worker は、その job を合図なしに表から外す — R4)。"""
+        with self._lock:
+            if self._mut_gone:
+                return None
+            previous = self._mut_connection
+            self._mut_owner += 1
+            self._mut_connection = connection
+            owner = self._mut_owner
+        if previous is not None:
+            with contextlib.suppress(OSError):
+                previous.sendall(TAKEN_LINE)
+                previous.shutdown(socket.SHUT_RDWR)
+        return owner
+
+
+@dataclass(frozen=True)
+class OwnerLoss:
+    """持ち主の口の読み手が使う、行と消失の扱い: leads_group = shim が group の先頭か・relay = 退きの知らせの中継の口・orphan_seconds =
+    消失の後に job が自分で終わるのを待つ秒(worker_gone の引数)。"""
+
+    leads_group: bool
+    relay: NoticeRelay | None
+    orphan_seconds: float | None
+
+
+def owned_lines(owner: int, board: OwnerBoard, stream: BufferedReader, loss: OwnerLoss) -> None:
+    """持ち主 owner の口を行ごとに読み、今の持ち主の行だけを知らせの pipe へ中継し(#3672)、今の持ち主の EOF(worker の消失 — kill -9 を
+    含む)でだけ止めの道へ進む(worker_gone)。読みと EOF の合図は、StartProcess の見張りと同じ本体(doeff_lifeline._watch の
+    watched_until_eof — #3866)。期限と片づけは main thread が受け持つ(この thread は回収しない)。"""
+
+    def line_read(line: bytes) -> None:
+        """今の持ち主の行だけを中継するため。"""
+        if board.is_current(owner):
+            relayed(loss.relay, line)
+
+    def ended() -> tuple[Target, ...]:
+        """今の持ち主の EOF だけで止めの合図の相手を答えるため(退いた持ち主の EOF は誰にも送らない)。"""
+        return worker_gone(loss.leads_group, loss.relay, loss.orphan_seconds) if board.vanished(owner) else ()
+
+    watched_until_eof(stream, line_read, ended)
+
+
+def watch_parent(board: OwnerBoard, loss: OwnerLoss) -> None:
+    """起こした worker の標準入力(持ち主 0)を読む thread の本体。"""
+    owned_lines(0, board, sys.stdin.buffer, loss)
+
+
+def take_of(connection: socket.socket) -> BufferedReader | None:
+    """引き取りの接続の最初の 1 行を読み、行 take <世代> なら残りを読む口を返すため(違う行・期限までに来ない行は None)。"""
+    connection.settimeout(TAKE_SECONDS)
+    stream = connection.makefile("rb")
+    try:
+        first = stream.readline()
+    except OSError:
+        return None
+    connection.settimeout(None)
+    match first.decode("utf-8", "replace").split():
+        case ["take", _generation]:
+            return stream
+        case _:
+            return None
+
+
+def owner_served(listener: socket.socket, board: OwnerBoard, loss: OwnerLoss) -> None:
+    """持ち主の socket で引き取りを受ける thread の本体(R1): 接続ごとに行 take <世代> を読み、今の持ち主が居る間だけその接続を次の
+    持ち主にして行 took を答え、その接続を読む thread を起こす。消えた持ち主の後の引き取りと形の違う行は行 refused で断って閉じる。"""
+    while True:
+        connection, _ = listener.accept()
+        stream = take_of(connection)
+        owner = None if stream is None else board.took(connection)
+        if stream is None or owner is None:
+            with contextlib.suppress(OSError):
+                connection.sendall(REFUSED_LINE)
+                connection.close()
+            continue
+        with contextlib.suppress(OSError):
+            connection.sendall(TOOK_LINE)
+        threading.Thread(target=owned_lines, args=(owner, board, stream, loss), daemon=True).start()
+
+
+def owner_listener(path: str) -> socket.socket:
+    """持ち主の socket を umask 077 の下で開くため(前の同じ path の残りは消してから — 同じ instance の shim は 1 つだけ)。"""
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    previous = os.umask(0o077)
+    try:
+        listener.bind(path)
+    finally:
+        os.umask(previous)
+    listener.listen(4)
+    # 待ち受けを始めた印の 1 行(job の log に残る — 引き取りを待つ側と検は、この行を読んでから繋ぐ)。
+    print(f"{OWNER_LISTENING} {path}", file=sys.stderr, flush=True)
+    return listener
+
+
+def exit_written(path: str, code: int) -> None:
+    """job の終了コードを別名に書いてから置き換える(書きかけを読ませない — 起こしていない世代は回収できないので、この file で終わりを
+    読む・R1)。"""
+    temporary = f"{path}.tmp-{os.getpid()}"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        handle.write(str(code))
+    os.replace(temporary, path)
 
 
 class PopenSpawner:
@@ -393,8 +528,10 @@ def shim_code(
     *,
     relay: NoticeRelay | None,
     orphan_seconds: float | None = None,
+    owner_socket: str | None = None,
 ) -> int:
-    """job を起こし、3 つの道のどれかで片づけるまで見張って、job の終了コード(signal で終わったなら負)を返すため。grace = 止めの合図から
+    """owner_socket = 持ち主の socket の path(ADR-DOE-CLUSTER-007 R1 — 次の世代の worker が繋いで引き取る口。None = 標準入力だけ)。
+    job を起こし、3 つの道のどれかで片づけるまで見張って、job の終了コード(signal で終わったなら負)を返すため。grace = 止めの合図から
     job を待つ猶予(秒)・spawn = job を起こして pid を返す部品(本物の shim は PopenSpawner — 待ちの子から分かれた子は、読み込み済みの
     入口を fork で起こす部品を渡す)・lines = job の出力の書き手(刻を付ける StampedLines か、そのまま運ぶ RawLines — 書き手の thread は
     job を起こした後に始め、片づけの後に残りを読み切ってから止める。job の終わりの判定と止めの合図には触れない)・adopt = 子孫の引き取りを
@@ -423,10 +560,19 @@ def shim_code(
         # job は同じ process group に入る。書き手の thread は job を起こした後(fork の時の thread を 1 本に保つ)。
         job = spawn()
         lines.begin()
-        threading.Thread(target=watch_parent, args=(leads_group, relay, orphan_seconds), daemon=True).start()
+        board = OwnerBoard()
+        loss = OwnerLoss(leads_group=leads_group, relay=relay, orphan_seconds=orphan_seconds)
+        threading.Thread(target=watch_parent, args=(board, loss), daemon=True).start()
+        # 持ち主の socket(ADR-DOE-CLUSTER-007 R1)は job を起こした後に開く(開いた時には job が在る — 引き取る世代は記録の pid を読む)。
+        if owner_socket is not None:
+            listener = owner_listener(owner_socket)
+            threading.Thread(target=owner_served, args=(listener, board, loss), daemon=True).start()
         return settled(job, awaited(job, clock, wake, leads_group), adoption, leads_group)
     finally:
         lines.end()
+        if owner_socket is not None:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(owner_socket)
 
 
 def exit_status(code: int) -> int:
@@ -437,8 +583,9 @@ def exit_status(code: int) -> int:
 def shim_flags(flags: list[str]) -> ShimFlags:
     """猶予と「--」の間の旗を読むため(--stamp-lines = job の出力の 1 行ごとに刻を付ける・--notice-env <名> = 退きの知らせの pipe の fd を
     その名の環境変数で job へ渡して中継する — #3672・--orphan-seconds <秒> = worker の消失を退きとして扱い、job が自分で終わるのをその秒
-    まで待つ — 頭の註の (b)。順は問わない)。知らない旗・名の無い --notice-env・正の数でない --orphan-seconds・同じ旗の 2 度目は名を
-    挙げて断る(黙ってそのままの形に倒れない)。"""
+    まで待つ — 頭の註の (b)・--owner-socket <path> = 次の世代が引き取る持ち主の socket・--exit-path <path> = 終了コードを書く file —
+    ADR-DOE-CLUSTER-007 R1。順は問わない)。知らない旗・名の無い --notice-env・path の無い --owner-socket と --exit-path・正の数でない
+    --orphan-seconds・同じ旗の 2 度目は名を挙げて断る(黙ってそのままの形に倒れない)。"""
     match flags:
         case []:
             return ShimFlags(stamp_lines=False, notice_env=None, orphan_seconds=None)
@@ -446,21 +593,31 @@ def shim_flags(flags: list[str]) -> ShimFlags:
             tail = shim_flags(rest)
             if tail.stamp_lines:
                 raise SystemExit(f"shim: 旗 --stamp-lines が 2 度ある {flags}")
-            return ShimFlags(stamp_lines=True, notice_env=tail.notice_env, orphan_seconds=tail.orphan_seconds)
+            return replace(tail, stamp_lines=True)
         case ["--notice-env", name, *rest] if not name.startswith("--"):
             tail = shim_flags(rest)
             if tail.notice_env is not None:
                 raise SystemExit(f"shim: 旗 --notice-env が 2 度ある {flags}")
-            return ShimFlags(stamp_lines=tail.stamp_lines, notice_env=name, orphan_seconds=tail.orphan_seconds)
+            return replace(tail, notice_env=name)
         case ["--orphan-seconds", seconds, *rest] if positive_seconds(seconds) is not None:
             tail = shim_flags(rest)
             if tail.orphan_seconds is not None:
                 raise SystemExit(f"shim: 旗 --orphan-seconds が 2 度ある {flags}")
-            return ShimFlags(stamp_lines=tail.stamp_lines, notice_env=tail.notice_env, orphan_seconds=positive_seconds(seconds))
+            return replace(tail, orphan_seconds=positive_seconds(seconds))
+        case ["--owner-socket", path, *rest] if not path.startswith("--"):
+            tail = shim_flags(rest)
+            if tail.owner_socket is not None:
+                raise SystemExit(f"shim: 旗 --owner-socket が 2 度ある {flags}")
+            return replace(tail, owner_socket=path)
+        case ["--exit-path", path, *rest] if not path.startswith("--"):
+            tail = shim_flags(rest)
+            if tail.exit_path is not None:
+                raise SystemExit(f"shim: 旗 --exit-path が 2 度ある {flags}")
+            return replace(tail, exit_path=path)
         case _:
             raise SystemExit(
                 f"shim: 知らない旗 {flags}(猶予と「--」の間に置けるのは --stamp-lines と --notice-env <名> と"
-                " --orphan-seconds <正の秒> だけ)"
+                " --orphan-seconds <正の秒> と --owner-socket <path> と --exit-path <path> だけ)"
             )
 
 
@@ -483,8 +640,16 @@ def main(adopt: Callable[[], Adoption] = become_subreaper) -> None:
     lines = stamped_lines(job_log_plan(named_environ(JOB_LOG_ENV_NAMES))) if flags.stamp_lines else RawLines()
     relay = None if flags.notice_env is None else open_relay(flags.notice_env)
     code = shim_code(
-        grace, PopenSpawner(sys.argv[split + 1 :], relay), lines, adopt, relay=relay, orphan_seconds=flags.orphan_seconds
+        grace,
+        PopenSpawner(sys.argv[split + 1 :], relay),
+        lines,
+        adopt,
+        relay=relay,
+        orphan_seconds=flags.orphan_seconds,
+        owner_socket=flags.owner_socket,
     )
+    if flags.exit_path is not None:
+        exit_written(flags.exit_path, code)
     # 終了処理を経ずに抜ける: stdin を読んでいる補助の thread が残ったまま終了処理に入ると、Python が
     # abort して終了コードが -6 に化ける(job 自身の終了コードを worker へ正しく返せない — 実測 2026-09-23)。
     sys.stderr.flush()
