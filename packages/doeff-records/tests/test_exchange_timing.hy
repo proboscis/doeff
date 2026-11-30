@@ -18,7 +18,7 @@
 (import doeff_records [ReadRow WatchChanges])
 (import doeff_records [WatchCursor])
 (import doeff_records [RecordsEndpoint http-records-handler records-unwaited]
-        doeff_records._http_client [EXCHANGE-LOG])
+        doeff_records._http_client [EXCHANGE-LOG RawReply logged-exchange])
 (import doeff_records [records-server-config]
         doeff_records._http_server [start-records-server])
 (import doeff_records._laws [LAW-SCHEMA])
@@ -126,3 +126,16 @@
   ;; (3) 既定の endpoint(timed-operations 空)は同じ往復で行を 1 つも出さない。
   (<- lines tuple (served-reads (frozenset)))
   (assert (= (lfor line lines :if (= line.msg EXCHANGE-LOG) line) []) lines))
+
+(deftest test-a-partial-server-timing-header-does-not-break-the-exchange
+  ;; Server-Timing may include only the service or only the queue.
+  (for [#(header queue-ms service-ms) #(#("handler;dur=2" 0.0 2.0) #("queue;dur=1" 1.0 0.0))]
+    (<- lines tuple
+        (with_handlers [(state) slog-kept records-unwaited]
+          (read-then-kept (logged-exchange (ReadRow "parts" #("p1")) "read-row"
+                                          (RawReply 200 b"{}" :server-timing header)
+                                          1.0 1.01 1.02))))
+    (assert (= (len lines) 1) lines)
+    (val fields (. (get lines 0) kwargs))
+    (assert (= (get fields "service_queue_ms") queue-ms) fields)
+    (assert (= (get fields "service_ms") service-ms) fields)))
