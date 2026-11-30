@@ -189,11 +189,11 @@ fn a_lowered_or_kept_count_is_not_new_and_a_raised_or_new_one_is() {
     assert!(!new_kinds("rules.hy", Some(&rules), &kept).contains(&"module-islands".to_string()), "a kept k_mod* is new");
     assert!(new_kinds("rules.hy", None, &rules).contains(&"module-islands".to_string()), "the islands of a new module are not new");
 
-    // k_fn: split.rs's `report` has 2 unrelated outputs; a third (`log`) makes 3, and one alone makes 1.
+    // k_fn: split.rs's `report` has 2 unrelated outputs; a third (`log`, read from its own `tag`) makes 3, and one alone makes 1.
     let split = fixture("split.rs");
     let three = split.replace(
         "pub fn report(lending: &Lending, out: &mut Vec<String>, total: u32) -> u32 {\n    out.push(lending.holder().to_string());\n",
-        "pub fn report(lending: &Lending, out: &mut Vec<String>, log: &mut Vec<String>, total: u32) -> u32 {\n    out.push(lending.holder().to_string());\n    log.push(lending.note().to_string());\n",
+        "pub fn report(lending: &Lending, out: &mut Vec<String>, log: &mut Vec<String>, tag: &str, total: u32) -> u32 {\n    out.push(lending.holder().to_string());\n    log.push(tag.to_string());\n",
     );
     let one = split.replace(
         "pub fn report(lending: &Lending, out: &mut Vec<String>, total: u32) -> u32 {\n    out.push(lending.holder().to_string());\n    total + 1\n}",
@@ -204,12 +204,15 @@ fn a_lowered_or_kept_count_is_not_new_and_a_raised_or_new_one_is() {
     assert!(new_kinds("split.rs", Some(&split), &three).contains(&"split-function".to_string()), "k_fn 2 -> 3 is not new");
     assert!(new_kinds("split.rs", Some(&one), &split).contains(&"split-function".to_string()), "k_fn 1 -> 2 is not new");
 
-    // k_type*: `Lending` has 3 islands; a method reading `paused` alone adds a fourth.
-    let paused = split.replace(
-        "    /// Copies every field of the lending.\n",
-        "    /// Reads whether the lending is paused.\n    fn paused(&self) -> bool {\n        self.paused\n    }\n\n    /// Copies every field of the lending.\n",
-    );
-    assert_ne!(paused, split);
-    assert!(!new_kinds("split.rs", Some(&paused), &split).contains(&"split-type".to_string()), "k_type* 4 -> 3 is new");
-    assert!(new_kinds("split.rs", Some(&split), &paused).contains(&"split-type".to_string()), "k_type* 3 -> 4 is not new");
+    // k_type*: `Lending` has 3 islands; a `since` field read alone by its own method adds a fourth (the struct's text changes, so the type is touched).
+    let since = split
+        .replace("    paused: bool,\n}", "    paused: bool,\n    since: u32,\n}")
+        .replace(
+            "    /// Copies every field of the lending.\n",
+            "    /// Reads the day the lending started.\n    fn started(&self) -> u32 {\n        self.since\n    }\n\n    /// Copies every field of the lending.\n",
+        )
+        .replace("paused: self.paused }", "paused: self.paused, since: self.since }");
+    assert_eq!(since.matches("since").count(), 4, "{}", since);
+    assert!(!new_kinds("split.rs", Some(&since), &split).contains(&"split-type".to_string()), "k_type* 4 -> 3 is new");
+    assert!(new_kinds("split.rs", Some(&split), &since).contains(&"split-type".to_string()), "k_type* 3 -> 4 is not new");
 }
