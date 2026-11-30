@@ -1,9 +1,11 @@
 //! The base commit and what is read at it, and the tree after the change (the work tree, the staged index, or a commit). The gate reads the declaration, the ledgers,
 //! and the approvals only at the base, so a change cannot loosen what judges it.
 //!
-//! One run starts at most three git processes whatever the number of paths: `rev-parse` of the base, `ls-tree` of the base, and one `git cat-file --batch` that reads
-//! every file at the base and in the index or the commit after the change, and resolves `--head` (a process per file spent most of the gate's seconds on a land of a
-//! few hundred files). Each object is read once: a second read of the same name is answered from memory.
+//! A judgment starts one git process whatever the number of paths: one `git cat-file --batch` that resolves the base and `--head`, reads every file at the base and
+//! in the index or the commit after the change, and lists the dirs a declaration glob names from their tree objects (a process per file spent most of the gate's
+//! seconds on a land of a few hundred files, and `rev-parse` with an `ls-tree -r` of the whole base spent 230 ms of a 400 ms run on a repo of 28,806
+//! paths). Each object is read once: a second read of the same name is answered from memory. Only `cohesion --include-meso` lists the whole
+//! base (`paths`, one `ls-tree`).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -131,11 +133,26 @@ fn commit_id(reference: &str, id: &str) -> Result<CommitId, String> {
     }
 }
 
-impl CommitId {
-    fn resolve(repo: &Path, reference: &str) -> Result<CommitId, String> {
-        let out = git(repo, &["rev-parse", "--verify", "--quiet", &format!("{}^{{commit}}", reference)])?;
-        commit_id(reference, String::from_utf8_lossy(&out).trim())
+/// The names of a tree object's entries and whether each is a tree (the body is `<mode> <name>\0<20-byte id>` per entry; a submodule is neither file nor dir and is
+/// left out).
+fn tree_entries(body: &[u8]) -> Result<Vec<(String, bool)>, String> {
+    let mut entries = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        let space = rest.iter().position(|b| *b == b' ').ok_or("git cat-file: a tree entry has no mode")?;
+        let nul = rest.iter().position(|b| *b == 0).ok_or("git cat-file: a tree entry has no end")?;
+        if nul < space || rest.len() < nul + 21 {
+            return Err("git cat-file: a tree entry is cut short".to_string());
+        }
+        let (mode, name) = (&rest[..space], String::from_utf8_lossy(&rest[space + 1..nul]).into_owned());
+        match mode {
+            b"40000" => entries.push((name, true)),
+            b"160000" => {}
+            _ => entries.push((name, false)),
+        }
+        rest = &rest[nul + 21..];
     }
+    Ok(entries)
 }
 
 impl Batch {
@@ -180,8 +197,11 @@ impl Batch {
 }
 
 impl BaseTree {
+    /// The base `reference` names, resolved through the batch (Err if it names no commit or git cannot start there).
     pub(crate) fn open(repo: &Path, reference: &str) -> Result<BaseTree, String> {
-        Ok(BaseTree { repo: repo.to_path_buf(), commit: CommitId::resolve(repo, reference)?, reader: Batch::new() })
+        let reader = Batch::new();
+        let commit = reader.resolve(repo, reference)?;
+        Ok(BaseTree { repo: repo.to_path_buf(), commit, reader })
     }
 
     pub(crate) fn repo(&self) -> &Path {
@@ -193,7 +213,30 @@ impl BaseTree {
         self.reader.read(&self.repo, &format!("{}:{}", self.commit.0, rel), rel, "at the base")
     }
 
-    /// The paths of the base's tree (for the declaration's file globs).
+    /// The files under the dir `dir` of the base (`""` for the root), in path order, read from the tree objects under it through the batch (empty if the base has no
+    /// such dir).
+    pub(crate) fn files_under(&self, dir: &str) -> Result<Vec<String>, String> {
+        let mut found = Vec::new();
+        let mut pending = vec![dir.trim_end_matches('/').to_string()];
+        while let Some(at) = pending.pop() {
+            let Object::Found { kind, body, .. } = self.reader.object(&self.repo, &format!("{}:{}", self.commit.0, at))? else { continue };
+            if kind != "tree" {
+                continue;
+            }
+            for (name, is_tree) in tree_entries(&body)? {
+                let rel = if at.is_empty() { name } else { format!("{}/{}", at, name) };
+                if is_tree {
+                    pending.push(rel);
+                } else {
+                    found.push(rel);
+                }
+            }
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    /// The paths of the whole base's tree (one `ls-tree -r` — for `cohesion --include-meso`).
     pub(crate) fn paths(&self) -> Result<Vec<String>, String> {
         let out = git(&self.repo, &["ls-tree", "-r", "--name-only", &self.commit.0])?;
         Ok(String::from_utf8_lossy(&out).lines().map(str::to_string).collect())

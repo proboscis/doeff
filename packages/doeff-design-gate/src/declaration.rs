@@ -1,13 +1,20 @@
-//! The `:design-evidence` declaration read at the base: pyproject.toml's `[tool.doeff-linter] architecture` names the declaration files (paths or globs, default
-//! architecture.hy), and those files are read at the base and parsed together. The tree after the change is read only for the declaration's spelling, to see whether it changed.
+//! The `:design-evidence` declaration read at the base: pyproject.toml's `[tool.doeff-linter] architecture` names the declaration files (paths from the repo root or
+//! globs, default architecture.hy — the files doeff-linter reads), and the first of them, in the written order, that spells `:design-evidence` is read at the base
+//! for that key alone. The tree after the change is read only for the declaration's spelling, to see whether it changed.
+//!
+//! Only that one key is parsed and the files after it are not read: the gate runs on every commit and push, and reading the whole declaration (55 files, with a
+//! listing of the whole base for the globs) was a third of a run on a large repo whatever the change. A glob is listed only when the files before it do not spell
+//! the key, and then only under the dir before its first `*`.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use doeff_linter::project::architecture::{Architecture, DesignEvidenceDecl};
 use doeff_linter::project::ledger_guard::declaration_spelling;
-use doeff_linter::project::paths::glob_matches;
+use doeff_linter::project::paths::segments_match;
 
 use crate::git::{BaseTree, ChangedTree, FileRead};
+use crate::timings::Clock;
 
 /// The declaration at the base and the file that holds it.
 pub(crate) struct BaseDeclaration {
@@ -41,26 +48,50 @@ fn present(base: &BaseTree, rel: &str) -> Result<String, String> {
     }
 }
 
+/// The files at the base one spelling names, as doeff-linter expands it: a path without `*` as it is (if the base has it), a glob matched against the files under
+/// the dir before its first `*`.
+fn files_of(base: &BaseTree, pattern: &str) -> Result<Vec<String>, String> {
+    if !pattern.contains('*') {
+        return Ok(match base.read(pattern) {
+            FileRead::Absent => Vec::new(),
+            _ => vec![pattern.to_string()],
+        });
+    }
+    let parts: Vec<&str> = pattern.split('/').collect();
+    let literal = parts.iter().take_while(|part| !part.contains('*')).count();
+    let dir = parts[..literal].join("/");
+    let rest: Vec<&str> = parts[literal..].iter().copied().filter(|p| !p.is_empty()).collect();
+    let prefix = if dir.is_empty() { String::new() } else { format!("{}/", dir) };
+    Ok(base
+        .files_under(&dir)?
+        .into_iter()
+        .filter(|rel| rel.strip_prefix(&prefix).is_some_and(|under| segments_match(&rest, &under.split('/').collect::<Vec<_>>())))
+        .collect())
+}
+
 /// Reads the declaration at the base (Err with the reason if it cannot be read or declares no `:design-evidence` — the gate then cannot judge, and fails closed).
-pub(crate) fn at_base(base: &BaseTree) -> Result<BaseDeclaration, String> {
+pub(crate) fn at_base(base: &BaseTree, clock: &Clock) -> Result<BaseDeclaration, String> {
     let patterns = architecture_patterns(&present(base, PYPROJECT)?)?;
-    let tree = base.paths()?;
-    let files: Vec<&String> = tree.iter().filter(|rel| patterns.iter().any(|p| p == *rel || glob_matches(p, rel))).collect();
-    if files.is_empty() {
-        return Err(format!("no declaration file at the base matches {:?}", patterns));
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for pattern in &patterns {
+        let files = files_of(base, pattern)?;
+        clock.mark("declaration_list");
+        for rel in files.into_iter().filter(|rel| seen.insert(rel.clone())) {
+            let text = present(base, &rel)?;
+            clock.mark("declaration_read");
+            let Some(spelling) = declaration_spelling(&text) else { continue };
+            let decl = Architecture::design_evidence_of(&text, Path::new(&rel), base.repo())
+                .map_err(|problems| format!("the declaration at the base cannot be read: {}", problems.join("; ")))?
+                .ok_or_else(|| format!("{} at the base spells :design-evidence outside a defarchitecture", rel))?;
+            clock.mark("declaration_parse");
+            return Ok(BaseDeclaration { decl, file: rel, spelling });
+        }
     }
-    let mut sources: Vec<(String, String)> = Vec::new();
-    for rel in files {
-        sources.push((rel.clone(), present(base, rel)?));
+    if seen.is_empty() {
+        Err(format!("no declaration file at the base matches {:?}", patterns))
+    } else {
+        Err("the declaration at the base has no :design-evidence".to_string())
     }
-    let borrowed: Vec<(&Path, &str)> = sources.iter().map(|(rel, text)| (Path::new(rel.as_str()), text.as_str())).collect();
-    let architecture = Architecture::parse_sources(&borrowed, base.repo()).map_err(|problems| format!("the declaration at the base cannot be read: {}", problems.join("; ")))?;
-    let decl = architecture.design_evidence.ok_or("the declaration at the base has no :design-evidence")?;
-    let (file, spelling) = sources
-        .iter()
-        .find_map(|(rel, text)| declaration_spelling(text).map(|s| (rel.clone(), s)))
-        .ok_or("no declaration file at the base spells :design-evidence")?;
-    Ok(BaseDeclaration { decl, file, spelling })
 }
 
 /// The declaration's spelling in the tree after the change (None if the file or the key is gone — a removed declaration is a change).

@@ -1023,6 +1023,37 @@ impl Architecture {
         Architecture::parse_sources(&[(path, source)], root)
     }
 
+    /// The `:design-evidence` of the defarchitecture in `source` alone (None if the file writes none), read as `parse_sources` reads it but without the rest of the
+    /// declaration — for a reader that judges only DOEFF212 to 216 on every commit (doeff-design-gate). A reason in the file's syntax or the defarchitecture's key
+    /// list fails it, as it fails `parse_sources`.
+    pub fn design_evidence_of(source: &str, path: &Path, root: &Path) -> Result<Option<DesignEvidenceDecl>, Vec<String>> {
+        let mut reader = Reader::new(source, 0, source.len());
+        let forms = reader.read_all();
+        let lines = LineIndex::new(source);
+        let mut parser = Parser { src: source, lines: &lines, path, root, problems: Vec::new(), unknown: Vec::new(), list_keys: Vec::new() };
+        if !reader.issues.is_empty() {
+            return Err(vec![format!("{}: a parenthesis or string is not closed or is mismatched", path.display())]);
+        }
+        let mut found = None;
+        for form in &forms {
+            let Some(items) = parser.paren(form) else { continue };
+            if items.first().and_then(|h| parser.symbol(h)) != Some("defarchitecture") {
+                continue;
+            }
+            let rest: Vec<&Form> = items.iter().skip(2).copied().collect();
+            for (key, value) in parser.pairs(&rest) {
+                if parser.text(key) == ":design-evidence" {
+                    found = parser.design_evidence(value);
+                }
+            }
+        }
+        if parser.problems.is_empty() {
+            Ok(found)
+        } else {
+            Err(parser.problems)
+        }
+    }
+
     /// Turns the sources of one or more declaration files (in the configured order) into one declaration. Each reason carries the path and line of the file it was written in.
     pub fn parse_sources(sources: &[(&Path, &str)], root: &Path) -> Result<Architecture, Vec<String>> {
         let mut problems: Vec<String> = Vec::new();

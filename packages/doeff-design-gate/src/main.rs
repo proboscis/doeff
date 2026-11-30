@@ -13,6 +13,9 @@
 //! after) as one JSON object on stdout, with the same exit code; `--classify-trigger` adds whether the change needs the Tier 2 SRP review and why
 //! (`srp_review_required`, `triggers`). DOEFF217 (LCOM4 rose) refuses by default; `--disable DOEFF217` keeps it to the facts (the way back without a pin change).
 //!
+//! `--timings` writes the milliseconds of the run's stages (open, the declaration's listing, reading and parsing, facts, the ledgers' load, judging, output) as one JSON
+//! object on stderr after the outcome (src/timings.rs).
+//!
 //! `doeff-design-gate cohesion …` writes the EntityCohesionIR measures (k_fn, LCOM4 + TCC, k_mod / k_mod*, carrier branches, ResponsibilitySpec) of files or of
 //! the changed paths as one JSON object (src/cohesion.rs) — facts only, read from the source alone.
 #![forbid(unsafe_code)]
@@ -22,6 +25,7 @@ mod declaration;
 mod facts;
 mod git;
 mod judge;
+mod timings;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -30,6 +34,7 @@ use facts::{Fact, Trigger};
 use git::ReadSource;
 use judge::Hit;
 use serde::Serialize;
+use timings::Clock;
 
 /// The outcome of one run.
 enum Verdict {
@@ -56,10 +61,18 @@ enum Lcom4 {
     FactOnly,
 }
 
+/// Whether the run writes the seconds of its stages on stderr (`--timings`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Timings {
+    Written,
+    Kept,
+}
+
 /// The choices of a run besides what it judges.
 struct Report {
     format: Format,
     lcom4: Lcom4,
+    timings: Timings,
 }
 
 #[derive(Serialize)]
@@ -127,7 +140,7 @@ fn write_json(verdict: &Verdict, facts: &[Fact], classified: bool) {
 }
 
 const USAGE: &str =
-    "usage: doeff-design-gate --base <commit> [--repo <dir>] [--index | --head <commit>] [--format text|json] [--classify-trigger] [--disable DOEFF217] --paths <path>…";
+    "usage: doeff-design-gate --base <commit> [--repo <dir>] [--index | --head <commit>] [--format text|json] [--classify-trigger] [--disable DOEFF217] [--timings] --paths <path>…";
 
 /// The arguments: `--base <commit>` (required), `--repo <dir>` (default the current dir), where the tree after the change is read (`--index` or `--head <commit>`,
 /// default the work tree), `--paths <path>…` (the rest).
@@ -147,7 +160,7 @@ fn args(given: impl Iterator<Item = String>) -> Result<(Args, Report), String> {
         Some(_) => Err(format!("--index and --head are one choice of where the change is read, given twice ({})", USAGE)),
     };
     let mut paths = Vec::new();
-    let (mut json, mut classify, mut lcom4) = (false, false, Lcom4::Refuses);
+    let (mut json, mut classify, mut lcom4, mut timings) = (false, false, Lcom4::Refuses, Timings::Kept);
     let mut given = given.peekable();
     while let Some(word) = given.next() {
         match word.as_str() {
@@ -165,6 +178,7 @@ fn args(given: impl Iterator<Item = String>) -> Result<(Args, Report), String> {
                 Some("DOEFF217") => lcom4 = Lcom4::FactOnly,
                 other => return Err(format!("--disable takes DOEFF217, not {:?} ({})", other, USAGE)),
             },
+            "--timings" => timings = Timings::Written,
             "--paths" => paths.extend(given.by_ref()),
             other => return Err(format!("unknown argument {} ({})", other, USAGE)),
         }
@@ -176,10 +190,10 @@ fn args(given: impl Iterator<Item = String>) -> Result<(Args, Report), String> {
         (false, true) => return Err(format!("--classify-trigger needs --format json ({})", USAGE)),
     };
     let source = source.unwrap_or(ReadSource::Worktree);
-    Ok((Args { base: base.ok_or("--base is required")?, repo, source, paths }, Report { format, lcom4 }))
+    Ok((Args { base: base.ok_or("--base is required")?, repo, source, paths }, Report { format, lcom4, timings }))
 }
 
-fn run(args: Args, lcom4: Lcom4) -> (Verdict, Vec<Fact>) {
+fn run(args: Args, lcom4: Lcom4, clock: &Clock) -> (Verdict, Vec<Fact>) {
     let base = match git::BaseTree::open(&args.repo, &args.base) {
         Ok(base) => base,
         Err(reason) => return (Verdict::Unjudgeable(reason), Vec::new()),
@@ -188,7 +202,8 @@ fn run(args: Args, lcom4: Lcom4) -> (Verdict, Vec<Fact>) {
         Ok(now) => now,
         Err(reason) => return (Verdict::Unjudgeable(reason), Vec::new()),
     };
-    let declaration = match declaration::at_base(&base) {
+    clock.mark("open");
+    let declaration = match declaration::at_base(&base, clock) {
         Ok(declaration) => declaration,
         Err(reason) => return (Verdict::Unjudgeable(reason), Vec::new()),
     };
@@ -196,7 +211,8 @@ fn run(args: Args, lcom4: Lcom4) -> (Verdict, Vec<Fact>) {
         Ok(facts) => facts,
         Err(reason) => return (Verdict::Unjudgeable(reason), Vec::new()),
     };
-    let verdict = match judge::judge(&base, &now, &declaration, &args.paths) {
+    clock.mark("facts");
+    let verdict = match judge::judge(&base, &now, &declaration, &args.paths, clock) {
         Ok(mut hits) => {
             if lcom4 == Lcom4::Refuses {
                 hits.extend(facts::lcom4_hits(&facts));
@@ -217,17 +233,22 @@ fn main() -> ExitCode {
     if given.peek().map(String::as_str) == Some("cohesion") {
         return cohesion::main(given.skip(1));
     }
-    let (verdict, facts, format) = match args(given) {
+    let clock = Clock::start();
+    let (verdict, facts, format, timings) = match args(given) {
         Ok((args, report)) => {
-            let (verdict, facts) = run(args, report.lcom4);
-            (verdict, facts, report.format)
+            let (verdict, facts) = run(args, report.lcom4, &clock);
+            (verdict, facts, report.format, report.timings)
         }
-        Err(reason) => (Verdict::Unjudgeable(reason), Vec::new(), Format::Text),
+        Err(reason) => (Verdict::Unjudgeable(reason), Vec::new(), Format::Text, Timings::Kept),
     };
     match format {
         Format::Text => write_text(&verdict),
         Format::Json => write_json(&verdict, &facts, false),
         Format::JsonClassified => write_json(&verdict, &facts, true),
+    }
+    clock.mark("output");
+    if timings == Timings::Written {
+        clock.write();
     }
     exit_code(&verdict)
 }

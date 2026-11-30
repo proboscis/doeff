@@ -73,7 +73,7 @@ pub fn expand_glob(pattern: &Path) -> Vec<std::path::PathBuf> {
 }
 
 /// Matches a sequence of glob segments against a sequence of path segments (`**` is zero or more segments).
-pub(crate) fn segments_match(pattern: &[&str], path: &[&str]) -> bool {
+pub fn segments_match(pattern: &[&str], path: &[&str]) -> bool {
     match pattern.split_first() {
         None => path.is_empty(),
         Some((&"**", rest)) => (0..=path.len()).any(|skip| segments_match(rest, &path[skip..])),

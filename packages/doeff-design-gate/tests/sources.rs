@@ -4,7 +4,9 @@
 //!   * `--head <commit>` judges that commit, not the work tree or HEAD.
 //!   * `--index` with `--head`, a `--head` that is not a commit, a `GIT_INDEX_FILE` that names no file, a dir outside a repo, and no git cannot be judged (2, the
 //!     reason on stderr); a path the index or the commit lacks is absent, never read from the work tree.
-//!   * 265 changed paths are judged in under a second from the index and from a commit, with at most three git processes and each object asked once.
+//!   * 265 changed paths are judged in under a second from the index and from a commit, with one git process (`cat-file --batch`) and each object asked once.
+//!   * A declaration a glob names is found under the dir before the `*`; a change that touches no module and no ledger reads no ledger; `--timings` writes the
+//!     stages on stderr.
 
 use std::path::Path;
 use std::process::Command;
@@ -199,7 +201,7 @@ fn counting_git(dir: &Path) -> std::path::PathBuf {
 }
 
 #[test]
-fn one_judgment_starts_at_most_three_gits_and_reads_each_object_once_over_265_paths() {
+fn one_judgment_starts_one_git_and_reads_each_object_once_over_265_paths() {
     let files: Vec<(String, String)> =
         (0..265).map(|i| (format!("app/m{}/kept_{}.hy", i % 13, i), format!("(defrecord Kept{}\n  (#^ str card))\n", i))).collect();
     let refs: Vec<(&str, &str)> = files.iter().map(|(r, t)| (r.as_str(), t.as_str())).collect();
@@ -222,7 +224,7 @@ fn one_judgment_starts_at_most_three_gits_and_reads_each_object_once_over_265_pa
         let names: Vec<&str> = asked.lines().collect();
         let distinct: std::collections::BTreeSet<&str> = names.iter().copied().collect();
         eprintln!("doeff-design-gate {:?} over {} paths: {} git processes ({}), {} objects asked", extra, paths.len(), started.lines().count(), started.split_whitespace().collect::<Vec<_>>().join(" "), names.len());
-        assert!(started.lines().count() <= 3, "{:?} started {:?}", extra, started);
+        assert_eq!(started.lines().collect::<Vec<_>>(), ["cat-file"], "{:?} started more than the one cat-file", extra);
         assert_eq!(names.len(), distinct.len(), "{:?} asked an object twice", extra);
     }
 }
@@ -266,4 +268,54 @@ fn outside_a_repo_or_without_git_cannot_be_judged() {
         assert_eq!(code, 2, "{:?} without git: {}", extra, out);
         assert!(out.contains("cannot judge"), "{}", out);
     }
+}
+
+#[test]
+fn a_declaration_a_glob_names_is_found_under_the_dir_before_the_star() {
+    let dir = base(&[(LENDING_REL, LENDING)]);
+    let root = dir.path();
+    git(root, &["checkout", "-q", "main"]);
+    write(root, "pyproject.toml", "[tool.doeff-linter]\narchitecture = [\"decl/lists.hy\", \"decl/parts/**/*.hy\"]\n");
+    std::fs::rename(root.join("architecture.hy"), root.join("unread.hy")).unwrap();
+    write(root, "decl/lists.hy", "(defarchitecture-lists :words [])\n");
+    write(root, "decl/parts/deep/sample.hy", DECLARATION);
+    write(root, "elsewhere/architecture.hy", "(this is not read");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "move the declaration"]);
+    git(root, &["checkout", "-q", "-b", "glob"]);
+    write(root, LENDING_REL, &grown());
+    let (code, out) = gate(root, &[], &[], &[LENDING_REL]);
+    refused_for_the_seventh_field(code, &out);
+}
+
+#[test]
+fn a_change_that_touches_no_module_and_no_ledger_reads_no_ledger() {
+    let dir = base(&[(LENDING_REL, LENDING)]);
+    let root = dir.path();
+    git(root, &["checkout", "-q", "main"]);
+    write(root, "design-existing.toml", "this is [not toml");
+    git(root, &["commit", "-q", "-am", "break the ledger"]);
+    git(root, &["checkout", "-q", "-b", "readme"]);
+    write(root, "README.md", "a change outside the population\n");
+    let (code, out) = gate(root, &[], &[], &["README.md"]);
+    assert_eq!(code, 0, "README.md needs no ledger: {}", out);
+    write(root, LENDING_REL, &grown());
+    let (code, out) = gate(root, &[], &[], &[LENDING_REL]);
+    assert_eq!(code, 2, "a module of the population needs the ledger, which cannot be parsed: {}", out);
+    assert!(out.contains("design-existing.toml at the base cannot be parsed"), "{}", out);
+}
+
+#[test]
+fn timings_writes_the_stages_on_stderr() {
+    let dir = base(&[(LENDING_REL, LENDING)]);
+    let root = dir.path();
+    write(root, LENDING_REL, &grown());
+    let (code, out) = gate(root, &["--timings"], &[], &[LENDING_REL]);
+    refused_for_the_seventh_field(code, &out);
+    let line = out.lines().find(|l| l.starts_with("{\"stages_ms\"")).unwrap_or_else(|| panic!("no timings line: {}", out));
+    let timings: serde_json::Value = serde_json::from_str(line).unwrap();
+    for stage in ["open", "declaration_list", "declaration_read", "declaration_parse", "facts", "judge", "output"] {
+        assert!(timings["stages_ms"][stage].is_number(), "{} is missing: {}", stage, line);
+    }
+    assert!(timings["total_ms"].is_number(), "{}", line);
 }

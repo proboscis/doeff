@@ -3,6 +3,7 @@
 //! whole-repo run still reports it). The ledgers and the approvals are read at the base; the declaration after the change must equal the base's unless an approval at the
 //! base covers the new spelling.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use doeff_linter::project::architecture::DesignEvidenceDecl;
@@ -17,6 +18,7 @@ use serde::Serialize;
 
 use crate::declaration::{spelling_now, BaseDeclaration};
 use crate::git::{BaseTree, ChangedTree, FileRead};
+use crate::timings::Clock;
 
 /// One reason to refuse the change.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,15 +34,22 @@ const LEDGER_GUARD: &str = "DOEFF214";
 /// The value of a `declaration` approval that lets the declaration be removed.
 const REMOVED_DECLARATION: &str = "absent";
 
-/// What the base holds for the judgment, read once.
+/// The approvals at the base as written and as their pattern spells them.
+struct BaseApprovalsRead {
+    raw: Approvals,
+    spelled: BaseApprovals,
+    pattern: Option<regex::Regex>,
+}
+
+/// What the base holds for the judgment, each ledger read and parsed on its first use and once (a change that touches no module of the population and no ledger
+/// parses none of the ledgers — they are a megabyte or more on a large repo, and a fifth of a run's fixed time). A ledger at the base that cannot be parsed fails
+/// the judgment that needs it.
 struct AtBase<'a> {
     base: &'a BaseTree,
     declaration: &'a BaseDeclaration,
-    shapes: ExistingShapes,
-    substitutes: SubstituteCounts,
-    approvals_raw: Approvals,
-    approvals: BaseApprovals,
-    approval_pattern: Option<regex::Regex>,
+    shapes: OnceCell<ExistingShapes>,
+    substitutes: OnceCell<SubstituteCounts>,
+    approvals: OnceCell<BaseApprovalsRead>,
     review_pattern: Option<regex::Regex>,
 }
 
@@ -59,21 +68,44 @@ fn parsed<T: Default>(rel: Option<&str>, text: Option<String>, parse: impl Fn(&s
     }
 }
 
+/// The value of `cell`, made by `make` on the first call.
+fn once<T>(cell: &OnceCell<T>, make: impl FnOnce() -> Result<T, String>) -> Result<&T, String> {
+    if let Some(known) = cell.get() {
+        return Ok(known);
+    }
+    let made = make()?;
+    Ok(cell.get_or_init(|| made))
+}
+
 impl<'a> AtBase<'a> {
-    fn load(base: &'a BaseTree, declaration: &'a BaseDeclaration) -> Result<AtBase<'a>, String> {
-        let decl = &declaration.decl;
-        let shapes = parsed(decl.existing.as_deref(), base_text(base, decl.existing.as_deref())?, ExistingShapes::parse)?;
-        let substitutes = parsed(decl.existing_substitutes.as_deref(), base_text(base, decl.existing_substitutes.as_deref())?, SubstituteCounts::parse)?;
-        let approvals_rel = decl.guard.as_ref().and_then(|g| g.approvals.as_deref());
-        let approvals_raw = parsed(approvals_rel, base_text(base, approvals_rel)?, Approvals::parse)?;
-        let approval_pattern = decl.guard.as_ref().and_then(guard::approval_pattern);
-        let approvals = approvals_raw.clone().spelled(approval_pattern.as_ref());
-        let review_pattern = decl.review_pattern.as_deref().and_then(|p| regex::Regex::new(p).ok());
-        Ok(AtBase { base, declaration, shapes, substitutes, approvals_raw, approvals, approval_pattern, review_pattern })
+    fn load(base: &'a BaseTree, declaration: &'a BaseDeclaration) -> AtBase<'a> {
+        let review_pattern = declaration.decl.review_pattern.as_deref().and_then(|p| regex::Regex::new(p).ok());
+        AtBase { base, declaration, shapes: OnceCell::new(), substitutes: OnceCell::new(), approvals: OnceCell::new(), review_pattern }
     }
 
     fn decl(&self) -> &DesignEvidenceDecl {
         &self.declaration.decl
+    }
+
+    fn shapes(&self) -> Result<&ExistingShapes, String> {
+        let rel = self.decl().existing.as_deref();
+        once(&self.shapes, || parsed(rel, base_text(self.base, rel)?, ExistingShapes::parse))
+    }
+
+    fn substitutes(&self) -> Result<&SubstituteCounts, String> {
+        let rel = self.decl().existing_substitutes.as_deref();
+        once(&self.substitutes, || parsed(rel, base_text(self.base, rel)?, SubstituteCounts::parse))
+    }
+
+    fn approvals(&self) -> Result<&BaseApprovalsRead, String> {
+        once(&self.approvals, || {
+            let guard = self.decl().guard.as_ref();
+            let rel = guard.and_then(|g| g.approvals.as_deref());
+            let raw = parsed(rel, base_text(self.base, rel)?, Approvals::parse)?;
+            let pattern = guard.and_then(guard::approval_pattern);
+            let spelled = raw.clone().spelled(pattern.as_ref());
+            Ok(BaseApprovalsRead { raw, spelled, pattern })
+        })
     }
 }
 
@@ -101,7 +133,7 @@ fn base_source(at: &AtBase, rel: &str) -> Result<Option<String>, String> {
 fn module_shapes(at: &AtBase, rel: &str, base: Option<&str>) -> Result<ExistingShapes, String> {
     let prefix = format!("{}::", rel);
     let mut shapes: BTreeMap<String, String> =
-        at.shapes.lines().filter(|(key, _)| key.starts_with(&prefix)).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        at.shapes()?.lines().filter(|(key, _)| key.starts_with(&prefix)).map(|(k, v)| (k.to_string(), v.to_string())).collect();
     for shape in base.map(|text| evidence::shapes_of(rel, text)).transpose()?.unwrap_or_default() {
         shapes.insert(format!("{}{}", prefix, shape.name), shape.fingerprint());
     }
@@ -113,7 +145,7 @@ fn module_shapes(at: &AtBase, rel: &str, base: Option<&str>) -> Result<ExistingS
 fn module_counts(at: &AtBase, rel: &str, base: Option<&str>) -> Result<SubstituteCounts, String> {
     let prefix = format!("{}::", rel);
     let mut counts: BTreeMap<String, u32> =
-        at.substitutes.lines().filter(|(key, _)| key.starts_with(&prefix)).map(|(k, v)| (k.to_string(), v)).collect();
+        at.substitutes()?.lines().filter(|(key, _)| key.starts_with(&prefix)).map(|(k, v)| (k.to_string(), v)).collect();
     let mut found: BTreeMap<String, u32> = BTreeMap::new();
     for hit in base.map(substitute_hits).transpose()?.unwrap_or_default().into_iter().filter(|h| h.kind.stops()) {
         *found.entry(format!("{}{}", prefix, hit.kind.word())).or_insert(0) += 1;
@@ -144,10 +176,10 @@ fn judge_module(at: &AtBase, now: &ChangedTree, rel: &str) -> Result<Vec<Hit>, S
     let mut hits: Vec<Hit> = evidence::judge(rel, &source, evidence_text.as_deref(), &ledger, at.review_pattern.as_ref())?
         .into_iter()
         .chain(match at.decl().guard {
-            Some(_) => evidence::grown_fields(rel, &source, &at.shapes, || base.clone(), &at.approvals)?,
+            Some(_) => evidence::grown_fields(rel, &source, at.shapes()?, || base.clone(), &at.approvals()?.spelled)?,
             None => Vec::new(),
         })
-        .chain(cohesion::judge(rel, &source, base.as_deref(), &at.approvals)?)
+        .chain(cohesion::judge(rel, &source, base.as_deref(), &at.approvals()?.spelled)?)
         .map(|h| Hit { rel: rel.to_string(), rule: h.problem.rule(), detail: h.problem.key_detail(&h.name), reason: h.problem.describe(&h.name, &evidence_rel) })
         .collect();
     if substitutes::wants(rel, at.decl()) {
@@ -182,17 +214,17 @@ fn judge_guarded(at: &AtBase, now: &ChangedTree, rel: &str) -> Result<Vec<Hit>, 
     if decl.existing.as_deref() == Some(rel) {
         let text = read(&|t| ExistingShapes::parse(t).map(|_| ()))?;
         let shapes = text.map(|t| ExistingShapes::parse(&t)).transpose()?.unwrap_or_default();
-        hits.extend(from_guard(LEDGER_GUARD, guard::grown_shapes(rel, &shapes, &at.shapes, &at.approvals)));
+        hits.extend(from_guard(LEDGER_GUARD, guard::grown_shapes(rel, &shapes, at.shapes()?, &at.approvals()?.spelled)));
     }
     if decl.existing_substitutes.as_deref() == Some(rel) {
         let text = read(&|t| SubstituteCounts::parse(t).map(|_| ()))?;
         let counts = text.map(|t| SubstituteCounts::parse(&t)).transpose()?.unwrap_or_default();
-        hits.extend(from_guard(LEDGER_GUARD, guard::grown_substitutes(rel, &counts, &at.substitutes, &at.approvals)));
+        hits.extend(from_guard(LEDGER_GUARD, guard::grown_substitutes(rel, &counts, at.substitutes()?, &at.approvals()?.spelled)));
     }
     if decl.guard.as_ref().and_then(|g| g.approvals.as_deref()) == Some(rel) {
         let text = read(&|t| Approvals::parse(t).map(|_| ()))?;
         let approvals = text.map(|t| Approvals::parse(&t)).transpose()?.unwrap_or_default();
-        hits.extend(from_guard(LEDGER_GUARD, guard::unspelled_approvals(rel, &approvals, &at.approvals_raw, at.approval_pattern.as_ref())));
+        hits.extend(from_guard(LEDGER_GUARD, guard::unspelled_approvals(rel, &approvals, &at.approvals()?.raw, at.approvals()?.pattern.as_ref())));
     }
     Ok(hits)
 }
@@ -205,7 +237,7 @@ fn judge_declaration(at: &AtBase, now: &ChangedTree) -> Result<Option<Hit>, Stri
         return Ok(None);
     }
     let value = spelled.as_deref().map(declaration_fingerprint).unwrap_or_else(|| REMOVED_DECLARATION.to_string());
-    if at.approvals.covers(ApprovalLedger::Declaration, ":design-evidence", &value) {
+    if at.approvals()?.spelled.covers(ApprovalLedger::Declaration, ":design-evidence", &value) {
         return Ok(None);
     }
     Ok(Some(Hit {
@@ -220,8 +252,9 @@ fn judge_declaration(at: &AtBase, now: &ChangedTree) -> Result<Option<Hit>, Stri
 }
 
 /// Judges the changed paths (Err = cannot judge: something the judgment reads at the base or in the tree cannot be read).
-pub(crate) fn judge(base: &BaseTree, now: &ChangedTree, declaration: &BaseDeclaration, paths: &[String]) -> Result<Vec<Hit>, String> {
-    let at = AtBase::load(base, declaration)?;
+pub(crate) fn judge(base: &BaseTree, now: &ChangedTree, declaration: &BaseDeclaration, paths: &[String], clock: &Clock) -> Result<Vec<Hit>, String> {
+    let at = AtBase::load(base, declaration);
+    clock.mark("judge_load");
     let mut hits: Vec<Hit> = judge_declaration(&at, now)?.into_iter().collect();
     for rel in paths {
         hits.extend(judge_guarded(&at, now, rel)?);
@@ -229,6 +262,7 @@ pub(crate) fn judge(base: &BaseTree, now: &ChangedTree, declaration: &BaseDeclar
     for rel in modules(now, paths, at.decl()) {
         hits.extend(judge_module(&at, now, &rel)?);
     }
+    clock.mark("judge");
     Ok(hits)
 }
 
