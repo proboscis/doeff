@@ -46,11 +46,11 @@
     #("a resident job whose declaration changed with the swap (a new version, a new environ)"
       "not adopted" "the version change path of the handoff or recreate declaration, unchanged - out of this record")
     #("a resident job started by a worker version before this record (no record, no owner socket)"
-      "not adopted" "the copy path of before, once per machine at the first swap onto this version; named with reason legacy")
+      "not adopted" "the copy path of before, once per machine at the first swap onto this version; the retiring generation names it with reason unowned")
     #("a resident job whose watcher has ended, whose record is unreadable, or whose pid and start ticks no longer match"
-      "not adopted" "the new generation starts the job afresh (there is no live process, so no second copy); named with reason gone")
+      "not adopted" "the new generation starts the job afresh (there is no live process, so no second copy); the taking generation names the refused take with reason refused")
     #("a resident job whose watcher refuses the take because a stop of it has begun"
-      "not adopted" "the stop finishes under the old generation and the new one starts the job after it; named with reason stopping")
+      "not adopted" "the stop finishes under the old generation and the new one starts the job after it; the taking generation names it with reason refused")
     #("a detached task (once)"
       "not adopted" "the old generation runs it to its end and the new generation never starts it (a task row names the generation that runs it), so no second copy exists")
     #("a task Pod (ADR-DOE-CLUSTER-006)"
@@ -106,7 +106,7 @@
      (rule R3 "Adoption: on every round a generation reads the records of its worker name. A record is adopted when its watcher lives (the process table has its pid with its start ticks), its job is in this generation's heartbeat reply with the same spec hash and placement, the generation does not hold it, and the watcher answers the take. The adopted job enters the process table as a non-child view (the start ticks and the exit path, as a warm fork's view) with the record's instance and attempt, and the generation writes itself as the record's owner. A generation never starts a job it holds by adoption, and does not start a job with a live record it has not yet tried to take.")
      (rule R4 "Release: a generation that reads taken from a watcher, or a record whose owner is another, newer generation, drops the job from its table without a signal and stops reporting it; its drain does not wait for it and its stops never reach it. Signals go to a watcher only from its owner and only after the start ticks match.")
      (rule R5 "Coordinator: nothing changes. The new generation reports the adopted process with its instance, attempt, spec hash and placement, so handover-blockers finds the Ready instance in the current generation's rows and the readiness reports keep matching. An adopted recreate job is running, a settled phase. The old generation no longer reports a taken job, so its superseded run shrinks to nothing.")
-     (rule R6 "Kinds: SWAP-KINDS in this file lists every kind of job process a swap meets and what happens to it. A kind not adopted either never had two copies or is named: the worker logs one line worker: job-not-adopted name= reason= (legacy, gone, stopping) and writes the reason to the job's status row detail. Starting the worker with --no-job-adoption names every job with reason disabled.")
+     (rule R6 "Kinds: SWAP-KINDS in this file lists every kind of job process a swap meets and what happens to it. A kind not adopted either never had two copies or is named: the generation that becomes retired logs once per process worker: job-not-adopted job= reason=unowned for each resident process it holds without a record, and the taking generation logs reason=refused for a take the watcher did not accept. Starting the worker with --no-job-adoption names every job with reason disabled.")
      (rule R7 "Simulation: the local simulator keeps one process table per simulated machine across generations (the generations of one SimWorker share it, as the container does), runs the same records, takes and releases, and its RollWorker therefore swaps without copies. The tests run in it and in the shim's own process tests.")]
   :laws
     [(law a-swap-keeps-each-job-process
@@ -117,7 +117,7 @@
        :enforced-by ["packages/doeff-cluster/tests/test_worker_swap_adopts_running_jobs.hy::test-a-swap-of-a-worker-with-ten-handoff-jobs-keeps-each-pid"
                      "packages/doeff-cluster/tests/test_worker_swap_adopts_running_jobs.hy::test-a-job-taken-by-the-next-generation-leaves-the-old-generation-without-a-signal"
                      "packages/doeff-cluster/tests/test_worker_swap_adopts_running_jobs.hy::test-a-job-whose-declaration-changed-is-not-adopted"]
-       :wiring "Wired (2026-12-01) for the shim path; a warm fork's watch is planned")
+       :wiring "Wired (2026-12-01): the shim path with real processes; a warm fork's watch carries the owner socket in its plan (test_shim_owner_socket.py::test_the_watch_plan_of_a_warm_fork_carries_the_owner_socket) and serves it through the same shim_code")
      (law a-job-has-one-process-through-a-swap
        :statement "for_all swap of worker w and job j adopted by it: at no time do two processes of j run ∧ the peak of w's memory use during the swap ≤ 1.1 × its use before the swap"
        :counterexamples
@@ -129,8 +129,8 @@
        :counterexamples
          [(counterexample "A record that cannot be read falls to a second copy with no trace - the doubling returns unseen")]
        :enforced-by ["docs/adr/defadr_doeff_cluster_007_a_new_worker_generation_adopts_running_jobs.hy::test-adr-doe-cluster-007-every-kind-has-an-outcome"
-                     "planned: packages/doeff-cluster/tests/test_worker_swap_adopts_running_jobs.hy::test-a-legacy-job-is-named-when-it-is-not-adopted"]
-       :wiring "Wired (2026-12-01) for the table; the log line is planned with the adoption")
+                     "packages/doeff-cluster/tests/test_worker_swap_adopts_running_jobs.hy::test-a-job-without-a-record-is-named-when-its-generation-retires"]
+       :wiring "Wired (2026-12-01)")
      (law a-vanished-owner-still-stops-the-job
        :statement "for_all watcher s whose current owner ends without a take: s stops its job with the grace and cleanup it uses today ∧ no lines of a superseded owner change s"
        :counterexamples

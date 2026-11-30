@@ -19,6 +19,8 @@
 ;;;                      notice-env   = the name of the environment variable that passes to the entry point the fd number of the read end of the notice pipe through which A relays input lines (None = no relay).
 ;;;                      orphan-seconds = the seconds to wait for the entry point to end by itself, treating EOF on A's input (requester gone) as a retreat (None = stop immediately on EOF --
 ;;;                                     the same function as --orphan-seconds of the container shim).
+;;;                      owner-socket = the unix socket path child A's watch serves besides its input, so that a later requester can take the child over
+;;;                                     with TakeWarmChild (None = no owner socket).
 ;;;   WriteWarmChildInput Writes text to the input pipe of a child asked with hold-input, and returns without waiting. Answer = WarmInputWritten (delivered = whether it was written --
 ;;;                    nothing is written for an ended child, a reused pid, a child whose pipe is not held, a pipe with no reader, or a full pipe).
 ;;;   PollWarmChild    Asks about the requested child's state exactly once. Answer = WarmRunning (a process with the same start-ticks exists and has not ended),
@@ -119,7 +121,9 @@
   #^ (| str None) notice-env
   (setv notice-env None)
   #^ (| float None) orphan-seconds
-  (setv orphan-seconds None))
+  (setv orphan-seconds None)
+  #^ (| str None) owner-socket
+  (setv owner-socket None))
 
 
 (defrecord WarmTaken

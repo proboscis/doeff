@@ -113,6 +113,13 @@
   (and (is-not view None) (isinstance view.mark WarmChildMark) view.mark.services))
 
 
+(defn #^ bool warm-child-owners [#^ WorldView world #^ str key]  ; cannot be a defk: 純粋な判断の ready-tree-step が StartJob の欄に組む
+  "root のキーの待ちの子が、分ける頼みの持ち主の socket(ownerSocket — ADR-DOE-CLUSTER-007 R1)を受ける版か: 準備完了の印が読めて
+   ownerForks を名乗る(印の無い版は知らない欄を断る)。宿は真の時だけ、分けた常駐の job に持ち主の socket を持たせて記録を書く。"
+  (setv view (warm-child-of world key))
+  (and (is-not view None) (isinstance view.mark WarmChildMark) view.mark.owners))
+
+
 (defn #^ bool warm-child-ready [#^ (| WarmChildView None) view]  ; cannot be a defk: 純粋な判断の start-on-ready-tree が呼ぶ
   "分けてよい待ちの子か: 走っていて(終わりを観測していない・止め始めていない)、準備完了の印が分かれる前の形。"
   (and (is-not view None) (is view.exit-code None) (is view.stop None)

@@ -103,14 +103,14 @@
   ;; Table of accepted children (pid -> WarmChildState), and the next number to hand out.
   (session val children ((get dict #(int WarmChildState))))
   (session var forks 0)
-  (ForkFromWarm [socket-path entry args cwd env log-path exit-path grace-seconds hold-input cgroup-procs notice-env orphan-seconds]
+  (ForkFromWarm [socket-path entry args cwd env log-path exit-path grace-seconds hold-input cgroup-procs notice-env orphan-seconds owner-socket]
     (val pid (+ SCRIPTED-WARM-FIRST-PID forks))
     (val ticks (+ SCRIPTED-WARM-FIRST-TICKS forks))
     (<- decided (| WarmChildState WarmRefused)
         (scripted-fork script (ForkFromWarm :socket-path socket-path :entry entry :args args :cwd cwd :env env
                                             :log-path log-path :exit-path exit-path :grace-seconds grace-seconds
                                             :hold-input hold-input :cgroup-procs cgroup-procs :notice-env notice-env
-                                            :orphan-seconds orphan-seconds)
+                                            :orphan-seconds orphan-seconds :owner-socket owner-socket)
                        pid ticks))
     (if (isinstance decided WarmRefused)
         (resume decided)

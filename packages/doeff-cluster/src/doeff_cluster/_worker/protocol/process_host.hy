@@ -608,19 +608,20 @@
   ;; 常駐の job を shim の下で起こす時は、次の世代が引き取る持ち主の socket と終了コードの file を shim に持たせる(ADR-DOE-CLUSTER-007
   ;; R1 — 引き取った世代は shim を回収できないので、終わりを file で読む)。socket の path が上限を越える job は持たせない(引き取れない)。
   (var owner-socket None)
-  (when (and settings.adopt-jobs (not spec.once) (is action.warm-key None))
+  ;; 待ちの子から分ける job は、印 ownerForks を名乗る版の待ちの子(action.warm-owners)へだけ頼む(印の無い版は知らない欄を断る)。
+  (when (and settings.adopt-jobs (not spec.once) (or (is action.warm-key None) action.warm-owners))
     (<- found (| str None) (owner-socket-of settings.log-dir instance))
     (:= owner-socket found)
     (when (is-not found None)
       (<- folder str (owner-socket-dir-of settings.log-dir))
       (<- (MakeDirectory folder :mode 0o700))))
-  (val shim-exit (if (is owner-socket None) None (+ stem ".exit")))
+  (val shim-exit (if (or (is owner-socket None) (is-not action.warm-key None)) None (+ stem ".exit")))
   (<- plan JobLaunch (job-launch spec action.code-path instance action.attempt :entry entry :venv venv :python settings.python :hy-command settings.hy-command
                                  :extra-env (dfor e settings.extra-env e.name e.value) :layout settings.layout
                                  :allowed-env (dfor e allowed e.name e.value) :worker-pid facts.pid
                                  :program-path program-path
                                  :program-env settings.program-env :work-dir work :shim-grace-ms settings.shim.shim-grace-ms
-                                 :notice-env settings.notice-env :owner-socket owner-socket :exit-path shim-exit))
+                                 :notice-env settings.notice-env :owner-socket (if (is action.warm-key None) owner-socket None) :exit-path shim-exit))
 
   (when plan.last-used
     ;; 使った印(掃除は最後に使った時刻の古い root から消す — env_upkeep.sweep-choice)。
@@ -655,13 +656,16 @@
                                    :hold-input held :notice-env (if service settings.notice-env None) :orphan-seconds orphan
                                    :cgroup-procs (cond service service-procs
                                                        action.warm-places job-procs
-                                                       True None)))
-          (:= started (if (isinstance forked WarmRefused)
-                          (JobNotStarted :name spec.name :warm-key action.warm-key :detail (+ "待ちの子が分けるのを断った: " forked.detail)
-                                         :at-ms started-ms)
-                          (Started :view (ProcessView spec.name spec action.attempt forked.pid started-ms :instance instance)
-                                   :fork (ForkedFrom :start-ticks forked.start-ticks :exit-path exit-path :holds-input held)
-                                   :group group))))
+                                                       True None)
+                                   :owner-socket owner-socket))
+          (if (isinstance forked WarmRefused)
+              (:= started (JobNotStarted :name spec.name :warm-key action.warm-key :detail (+ "待ちの子が分けるのを断った: " forked.detail)
+                                         :at-ms started-ms))
+              (do (<- owner (| JobOwnerRecord None) (owner-recorded settings spec instance action.attempt forked.pid started-ms owner-socket
+                                                                    exit-path :start-ticks forked.start-ticks))
+                  (:= started (Started :view (ProcessView spec.name spec action.attempt forked.pid started-ms :instance instance)
+                                       :fork (ForkedFrom :start-ticks forked.start-ticks :exit-path exit-path :holds-input held)
+                                       :group group :owner owner)))))
       (do (<- argv tuple (shim-argv settings spec plan.argv job-procs))
           ;; 持ち主の socket を持つ shim は起こした worker より長く生きうる(次の世代が引き取る — 起こした worker の消失は shim が標準入力の
           ;; EOF で知り、引き取られていなければ今までどおり止める)ので、worker の終わりで group を止める lifeline に載せない。
@@ -747,15 +751,18 @@
   True)
 
 
-(defk owner-recorded [settings spec instance attempt pid started-ms socket exit-path]
+(defk owner-recorded [settings spec instance attempt pid started-ms socket exit-path [start-ticks None]]
   {:pre [(: settings HostSettings) (: spec JobSpec) (: instance str) (: attempt int) (: pid int) (: started-ms int) (: socket (| str None))
-         (: exit-path (| str None))]
+         (: exit-path (| str None)) (: start-ticks (| int None))]
    :post [(: % (| JobOwnerRecord None))] :tags {:context "worker" :role "protocol"}}
   "起こした常駐の job の持ち主の記録を書くため(R2)。答え = 書いた記録(持ち主の socket を持たない子・すぐ終わった子・書けなかった子は None —
-   次の世代は引き取らない)。"
+   次の世代は引き取らない)。start-ticks = 待ちの子が答えた見張りの起こした刻の印(None = process の表から読む — shim の道)。"
   (when (or (is socket None) (is exit-path None))
     (return None))
-  (<- ticks (| int None) (start-ticks-of pid))
+  (var ticks start-ticks)
+  (when (is ticks None)
+    (<- read (| int None) (start-ticks-of pid))
+    (:= ticks read))
   (when (is ticks None)
     (return None))
   (val record (JobOwnerRecord :job spec.name :instance instance :attempt attempt :spec-hash (spec-hash spec) :placement spec.placement
@@ -874,7 +881,9 @@
   ;; この世代の最後に読めた宣言の job(ADR-DOE-CLUSTER-007 R3 — 引き取る job の選びの材料)。None = 引き取らない拍(まだ読めていない・
   ;; 止まり始めた・退いた世代・途絶で絞った宣言)。
   (session var wanted None)
-  (StartJob [spec attempt code-path warm-key warm-places]
+  ;; 引き取れない常駐の子を名指した instance(R6 — 退いた世代になった拍に 1 度だけ行を出す)。
+  (session var named (frozenset))
+  (StartJob [spec attempt code-path warm-key warm-places warm-owners]
     (when (in spec.name table) (raise (RuntimeError f"{spec.name} は既に動いています")))
     ;; 実行環境の job は空の作業 dir で起こす — 前の job の作業 dir が残っていれば置き場へ退ける(消しは拍の外)。
     (when spec.runtime-env
@@ -884,7 +893,8 @@
     ;; 起こせなかった子は表に載せず、その答えを返す(判断がその job だけの失敗に数える)。
     ;; task は job の名の子へ置く(走っている job の子は掃きで消さない — worker/core/job_cgroup の「job ごとの子」)。
     (<- job-procs (| str None) (job-subgroup settings spec (tuple table)))
-    (<- begun (| Started JobNotStarted) (start-job settings (StartJob spec attempt code-path :warm-key warm-key :warm-places warm-places)
+    (<- begun (| Started JobNotStarted) (start-job settings (StartJob spec attempt code-path :warm-key warm-key :warm-places warm-places
+                                                                               :warm-owners warm-owners)
                                                    job-procs))
     (if (isinstance begun JobNotStarted)
         (resume begun)
@@ -977,6 +987,17 @@
     (cond
       (or stopping (and (isinstance desired DesiredJobs) (or desired.superseded (is-not desired.cut-off None)))) (:= wanted None)
       (isinstance desired DesiredJobs) (:= wanted desired.jobs))
+    ;; 退いた世代になった拍(返事の superseded)に、記録を持たない常駐の子を 1 度ずつ名指す(R6 — 次の世代はこの子を引き取れず、
+    ;; 今までの入れ替えで copy を起こす。黙って二重に持たない)。
+    (when (and settings.adopt-jobs (isinstance desired DesiredJobs) desired.superseded)
+      (val unowned (tuple (gfor #(name started) (.items table)
+                                :if (and (is started.owner None) (not started.view.spec.once) (is started.view.exit-code None)
+                                         (not-in started.view.instance named))
+                                started)))
+      (for [started unowned]
+        (<- (slog JOB-NOT-ADOPTED-LOG :level "warning" :job started.view.name :instance started.view.instance :reason "unowned"
+                  :detail "持ち主の記録を持たない子(記録を書く前の版で起こした・socket の path が長すぎる・記録を書けなかった)")))
+      (:= named (| named (frozenset (gfor started unowned started.view.instance)))))
     (resume desired))
   (ObserveProcesses []
     ;; 持ち主の記録の受け渡し(R3・R4): 次の世代に引き取られた子を外し、前の世代の子を引き取る。

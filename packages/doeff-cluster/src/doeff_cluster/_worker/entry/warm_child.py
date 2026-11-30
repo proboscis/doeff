@@ -27,6 +27,8 @@ socket を開いて準備完了の印を書き、頼みを待つ。頼み 1 つ 
                 同じ)。
 待ちの子は service の頼みを受けられる事を準備完了の印の serviceForks で名乗る(worker はこの印の無い版の待ちの子へ service を頼まない)。
 orphanSeconds を受けられる事は印の orphanForks で名乗る(worker はこの印の無い版の待ちの子へ worker より長く生きる service を頼まない)。
+  ownerSocket = A の見張りが入力の pipe の外に開く持ち主の socket(入れ物 shim の --owner-socket と同じ — 次の世代の worker が引き取る口・
+                ADR-DOE-CLUSTER-007 R1)。受けられる事は印の ownerForks で名乗る(worker はこの印の無い版の待ちの子へ頼まない)。
 頼みと答えの 1 行は doeff_core_effects._os_warm_process の約束(WarmRequestWire・WarmForkedWire・WarmRefusedWire)で、読み書きは
 同じ module の warm-request-of・warm-answer-line を使う(綴りを 2 つ持たない)。
 
@@ -290,6 +292,7 @@ def run_forked(
         ends=ends,
         relay=relay,
         orphan_seconds=request.orphan_seconds,
+        owner_socket=request.owner_socket,
     )
     for descriptor in descriptors_of(plan):
         os.set_inheritable(descriptor, True)
@@ -493,6 +496,8 @@ def main() -> None:
         "serviceForks": True,
         # 頼みの orphanSeconds(worker の消失を退きとして待つ — 頭注)を受けられる版である印。
         "orphanForks": True,
+        # 頼みの ownerSocket(次の世代の worker が引き取る持ち主の socket — ADR-DOE-CLUSTER-007 R1)を受けられる版である印。
+        "ownerForks": True,
         # 待つ間の oom_score_adj と、A が戻す受け継いだ値(頭注の OOM の順 — 読めない機体は None)。
         "oomScoreAdj": waiting_adj,
         "jobOomScoreAdj": job_adj,

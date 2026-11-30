@@ -43,7 +43,7 @@
 (import doeff_cluster._worker.core.bake_plan [BAKE-JOBS-CEILING])
 (import doeff_cluster._worker.core.memory_rules [URGENT-PRIORITY])
 (import doeff_cluster._worker.intent.worker_model [NoticeJob])
-(import doeff_cluster._worker.core.warm_rules [forks-from-warm-child warm-key-of warm-mark-clean warm-child-of warm-child-ready warm-child-places mark-refusal
+(import doeff_cluster._worker.core.warm_rules [forks-from-warm-child warm-key-of warm-mark-clean warm-child-of warm-child-ready warm-child-places warm-child-owners mark-refusal
   warm-launch warm-child-refused warm-child-killed-out warm-child-roomless warm-child-size room-shortage warm-refusal-failure service-warm-keys service-only-warm-keys
   urgent-warm-keys
   fork-candidate WarmStart warm-start])
@@ -354,7 +354,8 @@
     ;; (memory_rules の victim-of の urgent)— 見送ると、置き先が急ぎと決めた task が上限まで待つ。
     (and spec.once world.memory-tight (< spec.priority URGENT-PRIORITY)) (StartStep :actions #() :hold StartHold.MEMORY-TIGHT)
     True (StartStep :actions #((StartJob spec (+ record.attempts 1) tree :warm-key (if (= path WarmStart.FORK) (warm-key-of spec) None)
-                                         :warm-places (and spec.once (= path WarmStart.FORK) (warm-child-places world (warm-key-of spec)))))
+                                         :warm-places (and spec.once (= path WarmStart.FORK) (warm-child-places world (warm-key-of spec)))
+                                         :warm-owners (and (not spec.once) (= path WarmStart.FORK) (warm-child-owners world (warm-key-of spec)))))
                     :hold None)))
 
 

@@ -18,7 +18,7 @@
 ;;;
 ;;; Request and answer shapes (the agreement with the warm child -- the types are the defwire below, and the warm child side reads and writes with the same functions):
 ;;;   request = WarmRequestWire {"entry", "args": [str], "cwd", "env": [{"name", "value"}], "logPath", "exitPath", "graceSeconds"
-;;;          [, "holdInput", "cgroupProcs", "noticeEnv", "orphanSeconds"]} (the last 4 are omittable fields -- not written when at their default values)
+;;;          [, "holdInput", "cgroupProcs", "noticeEnv", "orphanSeconds", "ownerSocket"]} (the last 5 are omittable fields -- not written when at their default values)
 ;;;   answer = WarmForkedWire {"pid", "startTicks"} or WarmRefusedWire {"detail"} (unknown fields are refused -- this is how the two shapes are told apart)
 ;;;   Each is one JSON line, utf-8, ending with a newline. warm-request-line (the requester sends), warm-request-of (the warm child reads), warm-answer-line
 ;;;   (the warm child answers), warm-answer-of (the requester reads).
@@ -73,7 +73,9 @@
   (setv #^ bool hold-input False)
   (setv #^ (| str None) cgroup-procs None)
   (setv #^ (| str None) notice-env None)
-  (setv #^ (| float None) orphan-seconds None))
+  (setv #^ (| float None) orphan-seconds None)
+  ;; The owner socket the watch of child A serves besides its input pipe, so that a later requester takes the child over (TakeWarmChild — omitted when None).
+  (setv #^ (| str None) owner-socket None))
 
 
 (defwire WarmForkedWire
@@ -104,7 +106,7 @@
                                              :log-path request.log-path :exit-path request.exit-path
                                              :grace-seconds request.grace-seconds :hold-input request.hold-input
                                              :cgroup-procs request.cgroup-procs :notice-env request.notice-env
-                                             :orphan-seconds request.orphan-seconds)))
+                                             :orphan-seconds request.orphan-seconds :owner-socket request.owner-socket)))
   line)
 
 
@@ -333,11 +335,11 @@
   ;; Table of write ends of the input pipes of children requested with hold-input (pid -> HeldInput). Closed and removed when the child's end is read.
   ;; The table lives in the session (needs state or a session-store outside -- the production worker places it inside the session-store). The dict is mutated, not replaced.
   (session val inputs ((get dict #(int HeldInput))))
-  (ForkFromWarm [socket-path entry args cwd env log-path exit-path grace-seconds hold-input cgroup-procs notice-env orphan-seconds]
+  (ForkFromWarm [socket-path entry args cwd env log-path exit-path grace-seconds hold-input cgroup-procs notice-env orphan-seconds owner-socket]
     (val request (ForkFromWarm :socket-path socket-path :entry entry :args args :cwd cwd :env env :log-path log-path
                                :exit-path exit-path :grace-seconds grace-seconds :hold-input hold-input
                                :cgroup-procs cgroup-procs :notice-env notice-env
-                               :orphan-seconds orphan-seconds))
+                               :orphan-seconds orphan-seconds :owner-socket owner-socket))
     (if (not hold-input)
         (do (<- answer (os-fork-from-warm request None))
             (resume answer))

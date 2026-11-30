@@ -65,6 +65,7 @@
     (val vm-live (.get value "vmLive"))
     (val services (.get value "serviceForks" False))
     (val orphans (.get value "orphanForks" False))
+    (val owners (.get value "ownerForks" False))
     (val pid (.get value "pid"))
     (cond
       (not (and (isinstance threads int) (isinstance vm-live list) (all (gfor n vm-live (isinstance n int)))))
@@ -73,8 +74,10 @@
         (WarmMarkUnreadable :detail "serviceForks の欄が真偽でない")
       (not (isinstance orphans bool))
         (WarmMarkUnreadable :detail "orphanForks の欄が真偽でない")
+      (not (isinstance owners bool))
+        (WarmMarkUnreadable :detail "ownerForks の欄が真偽でない")
       True
-        (WarmChildMark :threads threads :vm-live (tuple vm-live) :services services :orphans orphans
+        (WarmChildMark :threads threads :vm-live (tuple vm-live) :services services :orphans orphans :owners owners
                        :pid (if (and (isinstance pid int) (not (isinstance pid bool)) (> pid 0)) pid None)))
     (except [error [ValueError AttributeError]]
       (WarmMarkUnreadable :detail (.format "JSON でない: {}" (. (type error) __name__))))))

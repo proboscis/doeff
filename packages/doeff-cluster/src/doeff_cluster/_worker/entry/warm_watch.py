@@ -50,7 +50,8 @@ BOOT = (
 class WatchPlan:
     """A の見張りの組: job = A が fork した入口 B の pid・grace_seconds = 止めの合図から B を待つ猶予・exit_path = 終了コードを書く file・
     ends = 刻の書き手の fd(line_stamp の stamp_ends)・relay = 退きの知らせの中継の口(None = 中継しない — task。read_fd は B に渡した
-    読み口の番号で、A はもう持たない)・orphan_seconds = worker の消失の後に B が自分で終わるのを待つ秒(None = すぐ止める)。"""
+    読み口の番号で、A はもう持たない)・orphan_seconds = worker の消失の後に B が自分で終わるのを待つ秒(None = すぐ止める)・
+    owner_socket = 次の世代の worker が引き取る持ち主の socket(None = 開かない — ADR-DOE-CLUSTER-007 R1)。"""
 
     job: int
     grace_seconds: float
@@ -58,6 +59,7 @@ class WatchPlan:
     ends: WriterEnds
     relay: NoticeRelay | None
     orphan_seconds: float | None
+    owner_socket: str | None = None
 
 
 class Adopted:
@@ -93,6 +95,7 @@ def plan_text(plan: WatchPlan) -> str:
             "ends": [ends.source, ends.target, ends.stop_read, ends.stop_write],
             "relay": None if relay is None else [relay.env_name, relay.read_fd, relay.write_fd],
             "orphanSeconds": plan.orphan_seconds,
+            "ownerSocket": plan.owner_socket,
         }
     )
 
@@ -107,6 +110,7 @@ def plan_of(text: str) -> WatchPlan:
             "ends": [int(source), int(target), int(stop_read), int(stop_write)],
             "relay": None | [str(), int(), int()] as relay,
             "orphanSeconds": None | int() | float() as orphan,
+            "ownerSocket": None | str() as owner,
         }:
             return WatchPlan(
                 job=job,
@@ -115,6 +119,7 @@ def plan_of(text: str) -> WatchPlan:
                 ends=WriterEnds(source=source, target=target, stop_read=stop_read, stop_write=stop_write),
                 relay=None if relay is None else NoticeRelay(env_name=relay[0], read_fd=relay[1], write_fd=relay[2]),
                 orphan_seconds=None if orphan is None else float(orphan),
+                owner_socket=owner,
             )
         case other:
             raise ValueError(f"見張りの組の形が違う: {sorted(other) if isinstance(other, dict) else type(other).__name__}")
@@ -147,6 +152,7 @@ def watched(plan: WatchPlan) -> NoReturn:
         become_subreaper,
         relay=plan.relay,
         orphan_seconds=plan.orphan_seconds,
+        owner_socket=plan.owner_socket,
     )
     write_replacing(plan.exit_path, str(code))
     sys.stderr.flush()

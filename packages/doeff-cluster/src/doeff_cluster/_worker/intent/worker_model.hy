@@ -300,6 +300,8 @@
   (#^ (get tuple #(int ...)) vm-live)
   (setv #^ bool services False)
   (setv #^ bool orphans False)
+  ;; owners = 頼みの持ち主の socket(ownerSocket — ADR-DOE-CLUSTER-007 R1)を受けられる版の待ちの子か(印の ownerForks)。
+  (setv #^ bool owners False)
   (setv #^ (| int None) pid None))
 
 
@@ -681,7 +683,10 @@
   ;; 分かれ元の待ちの子が、頼みの cgroup(cgroupProcs)を受ける版か(印の serviceForks — 待ちの子は root の版で走り、印の無い版は知らない欄を
   ;; 断る)。task だけが持つ印で、真の時だけ、宿は分けた task を job の名の子へ移す(worker/core/job_cgroup の「job ごとの子」— service は
   ;; services の層へ移す欄で足りる)。
-  (setv #^ bool warm-places False))
+  (setv #^ bool warm-places False)
+  ;; 分かれ元の待ちの子が、頼みの持ち主の socket(ownerSocket — ADR-DOE-CLUSTER-007 R1)を受ける版か(印の ownerForks)。常駐の job だけが
+  ;; 持つ印で、真の時だけ、宿は分けた job に持ち主の socket を持たせて記録を書く(次の世代が引き取る)。
+  (setv #^ bool warm-owners False))
 
 
 (defclass [(dataclass :frozen True)] SignalJob [EffectBase]

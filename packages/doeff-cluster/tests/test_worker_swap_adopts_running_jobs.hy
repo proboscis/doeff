@@ -30,7 +30,8 @@
 (import doeff_cluster [ObserveProcesses])
 (import doeff_cluster._worker.protocol.observations [ObserveEnvDisk])
 (import doeff_cluster._worker.core.job_owners [owners-dir-of owner-record-path])
-(import doeff_cluster._worker.protocol.process_host [HostSettings])
+(import doeff_cluster._worker.protocol.process_host [HostSettings JOB-NOT-ADOPTED-LOG])
+(import doeff_core_effects [SlogEffect])
 (import doeff [Program with-handlers])
 (import doeff_core_effects [state slog-handler scheduled os-file-handler subprocess-handler])
 (import doeff_time [sync-time-handler])
@@ -175,6 +176,15 @@
   (Start :views views :trees trees))
 
 
+(defk settled [views]
+  {:pre [(: views tuple)] :post [(: % Start)] :tags {:context "doeff-cluster-test" :role "program"}}
+  "起こし終えた job の process が起動の後の読み込みを終える間(QUIET-SECONDS)を置いてから、入れ替えの前の process の木を量るため
+   (起こした直後の木は RSS が伸びている途中で、比べの元にならない)。"
+  (time.sleep QUIET-SECONDS)
+  (<- trees dict (job-trees views))
+  (Start :views views :trees trees))
+
+
 (defk starter-gone [views]
   {:pre [(: views tuple)] :post [(: % None)] :tags {:context "doeff-cluster-test" :role "program"}}
   "前の世代の worker の消失(起こした shim の標準入力の EOF — 本物の worker の kill -9 と同じ)を作るため。前の世代の答え手の子の表は
@@ -218,7 +228,8 @@
   (val tools #(os-proc-table-handler os-warm-process-handler (declared specs)))
   (<- old HostSettings (generation-settings tmp-path OLD))
   (<- new HostSettings (generation-settings tmp-path NEW))
-  (<- before (on-host old (old-generation-started specs (str code)) tools))
+  (<- started (on-host old (old-generation-started specs (str code)) tools))
+  (<- before (on-host old (settled started.views) tools))
   (try
     (do (<- swap (on-host new (new-generation-swapped before.views) tools))
         ;; 同じ pid と instance を引き取り、process を起こさない(job の process の木の数も memory も入れ替えの前のまま)。
@@ -284,3 +295,43 @@
     (do (<- seen (on-host new (read-and-observed) #(os-proc-table-handler os-warm-process-handler (declared changed))))
         (assert (= seen #()) seen))
     (finally (stopped (gfor v before.views v.pid)))))
+
+
+(defhandler retired-declared [#^ tuple jobs #^ list noted]
+  {:tags {:context "doeff-cluster-test" :role "foundation"}}
+  ;; 退いた世代への宣言の読みと、行の受け手と、process の表の代役: 宣言は jobs のまま superseded(次の世代が名乗った後の返事)・
+  ;; job-not-adopted の行の欄(job・reason)を noted に足す・process の表は空(起こした見張りの起こした刻が読めない — 記録を書けない子)。
+  ;; 引数に残す理由: 筋書きごとの宣言と、検が読む行の入れ物。
+  (ReadDesired [env-report stopping]
+    (resume (DesiredJobs :jobs jobs :superseded True)))
+  (ObserveEnvDisk []
+    (resume None))
+  (ReadProcTable []
+    (resume #()))
+  (SlogEffect []
+    (when (= effect.msg JOB-NOT-ADOPTED-LOG)
+      (.append noted #((get effect.kwargs "job") (get effect.kwargs "reason"))))
+    (resume None)))
+
+
+(defk started-then-retired [spec code-path]
+  {:pre [(: spec JobSpec) (: code-path str)] :post [(: % tuple)] :tags {:context "doeff-cluster-test" :role "program"}}
+  "記録を書けない常駐の job を起こし、退いた世代の宣言を 2 度読んで、起こした観測を返すため。"
+  (<- (StartJob spec 1 code-path))
+  (<- views tuple (observed-until (fn [vs] (= (len vs) 1))))
+  (<- (ReadDesired :env-report None :stopping False))
+  (<- (ReadDesired :env-report None :stopping False))
+  views)
+
+
+(deftest test-a-job-without-a-record-is-named-when-its-generation-retires [tmp-path]
+  {:skip-if (not LINUX) :skip-reason NOT-LINUX}
+  (val code (/ tmp-path "code"))
+  (.mkdir code)
+  (<- specs tuple (service-specs code 1))
+  (<- old HostSettings (generation-settings tmp-path OLD))
+  (val noted [])
+  (<- views (on-host old (started-then-retired (get specs 0) (str code)) #(os-warm-process-handler (retired-declared specs noted))))
+  (try
+    (assert (= noted [#("svc-0" "unowned")]) noted)
+    (finally (stopped (gfor v views v.pid)))))

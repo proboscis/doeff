@@ -17,10 +17,11 @@ import os
 import socket
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
+from doeff_cluster._worker.entry.line_stamp import WriterEnds
 from doeff_cluster._worker.entry.shim import (
     OWNER_LISTENING,
     REFUSED_LINE,
@@ -28,10 +29,13 @@ from doeff_cluster._worker.entry.shim import (
     TOOK_LINE,
     shim_flags,
 )
+from doeff_cluster._worker.entry.warm_watch import WatchPlan, plan_of, plan_text
 
 MODULE_TAGS = {"context": "doeff-cluster-test", "role": "program"}
 
-pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="子孫の引き取りと /proc は Linux だけ")
+pytestmark = pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="子孫の引き取りと /proc は Linux だけ"
+)
 
 SHIM = "doeff_cluster._worker.entry.shim"
 NOTICE_ENV = "SHIM_OWNER_TEST_NOTICE"
@@ -50,9 +54,24 @@ READS_NOTICE = (
 def shim(tmp: Path) -> subprocess.Popen[bytes]:
     """worker と同じ持ち方(stdin の pipe・新しい session)で、持ち主の socket と exit の file を持つ shim を起こすため。"""
     return subprocess.Popen(
-        [sys.executable, "-B", "-m", SHIM, "0.5", "--notice-env", NOTICE_ENV,
-         "--owner-socket", str(tmp / "owner.sock"), "--exit-path", str(tmp / "exit"), "--",
-         sys.executable, "-c", READS_NOTICE, str(tmp / "notice")],
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            SHIM,
+            "0.5",
+            "--notice-env",
+            NOTICE_ENV,
+            "--owner-socket",
+            str(tmp / "owner.sock"),
+            "--exit-path",
+            str(tmp / "exit"),
+            "--",
+            sys.executable,
+            "-c",
+            READS_NOTICE,
+            str(tmp / "notice"),
+        ],
         stdin=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
@@ -191,8 +210,29 @@ def test_a_malformed_take_is_refused(tmp_path: Path) -> None:
 def test_the_owner_flags_take_a_path() -> None:
     """--owner-socket と --exit-path は path を 1 つ取り、無ければ・2 度なら名を挙げて断る。"""
     flags = shim_flags(["--owner-socket", "/x/o.sock", "--exit-path", "/x/exit", "--stamp-lines"])
-    assert (flags.owner_socket, flags.exit_path, flags.stamp_lines) == ("/x/o.sock", "/x/exit", True)
+    assert (flags.owner_socket, flags.exit_path, flags.stamp_lines) == (
+        "/x/o.sock",
+        "/x/exit",
+        True,
+    )
     with pytest.raises(SystemExit):
         shim_flags(["--owner-socket"])
     with pytest.raises(SystemExit):
         shim_flags(["--exit-path", "/a", "--exit-path", "/b"])
+
+
+def test_the_watch_plan_of_a_warm_fork_carries_the_owner_socket() -> None:
+    """待ちの子から分かれた子 A の見張りの組は、頼みの持ち主の socket を exec の引数を越えて運ぶ(A の見張りも shim と同じ shim_code で
+    持ち主の socket を開く — 運ばなければ待ちの子から分けた常駐の job は引き取れない)。"""
+    ends = WriterEnds(source=3, target=4, stop_read=5, stop_write=6)
+    plan = WatchPlan(
+        job=7,
+        grace_seconds=1.0,
+        exit_path="/x/exit",
+        ends=ends,
+        relay=None,
+        orphan_seconds=None,
+        owner_socket="/x/owner.sock",
+    )
+    assert plan_of(plan_text(plan)) == plan
+    assert plan_of(plan_text(replace(plan, owner_socket=None))).owner_socket is None
