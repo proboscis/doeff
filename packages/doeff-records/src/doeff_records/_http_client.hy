@@ -245,8 +245,8 @@
   (val reached (isinstance reply RawReply))
   (val phases (if reached reply.phases None))
   (val stages (! (server-timing-spans (if reached reply.server-timing None))))
-  (val queue (sum (gfor span stages :if (= span.name SERVER-TIMING-QUEUE) span.seconds)))
-  (val inside (sum (gfor span stages :if (!= span.name SERVER-TIMING-QUEUE) span.seconds)))
+  (val queue (sum (gfor span stages :if (= span.name SERVER-TIMING-QUEUE) span.seconds) 0.0))
+  (val inside (sum (gfor span stages :if (!= span.name SERVER-TIMING-QUEUE) span.seconds) 0.0))
   (val http (- answered asked))
   (val inner (if (is phases None) None
                  (+ phases.acquire-seconds phases.connect-seconds phases.send-seconds phases.wait-seconds phases.receive-seconds)))
