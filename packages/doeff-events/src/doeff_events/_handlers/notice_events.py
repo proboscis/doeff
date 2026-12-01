@@ -93,6 +93,7 @@ from doeff_core_effects import (
     CompletePromise,
     CreatePromise,
     Promise,
+    Race,
     ShieldEnter,
     ShieldExit,
     Spawn,
@@ -230,14 +231,17 @@ class _Reading:
     the wrapper reads nothing, or the source gave a dead subscription up and the broker has not confirmed the
     next one yet. ``_mut_ended`` = the wrapper is closing for good: its source, if it still runs, is nobody's any more
     (a cancel that lands before the wrapper holds the source task's handle leaves the source beside the wrapper, which
-    can then neither stop it nor tell it apart from a source that lost its connection)."""
+    can then neither stop it nor tell it apart from a source that lost its connection). ``_mut_source_error`` records
+    an unexpected exit of the source task (external cancel or early return while ``_mut_ended`` is ``False``) so the
+    wrapper distinguishes it from its own cancellation."""
 
-    __slots__ = ("_mut_ended", "_mut_held")
+    __slots__ = ("_mut_ended", "_mut_held", "_mut_source_error")
 
     def __init__(self, held: ChannelSubscription | None) -> None:
         """Start holding the first subscription (``None`` for a wrapper that reads nothing)."""
         self._mut_held = held
         self._mut_ended = False
+        self._mut_source_error: Exception | None = None
 
 
 class NoticeSourceUnreachable(RuntimeError):
@@ -248,6 +252,11 @@ class NoticeSourceUnreachable(RuntimeError):
 class UnroutedNotice(LookupError):
     """A notice arrived on a channel this source reads, with a wire name none of its routes for that channel
     knows. It is not dropped silently: the source fails and names it."""
+
+
+class NoticeSourceStopped(RuntimeError):
+    """The source task ended while the wrapped body was still running (an unexpected normal return or an external
+    cancel, not the wrapper stopping it) — the body is stopped so it never runs on without its source."""
 
 
 @dataclass(frozen=True)
@@ -366,23 +375,24 @@ def _stop_task(task: Task[object]) -> "EffectGenerator[Exception | None]":
 
 
 @dataclass(frozen=True)
-class _Spawned:
+class _Spawned(Generic[_T]):
     """A task made by ``_spawned`` and the claim that lets it begin (``_claimed``)."""
 
-    task: Task[object]
+    task: Task[_T]
     claim: Promise[bool]
 
 
 @do
-def _begun_when_claimed(claim: Promise[bool], program: "Program[None]") -> "EffectGenerator[None]":
+def _begun_when_claimed(claim: Promise[bool], program: "Program[_T]") -> "EffectGenerator[_T | None]":
     """The body of a task made by ``_spawned``: do nothing until the spawner claims it, then run ``program``. A
     spawner that was cancelled before it held this task's handle releases the claim instead (``False``)."""
     if (yield Wait(claim.future)):
-        yield program
+        return (yield program)
+    return None
 
 
 @do
-def _spawned(program: "Program[None]") -> "EffectGenerator[_Spawned]":
+def _spawned(program: "Program[_T]") -> "EffectGenerator[_Spawned[_T | None]]":
     """Spawn ``program`` held back until its spawner claims it. The scheduler drops the answer of a ``Spawn`` (the
     task's handle) when the spawner is cancelled before it resumes, and the tasks of this file wait in
     ``AwaitBrokerBack``, which only a cancel wakes: a task begun at once would wait on with nobody able to stop it
@@ -390,7 +400,7 @@ def _spawned(program: "Program[None]") -> "EffectGenerator[_Spawned]":
     begin; a spawner cancelled in the ``Spawn`` releases the claim in its own stop, and the task ends unbegun."""
     claim: Promise[bool] = yield CreatePromise()
     try:
-        task: Task[object] = yield Spawn(_begun_when_claimed(claim, program))
+        task: Task[_T | None] = yield Spawn(_begun_when_claimed(claim, program))
     except Exception:
         yield CompletePromise(claim, False)
         raise
@@ -398,7 +408,7 @@ def _spawned(program: "Program[None]") -> "EffectGenerator[_Spawned]":
 
 
 @do
-def _claimed(spawned: _Spawned) -> "EffectGenerator[None]":
+def _claimed(spawned: _Spawned[_T]) -> "EffectGenerator[None]":
     """Let a task made by ``_spawned`` begin — after its spawner has kept its handle where its stop finds it."""
     yield CompletePromise(spawned.claim, True)
 
@@ -518,16 +528,34 @@ def _subscription_closed(reading: _Reading) -> "EffectGenerator[None]":
 
 
 @do
-def _failure_announced(source: str, program: "Program[None]") -> "EffectGenerator[None]":
-    """The body of the source task: if it falls (not by cancel), publish ``SourceFailed`` with its error first, so
-    the body's wait receives the failure as an event instead of racing the task."""
+def _failure_announced(
+    source: str, reading: _Reading, program: "Program[None]"
+) -> "EffectGenerator[None]":
+    """The body of the source task: if it falls, is cancelled externally while the wrapper is still running, or
+    returns while the wrapper is still running, publish ``SourceFailed`` with its error first (so a body waiting on
+    the bus receives it too) and fail the task so ``_run``'s ``Race`` stops the body immediately even when the body
+    is busy or holds its own subscriber queue."""
     try:
         yield program
-    except TaskCancelledError:
-        raise
+    except TaskCancelledError as error:
+        if reading._mut_ended:
+            raise
+        stopped = NoticeSourceStopped(
+            f"source {source!r}: the notice source task was cancelled while the body was still running"
+        )
+        reading._mut_source_error = stopped
+        yield shielded(Publish(SourceFailed(source=source, error=stopped)))
+        raise stopped from error
     except Exception as error:
         yield Publish(SourceFailed(source=source, error=error))
         raise
+    if not reading._mut_ended:
+        stopped = NoticeSourceStopped(
+            f"source {source!r}: the notice source task returned while the body was still running"
+        )
+        reading._mut_source_error = stopped
+        yield Publish(SourceFailed(source=source, error=stopped))
+        raise stopped
 
 
 @do
@@ -749,35 +777,70 @@ def _started_gaps_told(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
             yield _claimed(spawned)
 
 
+@final
+class _BodyDone(Generic[_T]):
+    """Marker distinguishing a wrapped body's normal return value from a source task's return in ``Race``."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: _T) -> None:
+        self.value = value
+
+
+@do
+def _run_body(program: "Program[_T]") -> "EffectGenerator[_BodyDone[_T]]":
+    """Run ``program`` and wrap its return value in ``_BodyDone`` so ``Race`` tells body completion apart from source exit."""
+    return _BodyDone((yield program))
+
+
 @do
 def _run(plan: _Plan, body: "Program[_T]") -> "EffectGenerator[_T]":
     """Begin the subscription, tell the start once it is confirmed, tell the start gaps, run the source task beside
-    the body (the body stays in this task, so a cancel from outside reaches it), and when the body ends — normally,
-    by an error, or by a cancel — stop the source and the task waiting for the return, then close the subscription
-    the source held (a process that wraps body after body holds one subscription at a time,
-    not one per body). A wrapper that only sends has no source: nothing to subscribe, nothing to tell but its
-    start gaps."""
+    the body raced with ``Race`` (so any source failure, unexpected return, or external cancel stops the body at once
+    even when the body is busy or holds its own subscriber queue, and a cancel from outside still stops both), and
+    when either ends stop the other and the task waiting for the return, then close the subscription the source held
+    (a process that wraps body after body holds one subscription at a time, not one per body). A wrapper that only
+    sends has no source: nothing to subscribe, no body task to spawn, nothing to tell but its start gaps."""
     gaps = _Gaps()
     first: ChannelSubscription | None = None
     if plan.channels:
         first = yield _first_subscription(plan)
     reading = _Reading(first)
     source: tuple[Task[object], ...] = ()
+    body_tasks: tuple[Task[object], ...] = ()
     # The stop runs on an exception and on the normal end, not in ``finally`` (see ``_came_back_within``). It covers
     # everything after the subscription, so a cancel that lands while the start is told also closes it.
     try:
         if first is not None:
             yield Publish(SourceStarted(source=plan.source))
-            reader: Task[object] = yield Spawn(_failure_announced(plan.source, _read_notices(plan, first, reading)))
+            reader: Task[object] = yield Spawn(
+                _failure_announced(plan.source, reading, _read_notices(plan, first, reading))
+            )
             source = (reader,)
         yield _started_gaps_told(plan, gaps)
         # A wrapper with no route answers nothing around the body (the source alone is enough).
         wrapped = _body_handler(plan, gaps)(body) if plan.answered else body
-        answer = yield wrapped
-    except Exception:
-        yield _stopped_tasks((*source, *gaps.running()))
+        if source:
+            spawned_body = yield _spawned(_run_body(wrapped))
+            body_task = spawned_body.task
+            body_tasks = (body_task,)
+            yield _claimed(spawned_body)
+            winner = yield Race(body_task, source[0])
+            if not isinstance(winner, _BodyDone):
+                raise NoticeSourceStopped(
+                    f"source {plan.source!r}: the notice source ended while the body was still running"
+                )
+            answer: _T = winner.value
+        else:
+            answer = yield wrapped
+    except Exception as error:
+        reading._mut_ended = True
+        yield _stopped_tasks((*body_tasks, *source, *gaps.running()))
         yield _subscription_closed(reading)
+        if isinstance(error, TaskCancelledError) and reading._mut_source_error is not None:
+            raise reading._mut_source_error from error
         raise
+    reading._mut_ended = True
     failed = yield _stopped_tasks((*source, *gaps.running()))
     yield _subscription_closed(reading)
     failed = gaps._mut_failure if gaps._mut_failure is not None else failed
@@ -852,6 +915,7 @@ NOTICE_EVENTS_EFFECTS = (
     Spawn,
     Cancel,
     Wait,
+    Race,
     ShieldEnter,
     ShieldExit,
 )

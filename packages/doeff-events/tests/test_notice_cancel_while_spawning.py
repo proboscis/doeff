@@ -197,9 +197,30 @@ def test_a_cancel_while_the_watcher_of_the_wait_for_the_return_is_spawned_leaves
     assert left == 0, f"{left} task(s) still wait for the broker's return after the party was gone"
 
 
+def test_a_cancel_while_the_body_task_is_spawned_leaves_it_nowhere() -> None:
+    # A reading wrapper spawns its body task beside the source task (the second Spawn — the source task is the first).
+    # The party is cancelled there.
+    broker = MemoryBroker()
+    outage = _refusing_senders()
+
+    @do
+    def publishes_while_refused() -> "EffectGenerator[None]":
+        yield Publish(LawNote("lost"))
+
+    def party_under(layer: Layer) -> Program[object]:
+        source = "law-body-spawn"
+        events = patient_notice_events(source, law_routes(PREFIX), PATIENCE_SECONDS)
+        return subscribed_event_handler(EventBus(), source)(
+            memory_notice_handler(broker)(refuses_senders(outage)(layer(events(publishes_while_refused()))))
+        )
+
+    left = _tasks_left_waiting_after_a_cancel_in_the_spawn(party_under, 2)
+    assert left == 0, f"{left} task(s) still wait for the broker's return after the party was gone"
+
+
 def test_a_cancel_while_the_gap_waiter_of_a_refused_send_is_spawned_leaves_it_nowhere() -> None:
     # A send the broker refuses marks a gap and spawns the task that tells it when the broker is back (``_marked``:
-    # the second Spawn — the source task is the first). The party is cancelled there.
+    # the third Spawn — the source task is the first, the body task is the second). The party is cancelled there.
     broker = MemoryBroker()
     outage = _refusing_senders()
 
@@ -214,7 +235,7 @@ def test_a_cancel_while_the_gap_waiter_of_a_refused_send_is_spawned_leaves_it_no
             memory_notice_handler(broker)(refuses_senders(outage)(layer(events(publishes_while_refused()))))
         )
 
-    left = _tasks_left_waiting_after_a_cancel_in_the_spawn(party_under, 2)
+    left = _tasks_left_waiting_after_a_cancel_in_the_spawn(party_under, 3)
     assert left == 0, f"{left} task(s) still wait for the broker's return after the party was gone"
 
 

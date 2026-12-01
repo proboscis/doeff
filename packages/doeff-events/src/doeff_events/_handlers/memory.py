@@ -229,15 +229,27 @@ class SubscriberQueue:
         return None
 
     def _place(self, event: object) -> None:
-        """Place ``event``, which has no waiter, in the queue: a deadline (``TimerFired``) goes after the deadlines already in the queue and before other signals; if a mergeable signal of the same type
-        exists, merge at that position, otherwise append at the tail.
+        """Place ``event``, which has no waiter, in the queue: a source failure (``SourceFailed``) goes after earlier
+        source failures and before everything else; a deadline (``TimerFired``) goes after source failures and earlier
+        deadlines and before other signals; if a mergeable signal of the same type exists, merge at that position,
+        otherwise append at the tail.
 
-        Why deadlines go in front: the deadline's moment has already passed. If appended at the tail, the deadline is never delivered behind signals (one event per record write) that are queued faster than the receiver can process them
-        (the daily pruning deadline of job agent-toolset-sync). Deadlines among themselves keep arrival order.
+        Why source failures go first: once a notice source has died, the subscriber must learn of it on its very next
+        wait instead of continuing to process queued events or repeating retry timers ahead of it.
+        Why deadlines go ahead of regular signals: the deadline's moment has already passed. If appended at the tail,
+        the deadline is never delivered behind signals (one event per record write) that are queued faster than the
+        receiver can process them.
         """
+        if isinstance(event, SourceFailed):
+            ahead = next(
+                (i for i, queued in enumerate(self._pending) if not isinstance(queued, SourceFailed)),
+                None,
+            )
+            self._pending.insert(len(self._pending) if ahead is None else ahead, event)
+            return
         if isinstance(event, TimerFired):
             ahead = next(
-                (i for i, queued in enumerate(self._pending) if not isinstance(queued, TimerFired)),
+                (i for i, queued in enumerate(self._pending) if not isinstance(queued, SourceFailed | TimerFired)),
                 None,
             )
             self._pending.insert(len(self._pending) if ahead is None else ahead, event)
