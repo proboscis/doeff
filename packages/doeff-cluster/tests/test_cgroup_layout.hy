@@ -153,11 +153,11 @@
   ;; 常駐の job の thread も周期の残りの間止められ、常駐の service の答えの組みが 0.1 秒から 4.2 秒に伸びた。
   (<- scope Path (fake-container tmp-path))
   (<- done subprocess.CompletedProcess
-      (run-layout tmp-path scope "worker:memory.min=1G services:memory.min=24G jobs:memory.max=8G,cpu.max=200000/100000 clis:cpu.max=max/100000"))
+      (run-layout tmp-path scope "worker:memory.min=1G services:memory.min=24G jobs:memory.max=8G,cpu.max=200000/100000 turns:cpu.max=max/100000"))
   (assert (= done.returncode 0) done.stderr)
   (assert (= (.strip (.read-text (/ scope "cgroup.subtree_control"))) "+memory +cpu"))
-  (val written (dfor layer #("jobs" "clis") layer (.strip (.read-text (/ scope layer "cpu.max")))))
-  (assert (= written {"jobs" "200000 100000" "clis" "max 100000"}) written)
+  (val written (dfor layer #("jobs" "turns") layer (.strip (.read-text (/ scope layer "cpu.max")))))
+  (assert (= written {"jobs" "200000 100000" "turns" "max 100000"}) written)
   (assert (not (.exists (/ scope "services" "cpu.max"))) "枠を宣言しない層には書かない"))
 
 
@@ -167,11 +167,11 @@
   ;; 常駐の service の答えが page の読み戻しを待つ。値の誤りは宣言を読む段で断る。
   (<- scope Path (fake-container tmp-path))
   (<- done subprocess.CompletedProcess
-      (run-layout tmp-path scope "worker:memory.min=1G,memory.swap.max=0 services:memory.min=24G,memory.swap.max=0 clis:memory.max=8G"))
+      (run-layout tmp-path scope "worker:memory.min=1G,memory.swap.max=0 services:memory.min=24G,memory.swap.max=0 turns:memory.max=8G"))
   (assert (= done.returncode 0) done.stderr)
   (val written (dfor layer #("worker" "services") layer (.strip (.read-text (/ scope layer "memory.swap.max")))))
   (assert (= written {"worker" "0" "services" "0"}) written)
-  (assert (not (.exists (/ scope "clis" "memory.swap.max"))) "swap の上限を宣言しない層には書かない")
+  (assert (not (.exists (/ scope "turns" "memory.swap.max"))) "swap の上限を宣言しない層には書かない")
   (<- bad Path (fake-container (/ tmp-path "bad")))
   (<- refused subprocess.CompletedProcess (run-layout (/ tmp-path "bad") bad "worker:memory.swap.max=none"))
   (assert (= refused.returncode 2) refused)

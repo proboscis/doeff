@@ -37,7 +37,7 @@
 (val TASKS-MIB 4096)
 (val CLIS-MIB 8192)
 (val HELD #((HeldCompartment :use "tasks" :layer "jobs" :memory-mib TASKS-MIB :memory-limit-mib TASKS-MIB :cpu-millis 4000)
-            (HeldCompartment :use "hosted" :layer "clis" :memory-mib CLIS-MIB :memory-limit-mib CLIS-MIB :cpu-millis 0)))
+            (HeldCompartment :use "hosted" :layer "turns" :memory-mib CLIS-MIB :memory-limit-mib CLIS-MIB :cpu-millis 0)))
 (val KEEP-MIB (int (// (- (// (- CLI-TURN-BYTES) CLIS-ROOM-SHARE)) MIB)))
 (val LEND-MIB (- CLIS-MIB 1024 KEEP-MIB))
 (val BORROW-MIB 3072)
@@ -153,7 +153,7 @@
                                                            :compartments #((Compartment :use "tasks" :worker "node-c" :layer "jobs"
                                                                                         :memory-mib TASKS-MIB :memory-limit-mib TASKS-MIB
                                                                                         :cpu-millis 4000)
-                                                                           (Compartment :use "hosted" :worker "node-c" :layer "clis"
+                                                                           (Compartment :use "hosted" :worker "node-c" :layer "turns"
                                                                                         :memory-mib CLIS-MIB :memory-limit-mib CLIS-MIB
                                                                                         :cpu-millis 0)))))))
 

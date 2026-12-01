@@ -15,8 +15,8 @@
 (import doeff_cluster._worker.entry [main])
 (import doeff_cluster._worker.entry.main [CLI-KEPT-FILE-CHILD-VAR MACHINE-ENV-NAMES cli-ceiling-environ machine-environment])
 
-;; 機体の宣言(clis の天井と残す分の file)と、読みの表に無い名(子へ届いてはいけない)。
-(val MACHINE {"WORKER_CLI_LAYER_CEILING" "6G" "WORKER_CLI_KEPT_FILE" "/run/upper/clis-kept-bytes" "UNREAD_NAME" "x"})
+;; 機体の宣言(turns の天井と残す分の file)と、読みの表に無い名(子へ届いてはいけない)。
+(val MACHINE {"WORKER_TURNS_LAYER_CEILING" "6G" "WORKER_TURNS_KEPT_FILE" "/run/upper/turns-kept-bytes" "UNREAD_NAME" "x"})
 
 
 (defhandler machine-environ [#^ dict environ]
@@ -30,6 +30,7 @@
 ;; 名で読む所の綴り。名は大文字の val(小文字の名 name・commit-var は読む所で組む名で、表の外)。
 (val READ-FORMS #((re.compile r"\(\.get machine-env ([A-Z][A-Z0-9-]*)")
                   (re.compile r"\(get machine-env ([A-Z][A-Z0-9-]*)")
+                  (re.compile r"\(env-value-of machine-env ([A-Z][A-Z0-9-]*)")
                   (re.compile r"\(in ([A-Z][A-Z0-9-]*) machine-env\)")))
 
 
@@ -46,7 +47,8 @@
 
 
 (deftest test-the-kept-file-and-the-load-dir-are-read-at-boot
-  ;; 漏れていた 2 つの名。
+  ;; 漏れていた 2 つの名(正本と旧名)。
+  (assert (in "WORKER_TURNS_KEPT_FILE" main.MACHINE-ENV-NAMES))
   (assert (in "WORKER_CLI_KEPT_FILE" main.MACHINE-ENV-NAMES))
   (assert (in "DOEFF_WORKER_LOAD_DIR" main.MACHINE-ENV-NAMES))
   ;; task の終わりの行の送り先は名の列(TASK-RECORD-ENV-NAMES)で machine-env から読む。
@@ -59,4 +61,4 @@
   (<- machine-env dict (with-handlers [(machine-environ MACHINE)] (machine-environment MACHINE-ENV-NAMES)))
   (assert (not-in "UNREAD_NAME" machine-env) machine-env)
   (<- environ dict (cli-ceiling-environ machine-env))
-  (assert (= (.get environ CLI-KEPT-FILE-CHILD-VAR) "/run/upper/clis-kept-bytes") environ))
+  (assert (= (.get environ CLI-KEPT-FILE-CHILD-VAR) "/run/upper/turns-kept-bytes") environ))

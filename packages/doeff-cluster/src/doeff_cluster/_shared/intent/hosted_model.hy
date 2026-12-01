@@ -5,7 +5,7 @@
 ;;; もらう。worker はその process を id と持ち主の job の名で覚え、終わりを拾い、持ち主が居なくなった時に止める。systemd が service の
 ;;; 起き直しの間も process を持ち続ける形・containerd-shim が containerd の入れ替えを越えて残る形と同じ向き。
 ;;;
-;;;   (<- started (| HostedProcess HostedRefused) (LaunchHosted (HostedLaunch :argv #("cli-shim" …) :env #(…) :layer "clis" :owner "turn-host")))
+;;;   (<- started (| HostedProcess HostedRefused) (LaunchHosted (HostedLaunch :argv #("cli-shim" …) :env #(…) :layer "turns" :owner "turn-host")))
 ;;;   (<- seen tuple (ListHosted))            ; この worker が覚えている預かりの process の全部
 ;;;   (<- stopped (| HostedProcess HostedRefused) (StopHosted started.id))
 ;;;
@@ -22,7 +22,7 @@
 
 (defrecord HostedLaunch
   "預かりの process 1 本の起こし方: argv = 命令・env = 環境変数の全部(worker の環境は継がない — 頼み手が渡した物と、worker が足す
-   置き場の 2 つだけ)・layer = 置く cgroup の層の名(機体の配備の層の宣言の名 — 例 clis。None = worker の今の置き方のまま)・owner =
+   置き場の 2 つだけ)・layer = 置く cgroup の層の名(機体の配備の層の宣言の名 — 例 turns。None = worker の今の置き方のまま)・owner =
    持ち主の job の名(worker が持ち主の有無を判じる名 — 入れ替えの前と後で同じ名)・subgroup = 層の下の子の cgroup の名(英数字・-・_ —
    None = 層そのものに置く)。cgroup v2 は子に controller を配る cgroup に process を置かないので、層の子に controller を配る機体
    (例: 会話ごとの子に CPU の重みを掛ける層)では子を名指す(worker は子が無ければ作ってから移る)。"

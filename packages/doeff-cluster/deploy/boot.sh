@@ -826,17 +826,16 @@ keeper_retire() {
   ) </dev/null & )
 }
 
-# 準備を置く cgroup の層の名(空 = 層が無い — keeper の層のまま準備する)。準備の層(DOEFF_WORKER_PREPARE_CGROUP)の dir が在ればそれ、
-# 無ければ(準備の層を宣言しない機体)job の層(DOEFF_WORKER_JOB_CGROUP — 前の置き場)の共有の子 _shared(worker が起動の時に作る —
-# worker/core/job_cgroup の SHARED-CGROUP。層の子へ io を掛けた後は層そのものに process を置けない)。共有の子を作らない版の世代は層のまま。
+# 準備を置く cgroup の層の名(空 = 層が無い): 準備の層(DOEFF_WORKER_PREPARE_CGROUP)が無ければ task の層(DOEFF_WORKER_TASK_CGROUP / DOEFF_WORKER_JOB_CGROUP)の _shared(無ければ層そのもの)。
 keeper_layer() {
   [ -n "${DOEFF_WORKER_CGROUP_DIR:-}" ] || return 0
+  _task_cg="${DOEFF_WORKER_TASK_CGROUP:-${DOEFF_WORKER_JOB_CGROUP:-}}"
   if [ -n "${DOEFF_WORKER_PREPARE_CGROUP:-}" ] && [ -d "$DOEFF_WORKER_CGROUP_DIR/$DOEFF_WORKER_PREPARE_CGROUP" ]; then
     printf '%s' "$DOEFF_WORKER_PREPARE_CGROUP"
-  elif [ -n "${DOEFF_WORKER_JOB_CGROUP:-}" ] && [ -d "$DOEFF_WORKER_CGROUP_DIR/$DOEFF_WORKER_JOB_CGROUP/_shared" ]; then
-    printf '%s' "$DOEFF_WORKER_JOB_CGROUP/_shared"
-  elif [ -n "${DOEFF_WORKER_JOB_CGROUP:-}" ]; then
-    printf '%s' "$DOEFF_WORKER_JOB_CGROUP"
+  elif [ -n "$_task_cg" ] && [ -d "$DOEFF_WORKER_CGROUP_DIR/$_task_cg/_shared" ]; then
+    printf '%s' "$_task_cg/_shared"
+  elif [ -n "$_task_cg" ]; then
+    printf '%s' "$_task_cg"
   fi
 }
 

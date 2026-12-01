@@ -1730,7 +1730,7 @@
   "区画の持つ clis の層の貸しが縮んだので取り返す借りの task の次の行(ADR-DOE-CLUSTER-005 R13 — 場所の譲りの preempted-detached と同じ形・
    id が替わり、呼び手は前の行を消す)。担い手は消えていないので、消失の上限に数えない(losses を足さない)。detail と rerun-note に
    取り返した訳を、reclaimed に印を残す。"
-  (val note (.format "worker {} の区画の持つ clis の層の貸しが縮んだ(上に載る系が memory を要る)ので、借りて置いた試行を止めた(優先 {}・場所を譲る名乗り)— 試行 {} を最初から待つ(上限に数えた消失 {}/{} 回)"
+  (val note (.format "worker {} の区画の持つ turns の層の貸しが縮んだ(上に載る系が memory を要る)ので、借りて置いた試行を止めた(優先 {}・場所を譲る名乗り)— 試行 {} を最初から待つ(上限に数えた消失 {}/{} 回)"
                      worker task.priority (+ task.attempt 1) task.losses RERUN-LIMIT))
   (replace task :id (rerun-id task) :attempt (+ task.attempt 1) :phase "queued" :worker None :boot None :started-ms None
            :placed-memory-available-mib None :placed-measured-at-ms None
@@ -2359,7 +2359,7 @@
                                                    :detail (cond
                                                              beyond (.format "tasks 区画の申告の和に入らないので、待たない仕事として worker {} に和を越えて置いた"
                                                                              chosen.name)
-                                                             lent (.format "tasks 区画の申告の和に入らないので、worker {} の区画の持つ clis の層の貸しへ借りとして置いた(貸しが縮むと止めて待ちの行へ戻す)"
+                                                             lent (.format "tasks 区画の申告の和に入らないので、worker {} の区画の持つ turns の層の貸しへ借りとして置いた(貸しが縮むと止めて待ちの行へ戻す)"
                                                                            chosen.name)
                                                              (is yielded None)
                                                                task.detail

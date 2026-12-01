@@ -7,6 +7,7 @@
 (import posixpath)
 (import doeff_cluster._shared.intent.compartment_model [Compartment MachineCompartments HeldCompartment COMPARTMENT-USES PROTECTED-USES
                                                        GUARDABLE-USES SINGLE-USES])
+(import doeff_cluster._shared.core.layer_names [canonical-layer])
 
 
 ;; 1 MiB(byte)。
@@ -188,7 +189,12 @@
 (defk held-limit-bytes [held layer]
   {:pre [(: held (get tuple #(HeldCompartment ...))) (: layer str)] :post [(: % (| int None))] :tags {:context "doeff-cluster" :role "judgment"}}
   "層 layer を区画が持てば、その memory.max(byte — memoryLimitMiB)を知るため(None = 区画の無い層 — 見張りが今までどおり掛け直す)。"
-  (next (gfor h held :if (= h.layer layer) (* h.memory-limit-mib MIB)) None))
+  (<- wanted str (canonical-layer layer))
+  (for [h held]
+    (<- cur str (canonical-layer h.layer))
+    (when (= cur wanted)
+      (return (* h.memory-limit-mib MIB))))
+  None)
 
 
 (deff held-cpu-millis [#^ (get tuple #(HeldCompartment ...)) held #^ (get tuple #(str ...)) uses]  ; cannot be a defk: worker の純粋な判断(policy の prepare-action — Program の外の関数)と site の宣言の検が呼ぶ

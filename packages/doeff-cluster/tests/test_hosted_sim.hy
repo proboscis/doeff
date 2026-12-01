@@ -9,7 +9,7 @@
 (import doeff_cluster [HostedLaunch HostedLog HostedProcess HostedRefused LaunchHosted ListHosted StopHosted held-hosted-processes
                        hosted-client hosted-socket-path])
 
-(val LAUNCH (HostedLaunch :argv #("python" "-S" "holder.py") :owner "service-a" :env #((EnvEntry :name "A" :value "1")) :layer "clis"))
+(val LAUNCH (HostedLaunch :argv #("python" "-S" "holder.py") :owner "service-a" :env #((EnvEntry :name "A" :value "1")) :layer "turns"))
 
 
 (defk launched-then-stopped []
@@ -28,7 +28,7 @@
   (val answers (run (with-handlers [(held-hosted-processes log)] (launched-then-stopped))))
   (setv #(started seen stopped after unknown) answers)
   (assert (isinstance started HostedProcess) (repr started))
-  (assert (= #(started.owner started.layer started.ended started.started-ms) #("service-a" "clis" False 7)) (repr started))
+  (assert (= #(started.owner started.layer started.ended started.started-ms) #("service-a" "turns" False 7)) (repr started))
   (assert (= log.launches #(LAUNCH)) (repr log.launches))
   (assert (= seen #(started)) (repr seen))
   (assert (and (isinstance stopped HostedProcess) (= stopped.id started.id) stopped.ended) (repr stopped))

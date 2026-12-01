@@ -92,12 +92,16 @@
 (import doeff_cluster._worker.core.task_record [TaskRecordTarget])
 (import doeff_cluster._worker.core.worker_settings [TASK-RECORD-ENV-NAMES TASK-RECORD-SERVICE-VAR default-settings-file
                                                     merged-worker-settings parse-env-file resolve-task-record-target])
+(import doeff_cluster._shared.core.layer_names [TURNS-LAYER LOCAL-CMDS-LAYER TURNS-CEILING-VAR TURNS-CEILING-CHILD-VAR
+                                                TURNS-KEPT-FILE-VAR TURNS-KEPT-FILE-CHILD-VAR TURNS-SLOT-BYTES-VAR
+                                                TURNS-SLOTS-VAR TASKS-CEILING-VAR TASK-CGROUP-VAR LEGACY-MACHINE-ENV-NAMES
+                                                layer-counterpart env-value-of layout-matched-layer with-legacy-child-env])
 
 
 ;; この process の世代を書く Pod の中の file の名(無ければ書かない — readinessProbe が読む)。
 (val BOOT-FILE-VAR "DOEFF_WORKER_BOOT_FILE")
-;; 子の job を置く兄弟の cgroup の名(無ければ子を本体と同じ cgroup で起こす・worker/core/job_cgroup)。
-(val JOB-CGROUP-VAR "DOEFF_WORKER_JOB_CGROUP")
+;; 子の job を置く兄弟の cgroup の名(正本 DOEFF_WORKER_TASK_CGROUP・旧名 DOEFF_WORKER_JOB_CGROUP は layer_names が読み替える)。
+(val JOB-CGROUP-VAR TASK-CGROUP-VAR)
 ;; 機体の測り(CPU の刻み・memory・PSI)を読む、/proc と同じ並びの代わりの dir(無ければ /proc — worker/core/load_rules の
 ;; load-paths-under)。手元の 1 台の cluster が静かな機体の代役を置いて渡す(sim/machine の QuietMachine)。task の層の PSI は替えない。
 (val LOAD-DIR-VAR "DOEFF_WORKER_LOAD_DIR")
@@ -127,34 +131,19 @@
 ;; 見張りは cgroup の層の memory.max と keeper の file を書かない(worker/protocol/eviction_line の頭の註の退いた世代)。
 (val RETIRED-FILE-VAR "DOEFF_WORKER_RETIRED_FILE")
 (val EVICTION-MARGIN-VAR "WORKER_EVICTION_MARGIN")
-;; 会話の CLI の層(上に載る系の仕事を余りの空きで受ける機体の限る層 — 層の名は上に載る系の会話の受け手と同じ clis)の天井の機体の
-;; 宣言(kernel の memory の綴り)。在る機体だけ、worker は見張りの回ごとに clis の層の memory.max を宣言の静的な値(床)と天井の間で
-;; 掛け直す(worker/core/eviction_rules の頭の註の会話の CLI の層)。天井は job の子へ CLI-CEILING-CHILD-VAR(byte の数)で渡す — turn-host が
-;; 生かす CLI の本数の上限を天井から導く(起動の時の clis の memory.max は、その刻の空きで決まった値なので本数の元にならない)。
-(val CLI-LAYER "clis")
-;; 上に載る系の命令の層の名(deploy/boot.sh の層の宣言 — memory.max を worker/core/eviction_rules の頭の註の命令の層で掛け直す)。
-(val COMMAND-LAYER "commands")
-(val CLI-CEILING-VAR "WORKER_CLI_LAYER_CEILING")
-(val CLI-CEILING-CHILD-VAR "DOEFF_WORKER_CLI_CEILING")
-;; 上に載る系が会話の CLI の層に残させる余白(byte の数)を書く file の機体の宣言(絶対の path — worker/core/eviction_rules の頭の註の帳面の 2')。
-;; worker は見張りの回ごとに読み、clis の今の使いの上に、置いた task の取り置きと jobs の層の受けより先に残す。数は上に載る系が持ち、worker は
-;; 写しを持たない。path は job の子へ CLI-KEPT-FILE-CHILD-VAR で渡す(書くのは上に載る系の子)。CLI-CEILING-VAR の無い機体の宣言は起動を断る。
-(val CLI-KEPT-FILE-VAR "WORKER_CLI_KEPT_FILE")
-(val CLI-KEPT-FILE-CHILD-VAR "DOEFF_WORKER_CLI_KEPT_FILE")
-;; 会話の CLI の層の需要の余白の機体の宣言(worker/core/eviction_rules の頭の註の会話の CLI の層の帳面の 5): 会話の CLI 1 本の要り(kernel の
-;; memory の綴り)と、使いに出る前に受けてよい本数 k(0 以上の整数)。余白 = 1 本の要り × k。無ければ eviction_rules の CLI-TURN-BYTES と
-;; CLI-TURN-SLOTS。CLI-CEILING-VAR の無い機体(clis を掛け直さない)の宣言は起動を断る。
-(val CLI-TURN-BYTES-VAR "WORKER_CLI_TURN_BYTES")
-(val CLI-TURN-SLOTS-VAR "WORKER_CLI_TURN_SLOTS")
-;; container の中の限る層(jobs と clis の外で memory.max を持つ層)の余地の機体の宣言(空白で並べた「<層の名>=<kernel の memory の綴り>」 —
-;; worker/core/eviction_rules の頭の註の container の中の限る層)。名指した層だけ、worker は回ごとに memory.max を回収で返らない量 + 余地
-;; (宣言の静的な値を天井)に掛け直す。CLI-CEILING-VAR の無い機体(container の中の空きを数えない)・層の宣言に memory.max の無い層・
-;; jobs と clis・余地が静的な値より大きい宣言は起動を断る。
+;; 会話のターンの層(turns)・ローカル命令の層(local-cmds)・天井/余白の環境変数(正本と旧名の読み替えは _shared/core/layer_names)。
+(val CLI-LAYER TURNS-LAYER)
+(val COMMAND-LAYER LOCAL-CMDS-LAYER)
+(val CLI-CEILING-VAR TURNS-CEILING-VAR)
+(val CLI-CEILING-CHILD-VAR TURNS-CEILING-CHILD-VAR)
+(val CLI-KEPT-FILE-VAR TURNS-KEPT-FILE-VAR)
+(val CLI-KEPT-FILE-CHILD-VAR TURNS-KEPT-FILE-CHILD-VAR)
+(val CLI-TURN-BYTES-VAR TURNS-SLOT-BYTES-VAR)
+(val CLI-TURN-SLOTS-VAR TURNS-SLOTS-VAR)
+;; container の中の限る層(tasks と turns の外で memory.max を持つ層)の余地の機体の宣言(「<層の名>=<量>」の列)。
 (val LAYER-FLOORS-VAR "WORKER_LAYER_FLOORS")
-;; task の層(jobs)の天井の機体の宣言(kernel の memory の綴り)。在る機体だけ、worker は jobs の層の memory.max を宣言の静的な値で切らず、
-;; 追い出しまでの空きと container の中の空きで決めた値を天井で切る(worker/core/eviction_rules の頭の註の jobs の層の天井)。container の中の
-;; 空きを数えるのは会話の CLI の層を掛け直す機体だけなので、CLI-CEILING-VAR の無い機体の宣言は起動を断る。
-(val JOBS-CEILING-VAR "WORKER_JOBS_LAYER_CEILING")
+;; task の層(tasks)の天井の機体の宣言(正本 WORKER_TASKS_LAYER_CEILING・旧名は layer_names)。
+(val JOBS-CEILING-VAR TASKS-CEILING-VAR)
 ;; 実行環境の service も、その root の待ちの子から分けて起こすか(WorkerPolicy.warm-services)。値は on か off
 ;; (無ければ枠の file の自分の行の warmServices・それも無ければ off)。それ以外の綴りは起動を断る(黙って off に倒れない)。
 (val WARM-SERVICES-VAR "DOEFF_WORKER_WARM_SERVICES")
@@ -172,7 +161,7 @@
        CGROUP-HOST-VAR CGROUP-LAYOUT-VAR WARM-SERVICES-VAR WARM-TABLE-CHILDREN-VAR POD-UID-VAR PREPARE-CGROUP-VAR PREPARE-ROOM-FILE-VAR
        VERSION-FILE-VAR RETIRED-FILE-VAR EVICTION-MARGIN-VAR CLI-CEILING-VAR CLI-KEPT-FILE-VAR JOBS-CEILING-VAR CLI-TURN-BYTES-VAR
        CLI-TURN-SLOTS-VAR LAYER-FLOORS-VAR TASK-RECORD-SERVICE-VAR)
-     ;; TASK-RECORD-ENV-NAMES の残りの名(job の log の送り先)はこの名の列に在る。
+     LEGACY-MACHINE-ENV-NAMES
      WORKER-LOG-ENV-NAMES))
 
 
@@ -190,9 +179,9 @@
 
 (defk cli-ceiling-bytes [machine-env]
   {:pre [(: machine-env dict)] :post [(: % (| int None))] :tags {:context "worker" :role "main"}}
-  "機体の宣言の会話の CLI の層の天井(CLI-CEILING-VAR)を byte の数にするため(None = 宣言が無い — 掛け直さない)。max・読めない綴りは
+  "機体の宣言の会話のターンの層の天井(CLI-CEILING-VAR)を byte の数にするため(None = 宣言が無い — 掛け直さない)。max・読めない綴りは
    起動を断る(ValueError — 天井の無いまま貸さない)。"
-  (val declared (.get machine-env CLI-CEILING-VAR))
+  (<- declared (| str None) (env-value-of machine-env CLI-CEILING-VAR))
   (when (not declared)
     (return None))
   (<- read (| int None) (kernel-bytes-of declared))
@@ -203,9 +192,8 @@
 
 (defk cli-turn-bytes [machine-env]
   {:pre [(: machine-env dict)] :post [(: % int) (>= % 0)] :tags {:context "worker" :role "main"}}
-  "会話の CLI 1 本の要り(CLI-TURN-BYTES-VAR の註 — 需要の余白の元で、需要の余白の貸しが clis に残す量の元)を機体の宣言から求めるため。
-   無い欄は既定の値。max・読めない綴りは起動を断る(ValueError)。"
-  (val declared (.get machine-env CLI-TURN-BYTES-VAR))
+  "会話のターン 1 本の要り(CLI-TURN-BYTES-VAR — 需要の余白の元)を機体の宣言から求めるため。無い欄は既定の値。max・読めない綴りは ValueError。"
+  (<- declared (| str None) (env-value-of machine-env CLI-TURN-BYTES-VAR))
   (when (not declared)
     (return CLI-TURN-BYTES))
   (<- read (| int None) (kernel-bytes-of declared))
@@ -216,11 +204,11 @@
 
 (defk cli-turn-room-bytes [machine-env]
   {:pre [(: machine-env dict)] :post [(: % int) (>= % 0)] :tags {:context "worker" :role "main"}}
-  "会話の CLI の層の需要の余白(1 本の要り × k — CLI-TURN-BYTES-VAR の註)を機体の宣言から求めるため。無い欄は既定の値。max・読めない
-   綴り・0 以上の整数でない本数は起動を断る(ValueError)。"
+  "会話のターンの層の需要の余白(1 本の要り × k)を機体の宣言から求めるため。無い欄は既定の値。max・読めない綴り・負の本数は ValueError。"
   (<- need int (cli-turn-bytes machine-env))
   (var slots CLI-TURN-SLOTS)
-  (val counted (.strip (.get machine-env CLI-TURN-SLOTS-VAR "")))
+  (<- raw-slots (| str None) (env-value-of machine-env CLI-TURN-SLOTS-VAR))
+  (val counted (.strip (or raw-slots "")))
   (when counted
     (when (not (.isdigit counted))
       (raise (ValueError (.format "{} は 0 以上の整数で書く: {!r}" CLI-TURN-SLOTS-VAR counted))))
@@ -228,17 +216,19 @@
   (* need slots))
 
 
-(defk box-layers-of [machine-env cgroup-dir layout jobs]
-  {:pre [(: machine-env dict) (: cgroup-dir str) (: layout str) (: jobs str)] :post [(: % tuple)] :tags {:context "worker" :role "main"}}
-  "container の中の空きから取り置く限る層(jobs と clis の外で memory.max を持つ層 — BoxLayerSettings の tuple)を、層の宣言と機体の宣言の
-   層の余地(LAYER-FLOORS-VAR)から作るため。余地を名指した層が限る層に無い・余地が静的な値より大きい宣言は起動を断る(ValueError)。"
-  (<- limited tuple (layout-limited-layers layout #(jobs CLI-LAYER)))
+(defk box-layers-of [machine-env cgroup-dir layout jobs [turn-layer CLI-LAYER]]
+  {:pre [(: machine-env dict) (: cgroup-dir str) (: layout str) (: jobs str) (: turn-layer str)] :post [(: % tuple)] :tags {:context "worker" :role "main"}}
+  "container の中の空きから取り置く限る層(jobs と turn-layer の外で memory.max を持つ層)を作るため。不整合は ValueError。"
+  (<- layout-names tuple (layout-layer-names layout))
+  (<- matched (| str None) (layout-matched-layer layout-names turn-layer))
+  (val skip-turn (or matched turn-layer))
+  (<- limited tuple (layout-limited-layers layout #(jobs skip-turn)))
   (<- floors tuple (layer-floors-of (.get machine-env LAYER-FLOORS-VAR "")))
   (val names (tuple (gfor layer limited layer.name)))
   (for [declared floors]
     (when (not-in declared.name names)
       (raise (ValueError (.format "{} の層 {} は {} の memory.max を持つ jobs と {} の外の層でない" LAYER-FLOORS-VAR declared.name
-                                  CGROUP-LAYOUT-VAR CLI-LAYER)))))
+                                  CGROUP-LAYOUT-VAR skip-turn)))))
   (var layers #())
   (for [layer limited]
     (val floor (next (gfor f floors :if (= f.name layer.name) f.bytes) None))
@@ -252,45 +242,48 @@
 (defk cli-layer-settings-of [machine-env cgroup-dir layout jobs]
   {:pre [(: machine-env dict) (: cgroup-dir str) (: layout str) (: jobs (| str None))] :post [(: % (| CliLayerSettings None))]
    :tags {:context "worker" :role "main"}}
-  "会話の CLI の層の掛け直しの設定を作るため(CLI-CEILING-VAR の註): 天井の宣言が無ければ None。天井が在るのに、層の宣言に clis の
-   memory.max(床)か jobs の層が無い・天井が床より小さい起動は断る(ValueError)。天井の無い機体が需要の余白か層の余地を宣言した起動も
-   断る(掛け直さない層の宣言を黙って捨てない)。container の中の空きから取り置く層は box-layers-of。"
+  "会話のターンの層の掛け直しの設定を作るため(CLI-CEILING-VAR): 天井の宣言が無ければ None。天井が在るのに層の宣言に turns の
+   memory.max(床)か task の層が無い・天井が床より小さい・天井無しで余白/余地を宣言した起動は ValueError。"
   (<- ceiling (| int None) (cli-ceiling-bytes machine-env))
   (when (is ceiling None)
-    (val stray (lfor name #(CLI-TURN-BYTES-VAR CLI-TURN-SLOTS-VAR LAYER-FLOORS-VAR CLI-KEPT-FILE-VAR) :if (.strip (.get machine-env name "")) name))
+    (var stray [])
+    (for [name #(CLI-TURN-BYTES-VAR CLI-TURN-SLOTS-VAR LAYER-FLOORS-VAR CLI-KEPT-FILE-VAR)]
+      (<- v (| str None) (env-value-of machine-env name))
+      (when (.strip (or v ""))
+        (.append stray name)))
     (when stray
       (raise (ValueError (.format "{} は {} を宣言した機体だけが置ける" (.join "・" stray) CLI-CEILING-VAR))))
     (return None))
-  (<- floor (| int None) (layer-memory-max layout CLI-LAYER))
+  (<- layout-names tuple (layout-layer-names layout))
+  (<- matched (| str None) (layout-matched-layer layout-names CLI-LAYER))
+  (val layer-name (or matched CLI-LAYER))
+  (<- floor (| int None) (layer-memory-max layout layer-name))
   (when (or (is floor None) (not jobs))
-    (raise (ValueError (.format "{} を宣言した機体は、{} に {} の層の memory.max と jobs の層を置く" CLI-CEILING-VAR CGROUP-LAYOUT-VAR CLI-LAYER))))
+    (raise (ValueError (.format "{} を宣言した機体は、{} に {} の層の memory.max と jobs の層を置く" CLI-CEILING-VAR CGROUP-LAYOUT-VAR layer-name))))
   (when (< ceiling floor)
-    (raise (ValueError (.format "{} {} が {} の層の memory.max {} より小さい" CLI-CEILING-VAR ceiling CLI-LAYER floor))))
+    (raise (ValueError (.format "{} {} が {} の層の memory.max {} より小さい" CLI-CEILING-VAR ceiling layer-name floor))))
   (<- turn-room int (cli-turn-room-bytes machine-env))
   (<- turn int (cli-turn-bytes machine-env))
-  (<- layers tuple (box-layers-of machine-env cgroup-dir layout jobs))
+  (<- layers tuple (box-layers-of machine-env cgroup-dir layout jobs layer-name))
   (<- kept-file str (cli-kept-file-of machine-env))
-  (CliLayerSettings :dir (+ cgroup-dir "/" CLI-LAYER) :floor-bytes floor :ceiling-bytes ceiling :container-dir cgroup-dir
+  (CliLayerSettings :dir (+ cgroup-dir "/" layer-name) :floor-bytes floor :ceiling-bytes ceiling :container-dir cgroup-dir
                     :turn-room-bytes turn-room :turn-bytes turn :layers layers :kept-file kept-file))
 
 
 (defk cli-layer-cpu-pressure [machine-env]
   {:pre [(: machine-env dict)] :post [(: % (| str None))] :tags {:context "worker" :role "main"}}
-  "機体の測りが会話の CLI の層の CPU の PSI を読む file を決めるため(worker/core/load_rules の頭の註 — 名乗るだけで worker は使わない):
-   層の宣言 CGROUP-LAYOUT-VAR に CLI-LAYER が在り、層の親 CGROUP-DIR-VAR が在る機体は <層の親>/clis/cpu.pressure。どちらかが無い機体は
-   None(読まない)。天井の宣言(CLI-CEILING-VAR)の有無に依らない — 層を床の静的な上限のまま置く機体でも CLI はこの層で走る。"
+  "会話のターンの層の CPU の PSI の file を決めるため(層の宣言に turns〔または旧名〕と層の親が在る機体は <層の親>/<層>/cpu.pressure)。"
   (val cgroup-dir (.get machine-env CGROUP-DIR-VAR ""))
   (<- names tuple (layout-layer-names (.get machine-env CGROUP-LAYOUT-VAR "")))
-  (if (and cgroup-dir (in CLI-LAYER names))
-      (+ cgroup-dir "/" CLI-LAYER "/cpu.pressure")
+  (<- matched (| str None) (layout-matched-layer names CLI-LAYER))
+  (if (and cgroup-dir matched)
+      (+ cgroup-dir "/" matched "/cpu.pressure")
       None))
 
 
 (defk hosted-layers-of [machine-env]
   {:pre [(: machine-env dict)] :post [(: % (| dict None))] :tags {:context "worker" :role "main"}}
-  "預かりの process を置ける cgroup の層(層の名 → cgroup.procs — worker/protocol/hosted_host の HostedSettings.layers)を起動の時に 1 度
-   だけ決めるため: 層の親 CGROUP-DIR-VAR と層の宣言 CGROUP-LAYOUT-VAR が在る機体は、宣言の層のうち cgroup.procs の在る層(会話の CLI の
-   層 clis と同じ綴り <層の親>/<名>)。どちらかが無い機体(native の機体・macOS)は None(層を頼まれても今の置き方のまま起こす)。"
+  "預かりの process を置ける cgroup の層(層の名 → cgroup.procs)を起動の時に 1 度だけ決めるため(切り替えの間は新旧の別名も同じ path へ結ぶ)。"
   (val cgroup-dir (.get machine-env CGROUP-DIR-VAR ""))
   (<- names tuple (layout-layer-names (.get machine-env CGROUP-LAYOUT-VAR "")))
   (when (or (not cgroup-dir) (not names))
@@ -300,7 +293,10 @@
     (val procs (+ cgroup-dir "/" name "/cgroup.procs"))
     (<- seen (| PathStat FileFailed) (StatPath procs))
     (when (and (isinstance seen PathStat) (= seen.kind PathKind.FILE))
-      (:= layers (| layers {name procs}))))
+      (:= layers (| layers {name procs}))
+      (<- alias (| str None) (layer-counterpart name))
+      (when (and alias (not-in alias layers))
+        (:= layers (| layers {alias procs})))))
   layers)
 
 
@@ -317,9 +313,9 @@
 
 (defk cli-kept-file-of [machine-env]
   {:pre [(: machine-env dict)] :post [(: % str)] :tags {:context "worker" :role "main"}}
-  "上に載る系が clis に残させる余白の file の宣言(CLI-KEPT-FILE-VAR の註)を読むため(\"\" = 宣言が無い)。絶対の path でない宣言は起動を断る
-   (ValueError — 子と worker の作業 dir が違うと別の file を読む)。"
-  (val declared (.strip (.get machine-env CLI-KEPT-FILE-VAR "")))
+  "上に載る系が turns に残させる余白の file の宣言(CLI-KEPT-FILE-VAR)を読むため(\"\" = 宣言が無い)。絶対の path でない宣言は ValueError。"
+  (<- raw (| str None) (env-value-of machine-env CLI-KEPT-FILE-VAR))
+  (val declared (.strip (or raw "")))
   (when (and declared (not (.startswith declared "/")))
     (raise (ValueError (.format "{} は絶対の path で書く: {!r}" CLI-KEPT-FILE-VAR declared))))
   declared)
@@ -327,21 +323,19 @@
 
 (defk cli-ceiling-environ [machine-env]
   {:pre [(: machine-env dict)] :post [(: % dict)] :tags {:context "worker" :role "main"}}
-  "会話の CLI の層の天井(CLI-CEILING-VAR の註 — byte の数)と、clis に残させる余白の file(CLI-KEPT-FILE-VAR の註)を job の子へ渡す env に
-   するため。宣言が無い物は渡さない。"
+  "会話のターンの層の天井(byte の数)と残させる余白の file を job の子へ渡す env にするため(切り替えの間は旧名も添える)。"
   (<- ceiling (| int None) (cli-ceiling-bytes machine-env))
   (<- kept-file str (cli-kept-file-of machine-env))
-  (| (if (is ceiling None) {} {CLI-CEILING-CHILD-VAR (str ceiling)})
-     (if kept-file {CLI-KEPT-FILE-CHILD-VAR kept-file} {})))
+  (<- child dict (with-legacy-child-env (| (if (is ceiling None) {} {CLI-CEILING-CHILD-VAR (str ceiling)})
+                                           (if kept-file {CLI-KEPT-FILE-CHILD-VAR kept-file} {}))))
+  child)
 
 
 (defk jobs-ceiling-bytes [machine-env cap clis]
   {:pre [(: machine-env dict) (: cap (| int None)) (: clis (| CliLayerSettings None))] :post [(: % (| int None))]
    :tags {:context "worker" :role "main"}}
-  "機体の宣言の task の層の天井(JOBS-CEILING-VAR)を byte の数にするため(None = 宣言が無い — jobs の層は宣言の静的な値 cap で切る)。
-   max・読めない綴り・jobs の層の memory.max(cap)が無い・会話の CLI の層を掛け直さない(clis が None — container の中の空きを数えない)・
-   天井が cap より小さい宣言は起動を断る(ValueError — container の中の空きを見ずに静的な値の上へ広げない)。"
-  (val declared (.get machine-env JOBS-CEILING-VAR))
+  "機体の宣言の task の層の天井(JOBS-CEILING-VAR)を byte の数にするため(None = 宣言が無い)。不整合は ValueError。"
+  (<- declared (| str None) (env-value-of machine-env JOBS-CEILING-VAR))
   (when (not declared)
     (return None))
   (<- read (| int None) (kernel-bytes-of declared))
@@ -357,13 +351,7 @@
 
 (defk eviction-settings-of [machine-env node in-pod]
   {:pre [(: machine-env dict) (: node str) (: in-pod bool)] :post [(: % (| EvictionSettings None))] :tags {:context "worker" :role "main"}}
-  "機体の memory の見張りが追い出しの線を数え、jobs の層の上限を掛け直すための設定を、起動の時に 1 度だけ作るため(CGROUP-HOST-VAR の
-   註)。in-pod = API server を区画の CA で検める口を組む Pod の worker か(Node の宣言をその口で読む)。Pod の外・node の名が無い・
-   host の cgroupfs か cgroup の層が無い・kubelet の kubepods の下に居ない worker は None(線を数えず、機体の MemAvailable で見張る)。
-   jobs の層の宣言の値を読めない起動は断る(ValueError — 上限の無いまま掛け直さない)。準備の層(PREPARE-CGROUP-VAR)は層の宣言に
-   memory.max が在る時だけ数え、機体の宣言の余裕(EVICTION-MARGIN-VAR)を読めない起動も断る(ValueError)。jobs の層の天井
-   (JOBS-CEILING-VAR)は jobs-ceiling-bytes が読む。版の file と自分の版は、keeper の読む準備の空きの file と揃って在る世代だけ渡す
-   (VERSION-FILE-VAR の註)。"
+  "追い出しの線の設定を起動の時に 1 度だけ作るため(Pod の外・host cgroupfs 無しは None・不正な宣言は ValueError)。"
   (val host-root (.get machine-env CGROUP-HOST-VAR))
   (val cgroup-dir (.get machine-env CGROUP-DIR-VAR))
   (when (or (not in-pod) (not node) (not host-root) (not cgroup-dir))
@@ -372,7 +360,7 @@
   (when (is pods-dir None)
     (return None))
   (val layout (.get machine-env CGROUP-LAYOUT-VAR ""))
-  (val jobs (.get machine-env JOB-CGROUP-VAR))
+  (<- jobs (| str None) (env-value-of machine-env JOB-CGROUP-VAR))
   (<- cap (| int None) (layer-memory-max layout (or jobs "")))
   (val prepare (.get machine-env PREPARE-CGROUP-VAR))
   (<- prepare-cap (| int None) (layer-memory-max layout (or prepare "")))
@@ -385,20 +373,22 @@
     (:= margin read))
   (<- clis (| CliLayerSettings None) (cli-layer-settings-of machine-env cgroup-dir layout jobs))
   (<- jobs-ceiling (| int None) (jobs-ceiling-bytes machine-env cap clis))
-  (<- command-cap (| int None) (layer-memory-max layout COMMAND-LAYER))
+  (<- layout-names tuple (layout-layer-names layout))
+  (<- cmd-matched (| str None) (layout-matched-layer layout-names COMMAND-LAYER))
+  (val cmd-name (or cmd-matched COMMAND-LAYER))
+  (<- command-cap (| int None) (layer-memory-max layout cmd-name))
   (val room-file (if (is prepare-cap None) None (.get machine-env PREPARE-ROOM-FILE-VAR)))
   (val version-file (.get machine-env VERSION-FILE-VAR))
   (<- commit-var str (worker-commit-env-name))
   (val own-version (.get machine-env commit-var))
   (val keeps (and room-file version-file own-version))
-  (EvictionSettings :clis clis :commands (if (is command-cap None) None (CommandLayerSettings :dir (+ cgroup-dir "/" COMMAND-LAYER) :cap-bytes command-cap :name COMMAND-LAYER))
+  (EvictionSettings :clis clis :commands (if (is command-cap None) None (CommandLayerSettings :dir (+ cgroup-dir "/" cmd-name) :cap-bytes command-cap :name cmd-name))
                     :version-file (if keeps version-file None) :own-version (if keeps own-version None)
                     :retired-file (or (.get machine-env RETIRED-FILE-VAR) None)
                     :api KUBE-API :token-file SERVICE-ACCOUNT-TOKEN-FILE :node node :pods-dir pods-dir :host-root host-root
                     :jobs-dir (if jobs (+ cgroup-dir "/" jobs) None) :jobs-cap-bytes cap :jobs-ceiling-bytes jobs-ceiling
                     :prepare-dir (if (is prepare-cap None) None (+ cgroup-dir "/" prepare)) :prepare-cap-bytes prepare-cap
                     :room-file room-file :margin-bytes margin
-                    ;; 持つ区画の上限を書く層の dir の親(ADR-DOE-CLUSTER-005 R3 — 層 <名> は cgroup-dir/<名>)。
                     :layers-dir cgroup-dir))
 
 
@@ -903,7 +893,8 @@
         prepare-procs (run (with-handlers [os-file-handler]
                              (job-cgroup-placed (.get machine-env PREPARE-CGROUP-VAR) cgroup-root PREPARE-CGROUP-VAR)))
         ;; 子の job を置く兄弟の cgroup(機体の配備が名を渡した時だけ)。測りがこの層の CPU の PSI を読む(load-paths)。
-        job-procs (run (with-handlers [os-file-handler] (job-cgroup-placed (.get machine-env JOB-CGROUP-VAR) cgroup-root)))
+        task-cgroup (run (env-value-of machine-env JOB-CGROUP-VAR))
+        job-procs (run (with-handlers [os-file-handler] (job-cgroup-placed task-cgroup cgroup-root)))
         ;; 名の無い子(shim の外の git・uv・待ちの子・入口の検め)を置く jobs の層の共有の子(task は job の名の子 — process_host の job-subgroup)。
         shared-procs (run (with-handlers [os-file-handler] (job-shared-placed job-procs)))
         ;; 待ちの子の置き場の根(#3646 — 起こす宿 warm_host と task を分ける宿 process_host が同じ値を読む)。
@@ -946,9 +937,8 @@
                           :prepare-procs prepare-procs
                           ;; 準備の層の無い機体で service の root の準備を置く cgroup(版の切り替えの道を task の層の CPU の枠に置かない)。
                           :service-procs service-procs
-                          ;; 先の組みの入口が memory を読む層(準備の層か jobs の層 — core/env_upkeep の warm-refusal)。
-                          :prepare-layer-dir (run (prepare-layer-dir cgroup-root (.get machine-env PREPARE-CGROUP-VAR)
-                                                                     (.get machine-env JOB-CGROUP-VAR))))
+                          ;; 先の組みの入口が memory を読む層(準備の層か tasks の層 — core/env_upkeep の warm-refusal)。
+                          :prepare-layer-dir (run (prepare-layer-dir cgroup-root (.get machine-env PREPARE-CGROUP-VAR) task-cgroup)))
         ;; 入口の検め(service の job の木を worker の実行環境で読み込めるか — 起こす前に試す)。
         probes (ProbeSettings :python interpreter :hy-command hy-command :layout layout
                               :probe-dir places.probe :shim shim))

@@ -153,7 +153,7 @@
   (assert (= (len record) 1) record)
   (val one (get record 0))
   (assert (= (json.loads (get (get one "body") "stringValue"))
-             {"v" 1 "end" 5 "dur" 4.5 "node" "node-a" "layer" "jobs" "ticket" "task/t7" "kind" "日次の検証 doeff" "cpu" 1.5 "peak_mib" None
+             {"v" 1 "end" 5 "dur" 4.5 "node" "node-a" "layer" "tasks" "ticket" "task/t7" "kind" "日次の検証 doeff" "cpu" 1.5 "peak_mib" None
               "rc" 0 "stopped" None}))
   (assert (= (get one "timeUnixNano") "5500000000"))
   (assert (= (lfor a (get (get (get (get body "resourceLogs") 0) "resource") "attributes") #((get a "key") (get (get a "value") "stringValue")))
@@ -205,7 +205,7 @@
   (setv #(#(resource attributes fields at)) rows)
   (assert (= resource {"deploy.boundary" "personal" "service.name" "records.task-ends" "host.name" "node-a"}) resource)
   (assert (= (get attributes "kind") "daily-verify doeff") attributes)
-  (assert (= fields {"v" 1 "end" (// NOON-MS 1000) "dur" 60.0 "node" "node-a" "layer" "jobs" "ticket" "task/t7" "kind" "daily-verify doeff"
+  (assert (= fields {"v" 1 "end" (// NOON-MS 1000) "dur" 60.0 "node" "node-a" "layer" "tasks" "ticket" "task/t7" "kind" "daily-verify doeff"
                      "cpu" 125.5 "peak_mib" 2048 "rc" 3 "stopped" "memory-watch"})
           fields)
   (assert (= at (str (* NOON-MS 1000000))) at)
