@@ -5578,6 +5578,9 @@ fn program_fields_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: fact
             .then(|| bare_calls::program_fields_in(&source, &module_of(rel)))
             .filter(|f| !f.is_empty())
     });
+    for (rel, _) in files {
+        all.insert_module(module_of(rel));
+    }
     for fields in found {
         all.extend(fields);
     }

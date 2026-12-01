@@ -20,8 +20,14 @@
 //! Python classes count since agora-controllers' screen server passed `(_post-trip-start …)` bare to `preceded`, whose `:pre` is `(: step Step)` with `Step` a frozen dataclass of
 //! a .py file (2026-11-10 — every answer of a letter failed the contract for about 2 hours). Classes whose bases name Program, EffectBase, DoExpr or Protocol are
 //! not counted (they may accept a Program — `py_value_classes_in`).
-//! Not picked up: the right side of `(<- …)`, `(! …)`, `(return …)`, arguments of a call that accepts a Program (including the form passed to a repo function — it may be a function that accepts a Program and runs it
-//! (such as run-on) and cannot be traced), and bindings to a name (it may be passed later as a Program).
+//! Not picked up: the right side of `(<- …)`, `(! …)`, `(return …)` when the enclosing defk's `:post` may accept a Program (or inside a plain function / defk without a value `:post`),
+//! arguments of a call that accepts a Program (including the form passed to a repo function — it may be a function that accepts a Program and runs it
+//! (such as run-on) and cannot be traced), and bindings to a name (unless the name is later used as a value or returned from a defk whose `:post` refuses a Program).
+//!
+//! Inside a `defk` whose `:post` type cannot accept a Program (built-in value types, None, repo records / Python value classes, or concrete external value types),
+//! `(return …)` and the tail expression (including through `if`, `when`, `unless`, `cond`, `do`, `let`, `match`) are also places that use the answer: returning a bare defk call
+//! produces an unexecuted Call that fails the `:post` type check at run time (real cases: agora-controllers' `kept_usage_history.spans-to-read` returning `(history-spans …)` and
+//! `tell/core/post.composed-review` returning `(composed-video-review …)`).
 //!
 //! Outside definitions (top-level expressions of a module — `(val TABLE [(entry "a" (f …)) …])`, `(setv PAIRS #(…))`), regardless of position, they are picked up as places that use the answer.
 //! Outside a definition there is nowhere to run a Program, and a Program bound into a table row or a name flows on in place of a value (the real case: agora-controllers c6271008a
@@ -158,10 +164,19 @@ pub fn defk_names_in(source: &str, module: &str) -> DefkNames {
     DefkNames { names, params }
 }
 
-/// Built-in types that cannot accept a Program (a Call is not an instance of any of them — the `:pre` isinstance always rejects it).
+/// Built-in types that cannot accept a Program (a Call is not an instance of any of them — the `:pre` / `:post` isinstance always rejects it).
 const VALUE_BUILTINS: &[&str] = &[
-    "None", "str", "int", "float", "bool", "bytes", "bytearray", "complex", "tuple", "list", "dict", "set", "frozenset",
+    "None", "NoneType", "str", "int", "float", "bool", "bytes", "bytearray", "complex", "tuple", "list", "dict", "set", "frozenset",
 ];
+
+/// Type names that may accept a Program (or are generic/abstract bases) when named as an arm of a `defk`'s `:post` type.
+const POST_PROGRAM_ALLOWING_NAMES: &[&str] = &[
+    "object", "Any", "Program", "DoExpr", "EffectBase", "Expand", "Pure", "Perform", "Call", "ProgramBase", "Protocol",
+    "Callable", "Sequence", "Iterable", "Collection", "Mapping", "MutableMapping", "Sized", "Hashable", "Generic", "TypeVar",
+];
+
+/// External root packages whose exported names are abstract / typing / Program types rather than concrete value classes.
+const POST_ABSTRACT_PACKAGES: &[&str] = &["doeff", "typing", "typing_extensions", "collections", "abc", "builtins"];
 
 /// The parameter list and types of `(defk name [params] {:pre [(: name type) …] …} …)` (the items of `defk` — the decorator list before the name is not read).
 fn value_params_of(hy: &Hy<'_>, scope: Scope<'_>, items: &[&Form]) -> Option<ValueParams> {
@@ -256,6 +271,9 @@ pub struct ProgramFields {
     /// `:pre` type is only these, a bare defk call placed in that parameter is a place that uses the answer — `ValueParams`).
     #[serde(default)]
     records: BTreeSet<String>,
+    /// Module names of the repo files scanned into this table (so `:post` checking can tell an unknown repo-local alias/Protocol from an external concrete class like `doeff_core_effects.ProcessOutcome`).
+    #[serde(default)]
+    modules: BTreeSet<String>,
 }
 
 impl ProgramFields {
@@ -265,6 +283,12 @@ impl ProgramFields {
             self.fields.entry(record).or_default().extend(fields);
         }
         self.records.extend(other.records);
+        self.modules.extend(other.modules);
+    }
+
+    /// Records that a repo module was scanned into this table.
+    pub fn insert_module(&mut self, module: String) {
+        self.modules.insert(module);
     }
 
     /// Whether the field (mangled) of the type name including the module is a declaration that carries a Program.
@@ -275,6 +299,30 @@ impl ProgramFields {
     /// Whether the type name including the module is a repo record (`defrecord`, `defwire`, `defenum`, a Python class).
     pub fn is_record(&self, qualified: &str) -> bool {
         self.records.contains(qualified)
+    }
+
+    /// Whether one union arm of a `defk`'s `:post` type cannot accept a Program.
+    /// Built-ins and repo records/Python value classes always refuse a Program. A name from the current module or another scanned repo module that is not in `records`
+    /// may be a `Protocol`, `Program` subclass, `TypeAlias`, or `TypeVar` and is conservatively allowed. A concrete class imported from an external package
+    /// (outside `doeff` / `typing` / `collections` / `abc` / `builtins`, and not naming a Program / Protocol type) refuses a Program.
+    pub fn post_arm_refuses_program(&self, arm: &str, current_module: &str, type_params: &BTreeSet<String>) -> bool {
+        if arm.is_empty() || self.is_record(arm) {
+            return true;
+        }
+        let Some((mod_name, short)) = arm.rsplit_once('.') else {
+            return false;
+        };
+        if type_params.contains(short) || POST_PROGRAM_ALLOWING_NAMES.contains(&short) {
+            return false;
+        }
+        if mod_name == current_module || self.modules.contains(mod_name) {
+            return false;
+        }
+        let root_pkg = mod_name.split('.').next().unwrap_or(mod_name);
+        if POST_ABSTRACT_PACKAGES.contains(&root_pkg) {
+            return false;
+        }
+        !(short.contains("Program") || short.contains("DoExpr") || short.contains("EffectBase") || short.contains("Protocol"))
     }
 
     /// Whether it is empty.
@@ -301,6 +349,7 @@ pub fn program_fields_in(source: &str, module: &str) -> ProgramFields {
     let forms = reader.read_all();
     let hy = Hy { src: source };
     let mut found = ProgramFields::default();
+    found.insert_module(module.to_string());
     let mut pending: Vec<&Form> = forms.iter().collect();
     while let Some(form) = pending.pop() {
         let Some(items) = live(form) else { continue };
@@ -366,6 +415,7 @@ pub fn py_value_classes_in(source: &str, module: &str) -> ProgramFields {
         }
     }
     let mut found = ProgramFields::default();
+    found.insert_module(module.to_string());
     if let Ok(Mod::Module(parsed)) = rustpython_parser::parse(source, rustpython_parser::Mode::Module, "<value-classes>") {
         visit(&parsed.body, module, &mut found);
     }
@@ -406,6 +456,11 @@ const BRANCHING_FORMS: &[&str] = &["if", "when", "unless", "cond", "do", "let"];
 
 /// Comprehensions (the source is items[2]).
 const COMPREHENSIONS: &[&str] = &["lfor", "sfor", "gfor", "dfor"];
+
+/// Forms that introduce a nested exit scope or non-evaluated form (a `(return …)` inside them does not exit the enclosing `defk`).
+const NESTED_EXIT_HEADS: &[&str] = &[
+    "fn", "fn/a", "fnk", "defn", "defn/a", "defk", "deff", "defp", "defpp", "defclass", "defmacro", "defhandler", "deftest", "quote", "quasiquote",
+];
 
 /// Definition heads (to get the name of the definition that contains the call). defsystem (doeff-hy) expands to a function, and the expression on a job row is the Program value itself of
 /// "name -> Program" (not run — read by the declaration tooling and sim-cluster), so the same judgment as inside a definition applies as it descends (a job expression is not a place that uses the answer, #913).
@@ -470,14 +525,17 @@ impl Walker<'_> {
                         _ => self.hy.text(f),
                     })
                     .unwrap_or("");
+                let (post_refuses_program, tail_index) = if h == "defk" { self.defk_body_layout(&items) } else { (false, None) };
                 let context = Context {
                     definition: hy_mangle(name),
                     container: h.to_string(),
                     bound: self.bare_bindings(form),
                     shadowed: self.local_names(form),
                     module_level: false,
+                    post_refuses_program,
                 };
-                for child in items.into_iter().skip(1) {
+                for (index, child) in items.into_iter().enumerate().skip(1) {
+                    let child_value = post_refuses_program && Some(index) == tail_index;
                     match live(child) {
                         // The head of a defsystem job row `(name Program-expr :field value …)` is the job's name, not a call (even if a defk of the same name exists) — only the inside is descended.
                         Some(row) if h == "defsystem" && row.first().is_some_and(|head| matches!(head.node, Node::Symbol)) => {
@@ -485,7 +543,7 @@ impl Walker<'_> {
                                 self.walk(part, false, &context, out);
                             }
                         }
-                        _ => self.walk(child, false, &context, out),
+                        _ => self.walk(child, child_value, &context, out),
                     }
                 }
             }
@@ -498,6 +556,7 @@ impl Walker<'_> {
                     bound: BTreeMap::new(),
                     shadowed: BTreeSet::new(),
                     module_level: true,
+                    post_refuses_program: false,
                 },
                 out,
             ),
@@ -521,8 +580,15 @@ impl Walker<'_> {
                     out.push(BareCall { definition: context.definition.clone(), container: context.container.clone(), callee: callee.clone(), span: *span });
                 }
             }
-            // Inside quote / quasiquote outside a definition (`'(f …)`, `` `(f …) ``) and reader tags is not a call — descended with the same judgment as inside a definition.
-            Node::Prefixed { prefix: Prefix::Quote | Prefix::Quasiquote, .. } | Node::Tagged { .. } if context.module_level => {
+            // Inside quote / quasiquote (`'(f …)`, `` `(f …) ``) is not evaluated: leave module-level and clear enclosing defk `:post`.
+            Node::Prefixed { prefix: Prefix::Quote | Prefix::Quasiquote, .. } => {
+                let inner = context.inside_nested_scope(false);
+                for child in children(form) {
+                    self.walk(child, false, &inner, out);
+                }
+            }
+            // Reader tags outside a definition are descended with the same judgment as inside a definition.
+            Node::Tagged { .. } if context.module_level => {
                 let inner = context.inside_definition();
                 for child in children(form) {
                     self.walk(child, false, &inner, out);
@@ -562,13 +628,22 @@ impl Walker<'_> {
                 || head.is_some_and(|h| {
                     MODULE_LEVEL_PROGRAM_HEADS.contains(&h) || MODULE_LEVEL_BODY_HEADS.contains(&h) || DEFINITION_HEADS.contains(&h)
                 }));
+        let nested_exit = head.is_some_and(|h| NESTED_EXIT_HEADS.contains(&h));
+        let (nested_post_refuses, nested_tail_index) = if head == Some("defk") { self.defk_body_layout(&items) } else { (false, None) };
         let inner;
-        let context = if leaves_module_level {
+        let context = if nested_exit {
+            inner = context.inside_nested_scope(nested_post_refuses);
+            &inner
+        } else if leaves_module_level {
             inner = context.inside_definition();
             &inner
         } else {
             context
         };
+        if head == Some("match") {
+            self.walk_match(&items, value, context, out);
+            return;
+        }
         // A record field is a place that uses the answer — except that fields of a type emitted as an effect (`(<- (AnswerLater :answer (f …)))`) may carry a Program, so they are excluded.
         let constructor = head.is_some_and(|h| h.chars().next().is_some_and(|c| c.is_ascii_uppercase())) && !doeff && !is_defk && !yielded;
         // The value of `:field value` whose declared field type names Program or EffectBase is placed in a field that carries a Program — not a place that uses the answer (#2877).
@@ -591,6 +666,8 @@ impl Walker<'_> {
         let last = items.len().saturating_sub(1);
         for (index, child) in items.iter().enumerate().skip(1) {
             let child_value = match head {
+                Some("defk") => nested_post_refuses && Some(index) == nested_tail_index,
+                Some("return") => context.post_refuses_program && index == 1,
                 _ if value_slots.get(index).copied().unwrap_or(false) => true,
                 Some(h) if VALUE_HEADS.contains(&h) => true,
                 Some(".") => index == 1,
@@ -598,6 +675,8 @@ impl Walker<'_> {
                 Some(h) if h.starts_with('.') && h.len() > 1 => true,
                 Some("if" | "when" | "unless" | "while") if index == 1 => true,
                 Some("cond") => index % 2 == 1 || value,
+                Some("if") => value,
+                Some("when" | "unless" | "do" | "let") => index == last && value,
                 Some(h) if BRANCHING_FORMS.contains(&h) => value,
                 Some(h) if COMPREHENSIONS.contains(&h) => index == 2,
                 Some("for") if index == 1 => {
@@ -617,6 +696,88 @@ impl Walker<'_> {
             self.walk_at(child, child_value, child_yielded, context, out);
         }
     }
+
+    /// Walks `(match subject pat [:if guard] body …)`: subject and guards are value positions, patterns are not, and clause bodies carry `value`.
+    fn walk_match(&self, items: &[&Form], value: bool, context: &Context, out: &mut Vec<BareCall>) {
+        if let Some(subject) = items.get(1) {
+            self.walk(subject, true, context, out);
+        }
+        let mut i = 2;
+        while i < items.len() {
+            self.walk(items[i], false, context, out);
+            i += 1;
+            if i < items.len() && matches!(items[i].node, Node::Keyword) && self.hy.text(items[i]) == ":if" {
+                i += 1;
+                if i < items.len() {
+                    self.walk(items[i], true, context, out);
+                    i += 1;
+                }
+            }
+            if i < items.len() {
+                self.walk(items[i], value, context, out);
+                i += 1;
+            }
+        }
+    }
+
+    /// Reads a `defk` form's `:post` contract and tail expression index: `(post_refuses_program, tail_index)`.
+    fn defk_body_layout(&self, items: &[&Form]) -> (bool, Option<usize>) {
+        let mut idx = 1;
+        if items.get(idx).is_some_and(|f| f.bracket_items().is_some()) {
+            idx += 1;
+        }
+        // Name.
+        idx += 1;
+        if items.get(idx).is_some_and(|f| f.bracket_items().is_some()) {
+            idx += 1;
+        }
+        // Optional docstring before contract.
+        if items.get(idx).is_some_and(|f| matches!(f.node, Node::Str { .. })) && idx + 1 < items.len() {
+            idx += 1;
+        }
+        // Contract dict (only when followed by at least one body form).
+        let mut contract = None;
+        if items.get(idx).is_some_and(|f| f.is_brace()) && idx + 1 < items.len() {
+            contract = Some(items[idx]);
+            idx += 1;
+        }
+        // Optional docstring after contract.
+        if items.get(idx).is_some_and(|f| matches!(f.node, Node::Str { .. })) && idx + 1 < items.len() {
+            idx += 1;
+        }
+        if idx >= items.len() {
+            return (false, None);
+        }
+        let refuses = contract.is_some_and(|c| self.post_contract_refuses_program(c));
+        (refuses, Some(items.len() - 1))
+    }
+
+    /// Whether a `defk`'s contract dict `{:post [(: % T) …] :tp […]}` declares a return type that cannot accept a Program.
+    fn post_contract_refuses_program(&self, contract: &Form) -> bool {
+        let Node::Seq { delim: Delim::Brace, items } = &contract.node else { return false };
+        let entries = super::smells::live_items(items);
+        let type_params: BTreeSet<String> = entries
+            .chunks(2)
+            .find(|pair| pair.first().is_some_and(|k| self.hy.text(k) == ":tp"))
+            .and_then(|pair| pair.get(1))
+            .and_then(|v| v.bracket_items())
+            .map(|items| super::smells::live_items(items).into_iter().filter_map(|f| self.hy.symbol(f).map(hy_mangle)).collect())
+            .unwrap_or_default();
+        let Some(post) = entries.chunks(2).find(|pair| pair.first().is_some_and(|k| self.hy.text(k) == ":post")).and_then(|pair| pair.get(1)) else {
+            return false;
+        };
+        for check in post.bracket_items().map(super::smells::live_items).unwrap_or_default() {
+            let Some(parts) = live(check) else { continue };
+            if parts.len() == 3 && self.hy.text(parts[0]) == ":" && self.hy.symbol(parts[1]) == Some("%") {
+                if let Some(arms) = type_arms(&self.hy, self.scope, parts[2]) {
+                    if !arms.is_empty() && arms.iter().all(|arm| self.fields.post_arm_refuses_program(arm, self.scope.module, &type_params)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 /// The definition being descended (for the key and explanation), and the names bound within it to bare defk calls (name -> called defk, range of the bound call).
@@ -631,6 +792,8 @@ struct Context {
     /// (`MODULE_LEVEL_PROGRAM_HEADS`, calls of doeff packages), outside function bodies (`MODULE_LEVEL_BODY_HEADS`), and outside quote are
     /// places that use the answer regardless of position (table rows, arguments of `+`, arguments of repo functions, bindings to names).
     module_level: bool,
+    /// Whether the immediately enclosing `defk`'s `:post` type cannot accept a Program (so `(return expr)` and the tail expression are value positions).
+    post_refuses_program: bool,
 }
 
 impl Context {
@@ -642,6 +805,19 @@ impl Context {
             bound: self.bound.clone(),
             shadowed: self.shadowed.clone(),
             module_level: false,
+            post_refuses_program: self.post_refuses_program,
+        }
+    }
+
+    /// A copy entering a nested function/class/quote scope (clears `module_level` and sets `post_refuses_program` for the inner scope).
+    fn inside_nested_scope(&self, post_refuses_program: bool) -> Context {
+        Context {
+            definition: self.definition.clone(),
+            container: self.container.clone(),
+            bound: self.bound.clone(),
+            shadowed: self.shadowed.clone(),
+            module_level: false,
+            post_refuses_program,
         }
     }
 }
@@ -1060,6 +1236,132 @@ Either: TypeAlias = Step | Plain
 (val OUTSIDE (fetch 1))"#;
         // Even inside defsystem, bare calls in places that use the answer (arguments of `str`) and bare calls outside definitions are picked up as before.
         assert_eq!(found(source, &[("load", "lib")]), vec!["wrong_system::load", "<m>::fetch"]);
+    }
+
+    /// Returning a bare defk call from a defk whose `:post` refuses Program (built-in, repo record, or external concrete class like `ProcessOutcome`)
+    /// is caught both in `(return …)` and in the tail expression (including through `if`, `when`, `cond`, `do`, `let`, `match`, and `val`-bound names).
+    /// Real cases: `kept_usage_history.spans-to-read` returning `(history-spans …)` and `test_landed_tests.orphan-git-answer` returning `(git-answer …)`.
+    #[test]
+    fn bare_defk_calls_returned_when_post_refuses_programs_are_found() {
+        let source = r#"(import doeff_core_effects [ProcessOutcome])
+(import other.mod [remote-fetch])
+(defrecord HistorySpan "span" (#^ int since))
+(defrecord Refusal "why" (#^ str text))
+(defk history-spans [since now open]
+  {:pre [(: since int) (: now int) (: open bool)] :post [(: % (get tuple #(HistorySpan ...)))]}
+  #())
+(defk spans-to-read [since now base]
+  {:pre [(: since int) (: now int) (: base object)] :post [(: % (get tuple #(HistorySpan ...)))]}
+  "docstring after contract"
+  (when (is base None)
+    (return (history-spans since now True)))
+  #())
+(defk git-answer [commands request]
+  {:pre [(: commands tuple) (: request object)] :post [(: % ProcessOutcome)]}
+  (ProcessOutcome))
+(defk orphan-git-answer [commands request flag]
+  {:pre [(: commands tuple) (: request object) (: flag bool)] :post [(: % ProcessOutcome)]}
+  (cond flag (do (<- _ (history-spans 0 1 True))
+                 (if flag (git-answer commands request) (ProcessOutcome)))
+        True (git-answer commands request)))
+(defk composed-review [flag]
+  {:pre [(: flag bool)] :post [(: % (| str Refusal))]}
+  (when flag (return (remote-fetch 1)))
+  "ok")
+(defk via-match [x]
+  {:pre [(: x int)] :post [(: % int)]}
+  (match x
+    0 :if True (remote-fetch 0)
+    _ 1))
+(defk via-bound [x]
+  {:pre [(: x int)] :post [(: % tuple)]}
+  (val p (history-spans x 1 True))
+  (return p))"#;
+        let bindings = crate::project::facts::hy_bindings(source, "m");
+        let mut defks = defk_names_in(source, "m");
+        defks.extend(DefkNames::of(&["other.mod.remote_fetch"]));
+        let fields = program_fields_in(source, "m");
+        let got: Vec<String> =
+            bare_calls_with(source, Scope { module: "m", bindings: &bindings }, &defks, &fields).iter().map(|c| c.detail()).collect();
+        assert_eq!(
+            got,
+            vec![
+                "spans_to_read::history_spans",
+                "orphan_git_answer::git_answer",
+                "composed_review::remote_fetch",
+                "via_match::remote_fetch",
+                "via_bound::history_spans",
+            ]
+        );
+    }
+
+    /// Not flagged when `:post` accepts a Program (`Program`, `(| Program None)`, `object`, `Any`, `:tp [T]`, string description, repo `TypeAlias`/`Protocol`),
+    /// when returning from a plain `deff`, inside a nested `(fn …)` or quote, or when bound with `<-` / `!` before returning.
+    #[test]
+    fn bare_defk_calls_returned_when_post_may_accept_programs_or_bound_are_not_found() {
+        let types = r#"from typing import Protocol, TypeAlias
+from doeff import Program
+
+class Shaped(Protocol):
+    def run(self) -> int: ...
+
+Either: TypeAlias = int | Program
+"#;
+        let mut fields = py_value_classes_in(types, "app.types");
+        let source = r#"(import doeff [Program])
+(import typing [Any])
+(import app.types [Shaped Either])
+(defk history-spans [since now open]
+  {:pre [(: since int) (: now int) (: open bool)] :post [(: % tuple)]}
+  #())
+(defk part-program [x]
+  {:pre [(: x int)] :post [(: % Program)]}
+  (history-spans x 1 True))
+(defk maybe-program [x]
+  {:pre [(: x int)] :post [(: % (| Program None))]}
+  (return (history-spans x 1 True)))
+(defk any-return [x]
+  {:pre [(: x int)] :post [(: % Any)]}
+  (history-spans x 1 True))
+(defk obj-return [x]
+  {:pre [(: x int)] :post [(: % object)]}
+  (history-spans x 1 True))
+(defk generic-return [x]
+  {:pre [(: x int)] :post [(: % T)] :tp [T]}
+  (history-spans x 1 True))
+(defk prose-return [x]
+  {:pre [(: x int)] :post [(: % "body の答え")]}
+  (history-spans x 1 True))
+(defk protocol-return [x]
+  {:pre [(: x int)] :post [(: % Shaped)]}
+  (history-spans x 1 True))
+(defk alias-return [x]
+  {:pre [(: x int)] :post [(: % Either)]}
+  (history-spans x 1 True))
+(defk local-alias-return [x]
+  {:pre [(: x int)] :post [(: % ProgramLike)]}
+  (history-spans x 1 True))
+(defk nested-fn-returns [x]
+  {:pre [(: x int)] :post [(: % int)]}
+  (val cb (fn [n] (return (history-spans n 1 True))))
+  (val q '(return (history-spans x 1 True)))
+  1)
+(defk bound-return [x]
+  {:pre [(: x int)] :post [(: % tuple)]}
+  (<- spans tuple (history-spans x 1 True))
+  (return spans))
+(defk banged-return [x]
+  {:pre [(: x int)] :post [(: % tuple)]}
+  (! (history-spans x 1 True)))
+(deff plain-builder [x]
+  {:pre [(: x int)] :post [(: % Program)]}
+  (history-spans x 1 True))"#;
+        fields.extend(program_fields_in(source, "m"));
+        let bindings = crate::project::facts::hy_bindings(source, "m");
+        let defks = defk_names_in(source, "m");
+        let got: Vec<String> =
+            bare_calls_with(source, Scope { module: "m", bindings: &bindings }, &defks, &fields).iter().map(|c| c.detail()).collect();
+        assert!(got.is_empty(), "{:?}", got);
     }
 }
 

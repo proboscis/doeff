@@ -838,8 +838,8 @@ impl<'a> Narrator<'a> {
             Explain::BareDefkCall { call } => (
                 format!("definition {} ({}) calls defk {} bare", call.definition, call.container, call.callee),
                 format!(
-                    "{} is a defk, so calling it bare returns a Program, not an answer. That Program flows on as a value without failing on a type error, and quietly goes wrong where the answer was supposed to be used (a dict's .get, a comparison, embedding in a string). Call it where a Program is passed: the right-hand side of (<- x …), (! …), (return …), or an argument of a call that receives a Program. Even as an argument of a call to a defk of the repo, if the receiving argument's :pre type cannot accept a Program (a built-in value type, None, or a repo record), it is a place where the answer is used: an unexecuted Call is passed along and falls over only at run time, when it first meets the :pre type check. Make it a value with (<- x …) and then pass it.",
-                    call.callee
+                    "{} is a defk, so calling it bare returns a Program, not an answer. That Program flows on as a value without failing on a type error, and quietly goes wrong where the answer was supposed to be used (a dict's .get, a comparison, embedding in a string). Call it where a Program is passed: the right-hand side of (<- x …), (! …), an argument of a call that receives a Program, or returned from a definition whose :post accepts a Program. When passed to a repo defk whose receiving :pre type refuses a Program, or returned (via (return …) or the tail expression) from a defk whose :post type refuses a Program, an unexecuted Call is returned and falls over at run time on the contract check. Bind it with (<- x T ({} …)) first.",
+                    call.callee, call.callee
                 ),
             ),
             Explain::MixedConcerns { name, kind, probability, layer } => (
