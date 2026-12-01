@@ -48,8 +48,8 @@
 (import doeff_cluster._coordinator.core.watch_policy [watch-of settle-watch watch-answer-body])
 (import doeff_cluster._coordinator.core.cluster_policy [nodes-to-follow with-derived-capabilities])
 (import doeff_cluster._coordinator.core.api_policy [respond tick plan-rollouts deployments-to-follow scale-service record-action mark-alive stamp-alive ROLLOUT-ACTOR
-                                                   stall-of clocks-shifted unreached-shifted])
-(import doeff_cluster._coordinator.intent.due_model [StepPace Stall])
+                                                   stall-of clocks-shifted unreached-shifted INGRESS-STALL-MIN-WORKERS ingress-stall-of ingress-shifted])
+(import doeff_cluster._coordinator.intent.due_model [StepPace Stall IngressPause IngressStall])
 (import doeff_cluster._coordinator.core.resource_policy [stamp])
 (import doeff_cluster._coordinator.intent.request_bodies [ReadBody BodyUnreadable HeartbeatBody])
 (import doeff_cluster._coordinator.intent.kube_model [ScaleDeployment AnnotateDeployment KubeUnavailable FollowDeployments FollowNodes
@@ -320,6 +320,26 @@
           shifted)))
 
 
+;; 受けの止まりの行の名(2026-12-01 — 名 + 欄 at = 止まりを見つけた歩の刻(ISO)・quiet-ms = 生きた worker のどれからも
+;; heartbeat が届いていない長さ・gap-ms = この歩で経過に数えなかった長さ・workers = 黙っていた生きた worker の数)。
+(val INGRESS-STALL-LOG "coordinator: 受けの止まりで全 worker から届かない長さを経過に数えない")
+
+
+(defk ingress-stall-resumed [state now timing pause has-heartbeat]
+  {:pre [(: state ClusterState) (: now int) (: timing ClusterTiming)
+         (: pause (| IngressPause None)) (: has-heartbeat bool)]
+   :post [(: % tuple)] :tags {:context "coordinator" :role "program"}}
+  "全部の生きた worker から heartbeat が届かない受けの止まり(api_policy.ingress-stall-of)なら、その長さを経過・沈黙に数えないように
+   時計をずらし(api_policy.ingress-shifted)、1 行の log を出して #(ずらした状態 次の IngressPause ずらしたか) を返すため。"
+  (<- stall (| IngressStall None) (ingress-stall-of state now timing pause has-heartbeat))
+  (if (is stall None)
+      #(state pause False)
+      (do (<- (slog INGRESS-STALL-LOG :level "info" :at (.isoformat (datetime-of-epoch-ms now))
+                    :quiet-ms stall.quiet-ms :gap-ms stall.gap-ms :workers stall.workers))
+          (<- shifted ClusterState (ingress-shifted state now stall.gap-ms timing))
+          #(shifted (IngressPause :since-ms stall.since-ms :shifted-ms now) True))))
+
+
 
 ;; 起き直しの後、worker から届くまでの長さを経過に数えなかった事の行の名(2026-10-21 — 名 + 欄 at = 数えるのを
 ;; 止めた歩の刻(ISO)・waited-ms = 読み直しからその歩までの長さ・by = 止めた訳(heartbeat = 最初の heartbeat を受けた・limit = 待ちの
@@ -377,9 +397,9 @@
   None)
 
 
-(defk coordinator-step [state timing naming watchers wait [pace None]]
+(defk coordinator-step [state timing naming watchers wait [pace None] [ingress-pause None]]
   {:pre [(: state ClusterState) (: timing ClusterTiming) (: naming ClusterNaming) (: watchers tuple) (: wait (| float None))
-         (: pace (| StepPace None))]
+         (: pace (| StepPace None)) (: ingress-pause (| IngressPause None))]
    :post [(: % tuple)]}
   ;; 1 まとまり = 並んでいる要求を全部受ける(無ければ wait 秒まで待つ — None は期限なし)→ 1 件ずつ判断 → Rollout → 永続化 → 全員に
   ;; 返事。wait は調停ループが次に起きる刻から求める(wake_policy・#3865)。Rollout は毎歩回す: 相手の Deployment の変化は見張りが
@@ -387,9 +407,10 @@
   ;; watchers = 返事を待たせている版の変化の待ち(Watcher の tuple — watch_policy)。永続化の後に、前からの待ちとこのまとまりで
   ;; 来た待ちを今の状態で判じ(settle-watch)、起きた物に返事をし、残りを次の歩へ持ち越す。
   ;; pace = 前の歩の刻み(StepPace — 起動の最初の歩は None)。止まりの検出(api_policy.stall-of)の材料。
-  ;; 返り値 = #(次の状態 まとまりの要求の数 待ち続ける待ちの tuple 歩の刻 時計をずらした後の歩の前の状態)。最後の物は、要求の無い歩が
-  ;; 状態を変えたか(wake_policy.after-step)を比べる相手 — 届かない間のずらしは、それだけでは次の判断を変えない(ずらした時計で同じ歩の
-  ;; tick が判じ済み)ので変化に数えない(数えると、歩ごとに数 ms ずらして今すぐの歩が続く)。
+  ;; ingress-pause = 受けの止まり(api_policy.ingress-stall-of)の最中なら、その起点と最後のずらしの刻(None = 止まっていない)。
+  ;; 返り値 = #(次の状態 まとまりの要求の数 待ち続ける待ちの tuple 歩の刻 時計をずらした後の歩の前の状態 次の ingress-pause)。
+  ;; 5 つ目は、要求の無い歩が状態を変えたか(wake_policy.after-step)を比べる相手 — 届かない間・受けの止まりのずらしは、それだけでは
+  ;; 次の判断を変えない(ずらした時計で同じ歩の tick が判じ済み)ので変化に数えない(数えると、歩ごとに今すぐの歩が続く)。
   (<- batch list (NextRequests wait))
   (<- now int (now-epoch-ms))
   ;; 返事の遅れの計りの起点: 要求を取った歩でだけ単調な時計を読む(区間は単調な時計の差で計る — HEARTBEAT-LAG-MS の註)。壁の時計の読みは
@@ -400,10 +421,27 @@
   ;; 歩の前の状態との差を書くので、ずらした値も同じ 1 回で耐久になる。
   ;; 起き直しの後まだ heartbeat を受けていない間(Pod が Service に載るまで worker から届かない)は、前の歩から
   ;; 今までを同じく経過に数えない(reach-resumed — この間は止まりの検出を重ねない: 起点が前の歩の刻なので同じ長さを 2 度ずらす)。
-  (<- resumed ClusterState (if (is state.unreached-ms None)
-                               (stall-resumed state now (! (stall-of pace now timing)))
-                               (reach-resumed state now)))
-  (val base (if (is state.unreached-ms None) state resumed))
+  ;; 主の拍は遅れていないのに全部の生きた worker から heartbeat が届かない間は、受けの止まり(ingress-stall-resumed)として同じく
+  ;; 経過に数えない。
+  (val has-heartbeat (any (gfor r batch (and (= r.method "POST") (= r.parts #("heartbeat"))))))
+  (var resumed state)
+  (var next-pause ingress-pause)
+  (var ingress-shifted? False)
+  (if (is-not state.unreached-ms None)
+      (do (<- reached-state ClusterState (reach-resumed state now))
+          (:= resumed reached-state)
+          (:= next-pause None))
+      (do (<- stall (| Stall None) (stall-of pace now timing))
+          (if (is-not stall None)
+              (do (<- stalled-state ClusterState (stall-resumed state now stall))
+                  (:= resumed stalled-state)
+                  (when (is-not ingress-pause None)
+                    (:= next-pause (IngressPause :since-ms ingress-pause.since-ms :shifted-ms now))))
+              (do (<- ingress-ans tuple (ingress-stall-resumed state now timing ingress-pause has-heartbeat))
+                  (:= resumed (get ingress-ans 0))
+                  (:= next-pause (get ingress-ans 1))
+                  (:= ingress-shifted? (get ingress-ans 2))))))
+  (val base (if (or (is-not state.unreached-ms None) ingress-shifted?) resumed state))
   ;; 届かない間だけ、Service に載った(外から接続を受けた)かを聞く — 聞くのは起き直した後の数十秒だけ。
   (var reached False)
   (when (is-not state.unreached-ms None)
@@ -433,6 +471,11 @@
   ;; 最初の heartbeat を受けた歩の後は、従来どおり経過を数える(届き得るようになった)。
   (<- noted ClusterState (reach-noted next now (bool heard) reached))
   (:= next noted)
+  ;; 受けの止まりの最中に有効な heartbeat を 1 件でも受けたか、生きた worker が INGRESS-STALL-MIN-WORKERS 未満になったら止まりを解く。
+  (when (and (is-not next-pause None)
+             (or (bool heard)
+                 (< (len (lfor w (.rows next.workers) :if (not-in w.name next.silent) w)) INGRESS-STALL-MIN-WORKERS)))
+    (:= next-pause None))
   ;; 返事の遅れの計り: heartbeat の在る歩でだけ区間の切れ目の単調な時計の読みを読む(区間の名は HEARTBEAT-LAG-MS の註)。
   (val measuring (bool heard))
   (<- judged-ms int (lap-ms measuring))
@@ -474,7 +517,7 @@
             (<- (Reply watcher.request 200 body)))))
   ;; job の Service の振り先は返事の後(k8s の API の待ちで返事を遅らせない — 観測の表だけを書くので保存の外)。
   (<- routed ClusterState (endpoints-tick next timing naming now))
-  #(routed (len batch) kept now base))
+  #(routed (len batch) kept now base next-pause))
 
 
 (defk release-watchers [state watchers]
@@ -498,6 +541,8 @@
   (var streak 0)
   ;; 前の歩の判断の刻(止まりの検出の刻み StepPace の起点 — 最初の歩の前は無い)。
   (var judged None)
+  ;; 受けの止まり(api_policy.ingress-stall-of)の最中なら、その起点と最後のずらしの刻(None = 止まっていない)。
+  (var ingress-pause None)
   ;; 起動の時に、名簿の全部の今の生死を 1 度出す(#3864 — 沈黙の集合は保存の形に無いので、ここで今の刻から求める。保存する欄は
   ;; 変わらない。受け手の追いつきにも成る)。以後の歩は、変わった所だけを出す。
   (<- started int (now-epoch-ms))
@@ -521,9 +566,10 @@
     ;; 前の歩の刻み: 判断の刻・待ち始めた刻・予定の起きる刻(止まりの検出が予定の外の長さを測る — api_policy.stall-of)。
     (<- planned (| int None) (planned-wake-ms due waiting-from))
     (val pace (if (is judged None) None (StepPace :judged-ms judged :waited-ms waiting-from :planned-ms planned)))
-    (<- stepped tuple (coordinator-step current timing naming watchers wait :pace pace))
+    (<- stepped tuple (coordinator-step current timing naming watchers wait :pace pace :ingress-pause ingress-pause))
     (val after (get stepped 0))
     (:= watchers (get stepped 2))
+    (:= ingress-pause (get stepped 5))
     ;; 次に起きる刻: 要求を受けずに状態を変えた歩の後は今すぐ、それ以外は次に起きる刻(after-step — 要求で変わった状態が落ち着いて
     ;; いなければ期限の関数が今すぐを返す)。今すぐが続けば、変わり続けた欄を名指して落ちる(count-unsettled)。
     (val woke (get stepped 3))

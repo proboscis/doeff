@@ -27,3 +27,20 @@
   (#^ int busy-ms)
   (#^ int overslept-ms)
   (#^ int gap-ms))
+
+
+(defrecord IngressPause
+  "受けの止まり(api_policy.ingress-stall-of)の最中である事と、その起点(epoch ms): since-ms = 止まりの始め(生きた worker の
+   いちばん新しい最後の連絡の刻)・shifted-ms = 最後に時計をずらした刻(次の歩のずらしの長さをここから数える)。"
+  (#^ int since-ms)
+  (#^ int shifted-ms))
+
+
+(defrecord IngressStall
+  "coordinator の受けの止まり 1 つ(api_policy.ingress-stall-of の答え・ms): quiet-ms = 生きた worker のどれからも heartbeat が
+   届いていない長さ・gap-ms = この歩で経過・沈黙に数えない長さ(clocks-shifted へ渡す)・workers = 黙っていた生きた worker の数・
+   since-ms = 受けの止まりの起点(最後の heartbeat の刻 — 次の歩へ IngressPause として持ち越す)。"
+  (#^ int quiet-ms)
+  (#^ int gap-ms)
+  (#^ int workers)
+  (#^ int since-ms))

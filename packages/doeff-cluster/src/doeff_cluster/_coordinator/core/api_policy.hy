@@ -45,7 +45,7 @@
 (import doeff_cluster._shared.intent.semaphore_model [SEMAPHORE-PREFIX])
 (import doeff_cluster._coordinator.core.metrics_policy [record-metrics metrics-text])
 (import doeff_cluster._shared.intent.due_model [DueAt DueNow DueNever])
-(import doeff_cluster._coordinator.intent.due_model [StepPace Stall])
+(import doeff_cluster._coordinator.intent.due_model [StepPace Stall IngressPause IngressStall])
 (import doeff_cluster._shared.core.due_policy [earliest-due])
 (import doeff_cluster._coordinator.core.cluster_policy [reconcile register-heartbeat heartbeat-reply state-view submit-task poll-task absorb-task-result board-write board-written semaphore-rows-dated note-liveness note-unplaced
                          lease-write other-generation-boot alive remember-keep-marks liveness-due task-due sweep-due])
@@ -301,6 +301,66 @@
   (if (and (> (+ busy overslept) timing.lease-ms) (> gap 0))
       (Stall :busy-ms busy :overslept-ms overslept :gap-ms gap)
       None))
+
+
+;; --- coordinator の受けの止まり(2026-12-01) -----------------------------------------------------
+;; coordinator の居る機体が memory の逼迫等で数十秒止まり、主の拍(stall-of)は予定どおり回っているのに、全部の worker の
+;; heartbeat が届かない事がある。全部の生きた worker が同じ lease の内に黙る事は、worker の一斉の死でなく受け手の側の止まりの
+;; 印で、その時に全員を死と判じても配り直す先が無い(Kubernetes node lifecycle controller の full disruption mode と、
+;; HashiCorp memberlist / Serf の Lifeguard — Local Health Awareness — と同じ形)。
+;; 生きた worker が INGRESS-STALL-MIN-WORKERS(2 台)以上の時だけ見る(1 台だけの系では、その 1 台の死と受けの止まりを見分けられない
+;; — architecture.hy の条 L1・L2 を守る)。1 台だけが黙ってほかから届いている時は、生きている他の worker の heartbeat が
+;; lease // 4 間隔で届くので quiet <= lease // 2 となり当たらず、従来どおり lease で WorkerGone を出す。
+(val INGRESS-STALL-MIN-WORKERS 2)
+
+
+(defk ingress-stall-of [state now timing pause has-heartbeat]
+  {:pre [(: state ClusterState) (: now int) (: timing ClusterTiming)
+         (: pause (| IngressPause None)) (: has-heartbeat bool)]
+   :post [(: % (| IngressStall None))]
+   :tags {:context "coordinator" :role "judgment"}}
+  "全部の生きた worker から heartbeat が届かない受けの止まりかを判じるため(止まっていれば経過に数えない長さを持つ IngressStall・
+   止まっていなければ None)。
+   - pause = None(まだ受けの止まりに入っていない)時: 生きた worker のうちいちばん新しい最後の連絡からの長さ quiet が
+     timing.lease-ms // 2 を越えていて、かつ「この歩で誰か生きた worker が lease を越える」か「この歩に heartbeat が届いた
+     (5 秒〜lease の間の短い受けの止まりの明け)」なら、quiet 全部を経過に数えない。
+   - pause が在る(受けの止まりの最中)時: 「この歩で誰か生きた worker が lease を越える」か「この歩に heartbeat が届いた」時にだけ、
+     前回のずらしの刻 pause.shifted-ms から今までをずらす(止まりの最中の読み要求だけで余計なずらしと保存をしない)。"
+  (val live (tuple (gfor w (.rows state.workers) :if (not-in w.name state.silent) w)))
+  (when (< (len live) INGRESS-STALL-MIN-WORKERS)
+    (return None))
+  (val expiring (any (gfor w live (not (alive now w timing.lease-ms)))))
+  (when (not (or expiring has-heartbeat))
+    (return None))
+  (if (is pause None)
+      (do (val newest (max (gfor w live w.last-seen-ms)))
+          (val quiet (- now newest))
+          (if (and (> quiet (// timing.lease-ms 2)) (> quiet 0))
+              (IngressStall :quiet-ms quiet :gap-ms quiet :workers (len live) :since-ms newest)
+              None))
+      (do (val gap (- now pause.shifted-ms))
+          (if (> gap 0)
+              (IngressStall :quiet-ms (max 0 (- now pause.since-ms)) :gap-ms gap :workers (len live) :since-ms pause.since-ms)
+              None))))
+
+
+(defk ingress-shifted [state now gap timing]
+  {:pre [(: state ClusterState) (: now int) (: gap int) (> gap 0) (: timing ClusterTiming)]
+   :post [(: % ClusterState)]
+   :tags {:context "coordinator" :role "judgment"}}
+  "受けの止まりの長さ gap ms だけ時計をずらし(clocks-shifted)、すでに沈黙と判じていた worker(state.silent)は lease の内へ
+   戻さないため(止まりの直前に死んだ worker に、heartbeat 無しで偽の WorkerBack を出さない)。"
+  (<- shifted ClusterState (clocks-shifted state now gap))
+  (val ceiling (- now timing.lease-ms 1))
+  (val clamped (tuple (gfor name state.silent
+                            :setv w (.row shifted.workers name)
+                            :if (and (is-not w None) (> w.last-seen-ms ceiling))
+                            (TableWrite name (replace w
+                                                      :last-seen-ms ceiling
+                                                      :seen-mark (if (is w.seen-mark None) None (min w.seen-mark ceiling)))))))
+  (if clamped
+      (replace shifted :workers (.with-writes shifted.workers clamped))
+      shifted))
 
 ;; --- Rollout の相手の観測 ----------------------------------------------------------------------
 
