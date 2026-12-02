@@ -477,11 +477,18 @@
   (<- permitted bool (settled-on-a-clock link 200 plain))
   (assert permitted)
   (assert (= link.life.ready-refusal "") link.life.ready-refusal)
-  ;; thread の返事が handoverPending・形が違う(draining が無い)・JSON でない → 求めず、訳を残す(拍の口が log に出す)。
-  (for [text [(json.dumps (| (run-reply-body) {"handoverPending" True})) (json.dumps {"jobs" []}) "<html>"]]
+  ;; thread の返事が handoverPending・job の無い superseded・形が違う(draining が無い)・JSON でない → 求めず、訳を残す(拍の口が log に出す)。
+  (for [text [(json.dumps (| (run-reply-body) {"handoverPending" True}))
+              (json.dumps (| (run-reply-body) {"superseded" True "jobs" []}))
+              (json.dumps {"jobs" []})
+              "<html>"]]
     (<- refused bool (settled-on-a-clock link 200 text))
     (assert (not refused) text)
     (assert link.life.ready-refusal text))
+  ;; 退いた世代でも job をまだ動かしている返事(superseded ∧ jobs 非空)は ready の更新を許す。
+  (<- elder-ok bool (settled-on-a-clock link 200 (json.dumps (| (run-reply-body) {"superseded" True "jobs" [{"name" "w"}]}))))
+  (assert elder-ok)
+  (assert (= link.life.ready-refusal "") link.life.ready-refusal)
   ;; 届かない・断られた送りは求めない。
   (<- unreachable bool (settled-on-a-clock link None plain))
   (assert (not unreachable))

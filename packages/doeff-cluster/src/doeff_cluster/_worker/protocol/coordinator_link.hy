@@ -505,8 +505,8 @@
 (defk reply-ready-refusal [text]
   {:pre [(: text str)] :post [(: % str)] :tags {:context "worker" :role "protocol" :reads "json"}}
   "生存の合図の thread の送りに届いた返事の本文が、ready の file を新しくしてよいと言っているかを読むため(\"\" = 許す・それ以外 =
-   許さない訳)。許すのは、宣言の部分が解けて(declared-reply-of-json — 拍と同じ読み)handoverPending でない返事だけ(AL-D2k — 同じ名の
-   前の世代の job をまだ受け取れない間は、拍の許しが残っていても Ready を延ばさない)。JSON でない・object でない・形の違う返事は
+   許さない訳)。許すのは、宣言の部分が解けて(declared-reply-of-json — 拍と同じ読み)handoverPending でなく、退いた世代(superseded)の
+   時はまだ job を持っている返事だけ(AL-D2k・2026-12-02 の RollingUpdate)。JSON でない・object でない・形の違う返事は
    訳つきで許さない(読めない返事で Ready を延ばさない — 拍の口が訳を log に出す)。drain は見ない(#4177)。"
   (var body None)
   (try
@@ -518,8 +518,11 @@
   (var refusal "")
   (try
     (<- declared DeclaredReply (declared-reply-of-json body))
-    (when declared.handover-pending
-      (:= refusal "handoverPending(前の世代の job をまだ受け取れない)"))
+    (cond
+      declared.handover-pending
+        (:= refusal "handoverPending(前の世代の job をまだ受け取れない)")
+      (and declared.superseded (not declared.jobs))
+        (:= refusal "superseded(退いた世代で job を持っていない)"))
     (except [error DeclaredReplyMalformed]
       (:= refusal (str error))))
   refusal)
@@ -684,10 +687,12 @@
     ;; job の行も ready の前に読む — 行の形の誤り(古い coordinator の返事の版の欄の無い Program の job など)も
     ;; 読めない返事で、ready を書かない。
     (<- jobs tuple (declared-job-specs declared))
-    ;; 同じ名の前の世代がまだ動かしている job を、この世代がまだ受け取れない間(handoverPending — AL-D2k)は ready を書かない:
-    ;; Pod が Ready になると Deployment が前の世代の Pod の削除を始め、Service がその Pod を振り先から外す。
-    (setv state.ready-settled (not declared.handover-pending))
-    (when (not declared.handover-pending)
+    ;; 同じ名の前の世代がまだ動かしている job を、この世代がまだ受け取れない間(handoverPending — AL-D2k)と、退いた世代で job を
+    ;; 1 つも持っていない間(superseded ∧ jobs 空 — 2026-12-02 の RollingUpdate: 新しい Pod が追い越された直後に job 0 件のまま
+    ;; Ready になり、Deployment が旧い Pod を消し始めた)は ready を書かない。退いた世代でも job をまだ動かしている間(jobs が非空)は
+    ;; ready を保つ(新しい世代が受け取れるまで Pod の Ready を落とさない)。確定点(committed)の条件 ready-settled は退いていない世代だけ。
+    (setv state.ready-settled (and (not declared.handover-pending) (not declared.superseded)))
+    (when (and (not declared.handover-pending) (or (not declared.superseded) (bool declared.jobs)))
       (<- (ready-file-written state.life)))
     ;; 自己停止の時間は coordinator の ClusterTiming が持つ(移し替えの時間と組で決まる)。受け取った値に合わせる。
     (val timing (.get answered "timing"))

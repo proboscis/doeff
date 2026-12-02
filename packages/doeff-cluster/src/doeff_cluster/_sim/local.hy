@@ -2390,7 +2390,7 @@
                                             :task-echo echo
                                             ;; 次の拍の判断の材料(#1933 — 本番の coordinator への口の beat と同じ)。
                                             :fresh True :sent-statuses before.statuses :sent-stopping stopping
-                                            :ready-settled (not declared.handover-pending)
+                                            :ready-settled (and (not declared.handover-pending) (not declared.superseded))
                                             :beat-interval-ms (beat-interval-ms timing echo)
                                             :watch-after (reply-revision reply) :beat-bells #()))))
           ;; 起こした後の待ちに、版が進んだことを知らせる(鳴らすのは置き直す前に掛かっていた呼び鈴)。

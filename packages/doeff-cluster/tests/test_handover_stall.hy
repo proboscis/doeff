@@ -11,6 +11,12 @@
 (import doeff_cluster._coordinator.core.cluster_policy [HANDOVER-STALL-MS])
 (import doeff_cluster._coordinator.protocol.durable_kv [full-kv state-from-kv])
 (import doeff_cluster._coordinator.core.metrics_policy [metrics-text])
+(import doeff_cluster._shared.core.job_rules [spec-hash])
+(import doeff_cluster._shared.intent.job_model [JobPhase])
+(import doeff_cluster._worker.core.policy [plan statuses])
+(import doeff_cluster._worker.core.worker_rules [code-key])
+(import doeff_cluster._worker.intent.worker_model [CodeState CodeView ProbeState ProbeView StartJob WorkerPolicy WorldView])
+(import doeff_cluster._worker.protocol.declared [declared-job-specs declared-reply-of-json])
 (import tests.test_drain [Coord service K3S T])
 
 
@@ -126,3 +132,89 @@
   (c.advance 1)
   (c.beat "node-a" ["r"] :boot "old")
   (assert (= (get (handover c "node-a") "sinceMs") c.now)))
+
+
+(deftest test-a-retired-pod-spawning-a-newer-generation-cannot-hijack-the-new-pod-during-rolling-update
+  ;; 失敗ケース(2026-12-02 の RollingUpdate): 旧い Pod(10.0.0.1)が recreate の job r と handoff の job w を動かしている間に
+  ;; 新しい Pod(10.0.0.2・boot new-1・bootAt 2000)が名乗った後、旧い Pod の keeper が版の file の替わりを見て旧い Pod の中に
+  ;; 新しい世代(10.0.0.1・boot old-2・bootAt 3000)を起こした。
+  ;; 直す前: coordinator が bootAt だけを比べて old-2 を今の世代にし、new-1 を退いた世代へ落として jobs と warm を空で返した。
+  ;; 直した後: 退いた別の Pod(10.0.0.1)から来た old-2 は OLDER(superseded)のまま退け、new-1 は今の世代に留まって job の準備と
+  ;; 入口の検めまで進み、recreate の job r を elder-runs として報告し、handoff の job w の起動(StartJob)へ進める。
+  (val c (Coord #()))
+  (c.call "POST" "/heartbeat" {"name" "node-a" "provides" K3S "measured" (get ROOM-JSONS 10) "versions" {}
+                               "boot" "old-1" "bootAt" 1000 "podIp" "10.0.0.1" "statuses" [] "stopping" False}
+          :actor None)
+  (c.call "POST" "/resources/Service" {"name" "r" "spec" (! (service {"update" "recreate"}))} :expect 201)
+  (c.call "POST" "/resources/Service" {"name" "w" "spec" (! (service {"update" "handoff"}))} :expect 201)
+  (c.call "POST" "/heartbeat" {"name" "node-a" "provides" K3S "measured" (get ROOM-JSONS 10) "versions" {}
+                               "boot" "old-1" "bootAt" 1000 "podIp" "10.0.0.1"
+                               "statuses" [(c.row "node-a" "r") (c.row "node-a" "w")] "stopping" False}
+          :actor None)
+  (c.ready "node-a" "w" :role "active")
+  (c.advance 1)
+
+  ;; 新しい Pod(10.0.0.2)の世代 new-1 が重なり(overlapsElder)で名乗る。
+  (val first-new (c.call "POST" "/heartbeat" {"name" "node-a" "provides" K3S "measured" (get ROOM-JSONS 10) "versions" {}
+                                              "boot" "new-1" "bootAt" 2000 "podIp" "10.0.0.2"
+                                              "statuses" [] "overlapsElder" True "stopping" False}
+                         :actor None))
+  (assert (not (.get first-new "superseded" False)) first-new)
+  (assert (get first-new "handoverPending") first-new)
+  (assert (= (. (.row c.state.workers "node-a") boot) "new-1"))
+
+  ;; 12-02 の引き金: 旧い Pod(10.0.0.1)の中で keeper が新しい世代 old-2(bootAt 3000 > 2000)を起こして名乗る。
+  (c.advance 1)
+  (val hijack (c.call "POST" "/heartbeat" {"name" "node-a" "provides" K3S "measured" (get ROOM-JSONS 10) "versions" {}
+                                           "boot" "old-2" "bootAt" 3000 "podIp" "10.0.0.1"
+                                           "statuses" [] "overlapsElder" True "stopping" False}
+                      :actor None))
+  (assert (get hijack "superseded") hijack)
+  (assert (= (get hijack "jobs") []) hijack)
+  (assert (= (get hijack "warm") []) hijack)
+  (assert (= (. (.row c.state.workers "node-a") boot) "new-1"))
+
+  ;; 新しい Pod(10.0.0.2・boot new-1)は今の世代のまま job を受け取り続け、recreate の r は elderRuns=True で準備と検めの後に
+  ;; 状態の行 elder-runs を報告し、handoff の w は StartJob へ進む。
+  (c.advance 1)
+  (val new-reply (c.call "POST" "/heartbeat" {"name" "node-a" "provides" K3S "measured" (get ROOM-JSONS 10) "versions" {}
+                                              "boot" "new-1" "bootAt" 2000 "podIp" "10.0.0.2"
+                                              "statuses" [] "overlapsElder" True "stopping" False}
+                         :actor None))
+  (assert (not (.get new-reply "superseded" False)) new-reply)
+  (val declared (! (declared-reply-of-json new-reply)))
+  (val specs (! (declared-job-specs declared)))
+  (assert (= (sorted (lfor s specs s.name)) ["r" "w"]) specs)
+  (val r-spec (next (gfor s specs :if (= s.name "r") s)))
+  (val w-spec (next (gfor s specs :if (= s.name "w") s)))
+  (assert r-spec.elder-runs r-spec)
+  (assert (not w-spec.elder-runs) w-spec)
+
+  (val world (WorldView :processes #()
+                        :codes (tuple (gfor s specs (CodeView (code-key s) CodeState.READY "/tree")))
+                        :probes (tuple (gfor s specs (ProbeView (spec-hash s) ProbeState.PASSED)))))
+  (val policy (WorkerPolicy :overlaps-elder True))
+  (val actions (! (plan c.now specs world {} policy)))
+  (val started (lfor a actions :if (isinstance a StartJob) a.spec.name))
+  (assert (= started ["w"]) actions)
+  (val rows (! (statuses c.now specs world {} policy)))
+  (val r-status (next (gfor row rows :if (= row.name "r") row)))
+  (assert (= r-status.phase JobPhase.ELDER-RUNS) r-status)
+
+  ;; 同じ Pod(10.0.0.2)の中の keeper による版上げ(new-2・bootAt 4000)は通る。
+  (c.advance 1)
+  (val in-pod (c.call "POST" "/heartbeat" {"name" "node-a" "provides" K3S "measured" (get ROOM-JSONS 10) "versions" {}
+                                           "boot" "new-2" "bootAt" 4000 "podIp" "10.0.0.2"
+                                           "statuses" [] "overlapsElder" True "stopping" False}
+                      :actor None))
+  (assert (not (.get in-pod "superseded" False)) in-pod)
+  (assert (= (. (.row c.state.workers "node-a") boot) "new-2"))
+
+  ;; 新しい Pod が lease の窓を越えて黙った後は、旧い Pod(10.0.0.1)の世代が REVIVED で今の世代へ戻れる。
+  (c.advance (+ (// T.lease-ms 1000) 2))
+  (val revived (c.call "POST" "/heartbeat" {"name" "node-a" "provides" K3S "measured" (get ROOM-JSONS 10) "versions" {}
+                                            "boot" "old-2" "bootAt" 3000 "podIp" "10.0.0.1"
+                                            "statuses" [] "stopping" False}
+                       :actor None))
+  (assert (not (.get revived "superseded" False)) revived)
+  (assert (= (. (.row c.state.workers "node-a") boot) "old-2")))

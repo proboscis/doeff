@@ -984,6 +984,67 @@ keeper_group_close() {
   }
 }
 
+# 同じ機体($WORK_DIR/gen)に、この Pod(POD_UID)と別の Pod の新しい世代(worker.lock が持たれている)が起きているなら、その世代の名を出す
+# (2026-12-02 の RollingUpdate: 旧い Pod の keeper が版の file の替わりを見て新しい世代を起こし、新しい Pod の世代を bootAt で追い越した)。
+# 新しいかの比べ: 世代の名が <POD_UID>.<起こした刻 ms> の形なら、今の active 世代の刻より大きい物を新しいと判じる(古い Pod が drain で
+# 残っているだけの新しい Pod を止めない)。刻の無い世代の名(keeper を使わない Pod)は worker.lock の mtime と active_started で比べる。
+keeper_newer_pod() {
+  [ -d "$WORK_DIR/gen" ] || return 0
+  command -v flock >/dev/null 2>&1 || return 0
+  k_self_pod=${POD_UID:-}
+  k_active_name=${active:-}
+  k_active_name=${k_active_name##*/}
+  k_active_ms=""
+  case "$k_active_name" in
+    *.*)
+      k_tail=${k_active_name##*.}
+      case "$k_tail" in
+        ''|*[!0-9]*) ;;
+        *) k_active_ms=$k_tail ;;
+      esac ;;
+  esac
+  for k_other_dir in "$WORK_DIR"/gen/*; do
+    [ -d "$k_other_dir" ] && [ -f "$k_other_dir/worker.lock" ] || continue
+    k_other_name=${k_other_dir##*/}
+    k_other_pod=$k_other_name
+    k_other_ms=""
+    case "$k_other_name" in
+      *.*)
+        k_other_pod=${k_other_name%.*}
+        k_tail=${k_other_name##*.}
+        case "$k_tail" in
+          ''|*[!0-9]*) ;;
+          *) k_other_ms=$k_tail ;;
+        esac ;;
+    esac
+    if [ -n "$k_self_pod" ] && [ "$k_other_pod" = "$k_self_pod" ]; then
+      continue
+    fi
+    if [ "$k_other_name" = "$k_active_name" ]; then
+      continue
+    fi
+    if [ -n "${candidate:-}" ] && [ "$k_other_name" = "${candidate##*/}" ]; then
+      continue
+    fi
+    if flock -n "$k_other_dir/worker.lock" true 2>/dev/null; then
+      continue
+    fi
+    if [ -n "$k_active_ms" ] && [ -n "$k_other_ms" ]; then
+      if [ "$k_other_ms" -gt "$k_active_ms" ]; then
+        printf '%s' "$k_other_name"
+        return 0
+      fi
+    else
+      k_other_mtime=$(keeper_mtime "$k_other_dir/worker.lock" 2>/dev/null || echo 0)
+      if [ "$k_other_mtime" -gt "${active_started:-0}" ]; then
+        printf '%s' "$k_other_name"
+        return 0
+      fi
+    fi
+  done
+  return 0
+}
+
 # keeper の 1 歩: 世代の生死と ready・committed を読み、Pod の ready を写し、候補が committed を書いたら今の世代へ進めて前の世代を
 # 退かせ、committed の前に候補が落ちたらその版を退けて今の世代を続け、今の世代が落ちていれば間を空けて起こし直し、版の file を読んで
 # 替える。止まり(印 leaving)の後は版を替えず、起こし直さない。
@@ -1076,7 +1137,18 @@ keeper_tick() {
       rm -f "$keeper_dir/rejected"
     fi
     if [ "$k_wanted" != "$target" ] && [ "$k_wanted" != "$candidate_commit" ] && [ "$k_wanted" != "$rejected" ]; then
-      keeper_swap "$k_wanted"
+      k_newer=$(keeper_newer_pod)
+      if [ -n "$k_newer" ]; then
+        if [ "${newer_pod_seen:-}" != "$k_newer" ]; then
+          newer_pod_seen=$k_newer
+          keeper_log "同じ機体に別の Pod の新しい世代 $k_newer が起きている — この Pod では版の入れ替えを起こさない(今の版 doeff $(keeper_short "$target") のまま)"
+        fi
+      else
+        newer_pod_seen=""
+        keeper_swap "$k_wanted"
+      fi
+    else
+      newer_pod_seen=""
     fi
   fi
 }
@@ -1130,6 +1202,7 @@ keeper_run() {
   restarts=0
   unreadable=""
   prepare_waiting=""
+  newer_pod_seen=""
   candidate=""
   candidate_commit=""
   candidate_root=""

@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import re
 import subprocess
 from pathlib import Path
@@ -41,6 +42,7 @@ FUNCTIONS = (
     "keeper_swap",
     "keeper_group_open",
     "keeper_group_close",
+    "keeper_newer_pod",
     "keeper_tick",
 )
 COMMIT_A = "a" * 40
@@ -428,3 +430,117 @@ echo "RESTARTS_AFTER_COMMITTED=$restarts"
             if p.poll() is None:
                 p.kill()
                 p.wait()
+
+
+def test_keeper_does_not_swap_while_a_newer_pod_holds_its_generation_lock(
+    tmp_path: Path,
+) -> None:
+    """同じ機体に別の Pod の新しい世代(worker.lock が持たれている)が起きている間、旧 Pod の keeper は版上げを起こさない。
+    その新しい Pod の lock が外れたら(古い Pod の lock だけが残る状態でも)通常の版上げへ戻る(2026-12-02 の RollingUpdate)。"""
+    keeper = tmp_path / "keeper"
+    (keeper / "gens").mkdir(parents=True)
+    (keeper / "prepare").mkdir(parents=True)
+    version_file = tmp_path / "version"
+    version_file.write_text(f"{COMMIT_B}\n", encoding="utf-8")
+
+    root_a = _fake_root(tmp_path, COMMIT_A, "sleep 30")
+    root_b = _fake_root(tmp_path, COMMIT_B, "exec sleep 30")
+    _prepared(keeper, COMMIT_B, root_b)
+
+    elder = subprocess.Popen(["sleep", "30"])
+    newer_gen = tmp_path / "work" / "gen" / "pod-new.2000"
+    newer_gen.mkdir(parents=True)
+    older_gen = tmp_path / "work" / "gen" / "pod-older.500"
+    older_gen.mkdir(parents=True)
+
+    newer_lock = (newer_gen / "worker.lock").open("w", encoding="utf-8")
+    older_lock = (older_gen / "worker.lock").open("w", encoding="utf-8")
+    try:
+        fcntl.flock(newer_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(older_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        elder_gen = keeper / "gens" / "pod-test.1000"
+        elder_gen.mkdir(parents=True)
+        (elder_gen / "pid").write_text(f"{elder.pid}\n", encoding="utf-8")
+        (elder_gen / "commit").write_text(f"{COMMIT_A}\n", encoding="utf-8")
+        (elder_gen / "boot").write_text("boot-a\n", encoding="utf-8")
+        (elder_gen / "ready").write_text("ready\n", encoding="utf-8")
+        (elder_gen / "committed").write_text("committed\n", encoding="utf-8")
+        (keeper / "commit").write_text(f"{COMMIT_A}\n", encoding="utf-8")
+
+        pod_ready = tmp_path / "pod-ready"
+        pod_boot = tmp_path / "pod-boot"
+        pod_boot.write_text("boot-a\n", encoding="utf-8")
+
+        probe = f"""set -eu
+{_functions()}
+keeper_dir={keeper}
+keeper_script={BOOT}
+pod_ready={pod_ready}
+pod_boot={pod_boot}
+target={COMMIT_A}
+target_root={root_a}
+active={elder_gen}
+active_started=$(date +%s)
+candidate=""
+candidate_commit=""
+candidate_root=""
+candidate_started=0
+rejected=""
+restarts=0
+unreadable=""
+prepare_waiting=""
+newer_pod_seen=""
+
+# 新しい Pod が worker.lock を持っている間は版上げを起こさない(複数 tick でも log は 1 行だけ)。
+keeper_tick
+keeper_tick
+echo "WHILE_LOCKED_CANDIDATE=${{candidate:-none}}"
+echo "WHILE_LOCKED_SEEN=${{newer_pod_seen:-none}}"
+"""
+        done = _run_sh(probe, _base_env(tmp_path, version_file))
+        out = dict(line.split("=", 1) for line in done.stdout.strip().splitlines() if "=" in line)
+        assert out["WHILE_LOCKED_CANDIDATE"] == "none", (out, done.stderr)
+        assert out["WHILE_LOCKED_SEEN"] == "pod-new.2000", (out, done.stderr)
+        assert done.stderr.count("別の Pod の新しい世代 pod-new.2000") == 1, done.stderr
+
+        # 新しい Pod の lock を外すと(古い Pod の lock だけが残る状態)、版上げを再開する。
+        newer_lock.close()
+
+        probe2 = f"""set -eu
+{_functions()}
+keeper_dir={keeper}
+keeper_script={BOOT}
+pod_ready={pod_ready}
+pod_boot={pod_boot}
+target={COMMIT_A}
+target_root={root_a}
+active={elder_gen}
+active_started=$(date +%s)
+candidate=""
+candidate_commit=""
+candidate_root=""
+candidate_started=0
+rejected=""
+restarts=0
+unreadable=""
+prepare_waiting=""
+newer_pod_seen="pod-new.2000"
+
+keeper_tick
+echo "AFTER_UNLOCK_CANDIDATE=${{candidate:+started}}"
+echo "AFTER_UNLOCK_SEEN=${{newer_pod_seen:-none}}"
+if [ -n "$candidate" ]; then
+  kill -TERM "$(cat "$candidate/pid" 2>/dev/null || true)" 2>/dev/null || true
+fi
+"""
+        done2 = _run_sh(probe2, _base_env(tmp_path, version_file))
+        out2 = dict(line.split("=", 1) for line in done2.stdout.strip().splitlines() if "=" in line)
+        assert out2["AFTER_UNLOCK_CANDIDATE"] == "started", (out2, done2.stderr)
+        assert out2["AFTER_UNLOCK_SEEN"] == "none", (out2, done2.stderr)
+    finally:
+        newer_lock.close()
+        older_lock.close()
+        if elder.poll() is None:
+            elder.kill()
+            elder.wait()

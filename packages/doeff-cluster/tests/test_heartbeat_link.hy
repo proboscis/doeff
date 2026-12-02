@@ -46,16 +46,19 @@
    broken(待ちの答え手が思わぬ例外で落ちる)・gated(gate-open が立った後に 1 度だけ「変わった」— 変化の刻を検が決める)。
    beats = 受けた heartbeat の数・watches = 受けた待ちの数・draining = heartbeat の返事の drain の印(既定 False)・handover-pending =
    返事の handoverPending(前の世代の job をまだ受け取れない — AL-D2k・既定 False)。"
-  (defn #^ None __init__ [self #^ str mode #^ (| int None) [revision 3] #^ bool [draining False] #^ bool [handover-pending False]]
+  (defn #^ None __init__ [self #^ str mode #^ (| int None) [revision 3] #^ bool [draining False] #^ bool [handover-pending False]
+                          #^ bool [superseded False] #^ (| list None) [jobs None]]
     (setv self.mode mode self.revision revision self.beats 0 self.watches 0 self.changed-sent False self.gate-open False
-          self.draining draining self.handover-pending handover-pending self.lock (threading.Lock)))
+          self.draining draining self.handover-pending handover-pending self.superseded superseded
+          self.jobs (if (is jobs None) [] jobs) self.lock (threading.Lock)))
 
   (defn #^ httpx.Response handle [self #^ httpx.Request request]
     (if (= request.url.path "/heartbeat")
         (do (with [self.lock] (+= self.beats 1))
-            (httpx.Response 200 :json (| {"jobs" [] "tasks" [] "warm" [] "timing" TIMING "draining" self.draining}
+            (httpx.Response 200 :json (| {"jobs" self.jobs "tasks" [] "warm" [] "timing" TIMING "draining" self.draining}
                                          (if (is self.revision None) {} {"revision" self.revision})
-                                         (if self.handover-pending {"handoverPending" True} {}))))
+                                         (if self.handover-pending {"handoverPending" True} {})
+                                         (if self.superseded {"superseded" True} {}))))
         (do (with [self.lock] (+= self.watches 1))
             (setv query (dict (parse-qsl (.decode request.url.query "ascii"))))
             (cond
@@ -354,3 +357,31 @@
   (setv coordinator.handover-pending True)
   (<- (on-link link (polls 1)))
   (assert (is link.state.life.ready-file None) link.state.life.ready-file))
+
+
+(deftest test-a-superseded-reply-without-jobs-does-not-make-the-pod-ready [#^ Path tmp-path monkeypatch]
+  ;; 失敗ケース(2026-12-02 の RollingUpdate): 退いた世代(superseded=True)で job が空の返事では ready の file を書かない
+  ;; (新しい Pod が追い越された直後に job 0 件のまま Ready になり、Deployment が旧い Pod を消し始めるのを防ぐ)。
+  ;; 一方、旧い Pod がまだ job を動かしている間(superseded=True ∧ jobs 非空)は ready を保つ(ready-settled は偽のまま)。
+  (val path (/ tmp-path "doeff-worker-ready"))
+  (.setenv monkeypatch "DOEFF_WORKER_READY_FILE" (str path))
+  (val coordinator (FakeCoordinator "unchanged" :draining True :superseded True :jobs []))
+  (val link (! (watching-link coordinator tmp-path :watch False)))
+  (<- (on-link link (polls 1)))
+  (assert (not (.exists path)) "superseded で job が空の返事は ready を書かない")
+  (assert (is link.state.life.ready-file None) link.state.life.ready-file)
+  (assert (not link.state.ready-settled) link.state.ready-settled)
+  (val boot-sh (str (/ (. (Path __file__) parent parent) "deploy" "boot.sh")))
+  (val probe (subprocess.run ["sh" boot-sh] :env {"PATH" (os.environ.get "PATH" "") "ROLE" "ready" "DOEFF_WORKER_READY_FILE" (str path)}
+                             :capture-output True))
+  (assert (!= probe.returncode 0) probe)
+  ;; 旧い世代が job をまだ動かしている(superseded=True ∧ jobs 非空)→ ready を書くが、確定点 ready-settled は偽のまま。
+  (setv coordinator.jobs [{"name" "w" "entry" "m" "revision" "r1" "peakMiB" 100}])
+  (<- (on-link link (polls 1)))
+  (assert (= (.read-text path :encoding "utf-8") "ready\n") (.read-text path :encoding "utf-8"))
+  (assert (= link.state.life.ready-file (str path)) link.state.life.ready-file)
+  (assert (not link.state.ready-settled) link.state.ready-settled)
+  ;; 今の世代へ戻れば ready も ready-settled も真。
+  (setv coordinator.superseded False coordinator.draining False coordinator.jobs [])
+  (<- (on-link link (polls 1)))
+  (assert link.state.ready-settled link.state.ready-settled))

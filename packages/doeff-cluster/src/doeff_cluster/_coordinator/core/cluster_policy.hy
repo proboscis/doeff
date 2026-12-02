@@ -568,17 +568,51 @@
     True GenerationOrder.NEWER))
 
 
+;; 退いた別の Pod の IP(2026-12-02 の RollingUpdate): 新しい Pod の世代が名乗った後に、旧い Pod の keeper が版の file の替わりを
+;; 見て旧い Pod の中に新しい世代を起こすと、起動時刻 bootAt が新しい Pod より大きくなり、旧い Pod が今の世代を奪い返した。
+;; 新しい Pod は退いた世代に落ちて job と warm を空で受け、旧い Pod の新しい世代は Pod の preStop(leaving)で handoff の job を
+;; 起こせず、2 時間 50 分 受け渡しが止まった。退いた世代がまだ生きている(最後の報告から lease-ms 以内)別の Pod の IP からの名乗りは、
+;; 今の世代が生きている間は新しい世代として受けず OLDER とみなす(同じ Pod の IP での keeper の入れ替えは通す・今の世代が窓を越えて
+;; 黙った後は REVIVED で戻せる)。
+(defk retired-pod-ips [state name now lease-ms]
+  {:pre [(: state ClusterState) (: name str) (: now int) (: lease-ms int)] :post [(: % frozenset)]
+   :tags {:context "coordinator" :role "judgment"}}
+  "名 name の今の世代と別の Pod で、退いた世代がまだ生きている(最後の報告から lease-ms 以内)Pod の IP の集合を求めるため。
+   今の世代が Pod の IP を名乗っていない・同じ Pod の IP(同じ container の中での keeper の入れ替え)は含めない。"
+  (val current (.row state.observations.statuses name))
+  (val current-ip (if (is current None) "" current.pod-ip))
+  (when (not current-ip)
+    (return (frozenset)))
+  (val prefix (+ name "/"))
+  (val current-worker (.row state.workers name))
+  (val own-key (if (and (is-not current-worker None) (is-not current-worker.boot None))
+                   (elder-key name current-worker.boot)
+                   ""))
+  (frozenset (gfor #(key report) (.items state.observations.retired-statuses)
+                   :if (and (.startswith key prefix)
+                            (!= key own-key)
+                            (bool report.pod-ip)
+                            (!= report.pod-ip current-ip)
+                            (<= now (retired-silence-deadline report lease-ms)))
+                   report.pod-ip)))
+
+
 ;; 今の世代は「最新の起動の時刻」でなく「生きている世代」(2026-11-11 — 44 分の沈黙): 新しい世代の Pod が消えた後も、生きている古い
 ;; 世代の heartbeat を起動の時刻の古さ(OLDER)で名乗りとして受けず、名は「報告が無い」まま沈黙した。今の世代が lease の窓(lease-ms —
 ;; 生死の窓)を越えて黙った後に届いた古い世代の heartbeat は、その世代を今の世代に戻す(REVIVED — 黙った世代を退いた世代の列へ移し、
 ;; その世代の process の担い手を外す = 黙った世代を止まったと判じる sweep-stopped-generations と同じ前提)。黙った世代が後で戻れば、
 ;; 起動の時刻で新しい世代として名乗り直す。
-(defk heard-generation-order [current boot boot-at now lease-ms]
-  {:pre [(: current (| WorkerInfo None)) (: boot (| str None)) (: boot-at (| int None)) (: now int) (: lease-ms int)]
+(defk heard-generation-order [current boot boot-at now lease-ms [pod-ip ""] [retired-ips (frozenset)]]
+  {:pre [(: current (| WorkerInfo None)) (: boot (| str None)) (: boot-at (| int None)) (: now int) (: lease-ms int)
+         (: pod-ip str) (: retired-ips frozenset)]
    :post [(: % GenerationOrder)] :tags {:context "coordinator" :role "judgment"}}
-  "刻 now に届いた heartbeat の世代 boot(起動時刻 boot-at)を、名の今の世代 current に比べた順(generation-order)で受けるため。古い世代
-   (OLDER)のうち、今の世代が lease-ms を越えて黙っている時は REVIVED(古い世代を今の世代に戻す)。"
-  (val order (generation-order current boot boot-at))
+  "刻 now に届いた heartbeat の世代 boot(起動時刻 boot-at・Pod の IP pod-ip)を、名の今の世代 current に比べた順(generation-order)で受けるため。
+   退いた別の Pod の IP(retired-ips)から届いた別世代も、今の世代が生きている間は OLDER として名乗りを受けない(2026-12-02 の RollingUpdate)。
+   古い世代(OLDER)のうち、今の世代が lease-ms を越えて黙っている時は REVIVED(古い世代を今の世代に戻す)。"
+  (val order (if (and (is-not current None) (is-not boot None) (is-not current.boot None) (!= boot current.boot)
+                      (bool pod-ip) (in pod-ip retired-ips))
+                 GenerationOrder.OLDER
+                 (generation-order current boot boot-at)))
   (if (and (= order GenerationOrder.OLDER) (not (alive now current lease-ms)))
       GenerationOrder.REVIVED
       order))
@@ -2950,7 +2984,8 @@
   (setv name body.name boot body.boot boot-at body.boot-at statuses body.statuses
         previous (.row given.workers name)
         lease-ms (. (or timing (ClusterTiming)) lease-ms)
-        order (! (heard-generation-order previous boot boot-at now lease-ms))
+        retired-ips (! (retired-pod-ips given name now lease-ms))
+        order (! (heard-generation-order previous boot boot-at now lease-ms :pod-ip body.pod-ip :retired-ips retired-ips))
         adopted (adopt-running-detached given name boot statuses now)
         declared (frozenset (gfor j adopted.jobs j.spec.name))
         known (! (known-exits-after previous statuses order boot-at declared)))
