@@ -3044,12 +3044,22 @@
         elder-statuses (if (and revived (is-not (.row adopted.observations.elder-statuses own-key) None))
                            (.with-writes adopted.observations.elder-statuses #((TableWrite own-key None)))
                            adopted.observations.elder-statuses)
+        ;; 新しい世代が名乗った時は、既に leaving の退いた世代の待ちの起点もこの世代の名乗りの刻へ揃え直す
+        ;; (前の世代の古い leaving の刻を引き継いで、名乗った直後に stalled にならないようにする)。
+        superseded-runs (cond
+                          revived
+                            (tuple (gfor r adopted.superseded-runs
+                                         :if (not (and (= r.worker name) (= r.boot boot)))
+                                         (if (and (= r.worker name) r.leaving) (replace r :leaving-since-ms now) r)))
+                          (and (= order GenerationOrder.NEWER)
+                               (any (gfor r adopted.superseded-runs (and (= r.worker name) r.leaving (!= r.leaving-since-ms now)))))
+                            (tuple (gfor r adopted.superseded-runs
+                                         (if (and (= r.worker name) r.leaving) (replace r :leaving-since-ms now) r)))
+                          True adopted.superseded-runs)
         ;; absorb-boot は drain だけを変えるので、観測は adopted のまま書いてよい。
         registered (replace (absorb-boot adopted name boot)
                      :workers (.with-writes adopted.workers #((TableWrite name info)))
-                     :superseded-runs (if revived
-                                          (tuple (gfor r adopted.superseded-runs :if (not (and (= r.worker name) (= r.boot boot))) r))
-                                          adopted.superseded-runs)
+                     :superseded-runs superseded-runs
                      :observations (replace adopted.observations
                                             :statuses (.with-writes adopted.observations.statuses #((TableWrite name report)))
                                             :retired-statuses retired-statuses
@@ -3140,6 +3150,11 @@
         leaving (and (is-not prior None) prior.leaving)
         ;; 組を初めて書いた刻(受け渡しの待ちの始まり)も引き継ぐ。欄の前に保存した組は、次の報告の刻から数える。
         since (if (and (is-not prior None) (is-not prior.since-ms None)) prior.since-ms now)
+        ;; 止まりが始まった刻(leaving 後の受け取り待ちの始まり)も引き継ぐ。欄の前に保存した leaving の組は、次の報告の刻から数える。
+        leaving-since (cond
+                        (not leaving) None
+                        (and (is-not prior None) (is-not prior.leaving-since-ms None)) prior.leaving-since-ms
+                        True now)
         counted (frozenset (gfor j state.jobs :if (if overlap (not j.spec.once) j.spec.handoff) j.spec.name))
         ;; 止めの途中の recreate の job も前の世代が持っている(11-07 06:42 JST の node-c — running の行だけを数えると、止めの合図の直後に
         ;; 新しい世代の印 elder-runs が外れ、前の世代の process が持ったままの port の bind で新しい process が落ちた)。
@@ -3149,7 +3164,7 @@
                             :if (not (and (= r.worker name) (or (= r.boot boot) (not-in r.boot kept))))
                             r)))
   (tuple (sorted (+ others (if jobs #((SupersededRun :worker name :boot boot :jobs jobs :seen-ms now :overlapped overlap :leaving leaving
-                                                           :since-ms since))
+                                                           :since-ms since :leaving-since-ms leaving-since))
                            #()))
                  :key (fn [r] #(r.worker r.boot)))))
 
@@ -3367,14 +3382,15 @@
 
 
 (defn #^ tuple handover-blockers [#^ ClusterState state #^ str name #^ str boot #^ int now #^ ClusterTiming timing
-                                  #^ (| dict None) ready-instances]
+                                  #^ (| dict None) ready-instances #^ bool [include-leaving False]]
   ;; cannot be a defk: coordinator の純粋な判断(handover-pending・資源の行 resource_policy.handover-of — defn)が呼ぶ
   "純粋: 名 name の今の世代 boot の受け渡しを止めている job(HandoverBlocker の列・job の名の順)。handover-pending
-   は空でない時に真 — 止める判断の定義点はここ 1 つ。数えるのは、重なりを名乗った前の世代(overlapped)のうち、止まりがまだ始まって
-   いない(leaving でない)・最後の報告が lease の内の組の job だけ。recreate の job = 今の世代の状態の行が HANDOVER-SETTLED-PHASES に
-   無い。handoff の job = Ready と数えている process(ready-instance)が今の世代の報告の行に無い(入れ替えを諦めた handoff-abandoned は
-   数えない)。"
-  (setv waiting (handover-waiting state name boot now timing))
+   は include-leaving 偽で空でない時に真 — Pod readiness の止める判断は leaving の前の組だけ。resource_policy.handover-of
+   は include-leaving 真で呼び、leaving の後も今の世代が受け取れていない job を止まりの知らせに載せる。
+   数えるのは、重なりを名乗った前の世代(overlapped)のうち、最後の報告が lease の内の組(include-leaving 偽の時は leaving でない組だけ)の
+   job。recreate の job = 今の世代の状態の行が HANDOVER-SETTLED-PHASES に無い。handoff の job = Ready と数えている process
+   (ready-instance)が今の世代の報告の行に無い(入れ替えを諦めた handoff-abandoned は数えない)。"
+  (setv waiting (handover-waiting state name boot now timing :include-leaving include-leaving))
   (when (not waiting) (return #()))
   ;; 状態の報告(statuses)は今の世代の物だけを持つ — 名乗りの世代(WorkerInfo.boot)が boot の時だけ読む。
   (setv info (.row state.workers name)
@@ -3396,25 +3412,41 @@
                  :key (fn [b] b.job))))
 
 
-(defn #^ frozenset handover-waiting [#^ ClusterState state #^ str name #^ str boot #^ int now #^ ClusterTiming timing]
-  "純粋: 名 name の今の世代 boot がまだ受け取っていない、前の世代の常駐の job の名(重なりを名乗った・leaving でない・最後の報告が
-   lease の内の組 — handover-blockers の母集団)。"
-  (frozenset (gfor r (handover-runs state name boot now timing) job r.jobs job)))
+(defn #^ frozenset handover-waiting [#^ ClusterState state #^ str name #^ str boot #^ int now #^ ClusterTiming timing
+                                     #^ bool [include-leaving False]]
+  "純粋: 名 name の今の世代 boot がまだ受け取っていない、前の世代の常駐の job の名(重なりを名乗った・最後の報告が
+   lease の内の組 — handover-blockers の母集団)。include-leaving = leaving の組も含めるか(既定 偽)。"
+  (frozenset (gfor r (handover-runs state name boot now timing :include-leaving include-leaving) job r.jobs job)))
 
 
-(defn #^ tuple handover-runs [#^ ClusterState state #^ str name #^ str boot #^ int now #^ ClusterTiming timing]
-  "純粋: 名 name の今の世代 boot が受け渡しを待っている前の世代の組(SupersededRun — 重なりを名乗った・leaving でない・最後の報告が
-   lease の内)。"
+(defn #^ tuple handover-runs [#^ ClusterState state #^ str name #^ str boot #^ int now #^ ClusterTiming timing
+                              #^ bool [include-leaving False]]
+  "純粋: 名 name の今の世代 boot が受け渡しを待っている前の世代の組(SupersededRun — 重なりを名乗った・最後の報告が
+   lease の内)。既定(include-leaving 偽 — Pod readiness の handover-pending)は leaving でない組だけ。include-leaving 真
+   (status.handover の止まりの知らせ)は leaving の組も含める。"
   (tuple (gfor r state.superseded-runs
-               :if (and r.overlapped (not r.leaving) (= r.worker name) (!= r.boot boot)
+               :if (and r.overlapped (or include-leaving (not r.leaving)) (= r.worker name) (!= r.boot boot)
                         (< (- now r.seen-ms) timing.lease-ms))
                r)))
 
 
-(defn #^ (| int None) handover-since [#^ ClusterState state #^ str name #^ str boot #^ int now #^ ClusterTiming timing]
-  "純粋: 名 name の今の世代 boot の受け渡しの待ちの始まりの刻(待っている組の since-ms の最小)。待っている組が
-   無いか、始まりを持たない(欄の前に保存した)組だけなら None。"
-  (min (gfor r (handover-runs state name boot now timing) :if (is-not r.since-ms None) r.since-ms) :default None))
+(defn #^ (| int None) handover-wait-start [#^ SupersededRun run]
+  "純粋: 組 run の受け取り待ちの始まりの刻(epoch ms — 知らなければ None)。leaving の前は組を初めて書いた刻 since-ms、
+   leaving の後は leaving になった刻 leaving-since-ms。"
+  (if run.leaving run.leaving-since-ms run.since-ms))
+
+
+(defn #^ (| int None) handover-since [#^ ClusterState state #^ str name #^ str boot #^ int now #^ ClusterTiming timing
+                                      #^ bool [include-leaving False] #^ (| frozenset None) [jobs None]]
+  "純粋: 名 name の今の世代 boot の受け渡しの待ちの始まりの刻(待っている組の handover-wait-start の最小)。
+   jobs を渡した時は、その job を 1 つ以上持つ組だけを数える(受け取り済みの別の退いた世代の刻を混ぜない)。
+   待っている組が無いか、始まりを持たない(欄の前に保存した)組だけなら None。"
+  (min (gfor r (handover-runs state name boot now timing :include-leaving include-leaving)
+             :if (or (is jobs None) (any (gfor j r.jobs (in j jobs))))
+             :setv start (handover-wait-start r)
+             :if (is-not start None)
+             start)
+       :default None))
 
 
 (defn #^ frozenset elder-held [#^ ClusterState state #^ str name #^ str boot #^ int now #^ int window-ms]

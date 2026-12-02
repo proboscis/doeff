@@ -161,7 +161,8 @@
                        :drains (table-of #((TableWrite "w" (Drain :worker "w" :since-ms SEEN :until-ms (+ SEEN 60000)))))
                        :warms (table-of #((TableWrite "k" (WarmEntry :key "k" :runtime-env {} :needs #() :until-ms (+ SEEN 60000) :holder "h"))))
                        :board (table-of #((TableWrite "presence-x" (BoardRow :value 1 :version 1 :expires-ms (+ SEEN 60000) :size 1))))
-                       :superseded-runs #((SupersededRun :worker "w" :boot "b0" :jobs #("j") :seen-ms SEEN :overlapped False :leaving False))))
+                       :superseded-runs #((SupersededRun :worker "w" :boot "b0" :jobs #("j") :seen-ms SEEN :overlapped False :leaving True
+                                                         :since-ms SEEN :leaving-since-ms SEEN))))
   (val now (+ JUDGED STALL-MS))
   (val shifted (! (clocks-shifted before now STALL-MS)))
   (val moved (frozenset (gfor f (fields ClusterState) :if (!= (getattr before f.name) (getattr shifted f.name)) f.name)))
@@ -173,4 +174,6 @@
   (assert (is-not (.row after.drains "w") None) "止まりの直後の歩で drain が切れない")
   (assert (is-not (.row after.warms "k") None) "止まりの直後の歩で温める表の行が切れない")
   (assert (is-not (.row after.board "presence-x") None) "止まりの直後の歩で盤の TTL の行が切れない")
-  (assert (= (. (get after.superseded-runs 0) seen-ms) (+ SEEN STALL-MS)) "退いた世代の沈黙は止まる前の時点のまま"))
+  (assert (= (. (get after.superseded-runs 0) seen-ms) (+ SEEN STALL-MS)) "退いた世代の沈黙は止まる前の時点のまま")
+  (assert (= (. (get after.superseded-runs 0) since-ms) (+ SEEN STALL-MS)) "受け渡しの待ちの始まりも止まっていた間を数えない")
+  (assert (= (. (get after.superseded-runs 0) leaving-since-ms) (+ SEEN STALL-MS)) "leaving 後の待ちの始まりも止まっていた間を数えない"))

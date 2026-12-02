@@ -468,6 +468,8 @@
    worker の Pod を振り先にし、Terminating の Pod を振り先から外すので、印の前に渡すと、渡した job へは新しい Pod が Ready になるまで
    届かず、印の後まで残すと、残した job へは届かない。since-ms = この組を初めて書いた刻(重なりの組では受け渡しの待ちの始まり —
    status.handover の sinceMs と止まりの知らせ HANDOVER-STALL-MS の起点。この欄の前に保存した行は None)。
+   leaving-since-ms = leaving の印が付いた刻(leaving の後に今の世代が job を受け取れていない間の止まりの知らせの起点 — leaving でない間と、
+   この欄の前に保存した行は None。別の新しい世代が名乗った時は、その名乗りの刻へ揃え直す)。
    保存する(durable_kv の superseded/<名>/<世代>)。"
   {:tags {:context "coordinator" :role "type"}}
   (#^ str worker)
@@ -476,7 +478,8 @@
   (#^ int seen-ms)
   (setv #^ bool overlapped False)
   (setv #^ bool leaving False)
-  (setv #^ (| int None) since-ms None))
+  (setv #^ (| int None) since-ms None)
+  (setv #^ (| int None) leaving-since-ms None))
 
 
 (defrecord GenerationRow

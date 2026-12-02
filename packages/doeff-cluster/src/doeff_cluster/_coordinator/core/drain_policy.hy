@@ -71,7 +71,7 @@
   ;; 新しい世代へ渡させる(cluster_policy.superseded-reply)。
   ;; その世代に置いた切り離した task には予定した退きの印を付ける(lease が後で切れても走らせ直しの上限に数えない — cluster_policy.retiring-of)。
   (when (other-generation-boot state name boot)
-    (return (replace (superseded-leaving state name boot)
+    (return (replace (superseded-leaving state name boot now)
                      :tasks (retiring-marked state.tasks name boot
                                              (.format "worker {} の退いた世代 {} が drain を頼んだ(頼み手 {})" name boot (or actor "名乗らない"))))))
   (setv until (+ now (int (* 1000 (min ttl DRAIN-MAX-TTL-SECONDS))))
@@ -82,12 +82,15 @@
                                                                     (Drain name now until boot actor)))]))))
 
 
-(defn #^ ClusterState superseded-leaving [#^ ClusterState state #^ str name #^ (| str None) boot]
-  "純粋: 名 name の退いた世代 boot の組(SupersededRun)に、Pod の止まりが始まった印 leaving を付けるため(AL-D2k — 組が無い・もう
-   付いていれば state のまま)。"
-  (if (any (gfor r state.superseded-runs (and (= r.worker name) (= r.boot boot) (not r.leaving))))
+(defn #^ ClusterState superseded-leaving [#^ ClusterState state #^ str name #^ (| str None) boot #^ int now]
+  "純粋: 名 name の退いた世代 boot の組(SupersededRun)に、Pod の止まりが始まった印 leaving とその刻 leaving-since-ms を付けるため
+   (AL-D2k — 組が無い・もう印と刻が付いていれば state のまま)。"
+  (if (any (gfor r state.superseded-runs (and (= r.worker name) (= r.boot boot) (or (not r.leaving) (is r.leaving-since-ms None)))))
       (replace state :superseded-runs (tuple (gfor r state.superseded-runs
-                                                   (if (and (= r.worker name) (= r.boot boot)) (replace r :leaving True) r))))
+                                                   (if (and (= r.worker name) (= r.boot boot))
+                                                       (replace r :leaving True
+                                                                  :leaving-since-ms (if (is r.leaving-since-ms None) now r.leaving-since-ms))
+                                                       r))))
       state))
 
 

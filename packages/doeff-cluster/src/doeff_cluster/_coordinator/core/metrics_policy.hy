@@ -211,9 +211,9 @@
     (add-sample families "doeff_worker_worker_heartbeat_age_seconds" "gauge" "doeff_worker_worker_heartbeat_age_seconds"
                 {"worker" w.name}
                 (/ (max 0 (- now w.last-seen-ms)) 1000.0)))
-  ;; 世代をまたぐ受け渡しの止まり: 今の世代がまだ受け取れない job が在る(heartbeat の返事の handoverPending と
-  ;; 同じ判断)worker ごとの、待ちの長さ(秒)と、上限 HANDOVER-STALL-MS を越えたか(1 = 人が見る — Worker の status.handover.stalled と
-  ;; 同じ値。止めている job の名と結末は status.handover.blocking)。止めている job が無い worker は出さない。
+  ;; 世代をまたぐ受け渡しの止まり: 今の世代がまだ受け取れない job が在る(leaving の前の組に加えて、leaving の後も今の世代が受け取れていない
+  ;; 組も数える — resource_policy.handover-of)worker ごとの、待ちの長さ(秒)と、上限 HANDOVER-STALL-MS を越えたか(1 = 人が見る — Worker の
+  ;; status.handover.stalled と同じ値。止めている job の名と結末は status.handover.blocking)。止めている job が無い worker は出さない。
   (for [w (sorted (.rows state.workers) :key (fn [w] w.name))]
     (setv h (handover-of state w now timing))
     (when (and (is-not h None) (in "sinceMs" h))

@@ -264,10 +264,11 @@
                                                 (TableWrite k (replace w :since-ms (min now (+ w.since-ms gap)))))))
            :drains (.with-writes state.drains (tuple (gfor #(k d) (.items state.drains) (TableWrite k (replace d :until-ms (+ d.until-ms gap))))))
            :warms (.with-writes state.warms (tuple (gfor #(k w) (.items state.warms) (TableWrite k (replace w :until-ms (+ w.until-ms gap))))))
-           ;; 受け渡しの待ちの始まり(since-ms)も、Ready を待つ入れ替えの期限の起点と同じく止まっていた間を数えない。
+           ;; 受け渡しの待ちの始まり(since-ms・leaving-since-ms)も、Ready を待つ入れ替えの期限の起点と同じく止まっていた間を数えない。
            :superseded-runs (tuple (gfor r state.superseded-runs
                                          (replace r :seen-ms (min now (+ r.seen-ms gap))
-                                                    :since-ms (if (is r.since-ms None) None (min now (+ r.since-ms gap))))))
+                                                    :since-ms (if (is r.since-ms None) None (min now (+ r.since-ms gap)))
+                                                    :leaving-since-ms (if (is r.leaving-since-ms None) None (min now (+ r.leaving-since-ms gap))))))
            :alive-ms now))
 
 

@@ -714,9 +714,12 @@
   "worker w の世代をまたぐ recreate の job の受け渡しの姿(AL-D2f): elder = 前の世代がまだ動かしている job・ready = 今の世代が
    起こせると報告した job・leaving = 前の世代の Pod の止まりが始まった(AL-D2k — 受け渡しはここから。印が付いた拍で版を進め、前の世代の
    名指しの待ちを起こす)。前の世代が動かしている job が無ければ None。
-   受け渡しを止めている間(heartbeat の返事の handoverPending と同じ判断 cluster_policy.handover-blockers)は、
-   blocking = 止めている job ごとの名・入れ替えの形・今の世代の最後の結末、sinceMs = 待ちの始まりの刻、stalled = 始まりから
-   HANDOVER-STALL-MS を越えた(読み手の知らせの材料 — 計器 doeff_worker_handover_stalled と同じ値)を載せる。"
+   受け渡しを止めている間(今の世代が受け取れていない job が在る間 — leaving の前の組に加えて、leaving の後も今の世代が受け取れていない
+   組も数える: cluster_policy.handover-blockers :include-leaving True。ただし Pod readiness の handoverPending は leaving の組を数えない)は、
+   blocking = 止めている job ごとの名・入れ替えの形・今の世代の最後の結末、sinceMs = 待ちの始まりの刻(leaving の前は組を初めて書いた刻・
+   leaving の後は leaving になった刻)、stalled = 始まりから HANDOVER-STALL-MS を越えた(読み手の知らせの材料 — 計器
+   doeff_worker_handover_stalled と同じ値)を載せる。今の世代が既に受け取れていて、退く世代が走っている仕事を消化しているだけの間は
+   blocking も sinceMs も載せず、stalled は偽。"
   (setv runs (tuple (gfor r state.superseded-runs :if (and r.overlapped (= r.worker w.name)) r))
         elder (sorted (sfor r runs job r.jobs job)))
   (when (not elder)
@@ -725,8 +728,10 @@
         ready (sorted (sfor row (if (is report None) #() report.jobs) :if (= row.phase "elder-runs") row.name))
         blockers (if (is w.boot None)
                      #()
-                     (handover-blockers state w.name w.boot now timing (ready-instances state w.name now timing)))
-        since (if blockers (handover-since state w.name w.boot now timing) None))
+                     (handover-blockers state w.name w.boot now timing (ready-instances state w.name now timing) :include-leaving True))
+        since (if blockers
+                  (handover-since state w.name w.boot now timing :include-leaving True :jobs (frozenset (gfor b blockers b.job)))
+                  None))
   (| {"elder" elder "ready" ready "leaving" (any (gfor r runs r.leaving))
       "stalled" (and (is-not since None) (>= (- now since) HANDOVER-STALL-MS))}
      (if blockers {"blocking" (lfor b blockers (blocker-json b))} {})
