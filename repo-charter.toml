@@ -1,0 +1,42 @@
+# Repo charter for doeff (schema = 1): the size limits and ratchet ceilings of this repository,
+# in a form tools can read. The schema is quality/repo-charter.schema.json of the code-quality tool.
+#
+# Every number below may only go DOWN. A change that raises one is refused by the charter check.
+#
+# Counted on origin/main 4464c546f92c (2026-12-01) with git only, the way the charter check counts:
+# a file counts when its extension decides its language (py, hy, rs, ts, js, sh, ...) and it is not
+# marked generated or vendored in .gitattributes; its lines are its physical lines (`git grep -c ""`).
+# That tree holds 2,759 such files and 665,034 lines.
+
+schema = 1
+
+[repo]
+name = "doeff"
+purpose = "An algebraic-effects framework for Python and Hy: the effect and handler runtime with its Rust VM, the Hy macros, and the effect packages, linters and tools built on them"
+primary_language = "python"
+
+[limits]
+# Set to the current values (not targets yet), so the tree only shrinks from here.
+# Whole repository: the lines of every counted file.
+repo_lines = 665034
+# Largest unit (a Cargo.toml [package] or package.json directory): packages/doeff-linter.
+unit_lines = 96890
+# Largest file: packages/doeff-linter/tests/layer_rules.rs.
+file_lines = 6836
+
+[artifacts]
+# Committed test results and logs. One file matches today (benchmarks/results/), held by the ceiling below.
+forbid = ["**/results/**", "**/*.log"]
+
+[budget]
+max_file_loc = 2000
+
+# Files longer than max_file_loc (2,000 lines), by the counting above.
+ceiling_files_over_max = 25
+
+# Production code lines as the charter check's prod_loc linter counts them (scc code lines, without
+# comments, blank lines, tests and docs; Rust #[cfg(test)] items left out): 253,727 over 1,211 files.
+ceiling_prod_loc = 253727
+
+# Committed files matching [artifacts].forbid.
+ceiling_forbidden_committed_files = 1
