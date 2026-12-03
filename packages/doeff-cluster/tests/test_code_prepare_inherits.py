@@ -366,7 +366,7 @@ def test_e_a_same_commit_tree_on_another_device_is_carried_whole_without_reading
     (audit hook — 全量読みと marshal.loads をしない)。保存先の印を進める回(.pyc と entry が 1 日より古い)も、記録の entry を直に進めて
     読み直さない(mark_reread = 0)。
     直す前は同じ file に見えない木の全 module が changed に入り、macro を使う全部が照らしへ落ちた(依存の repo の 563 本・業務の木の
-    3,460 本 — 2026-11-24)。反例 = --inherit-same-commit を渡さない同じ木は、引き継げない物(uncarried)が出て閉包を読み直す。"""
+    3,460 本 — 2026-11-24)。反例 = --inherit-same-commit を渡さない同じ木は、引き継げない物(uncarried)が出て、閉包の表も引き継がない(closure_carried=0)。"""
     entries = _recorded_entries(first.tree)
     assert all(p.is_file() for p in entries), entries
     _age(sorted(first.tree.rglob("*.pyc")) + entries, 3 * 24 * 3600)
@@ -387,7 +387,7 @@ def test_e_a_same_commit_tree_on_another_device_is_carried_whole_without_reading
     plain = tmp_path / "plain"
     _copy_fresh(first.tree, plain)
     unflagged = _bake(plain, first.store, rig, inherit=first.tree, jobs=2)
-    assert unflagged.carried.get("uncarried", 0) > 0 and "closure_reread=0 " not in unflagged.stderr, unflagged.stderr
+    assert unflagged.carried.get("uncarried", 0) > 0 and "closure_carried=0" in unflagged.stderr, unflagged.stderr
 
 
 @pytest.mark.parametrize(
