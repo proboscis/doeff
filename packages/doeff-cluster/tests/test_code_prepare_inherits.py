@@ -330,6 +330,26 @@ def _reads(audit: Path) -> list[tuple[str, str]]:
     return [(parts[1], parts[3]) for parts in (line.split("\t") for line in audit.read_text().splitlines()) if len(parts) == 4]
 
 
+def _pool_parent_reads(audit: Path) -> list[str]:
+    """焼きの道具(bytecode_pool.hy)の親の process が木の .pyc と source を読みで開いた path の列(閉包の歩みは準備の道具の別の
+    process で、写し元と同じ中身と確かめられない source を読む — それは照らしでないので数えない)。"""
+    if not audit.exists():
+        return []
+    return [
+        parts[3] for parts in (line.split("\t") for line in audit.read_text().splitlines())
+        if len(parts) == 4 and parts[1] == "main" and parts[2].endswith("bytecode_pool.hy")
+    ]
+
+
+def _recorded_entries(tree: Path) -> list[Path]:
+    """木の引き継ぎの記録の行が指す保存先の code の entry(行ごとに 1 つ — null の行が在れば失敗)。"""
+    import json
+
+    rows = json.loads((tree / _RECORD).read_text())["rows"]
+    assert rows and all(row[1] is not None for row in rows.values()), rows
+    return sorted({Path(row[1]) for row in rows.values()})
+
+
 def _age(paths: list[Path], seconds: int) -> None:
     """paths の時刻を seconds 秒前にする(保存先の印を進める回 — code_store の TOUCH_AFTER_SECONDS より古い物 — を作る)。"""
     import time
@@ -347,8 +367,8 @@ def test_e_a_same_commit_tree_on_another_device_is_carried_whole_without_reading
     読み直さない(mark_reread = 0)。
     直す前は同じ file に見えない木の全 module が changed に入り、macro を使う全部が照らしへ落ちた(依存の repo の 563 本・業務の木の
     3,460 本 — 2026-11-24)。反例 = --inherit-same-commit を渡さない同じ木は、引き継げない物(uncarried)が出て閉包を読み直す。"""
-    entries = sorted(first.store.rglob("*.code"))
-    assert entries, "保存先に code の entry が無い"
+    entries = _recorded_entries(first.tree)
+    assert all(p.is_file() for p in entries), entries
     _age(sorted(first.tree.rglob("*.pyc")) + entries, 3 * 24 * 3600)
     before = {p: p.stat().st_mtime for p in entries}
     second, audit = tmp_path / "second", tmp_path / "second.audit"
@@ -360,7 +380,7 @@ def test_e_a_same_commit_tree_on_another_device_is_carried_whole_without_reading
     assert baked.carried.get("uncarried") == 0 and baked.carried.get("mark_reread") == 0, baked.carried
     assert "closure_reread=0 " in baked.stderr, baked.stderr
     assert _reads(audit) == [], _reads(audit)
-    assert all(p.stat().st_mtime > before[p] for p in entries), "保存先の entry の印が進んでいない"
+    assert [p for p in entries if p.stat().st_mtime <= before[p]] == [], "保存先の entry の印が進んでいない"
     assert (second / _RECORD).is_file()
     assert _import_total(second, rig, first.store) == 2 + 10 + 100 + 5 * 1000
 
@@ -406,7 +426,8 @@ def test_f_each_fallback_names_its_reason_and_count_and_never_checks_in_the_pare
         assert baked.carried.get("reread") == 0, baked.carried
     else:
         reads = _reads(audit)
-        assert reads and all(role == "child" for role, _ in reads), reads
+        assert any(role == "child" for role, _ in reads), reads
+        assert _pool_parent_reads(audit) == [], _pool_parent_reads(audit)
     if case in ("missing", "broken", "one-job"):
         third = tmp_path / "third"
         _copy_tree(second, third, {})
@@ -416,7 +437,9 @@ def test_f_each_fallback_names_its_reason_and_count_and_never_checks_in_the_pare
 
 def test_g_the_one_job_fallback_names_itself(first: _First, rig: _Rig, tmp_path: Path) -> None:
     """並列の pool を立てない回(並列数 1)は、親が順に用意する事を訳と本数の 1 行で名乗る(黙って 1 本の process に落ちない)。"""
-    second = tmp_path / "second"
+    second, audit = tmp_path / "second", tmp_path / "second.audit"
     _copy_fresh(first.tree, second)
-    baked = _bake(second, first.store, rig, inherit=first.tree, jobs=1)
+    baked = _bake(second, first.store, rig, inherit=first.tree, jobs=1, audit=audit)
     assert re.search(r"並べずにこの process で順に用意する: 訳=並列数が 1 本数=\d+", baked.stderr), baked.stderr
+    # 名乗った回だけは焼きの道具の親が読む(test_f の「親は読まない」の数え方が親の読みを見分けられる事の裏づけ)。
+    assert _pool_parent_reads(audit) != [], _reads(audit)
