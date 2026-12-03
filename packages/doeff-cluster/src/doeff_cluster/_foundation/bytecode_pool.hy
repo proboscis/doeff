@@ -249,7 +249,7 @@
     (except [OSError] False)))
 
 
-(defn carry-pyc [#^ str tree #^ str source #^ str rel [#^ bool whole False]]  ; cannot be a defk: 焼く前に親の thread の pool が呼ぶ素の file の置き
+(defn carry-pyc [#^ str tree #^ str source #^ str rel #^ bool [whole False]]  ; cannot be a defk: 焼く前に親の thread の pool が呼ぶ素の file の置き
   "新しい木 tree の source rel が写し元の木 source の rel と同じ中身なら、写し元の .pyc を tree の同じ置き場へ hardlink で置くため
    (答え = 置いた写し元の .pyc の stat — 写し元に .pyc が無い・置けない時は None で、その物は今までどおり保存先の道で用意する — 置き場が
    別の file system の時も)。同じ中身 = whole(木が写し元と同じ commit の木 — 頭の註 --same-commit)か、同じ file(same-file — 準備が
