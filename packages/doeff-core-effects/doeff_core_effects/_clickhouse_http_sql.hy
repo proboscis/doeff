@@ -21,8 +21,13 @@
 ;;;   - Does not block the scheduler: HTTP round trips (queries, inserts, the DDL sequence of table declarations) are not fired on the scheduler's thread but run in a new VM with one thread per call
 ;;;     (ThreadPerCall of offloaded_call.hy), and only the task that fired waits on a promise completed from outside (the same convention as postgres-sql-handler).
 ;;;     Even during a slow query, the other tasks of the same run (statements to another store, the listener's /healthz, clock ticks) keep running. scheduled is needed
-;;;     outside. It holds neither connections nor leases, so no cleanup is needed for an answer that did not reach a cancelled wait (keep-nothing). Even if the waiter is cancelled,
-;;;     the running round trip is not stopped (stopping it would leave the server's query behind) -- the round trip ends within the seconds of the wait promise above.
+;;;     outside. It holds neither connections nor leases, so no cleanup is needed for an answer that did not reach a cancelled wait (keep-nothing).
+;;;   - A read (SqlQuery) whose waiter is cancelled stops the server's query (cancellable-read): the round trip is not left by closing its connection (that is the crash above),
+;;;     but the cancellation fires `KILL QUERY` on another connection (withdraw-round-trip -- the interrupt of offloaded), and the round-trip thread reads the cancellation
+;;;     answer (394 QUERY_WAS_CANCELLED) on the original connection and then closes it. A cancellation that comes before the POST is sent is marked on the read's Withdrawal,
+;;;     and the round trip, having sent the POST, goes to clickhouse-abandon itself (so the KILL never runs ahead of the query it names). Before this, a read the caller had given
+;;;     up on kept running on the server until its deadline, and callers that retried the same read piled up queries that filled the server's concurrent-query limit
+;;;     (agora 12-02 -- 43 page reads of one conversation). Inserts and DDL are not stopped (keep-going -- a half-stopped insert is worse than one that ends by its deadline).
 ;;;   - The end of the process also does not leave a round trip behind: the round-trip thread is a daemon, so when the process ends it
 ;;;     vanishes in the middle of a round trip, and the server wrote an answer to a connection the OS had closed the socket of and crashed (10-24 08:23 JST -- the SELECT of the record
 ;;;     service that ended when a worker Pod was replaced). Running round trips are put on the ledger (ROUND-TRIPS) and settled at the end of the process (Python's atexit at exit, the default
@@ -46,6 +51,7 @@
 (import types)
 (import uuid)
 (import urllib.parse)
+(import collections.abc [Callable])
 (import concurrent.futures [Future])
 (import dataclasses [dataclass field])
 (import doeff [Program])
@@ -202,6 +208,43 @@
 
 ;; The process's round-trip ledger (header comment).
 (val ROUND-TRIPS (RoundTrips))
+
+
+(defclass Withdrawal []
+  "The mark between one read's round trip and its caller's cancellation (header comment -- cancellable-read). withdrawn = the caller cancelled the wait, posted = the round trip
+   has sent its POST. Both are set under the lock, so exactly one side sees the other: a cancellation after the POST fires KILL QUERY itself, and a cancellation before the POST
+   is seen by the round trip right after it sends the POST. It is a resource keeper touched by two threads, so it is not a value type."
+
+  (deff __init__ [self]  ; cannot be a defk: initialization of a resource class
+    {:pre [(: self Withdrawal)] :post [(: % "None")]}
+    "To start neither withdrawn nor posted."
+    (setv self.lock (threading.Lock)
+          self.withdrawn False
+          self.posted False))
+
+  (deff post [self]  ; cannot be a defk: touched by the round-trip thread and the cancelling thread (a resource outside the VM)
+    {:pre [(: self Withdrawal)] :post [(: % bool)]}
+    "To mark that the round trip has sent its POST, and answer whether the caller had already withdrawn (then the round trip stops the query itself)."
+    (with [_ self.lock]
+      (setv self.posted True)
+      self.withdrawn))
+
+  (deff withdraw [self]  ; cannot be a defk: touched by the round-trip thread and the cancelling thread (a resource outside the VM)
+    {:pre [(: self Withdrawal)] :post [(: % bool)]}
+    "To mark that the caller withdrew, and answer whether the POST was already sent (then the canceller fires KILL QUERY)."
+    (with [_ self.lock]
+      (setv self.withdrawn True)
+      self.posted))
+
+  (deff dropped [self]  ; cannot be a defk: touched by the round-trip thread and the cancelling thread (a resource outside the VM)
+    {:pre [(: self Withdrawal)] :post [(: % bool)]}
+    "Whether the caller withdrew (read before connecting -- a read withdrawn before it starts is not sent)."
+    (with [_ self.lock]
+      self.withdrawn)))
+
+
+;; The mark of a round trip that no caller can withdraw (inserts, DDL, and the settling at the end of the process).
+(val NEVER-WITHDRAWN (Withdrawal))
 
 
 (defk clickhouse-type [value]
@@ -484,12 +527,15 @@
                                    (! (clickhouse-seconds-text request.waits.grace)) kill-outcome)))
 
 
-(defk clickhouse-send [request]
-  {:pre [(: request ClickHouseRequest)] :post [(: % (| ClickHouseResponse SqlUnreachable))]
+(defk clickhouse-send [request withdrawal]
+  {:pre [(: request ClickHouseRequest) (: withdrawal Withdrawal)] :post [(: % (| ClickHouseResponse SqlUnreachable))]
    :tags {:context "sql" :role "foundation"}}
   "To send one HTTP POST and receive the answer (the wait promise of the header comment): wait waits.wait seconds for the start of the answer, and if exceeded, stop
    the query with clickhouse-abandon and leave. If it cannot connect (nothing is running on the server), it is SqlUnreachable as is. The round trip is on the ledger
-   ROUND-TRIPS until the connection is closed, and is not started after settling at the end of the process has begun (header comment)."
+   ROUND-TRIPS until the connection is closed, and is not started after settling at the end of the process has begun (header comment). withdrawal = the mark its caller's
+   cancellation sets (header comment -- a read withdrawn before connecting is not sent, and one withdrawn before the POST went out is stopped with clickhouse-abandon right after it)."
+  (when (.dropped withdrawal)
+    (return (SqlUnreachable :reason (.format "The caller withdrew the read, so the round trip is not started (query_id {})" request.query-id))))
   (val done (.enter ROUND-TRIPS request))
   (when (is done None)
     (return (SqlUnreachable :reason (.format "The process is ending, so the round trip is not started (query_id {})" request.query-id))))
@@ -505,6 +551,9 @@
         (except [error OSError]
           (<- broken (clickhouse-abandon connection request (.format "Cut off while sending the request: {!r}" error)))
           (return broken)))
+      (when (.post withdrawal)
+        (<- withdrawn (clickhouse-abandon connection request "The caller withdrew the read before its POST went out"))
+        (return withdrawn))
       (<- started (answer-started connection request.waits.wait))
       (if started
           (do (<- answer (clickhouse-read connection))
@@ -596,11 +645,12 @@
 (install-exit-settle)
 
 
-(defk clickhouse-answer [request insert]
-  {:pre [(: request ClickHouseRequest) (: insert bool)] :post [(: % (| SqlRows SqlFailed SqlUnreachable))]
+(defk clickhouse-answer [request insert [withdrawal NEVER-WITHDRAWN]]
+  {:pre [(: request ClickHouseRequest) (: insert bool) (: withdrawal Withdrawal)] :post [(: % (| SqlRows SqlFailed SqlUnreachable))]
    :tags {:context "sql" :role "foundation"}}
-  "To send a request and turn the answer into SqlRows or a failure value (insert = an insert -- it does not read rows but counts written_rows)."
-  (<- response (clickhouse-send request))
+  "To send a request and turn the answer into SqlRows or a failure value (insert = an insert -- it does not read rows but counts written_rows;
+   withdrawal = the mark a read's caller cancels through -- default none can)."
+  (<- response (clickhouse-send request withdrawal))
   (match response
     (SqlUnreachable) (return response)
     (ClickHouseResponse :status status) :if (!= status 200) (do (<- failure (clickhouse-failure response)) (return failure))
@@ -630,8 +680,41 @@
 (defk off-scheduler [program]
   {:pre [(: program Program)] :post [(: % (| SqlRows SqlFailed SqlUnreachable SqlSchemaApplied))]
    :tags {:context "sql" :role "foundation"}}
-  "To turn a Program that has HTTP round trips into a value outside the scheduler's thread (a new VM of CLICKHOUSE-THREADS), with only the task that fired waiting (header comment)."
+  "To turn a Program that has HTTP round trips into a value outside the scheduler's thread (a new VM of CLICKHOUSE-THREADS), with only the task that fired waiting (header comment).
+   A cancelled waiter lets the round trips run to their end (inserts and DDL -- header comment)."
   (<- answer (offloaded CLICKHOUSE-THREADS (fn [] (run-detached program)) keep-nothing))
+  answer)
+
+
+(defk withdraw-round-trip [request withdrawal]
+  {:pre [(: request ClickHouseRequest) (: withdrawal Withdrawal)] :post [(: % (| ClickHouseResponse SqlUnreachable None))]
+   :tags {:context "sql" :role "foundation"}}
+  "So that a read its caller gave up on does not keep running on the server (header comment): mark the withdrawal, and if the POST already went out fire KILL QUERY on another
+   connection (the round-trip thread reads the cancellation answer on the original connection and closes it). Answer = the KILL's answer, or None when the round trip
+   has not sent its POST yet (it stops the query itself after sending)."
+  (when (not (.withdraw withdrawal))
+    (return None))
+  (<- kill (clickhouse-kill-request request))
+  (<- answer (clickhouse-kill kill request.waits.grace))
+  answer)
+
+
+(deff interrupt-round-trip [request withdrawal]  ; cannot be a defk: the stopping method offloaded runs on the Executor's thread (a plain callable outside the VM)
+  {:pre [(: request ClickHouseRequest) (: withdrawal Withdrawal)] :post [(: % "None")]
+   :tags {:context "sql" :role "foundation"}}
+  "The interrupt of cancellable-read: to run withdraw-round-trip in a new VM on the Executor's thread (the KILL's answer is only a signal and is dropped)."
+  (run-detached (withdraw-round-trip request withdrawal))
+  None)
+
+
+(defk cancellable-read [request abandon]
+  {:pre [(: request ClickHouseRequest) (: abandon (get Callable #([object] None)))] :post [(: % (| SqlRows SqlFailed SqlUnreachable))]
+   :tags {:context "sql" :role "foundation"}}
+  "To run one read off the scheduler's thread so that cancelling its waiter stops the server's query (header comment) instead of letting it run to its deadline.
+   abandon = the cleanup for the answer that did not reach a cancelled waiter (the handler keeps nothing; tests read it to see the 394 the round trip received)."
+  (val withdrawal (Withdrawal))
+  (<- answer (offloaded CLICKHOUSE-THREADS (fn [] (run-detached (clickhouse-answer request False withdrawal))) abandon
+                        (functools.partial interrupt-round-trip request withdrawal)))
   answer)
 
 
@@ -642,7 +725,7 @@
   (SqlQuery [database statement params] :when (any (gfor d databases (= d.name database)))
     (val declared (next (gfor d databases :if (= d.name database) d)))
     (<- request (clickhouse-query-request declared statement params))
-    (<- answer (off-scheduler (clickhouse-answer request False)))
+    (<- answer (cancellable-read request keep-nothing))
     (resume answer))
   (SqlInsertRows [database table columns rows] :when (any (gfor d databases (= d.name database)))
     (val declared (next (gfor d databases :if (= d.name database) d)))

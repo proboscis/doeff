@@ -45,7 +45,7 @@
 (import doeff_core_effects [pooled-postgres-sql-handler])
 (import doeff_core_effects [CreateExternalPromise Wait Spawn Gather Cancel TaskCancelledError])
 (import doeff_core_effects [clickhouse-http-sql-handler clickhouse-query-request clickhouse-answer clickhouse-schema-statements ClickHouseDatabase]
-        doeff_core_effects._clickhouse_http_sql [clickhouse-statement clickhouse-insert-request clickhouse-kill-request clickhouse-waits clickhouse-rows clickhouse-written-rows clickhouse-failure ClickHouseWaits ClickHouseRequest ClickHouseResponse ClickHouseParam WAIT-MARGIN-SECONDS KILL-GRACE-SECONDS USER-AGENT RoundTrips EXIT-SETTLE-SECONDS EXIT-KILL-GRACE-SECONDS])
+        doeff_core_effects._clickhouse_http_sql [clickhouse-statement clickhouse-insert-request clickhouse-kill-request clickhouse-waits clickhouse-rows clickhouse-written-rows clickhouse-failure ClickHouseWaits ClickHouseRequest ClickHouseResponse ClickHouseParam WAIT-MARGIN-SECONDS KILL-GRACE-SECONDS USER-AGENT RoundTrips EXIT-SETTLE-SECONDS EXIT-KILL-GRACE-SECONDS ROUND-TRIPS Withdrawal cancellable-read])
 (import disposable_postgres [session-dsn session-postgres-skip-reason])
 (import pytest)
 
@@ -982,6 +982,98 @@
   (assert (<= 1.4 elapsed 5.0) elapsed))
 
 
+(defk cancel-a-read [request seen seconds]
+  {:pre [(: request ClickHouseRequest) (: seen queue.SimpleQueue) (: seconds float)] :post [(: % bool)]
+   :tags {:context "sql" :role "program"}}
+  "So that a test can give up on a read the way agora's answer deadline does: start one cancellable read, cancel its waiter after seconds seconds, and answer whether
+   the waiter saw the cancellation (the answer that did not reach it is put into seen by the abandon cleanup)."
+  (<- task (Spawn (cancellable-read request seen.put)))
+  (<- (pause seconds))
+  (<- (Cancel task))
+  (var cancelled False)
+  (try
+    (<- (Wait task))
+    (except [TaskCancelledError] (:= cancelled True)))
+  cancelled)
+
+
+(deftest test-clickhouse-cancelled-read-kills-its-query-and-reads-394-before-closing
+  ;; Failure case (agora 12-02): the record service gave up on a page read at its answer deadline, but the round trip kept waiting and the server's query ran on to its
+  ;; deadline, so the retried reads piled up and filled ClickHouse's concurrent-query limit. Cancelling the waiter now fires KILL QUERY at once (well within the 8-second wait),
+  ;; and the round trip reads the cancellation answer (394) on the original connection and then closes it (it does not leave first -- ISSUE-TRD-199).
+  (<- server (fake-clickhouse "stuck" True))
+  (val seen (queue.SimpleQueue))
+  (try
+    (<- declared (fake-database server 5.0))
+    (<- request (clickhouse-query-request declared "SELECT 1" #()))
+    (val waiting (replace request :waits (ClickHouseWaits :deadline 5.0 :wait 8.0 :grace 1.0)))
+    (<- cancelled (cancel-a-read waiting seen 0.3))
+    (val left (.get seen :timeout 5.0))
+    (finally (.set server.killed) (.shutdown server) (.server-close server)))
+  (assert cancelled "The waiter did not see its cancellation")
+  ;; The answer the round trip got after the KILL is the 394 the server wrote on the original connection -- so that connection was still open when the server wrote it.
+  (assert (and (isinstance left SqlFailed) (in "QUERY_WAS_CANCELLED" left.reason)) left)
+  ;; The connection is closed after reading it (the round trip left the ledger, which happens only after close).
+  (assert (not-in waiting.query-id ROUND-TRIPS.running) ROUND-TRIPS.running)
+  (<- received (received-by server))
+  (assert (= (lfor r received r.kind) ["query" "kill"]) received)
+  (val asked (get received 0))
+  (val kill (get received 1))
+  (assert (= kill.body (.encode (.format "KILL QUERY WHERE query_id = '{}' ASYNC" waiting.query-id) "ascii")) kill)
+  ;; Fired by the cancellation (0.3 seconds in), not by the wait running out (8 seconds).
+  (assert (< (- kill.at asked.at) 2.0) #(asked kill)))
+
+
+(deftest test-clickhouse-handler-kills-the-query-of-a-cancelled-read
+  ;; The same through clickhouse-http-sql-handler: a SqlQuery whose task is cancelled fires KILL QUERY for its query long before its wait (deadline 5 + margin) runs out.
+  (<- server (fake-clickhouse "stuck" True))
+  (try
+    (<- declared (fake-database server 5.0))
+    (<- cancelled (with-handler [(clickhouse-http-sql-handler #(declared))] (cancel-an-asked-read 0.3)))
+    (val killed (.wait server.killed 3.0))
+    (finally (.set server.killed) (.shutdown server) (.server-close server)))
+  (assert cancelled "The waiter did not see its cancellation")
+  (assert killed "No KILL QUERY reached the server after the read was cancelled")
+  (<- received (received-by server))
+  (assert (= (lfor r received r.kind) ["query" "kill"]) received)
+  (assert (in (.encode (. (get received 0) query-id) "ascii") (. (get received 1) body)) received))
+
+
+(defk cancel-an-asked-read [seconds]
+  {:pre [(: seconds float)] :post [(: % bool)]
+   :tags {:context "sql" :role "program"}}
+  "So that the handler test gives up on a SqlQuery to the store cold: spawn it, cancel it after seconds seconds, and answer whether the waiter saw the cancellation."
+  (<- task (Spawn (ask-cold "SELECT 1")))
+  (<- (pause seconds))
+  (<- (Cancel task))
+  (var cancelled False)
+  (try
+    (<- (Wait task))
+    (except [TaskCancelledError] (:= cancelled True)))
+  cancelled)
+
+
+(deftest test-clickhouse-read-withdrawn-before-it-starts-is-not-sent
+  ;; A cancellation that arrives before the round trip connects sends nothing (no query is left on the server), and the withdrawal handshake lets exactly one side
+  ;; stop a read whose cancellation and POST cross (the canceller fires the KILL only after the POST, the round trip stops it itself otherwise).
+  (<- server (fake-clickhouse "stuck" True))
+  (try
+    (<- request (stuck-request server))
+    (val early (Withdrawal))
+    (assert (not (.withdraw early)))
+    (<- answer (clickhouse-answer request False early))
+    (finally (.set server.killed) (.shutdown server) (.server-close server)))
+  (assert (and (isinstance answer SqlUnreachable) (in "withdrew" answer.reason)) answer)
+  (<- received (received-by server))
+  (assert (= received #()) received)
+  (val posted-first (Withdrawal))
+  (assert (not (.post posted-first)))
+  (assert (.withdraw posted-first) "A cancellation after the POST must fire the KILL itself")
+  (val withdrawn-first (Withdrawal))
+  (assert (not (.withdraw withdrawn-first)))
+  (assert (.post withdrawn-first) "A round trip that sends its POST after the cancellation must stop the query itself"))
+
+
 ;; --- Draining at the end of the process ----------------------------------------------------------------------------
 
 ;; A child process that ends on SIGTERM (fires a query; the shape is described in the file's header comment).
@@ -1200,6 +1292,56 @@
   (assert (= inserted (SqlRows :rows #() :rowcount 2)) inserted)
   (assert (= read (SqlRows :rows #(#(1 "a\tb" True) #(2 None False)) :rowcount None)) read)
   (assert (and (isinstance broken SqlFailed) (in "no_such_table" broken.reason)) broken))
+
+
+(defk running-on-server [database query-id]
+  {:pre [(: database ClickHouseDatabase) (: query-id str)] :post [(: % int)]
+   :tags {:context "sql" :role "program"}}
+  "So that the real-server test sees whether a query is still running: count the rows of system.processes that carry query-id."
+  (<- request (clickhouse-query-request database "SELECT count() FROM system.processes WHERE query_id = :q" #((SqlParam :name "q" :value query-id))))
+  (<- counted SqlRows (clickhouse-answer request False))
+  (get counted.rows 0 0))
+
+
+(defk cancel-a-read-on-server [database request seen]
+  {:pre [(: database ClickHouseDatabase) (: request ClickHouseRequest) (: seen queue.SimpleQueue)] :post [(: % tuple)]
+   :tags {:context "sql" :role "program"}}
+  "So that the real-server test sees the cancelled read leave the server: count its query in system.processes while it runs, cancel it, and count again every 0.25 seconds
+   for up to 5 seconds until it is gone. Answer = #(count while running, cancelled, counts after the cancellation)."
+  (<- task (Spawn (cancellable-read request seen.put)))
+  (<- (pause 1.0))
+  (<- before (running-on-server database request.query-id))
+  (<- (Cancel task))
+  (var cancelled False)
+  (try
+    (<- (Wait task))
+    (except [TaskCancelledError] (:= cancelled True)))
+  (var after #())
+  (for [_ (range 20)]
+    (<- left (running-on-server database request.query-id))
+    (:= after (+ after #(left)))
+    (when (= left 0) (break))
+    (<- (pause 0.25)))
+  #(before cancelled after))
+
+
+(deftest test-clickhouse-cancelled-read-leaves-system-processes-over-http
+  {:skip-if (is CLICKHOUSE-URL None)
+   :skip-reason "DOEFF_SQL_TEST_CLICKHOUSE_URL is not set"}
+  ;; On real ClickHouse, a 30-second read that is cancelled after 1 second leaves system.processes within seconds (before, it ran on to its 30-second deadline).
+  (val declared (ClickHouseDatabase :name "cold" :url (or CLICKHOUSE-URL "") :database (os.environ.get "DOEFF_SQL_TEST_CLICKHOUSE_DATABASE" "default")
+                                    :user (os.environ.get "DOEFF_SQL_TEST_CLICKHOUSE_USER" "default")
+                                    :password (os.environ.get "DOEFF_SQL_TEST_CLICKHOUSE_PASSWORD" "") :deadline 30.0))
+  (<- request (clickhouse-query-request declared "SELECT sleepEachRow(0.5) FROM numbers(60) SETTINGS max_block_size = 1" #()))
+  (val seen (queue.SimpleQueue))
+  (<- watched (cancel-a-read-on-server declared request seen))
+  (val #(before cancelled after) watched)
+  (print "system.processes for query_id" request.query-id "-- while running:" before "after the cancellation:" after)
+  (assert (= before 1) watched)
+  (assert cancelled watched)
+  (assert (= (get after -1) 0) watched)
+  (val left (.get seen :timeout 5.0))
+  (assert (and (isinstance left SqlFailed) (in "QUERY_WAS_CANCELLED" left.reason)) left))
 
 
 (deftest test-clickhouse-server-refuses-at-the-deadline-over-http
