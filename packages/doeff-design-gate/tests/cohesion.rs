@@ -111,6 +111,7 @@ fn an_all_field_method_does_not_glue_a_type_and_two_unrelated_outputs_split_a_fu
     let lending = &m["types"][0];
     assert_eq!((lending["lcom4"].as_u64(), lending["k_type_star"].as_u64()), (Some(1), Some(3)), "{}", lending);
     assert_eq!(lending["hub_methods"], serde_json::json!(["copied"]));
+    assert_eq!(lending["star_groups"].as_array().map(Vec::len), Some(3), "{}", lending);
     assert_eq!(lending["tcc"], 0.5);
     assert_eq!(function(m, "report")["k_fn"], 2);
     assert_eq!(function(m, "Lending.bump")["k_fn"], 1);

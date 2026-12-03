@@ -61,6 +61,8 @@ struct Function {
     members: BTreeSet<String>,
     /// The names it calls.
     calls: BTreeSet<String>,
+    /// Rust: the type of the `impl` block the function is a method of (`impl T` / `impl Trait for T`); None for a free function and for Hy.
+    impl_type: Option<String>,
 }
 
 fn normal(name: &str) -> String {
@@ -102,11 +104,12 @@ fn cohesion(shape: &RecordShape, functions: &[Function]) -> Cohesion {
     Cohesion { type_name: shape.name.clone(), lcom4: groups.len(), groups, unused_fields }
 }
 
-/// The functions of a type as LCOM4 reads them: those that name it, with the fields of it they touch and the names they call.
+/// The functions of a type as LCOM4 reads them: those that name it, with the fields of it they touch and the names they call. A method of another type's
+/// `impl` block (`impl Other { fn new() -> Self { … T { … } … } }`) is that type's, not T's, even when its text builds a T.
 fn methods_of<'a>(shape: &RecordShape, field_names: &BTreeSet<&'a str>, functions: &'a [Function]) -> Vec<MethodRef<'a>> {
     functions
         .iter()
-        .filter(|f| f.types.contains(&shape.name))
+        .filter(|f| f.types.contains(&shape.name) && f.impl_type.as_ref().is_none_or(|own| *own == shape.name))
         .map(|f| MethodRef {
             name: &f.name,
             fields: f.members.iter().map(String::as_str).filter(|m| field_names.contains(m)).collect(),
@@ -300,8 +303,8 @@ fn rust_functions(source: &str) -> Vec<Function> {
                     continue;
                 }
                 let end = close(j);
-                let mut function = Function { name, ..Function::default() };
                 let own_type = impls.last().map(|(_, t)| t.clone());
+                let mut function = Function { name, impl_type: own_type.clone(), ..Function::default() };
                 rust_read(&tokens, source, i + 2, j, end, own_type.as_deref(), &mut function);
                 out.push(function);
                 i = end + 1;
@@ -494,6 +497,42 @@ mod tests {
         assert_eq!(unused.unused_fields, vec!["b".to_string()]);
         let types_only = one("a.hy", "(defrecord S (#^ int a))\n");
         assert_eq!((types_only.lcom4, types_only.unused_fields.len()), (0, 0));
+    }
+
+    const RS_OTHER_IMPL_BUILDS: &str = r#"
+struct FakeTurns { outlooks: Vec<u8>, paces: Vec<u8>, asked_outlooks: Vec<u8> }
+
+impl FakeTurns {
+    fn outlook(&self) -> usize { self.outlooks.len() + self.asked_outlooks.len() }
+}
+
+fn pace(t: &FakeTurns) -> usize { t.paces.len() }
+
+struct LiveFakes { turns: FakeTurns }
+
+impl LiveFakes {
+    fn new() -> Self { LiveFakes { turns: FakeTurns { outlooks: vec![], paces: vec![], asked_outlooks: vec![] } } }
+}
+"#;
+
+    #[test]
+    fn rust_a_method_of_another_types_impl_is_not_a_method_of_the_type_it_builds() {
+        let shapes = type_shapes("a.rs", RS_OTHER_IMPL_BUILDS).unwrap();
+        let fake = shapes.iter().find(|s| s.name == "FakeTurns").unwrap();
+        let names: Vec<&str> = fake.methods.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["outlook", "pace"], "{:?}", fake);
+        let live = shapes.iter().find(|s| s.name == "LiveFakes").unwrap();
+        assert_eq!(live.methods.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), vec!["new"], "{:?}", live);
+        let cohesion = cohesion_of("a.rs", RS_OTHER_IMPL_BUILDS).unwrap();
+        let fake = cohesion.iter().find(|c| c.type_name == "FakeTurns").unwrap();
+        assert_eq!(fake.groups, vec![vec!["outlook".to_string()], vec!["pace".to_string()]], "{:?}", fake);
+    }
+
+    #[test]
+    fn rust_a_trait_impl_for_the_type_is_its_method() {
+        let source = "struct S { a: u8, b: u8 }\nimpl Clone for S { fn clone(&self) -> Self { S { a: self.a, b: self.b } } }\n";
+        let shapes = type_shapes("a.rs", source).unwrap();
+        assert_eq!(shapes[0].methods.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), vec!["clone"]);
     }
 
     #[test]

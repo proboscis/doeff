@@ -22,7 +22,10 @@ pub struct TypeCohesion {
     /// The share of method pairs that touch a common field (1.0 with fewer than 2 methods), to 3 decimals.
     pub tcc: f64,
     pub hub_methods: Vec<String>,
+    /// The number of groups left when the hub methods are removed (always `star_groups.len()`).
     pub k_type_star: usize,
+    /// The groups left when the hub methods are removed, each the sorted names of its methods (`groups` when there is no hub).
+    pub star_groups: Vec<Vec<String>>,
 }
 
 fn refs(shape: &TypeShape) -> Vec<MethodRef<'_>> {
@@ -84,7 +87,7 @@ pub(super) fn type_cohesion(shape: &TypeShape) -> TypeCohesion {
         .filter(|(i, _)| !hub.contains(i))
         .map(|(_, m)| MethodRef { name: m.name, fields: m.fields.clone(), calls: m.calls })
         .collect();
-    let k_type_star = if hub.is_empty() { groups.len() } else { lcom4_groups(&rest).len() };
+    let star_groups = if hub.is_empty() { groups.clone() } else { lcom4_groups(&rest) };
     let mut hub_methods: Vec<String> = hub.iter().map(|&i| methods[i].name.to_string()).collect();
     hub_methods.sort();
     hub_methods.dedup();
@@ -96,6 +99,50 @@ pub(super) fn type_cohesion(shape: &TypeShape) -> TypeCohesion {
         tcc: tcc(&methods),
         groups,
         hub_methods,
-        k_type_star,
+        k_type_star: star_groups.len(),
+        star_groups,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::entity_cohesion::ir::Method;
+
+    fn method(name: &str, fields: &[&str]) -> Method {
+        Method { name: name.to_string(), fields: fields.iter().map(|f| f.to_string()).collect(), calls: BTreeSet::new() }
+    }
+
+    #[test]
+    fn the_star_groups_are_the_groups_left_after_the_hub_and_k_type_star_counts_them() {
+        let shape = TypeShape {
+            name: "FakeTurns".to_string(),
+            line: 1,
+            fields: vec!["outlooks".to_string(), "paces".to_string(), "asked_outlooks".to_string()],
+            methods: vec![
+                method("new", &["outlooks", "paces", "asked_outlooks"]),
+                method("outlook", &["outlooks", "asked_outlooks"]),
+                method("pace", &["paces"]),
+            ],
+        };
+        let t = type_cohesion(&shape);
+        assert_eq!(t.lcom4, 1, "{:?}", t);
+        assert_eq!(t.hub_methods, vec!["new".to_string()]);
+        assert_eq!(t.star_groups, vec![vec!["outlook".to_string()], vec!["pace".to_string()]], "{:?}", t);
+        assert_eq!(t.k_type_star, t.star_groups.len());
+    }
+
+    #[test]
+    fn without_a_hub_the_star_groups_are_the_groups() {
+        let shape = TypeShape {
+            name: "Pair".to_string(),
+            line: 1,
+            fields: vec!["a".to_string(), "b".to_string()],
+            methods: vec![method("a", &["a"]), method("b", &["b"])],
+        };
+        let t = type_cohesion(&shape);
+        assert!(t.hub_methods.is_empty());
+        assert_eq!(t.star_groups, t.groups);
+        assert_eq!(t.k_type_star, 2);
     }
 }
