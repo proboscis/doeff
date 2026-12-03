@@ -13,7 +13,8 @@
 ;;;
 ;;;   PYTHONDONTWRITEBYTECODE=1 hy <worker のコード>/doeff_cluster/_worker/entry/code_prepare.hy --revision <版> [--jobs N]
 ;;;       [--entries <module,…>] [--progress <進みの印の file>] --tree <木> --roots <根,…> [--tree … --roots … …]
-;;;       [--inherit <写し元の木|空> …(木ごとに 1 つ・--tree の順)]
+;;;       [--inherit <写し元の木|空> …(木ごとに 1 つ・--tree の順)] [--inherit-same-commit <1|空> …(木ごとに 1 つ・--tree の順 —
+;;;       1 = 写し元の木と同じ commit の木: 閉包の表と .pyc を、file の同じさを読まずに全部の source について引き継ぐ)]
 ;;;
 ;;; 木ごとの引数の揃え方(1 つだけ): --tree・--roots は --tree の順に並べる。--roots は木ごとに必ず 1 つ(import の根 — 木の中の dir・`,` で
 ;;; 並べる・前が先)。数が揃わなければ使い方の誤り(終わり 2)。保存先の dir は環境変数 DOEFF_HY_CODE_STORE(code_store の store-dir —
@@ -184,7 +185,9 @@
   (#^ (| str None) code-store)
   ;; 写し元の木(#(木の path 写し元の木の path) の列)と、写し元から変わった module 名(ADR-DOE-BUILD-002 R3c — 空 = 引き継がない)。
   (setv #^ tuple inherits #())
-  (setv #^ frozenset changed (frozenset)))
+  (setv #^ frozenset changed (frozenset))
+  ;; 写し元の木と同じ commit の木の path(道具が全部の source を写し元と同じ中身と扱う — 読み専用の mount の木は同じ inode に見えない)。
+  (setv #^ tuple same-commit #()))
 
 
 (defclass [(dataclass :frozen True)] FetchSources [EffectBase]
@@ -269,10 +272,11 @@
 
 ;; --- Program -----------------------------------------------------------------------------
 
-(defk bake-trees [shaped [inherits #()] * [literal False]]
-  {:pre [(: shaped tuple) (: inherits tuple) (: literal bool)] :post [(: % tuple)] :tags {:context "worker" :role "main"}}
+(defk bake-trees [shaped [inherits #()] * [literal False] [sames #()]]
+  {:pre [(: shaped tuple) (: inherits tuple) (: literal bool) (: sames tuple)] :post [(: % tuple)] :tags {:context "worker" :role "main"}}
   "揃えた木の組(TreeArgs の列)を焼く木(BakeTree の列)にするため: 木の path を symlink を辿った絶対 path にする(読めなければ OSError)。
-   inherits = 木の順の写し元の木(plan.tree-inherits の答え — 空 = どの木にも無い)。literal = 置き場を使う回(頭の註の「置き場」)— 木の
+   inherits = 木の順の写し元の木(plan.tree-inherits の答え — 空 = どの木にも無い)。sames = 木の順の、写し元の木と同じ commit か
+   (plan.tree-same-commits の答え — 空 = どの木も違う)。literal = 置き場を使う回(頭の註の「置き場」)— 木の
    path は綴りを正規化した絶対 path のまま(symlink を辿らない — 子の import の路と同じ字面)。"
   (var trees #())
   (for [#(i given) (enumerate shaped)]
@@ -280,7 +284,8 @@
     (val path (if literal (posixpath.normpath (posixpath.abspath given.named)) seen.real-path))
     (val inherit (if inherits (get inherits i) None))
     (:= trees (+ trees #((plan.BakeTree :named given.named :path path :roots given.roots
-                                        :inherit (if (and literal (is-not inherit None)) (posixpath.normpath inherit) inherit))))))
+                                        :inherit (if (and literal (is-not inherit None)) (posixpath.normpath inherit) inherit)
+                                        :inherit-same (and (is-not inherit None) (bool sames) (get sames i)))))))
   trees)
 
 
@@ -434,11 +439,15 @@
             (for [m found]
               (<- place tuple (plan.module-place index m))
               (:= places (+ places #((tuple place)))))
-            ;; 写し元の表に行の在る source は、写し元と同じ file かを一回りでまとめて読む(同じ file なら中身は写し元のまま)。
+            ;; 写し元の表に行の在る source は、写し元と同じ file かを一回りでまとめて読む(同じ file なら中身は写し元のまま)。写し元と
+            ;; 同じ commit の木(BakeTree の inherit-same)の source は読まずに同じ中身と扱う — 読み専用の mount の木は root ごとに device が
+            ;; 違い、同じ file に見えない(前は依存の repo の全 module が変わった物に入り、業務の木の全部が照らしへ落ちた — 2026-11-24)。
             (val candidates (if (is tables None) #() (tuple (gfor #(i rel) places :if (in rel (get tables i)) #(i rel)))))
-            (<- flags tuple (SameFiles (tuple (gfor #(i rel) candidates
+            (val whole (frozenset (gfor c candidates :if (. (get trees (get c 0)) inherit-same) c)))
+            (val asked (tuple (gfor c candidates :if (not-in c whole) c)))
+            (<- flags tuple (SameFiles (tuple (gfor #(i rel) asked
                                                     #((posixpath.join (. (get trees i) path) rel) (posixpath.join (. (get trees i) inherit) rel))))))
-            (:= same (| same (frozenset (gfor #(c f) (zip candidates flags) :if f c))))
+            (:= same (| same whole (frozenset (gfor #(c f) (zip asked flags) :if f c))))
             (val reading (tuple (gfor place places :if (not-in place same) place)))
             (<- answers tuple (read-imports trees reading code-store hy-version))
             (val read-of (dict (zip reading answers)))
@@ -581,7 +590,8 @@
                                         scopes plans walk order paths inherits))
           fetched-outcomes)
       (do (<- bake-started float (GetMonotonic))
-          (<- answer plan.BakeAnswer (BakeSources order jobs paths code-store inherits (or walk.changed (frozenset))))
+          (<- answer plan.BakeAnswer (BakeSources order jobs paths code-store inherits (or walk.changed (frozenset))
+                                                  (if inherits (tuple (gfor t trees :if t.inherit-same t.path)) #())))
           (<- (MarkProgress))
           (val failures answer.failed)
           (<- baked float (GetMonotonic))
@@ -645,11 +655,11 @@
   ;; 引数に残す理由: 印の file の path は起動ごとの値(--progress・None = 印の無い起動)。焼きの道具は 1 つ用意するたびに印を進める —
   ;; 焼きの前後だけの印では、進んでいる焼き直しの全体が停滞の閾を越えて止められる。.pyc の置き場(--pycache-prefix・
   ;; --inherit-pycache-prefix — None = 木の中)も起動ごとの値。
-  (BakeSources [items jobs paths code-store inherits changed]
+  (BakeSources [items jobs paths code-store inherits changed same-commit]
     ;; interpreter は venv の prefix から求める(hy の起動は sys.executable を hy の入口に差し替えるので、sys.executable では起こせない)。
     (<- facts InterpreterFacts (ReadInterpreter))
     (<- argv tuple (plan.bake-argv (posixpath.join facts.prefix "bin" "python") POOL-TOOL jobs paths CODE-STORE code-store progress
-                                   inherits :pycache pycache :inherit-pycache inherit-pycache))
+                                   inherits :pycache pycache :inherit-pycache inherit-pycache :same-commit same-commit))
     (<- text str (plan.bake-input items changed))
     (<- outcome ProcessOutcome (RunProcess :argv argv :stdin text))
     (when (!= outcome.exit-code 0)
@@ -1132,6 +1142,8 @@
                  :help "写し元の木の root の .pyc の置き場(その dir が無ければ写し元の木の中を読む — 頭の註の「置き場」)")
   (.add-argument parser "--inherit" :action "append"
                  :help "写し元の木(依存のキーの同じ完成済みの root の、この木の写し元の木・空 = 無い — 木ごとに 1 つ・ADR-DOE-BUILD-002 R3c)")
+  (.add-argument parser "--inherit-same-commit" :action "append"
+                 :help "写し元の木と同じ commit の木か(`1` = 同じ・空 = 違うか決まらない — 木ごとに 1 つ・--inherit と並べる)")
   (.add-argument parser "--fetch-only" :action "store_true"
                  :help "焼かずに保存先と分け合う保存先から .pyc を置くだけ(取れない file か分け合う保存先の障害が在れば 1 行の訳を stderr に出して決まった 0 でない code で終わる)")
   (setv args (.parse-args parser))
@@ -1141,6 +1153,9 @@
   (setv inherits (run (plan.tree-inherits (len args.tree) (tuple (or args.inherit [])))))
   (when (isinstance inherits str)
     (.error parser inherits))
+  (setv sames (run (plan.tree-same-commits (len args.tree) (tuple (or args.inherit-same-commit [])))))
+  (when (isinstance sames str)
+    (.error parser sames))
   ;; 焼く途中の import(Hy の require 等)が timestamp 方式の .pyc を書かないようにする。
   (setv sys.dont-write-bytecode True)
   ;; file の path で起動すると、道具の dir(worker 自身のコードの doeff_cluster/_worker/entry)が sys.path の先頭に入る。
@@ -1149,7 +1164,7 @@
   (setv (cut sys.path) (lfor p sys.path :if (not (and p (= (.resolve (Path p)) here))) p))
   (setv prefix (or args.pycache-prefix None)
         inherit-prefix (if (and args.inherit-pycache-prefix (os.path.isdir args.inherit-pycache-prefix)) args.inherit-pycache-prefix None))
-  (setv trees (run (with-handlers [os-file-handler] (bake-trees shaped inherits :literal (is-not prefix None)))))
+  (setv trees (run (with-handlers [os-file-handler] (bake-trees shaped inherits :literal (is-not prefix None) :sames sames))))
   (setv entries (tuple (gfor e (.split args.entries ",") :if e e)))
   ;; 焼きの並列数: CPU から決めた数(か --jobs)を上限に、この process の居る cgroup の memory の空きで絞る(焼く子が層の上限で殺され、
   ;; pool が壊れて準備が落ちた — 2026-11-02 の node-d・頭の註の手順 3)。絞らなかった回も並列数を 1 行で名乗る(plan.jobs-line — 実行環境の

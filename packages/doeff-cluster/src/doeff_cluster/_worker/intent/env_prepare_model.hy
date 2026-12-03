@@ -208,7 +208,10 @@
   (#^ str tree)
   (#^ tuple roots)
   (#^ bool declared)
-  (setv #^ (| str None) inherit None))
+  (setv #^ (| str None) inherit None)
+  ;; 写し元の木と同じ commit の木か(inherit-same-commits — 焼く道具が全部の source を写し元と同じ中身と扱う。読み専用の mount で置いた
+  ;; 木は root ごとに device が違い、同じ inode に見えないため)。
+  (setv #^ bool inherit-same False))
 
 
 (defrecord TreeProblem

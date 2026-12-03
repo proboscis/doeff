@@ -496,12 +496,22 @@
   seen)
 
 
-(defk measured-fetch [mirror refspec env notes what]
-  {:pre [(: mirror str) (: refspec str) (: env tuple) (: notes str) (: what str)] :post [(: % CommandResult)]}
-  "mirror へ git fetch origin refspec を 1 回打ち、取った量(objects と byte)と秒を準備の記録へ 1 行出すため(what = 行の頭の語)。"
+(defk fetch-argv [mirror refspec no-tags]
+  {:pre [(: mirror str) (: refspec str) (: no-tags bool)] :post [(: % tuple)]}
+  "mirror へ git fetch origin refspec を打つ git の引数を組むため。no-tags = 真なら --no-tags(tag の自動の取り寄せをしない — commit 1 つの
+   fetch は tag を要らず、付けないと remote の全部の ref の広告(head 約 2 万本の repo で ls-refs と照合に静かな時 +1.15 秒 — 2026-11-24)を
+   毎回受け取る)。"
+  (+ #("-C" mirror "fetch" "--quiet") (if no-tags #("--no-tags") #()) #("origin" refspec)))
+
+
+(defk measured-fetch [mirror refspec env notes what [no-tags False]]
+  {:pre [(: mirror str) (: refspec str) (: env tuple) (: notes str) (: what str) (: no-tags bool)] :post [(: % CommandResult)]}
+  "mirror へ git fetch origin refspec を 1 回打ち、取った量(objects と byte)と秒を準備の記録へ 1 行出すため(what = 行の頭の語・
+   no-tags = fetch-argv の註)。"
   (<- before tuple (mirror-objects mirror))
   (<- started datetime (GetTime))
-  (<- result CommandResult (git #("-C" mirror "fetch" "--quiet" "origin" refspec) env))
+  (<- argv tuple (fetch-argv mirror refspec no-tags))
+  (<- result CommandResult (git argv env))
   (<- ended datetime (GetTime))
   (<- after tuple (mirror-objects mirror))
   (<- (AppendText notes (.format "env: {}: mirror={} ref={} code={} objects={} bytes={} seconds={:.1f}\n" what mirror refspec result.code
@@ -533,7 +543,7 @@
   (<- url-read CommandResult (git #("-C" mirror "config" "--get" "remote.origin.url") None))
   (val url (.strip url-read.stdout))
   (<- env tuple (git-environment (.get repo-keys url "")))
-  (<- (measured-fetch mirror commit env notes "fetch"))
+  (<- (measured-fetch mirror commit env notes "fetch" :no-tags True))
   (<- by-commit bool (has-commit mirror commit))
   (if by-commit
       (do (<- marked CommandResult (git #("-C" mirror "update-ref" FETCHED-REF commit) None))
@@ -1450,6 +1460,10 @@
      ;; 写し元の木(ADR-DOE-BUILD-002 R3c)は、どれかの木に在る時だけ木ごとに 1 つ並べる(無い木は空の値)。
      (if (any (gfor t trees t.inherit))
          (tuple (gfor t trees a #("--inherit" (or t.inherit "")) a))
+         #())
+     ;; 写し元の木と同じ commit の木(BytecodeTree の inherit-same)は、どれかの木に在る時だけ木ごとに 1 つ並べる(`1` か空)。
+     (if (any (gfor t trees (and t.inherit t.inherit-same)))
+         (tuple (gfor t trees a #("--inherit-same-commit" (if (and t.inherit t.inherit-same) "1" "")) a))
          #())))
 
 

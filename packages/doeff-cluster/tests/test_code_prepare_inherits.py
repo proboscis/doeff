@@ -46,6 +46,23 @@ if _LOG:
         return _original(self, data, path, *args, **kwargs)
 
     _machinery.SourceFileLoader.source_to_code = source_to_code
+
+_AUDIT = os.environ.get("BAKE_AUDIT_LOG")
+_AUDIT_ROOT = os.environ.get("BAKE_AUDIT_ROOT")
+if _AUDIT and _AUDIT_ROOT:
+    import sys as _sys
+
+    def _audit(event, args):
+        if event == "open" and args and isinstance(args[0], str) and args[0].startswith(_AUDIT_ROOT + "/"):
+            mode = args[1] if len(args) > 1 and isinstance(args[1], str) else "r"
+            if "r" in mode and not any(c in mode for c in "wax+") and args[0].endswith((".pyc", ".hy", ".py")):
+                import multiprocessing as _mp
+
+                role = "child" if _mp.parent_process() is not None else "main"
+                with open(_AUDIT, "a") as log:
+                    log.write(f"{os.getpid()}\\t{role}\\t{_sys.argv[0] if _sys.argv else ''}\\t{args[0]}\\n")
+
+    _sys.addaudithook(_audit)
 """
 
 _LEAVES = ("l1", "l2", "l3", "l4", "l5")
@@ -127,23 +144,31 @@ class _Bake:
     stderr: str
 
 
-def _tool(tree: Path, store: Path, rig: _Rig, compiled: Path, *, inherit: Path | None, write: bool = False) -> subprocess.CompletedProcess[str]:
-    """本番の準備と同じ引数の形で道具を起こす(--entries app.main・在れば --inherit)。"""
+def _tool(
+    tree: Path, store: Path, rig: _Rig, compiled: Path, *, inherit: Path | None, write: bool = False, jobs: int = 1,
+    same_commit: bool = False, audit: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """本番の準備と同じ引数の形で道具を起こす(--entries app.main・在れば --inherit・same_commit なら --inherit-same-commit 1)。
+    audit = 木の中の source と .pyc を読みで開いた process を 1 行ずつ書く file(sitecustomize の audit hook — 親か pool の子か)。"""
     return subprocess.run(
         [
             "env", *(["-u", "PYTHONDONTWRITEBYTECODE"] if write else ["PYTHONDONTWRITEBYTECODE=1"]), f"PYTHONPYCACHEPREFIX={rig.prefix}",
             f"DOEFF_HY_CODE_STORE={store}", f"PYTHONPATH={rig.hook}", f"BAKE_COMPILED_LOG={compiled}",
-            sys.executable, "-m", "hy", str(TOOL), "--revision", "r", "--tree", str(tree), "--roots", ".", "--jobs", "1",
+            *([f"BAKE_AUDIT_LOG={audit}", f"BAKE_AUDIT_ROOT={tree}"] if audit is not None else []),
+            sys.executable, "-m", "hy", str(TOOL), "--revision", "r", "--tree", str(tree), "--roots", ".", "--jobs", str(jobs),
             "--entries", "app.main", *(["--inherit", str(inherit)] if inherit is not None else []),
+            *(["--inherit-same-commit", "1"] if same_commit else []),
         ],
         capture_output=True, text=True, cwd=tree, timeout=180, check=False,
     )
 
 
-def _bake(tree: Path, store: Path, rig: _Rig, *, inherit: Path | None) -> _Bake:
+def _bake(
+    tree: Path, store: Path, rig: _Rig, *, inherit: Path | None, jobs: int = 1, same_commit: bool = False, audit: Path | None = None,
+) -> _Bake:
     """道具を起こし、compile した木の中の Hy の source と報告の行の数を返す。"""
     compiled = tree.parent / f"{tree.name}.compiled.log"
-    completed = _tool(tree, store, rig, compiled, inherit=inherit)
+    completed = _tool(tree, store, rig, compiled, inherit=inherit, jobs=jobs, same_commit=same_commit, audit=audit)
     assert completed.returncode == 0, completed.stderr
     lines = compiled.read_text().split() if compiled.exists() else []
     names = sorted({str(Path(line).relative_to(tree)) for line in lines if Path(line).is_relative_to(tree)})
@@ -151,6 +176,9 @@ def _bake(tree: Path, store: Path, rig: _Rig, *, inherit: Path | None) -> _Bake:
     counts = {k: int(v) for k, v in (part.split("=", 1) for part in tree_line.split() if "=" in part) if v.isdigit()}
     carried_line = re.search(r"carried=(\d+) trusted=(\d+) checked=(\d+)", completed.stderr)
     carried = {} if carried_line is None else dict(zip(("carried", "trusted", "checked"), map(int, carried_line.groups())))
+    extra = re.search(r"reread=(\d+) reread_why=(\S+) mark_reread=(\d+) uncarried=(\d+)", completed.stderr)
+    if extra is not None:
+        carried |= {"reread": int(extra.group(1)), "mark_reread": int(extra.group(3)), "uncarried": int(extra.group(4))}
     return _Bake(names, counts, carried, completed.stderr)
 
 
@@ -278,3 +306,117 @@ def test_d_reported_counts_carries_carried_trusted_checked_and_carry_seconds(fir
     plain_counts = run(reported_counts(plain_baked.stderr, (BytecodeTree(tree=str(plain), roots=(".",), declared=True),)))
     assert plain_counts is not None
     assert (plain_counts.carried, plain_counts.trusted, plain_counts.checked, plain_counts.carry_seconds) == (None, None, None, None)
+
+
+#: 焼きの道具が木ごとに書く引き継ぎの記録(_foundation/bytecode_pool.hy の RECORD-FILE)。
+_RECORD = ".doeff-bytecode-record.json"
+
+
+def _copy_fresh(source: Path, dest: Path) -> None:
+    """source の木の source を dest へ中身ごと新しく写す(hardlink にしない — 読み専用の mount で置いた同じ commit の木と同じく、写し元と
+    同じ file には見えない。__pycache__ と根の隠し file は写さない)。"""
+    for path in sorted(source.rglob("*")):
+        rel = path.relative_to(source)
+        if path.is_dir() or "__pycache__" in rel.parts or rel.name.startswith("."):
+            continue
+        (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+        (dest / rel).write_bytes(path.read_bytes())
+
+
+def _reads(audit: Path) -> list[tuple[str, str]]:
+    """audit の file の行を #(親か子か 読んだ path) の列にする(file が無ければ空 — 1 本も読んでいない)。"""
+    if not audit.exists():
+        return []
+    return [(parts[1], parts[3]) for parts in (line.split("\t") for line in audit.read_text().splitlines()) if len(parts) == 4]
+
+
+def _age(paths: list[Path], seconds: int) -> None:
+    """paths の時刻を seconds 秒前にする(保存先の印を進める回 — code_store の TOUCH_AFTER_SECONDS より古い物 — を作る)。"""
+    import time
+
+    at = time.time() - seconds
+    for p in paths:
+        os.utime(p, (at, at))
+
+
+def test_e_a_same_commit_tree_on_another_device_is_carried_whole_without_reading(first: _First, rig: _Rig, tmp_path: Path) -> None:
+    """受入 c8590982d・cd0bc6895: 写し元と同じ commit の木を、hardlink でなく中身ごと写した(読み専用の mount と同じく同じ file に
+    見えない)木は、--inherit-same-commit 1 で全部の source を写し元と同じ中身と扱う: 閉包は 1 本も読み直さず、macro の変わらない版の
+    引き継ぎは trusted = carried・checked = 0・記録で決められない物 0。照らさずに残した物の .pyc と source は、どの process も読まない
+    (audit hook — 全量読みと marshal.loads をしない)。保存先の印を進める回(.pyc と entry が 1 日より古い)も、記録の entry を直に進めて
+    読み直さない(mark_reread = 0)。
+    直す前は同じ file に見えない木の全 module が changed に入り、macro を使う全部が照らしへ落ちた(依存の repo の 563 本・業務の木の
+    3,460 本 — 2026-11-24)。反例 = --inherit-same-commit を渡さない同じ木は、引き継げない物(uncarried)が出て閉包を読み直す。"""
+    entries = sorted(first.store.rglob("*.code"))
+    assert entries, "保存先に code の entry が無い"
+    _age(sorted(first.tree.rglob("*.pyc")) + entries, 3 * 24 * 3600)
+    before = {p: p.stat().st_mtime for p in entries}
+    second, audit = tmp_path / "second", tmp_path / "second.audit"
+    _copy_fresh(first.tree, second)
+    baked = _bake(second, first.store, rig, inherit=first.tree, jobs=2, same_commit=True, audit=audit)
+    assert baked.compiled == [], baked.compiled
+    assert baked.carried.get("checked") == 0 and baked.carried.get("reread") == 0, (baked.carried, baked.stderr)
+    assert baked.carried.get("trusted") == baked.carried.get("carried") == baked.counts.get("reused"), (baked.carried, baked.counts)
+    assert baked.carried.get("uncarried") == 0 and baked.carried.get("mark_reread") == 0, baked.carried
+    assert "closure_reread=0 " in baked.stderr, baked.stderr
+    assert _reads(audit) == [], _reads(audit)
+    assert all(p.stat().st_mtime > before[p] for p in entries), "保存先の entry の印が進んでいない"
+    assert (second / _RECORD).is_file()
+    assert _import_total(second, rig, first.store) == 2 + 10 + 100 + 5 * 1000
+
+    plain = tmp_path / "plain"
+    _copy_fresh(first.tree, plain)
+    unflagged = _bake(plain, first.store, rig, inherit=first.tree, jobs=2)
+    assert unflagged.carried.get("uncarried", 0) > 0 and "closure_reread=0 " not in unflagged.stderr, unflagged.stderr
+
+
+@pytest.mark.parametrize(
+    ("case", "why"),
+    [("missing", "記録が無い"), ("broken", "記録が壊れている"), ("unknown-commit", None), ("one-job", "並列数が_1")],
+)
+def test_f_each_fallback_names_its_reason_and_count_and_never_checks_in_the_parent(
+    first: _First, rig: _Rig, tmp_path: Path, case: str, why: str | None,
+) -> None:
+    """受入 c66808718: 既定の動きの外へ落ちる道(写し元に記録の無い古い root・記録が壊れている・mount の木の commit が決まらない・
+    並列の pool が立たない)は、どれも引き継ぎの行か 1 行の訳に訳と本数を出し、照らしは pool の子が回す(親の process は木の .pyc と
+    source を読まない — 並列数 1 の回だけは訳を名乗って親が順に回す)。どの道でも準備は正しく終わり、落ちた root も自分の記録を書くので、
+    その root を写し元にした次の準備は記録で決められない物が 0 に戻る。依存のキーの違う root(写し元を渡さない)は test_c の形。"""
+    record = first.tree / _RECORD
+    assert record.is_file()
+    second, audit = tmp_path / "second", tmp_path / "second.audit"
+    if case == "missing":
+        record.unlink()
+    elif case == "broken":
+        record.write_text("{")
+    if case == "unknown-commit":
+        _copy_fresh(first.tree, second)
+    else:
+        _copy_tree(first.tree, second, {})
+    jobs = 1 if case == "one-job" else 2
+    baked = _bake(second, first.store, rig, inherit=first.tree, jobs=jobs, audit=audit)
+    assert baked.compiled == [], baked.compiled
+    assert _import_total(second, rig, first.store) == 2 + 10 + 100 + 5 * 1000
+    if case in ("missing", "broken"):
+        assert baked.carried.get("reread") == baked.carried.get("carried") > 0, baked.carried
+        assert f"reread_why={why}:{baked.carried['carried']}" in baked.stderr, baked.stderr
+        assert "写し元の引き継ぎの記録を使えない" in baked.stderr, baked.stderr
+    if case == "unknown-commit":
+        assert baked.carried.get("uncarried", 0) > 0 and baked.carried.get("carried") == 0, baked.carried
+    if case == "one-job":
+        assert baked.carried.get("reread") == 0, baked.carried
+    else:
+        reads = _reads(audit)
+        assert reads and all(role == "child" for role, _ in reads), reads
+    if case in ("missing", "broken", "one-job"):
+        third = tmp_path / "third"
+        _copy_tree(second, third, {})
+        again = _bake(third, first.store, rig, inherit=second, jobs=2)
+        assert again.carried.get("reread") == 0 and again.carried.get("checked") == 0, (again.carried, again.stderr)
+
+
+def test_g_the_one_job_fallback_names_itself(first: _First, rig: _Rig, tmp_path: Path) -> None:
+    """並列の pool を立てない回(並列数 1)は、親が順に用意する事を訳と本数の 1 行で名乗る(黙って 1 本の process に落ちない)。"""
+    second = tmp_path / "second"
+    _copy_fresh(first.tree, second)
+    baked = _bake(second, first.store, rig, inherit=first.tree, jobs=1)
+    assert re.search(r"並べずにこの process で順に用意する: 訳=並列数が 1 本数=\d+", baked.stderr), baked.stderr

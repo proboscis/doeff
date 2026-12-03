@@ -32,7 +32,10 @@
   (#^ str named)
   (#^ str path)
   (#^ tuple roots)
-  (setv #^ (| str None) inherit None))
+  (setv #^ (| str None) inherit None)
+  ;; 写し元の木と同じ commit の木か(--inherit-same-commit — 全部の source を写し元と同じ中身と扱う・読み専用の mount の木は root ごとに
+  ;; device が違い同じ inode に見えないため)。
+  (setv #^ bool inherit-same False))
 
 
 (defrecord ClosureRow
@@ -214,6 +217,18 @@
     (not inherits) (tuple (gfor _ (range count) None))
     (!= (len inherits) count) (.format "--inherit は --tree ごとに 1 つ書く(木 {} に --inherit {})" count (len inherits))
     True (tuple (gfor i inherits (if i i None)))))
+
+
+(defk tree-same-commits [count sames]
+  {:pre [(: count int) (: sames tuple)] :post [(: % (| tuple str))] :tags {:context "worker" :role "judgment"}}
+  "--inherit-same-commit の値の列(sames — 木ごとに 1 つ・`1` = 写し元の木と同じ commit・空の文字 = 違うか決まらない)を、木の順の bool
+   の列に揃えるため。書かない命令は全部 False(今までどおり file の同じさで見分ける)。数が木の数と揃わない・値が `1` と空の外なら使い方の
+   誤りの文。"
+  (cond
+    (not sames) (tuple (gfor _ (range count) False))
+    (!= (len sames) count) (.format "--inherit-same-commit は --tree ごとに 1 つ書く(木 {} に --inherit-same-commit {})" count (len sames))
+    (any (gfor s sames (not-in s #("1" "")))) (.format "--inherit-same-commit の値は 1 か空: {!r}" sames)
+    True (tuple (gfor s sames (= s "1")))))
 
 
 (defk trees-import-path [trees]
@@ -435,16 +450,18 @@
   (tuple (gfor item (sorted items :key (fn [i] #((- i.size) i.tree i.rel))) #(item.tree item.rel item.name))))
 
 
-(defk bake-argv [python tool jobs paths store-module store progress [inherits #()] * [pycache None] [inherit-pycache None]]
+(defk bake-argv [python tool jobs paths store-module store progress [inherits #()] * [pycache None] [inherit-pycache None] [same-commit #()]]
   {:pre [(: python str) (: tool str) (: jobs int) (: paths tuple) (: store-module str) (: store (| str None)) (: progress (| str None))
-         (: inherits tuple) (: pycache (| str None)) (: inherit-pycache (| str None))]
+         (: inherits tuple) (: pycache (| str None)) (: inherit-pycache (| str None)) (: same-commit tuple)]
    :post [(: % tuple)] :tags {:context "worker" :role "judgment"}}
   "焼きの道具(tool = worker 自身のコードの _foundation/bytecode_pool.hy)を起こす命令を組むため(python = 入口と同じ venv の interpreter —
    準備する root の venv・jobs = 並列数・paths = 焼く process の import の路の先頭に足す dir・store-module = worker の版の doeff-hy の
    code_store.py・store = 保存先の dir — None は保存先を使わない・progress = 進みの印の file — 道具が 1 つ用意するたびに時刻を進める・
    None は印を触らない・inherits = #(木の path 写し元の木の path) の列 — 道具が写し元の .pyc を置いて照らさずに残す・ADR-DOE-BUILD-002 R3c・
-   pycache = root の .pyc の置き場・inherit-pycache = 写し元の木の root の置き場 — None は木の中の __pycache__・R3d)。"
+   pycache = root の .pyc の置き場・inherit-pycache = 写し元の木の root の置き場 — None は木の中の __pycache__・R3d・same-commit = 写し元の
+   木と同じ commit の木の path の列 — 道具が全部の source を写し元と同じ中身と扱う)。"
   (+ #(python "-m" "hy" tool "--jobs" (str jobs) "--store-module" store-module)
+     (tuple (gfor tree same-commit a #("--same-commit" tree) a))
      (if (is store None) #() #("--store" store))
      (if (is pycache None) #() #("--pycache-prefix" pycache))
      (if (is inherit-pycache None) #() #("--inherit-pycache-prefix" inherit-pycache))

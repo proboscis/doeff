@@ -92,3 +92,32 @@
   (assert (>= a-bytes (// BIG-BYTES 2)) #("1 回目は A の file を取る" a-bytes))
   (assert (<= b-objects 3) #("2 回目は B の commit・木・blob だけを取る(A を have に出す)" b-objects (.read-text notes)))
   (assert (< b-bytes (// BIG-BYTES 8)) #("2 回目が A の file を取り直した(mirror の ref が古い have のまま)" b-bytes (.read-text notes))))
+
+
+(deftest test-the-commit-fetch-runs-with-no-tags [tmp-path monkeypatch]
+  ;; 実例(2026-11-24): commit 1 つの fetch が --no-tags を持たず、head 約 2 万本の repo の ref の広告(ls-refs)を毎回受け取って照合した
+  ;; (静かな時 +1.15 秒)。本物の git の GIT_TRACE で、FetchCommit が打った fetch の命令に --no-tags が在り、remote の tag が mirror へ
+  ;; 来ない事を確かめる。反例 = 直す前の形(--no-tags の無い fetch)は、trace の fetch の行に --no-tags が無く、tag v1 が mirror に来て赤。
+  (val origin (/ tmp-path "origin"))
+  (.mkdir origin)
+  (<- (sh origin "init" "-q" "-b" "main"))
+  (<- (sh origin "config" "uploadpack.allowAnySHA1InWant" "true"))
+  (<- (committed origin "seed.txt" b"seed\n"))
+  (val url (.as-uri origin))
+  (val state-dir (/ tmp-path "state"))
+  (val notes (/ tmp-path "notes.log"))
+  (.write-text notes "")
+  (<- settings dict (settings-of state-dir notes))
+  (val handlers [(state) (sync-time-handler) (reader settings) subprocess-handler os-file-handler env-translation])
+  (<- ready MirrorReady (with-handlers handlers (EnsureMirror url)))
+  (<- a str (committed origin "a.txt" b"a\n"))
+  (<- (sh origin "tag" "v1" a))
+  (val trace (/ tmp-path "git-trace.log"))
+  (.setenv monkeypatch "GIT_TRACE" (str trace))
+  (<- fetched FetchState (with-handlers handlers (FetchCommit ready.path a)))
+  (.delenv monkeypatch "GIT_TRACE")
+  (assert (= fetched FetchState.FETCHED) fetched)
+  (val fetches (lfor line (.splitlines (.read-text trace)) :if (and (in "built-in: git" line) (in " fetch " line)) line))
+  (assert (and fetches (all (gfor line fetches (in "--no-tags" line)))) fetches)
+  (<- tags str (sh (Path ready.path) "tag" "--list"))
+  (assert (not-in "v1" tags) tags))

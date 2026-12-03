@@ -4,8 +4,10 @@
 ;; 依存のキーの違う root から .pyc を引き継ぐと、木の外の macro の提供元(venv の doeff-hy など)の変わった展開を照らさずに残してしまう。
 (require doeff-hy.macros [deftest defk val <-])
 (import doeff_cluster [env-key RuntimeEnv])
-(import doeff_cluster._worker.core.env_prepare [inherit-trees])
-(import doeff_cluster._worker.intent.env_prepare_model [PrepareRequest KnownRoot])
+(import dataclasses [replace])
+(import doeff_cluster._worker.core.env_prepare [inherit-trees inherit-same-commits])
+(import doeff_cluster._worker.protocol.env_translation [compile-argv fetch-argv])
+(import doeff_cluster._worker.intent.env_prepare_model [BytecodeTree PrepareRequest KnownRoot])
 (import tests.env_fixtures [LOCK HY-2-LOCK env-of])
 
 (setv PLATFORM "linux-x86_64")
@@ -61,3 +63,35 @@
   (<- request PrepareRequest (request-of new #(same newer)))
   (<- inherits dict (inherit-trees request))
   (assert (= inherits {}) inherits))
+
+
+(deftest test-a-tree-whose-commit-matches-its-source-is-named-same-commit-and-rides-into-the-command
+  ;; 失敗ケース(2026-11-24): 読み専用の mount で置いた依存の repo の木は root ごとに device(st_dev)が違い、写し元と同じ commit でも同じ
+  ;; inode に見えない。焼く道具は依存の repo の全 module を写し元から変わった物と読み、業務の木の全部を照らしへ落とした。直した後は、写し元の
+  ;; root の宣言と commit が同じ repo を inherit-same-commits が名指し、BytecodeTree の inherit-same から焼く道具の命令の
+  ;; `--inherit-same-commit 1` へ運ぶ(commit の違う repo は空 — 今までどおり file の同じさで見分ける)。
+  (<- old RuntimeEnv (env-of "a1" "l1" LOCK))
+  (<- new RuntimeEnv (env-of "a2" "l1" LOCK))
+  (<- before KnownRoot (known-of old "/state/roots/k1" 1))
+  (<- request PrepareRequest (request-of new #(before)))
+  (<- sames frozenset (inherit-same-commits request))
+  (assert (= sames (frozenset #("lib"))) sames)
+  (<- unchanged PrepareRequest (request-of old #((known-of old "/state/roots/k0" 1))))
+  (<- both frozenset (inherit-same-commits unchanged))
+  (assert (= both (frozenset #("app" "lib"))) both)
+  (val trees #((BytecodeTree :tree "/s/roots/k/app" :roots #(".") :declared True :inherit "/state/roots/k1/app")
+               (BytecodeTree :tree "/s/roots/k/lib" :roots #(".") :declared False :inherit "/state/roots/k1/lib" :inherit-same True)))
+  (<- argv tuple (compile-argv "uv" "/w/code_prepare.hy" "/s/roots/k/app" trees #() None ""))
+  (val pairs (tuple (gfor #(a b) (zip (cut argv 0 -1) (cut argv 1 None)) :if (= a "--inherit-same-commit") b)))
+  (assert (= pairs #("" "1")) argv)
+  (<- bare tuple (compile-argv "uv" "/w/code_prepare.hy" "/s/roots/k/app" (tuple (gfor t trees (replace t :inherit-same False))) #() None ""))
+  (assert (not-in "--inherit-same-commit" bare) bare))
+
+
+(deftest test-the-commit-fetch-of-the-mirror-asks-for-no-tags
+  ;; 失敗ケース(2026-11-24): commit 1 つの git fetch が --no-tags を持たず、remote の約 2 万本の ref の広告を毎回受け取って照合した
+  ;; (静かな時 +1.15 秒)。commit 1 つの fetch は --no-tags で打つ(全部の head の取り直しは今までどおり)。
+  (<- commit tuple (fetch-argv "/m" (* "a" 40) True))
+  (assert (= commit #("-C" "/m" "fetch" "--quiet" "--no-tags" "origin" (* "a" 40))) commit)
+  (<- heads tuple (fetch-argv "/m" "+refs/heads/*:refs/heads/*" False))
+  (assert (not-in "--no-tags" heads) heads))

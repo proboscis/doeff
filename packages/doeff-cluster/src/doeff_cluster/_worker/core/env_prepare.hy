@@ -569,14 +569,31 @@
    入る dir(bytecode-roots)・宣言の根を持つかで木の問題の扱いが分かれる(bytecode-outcome)。写し元の木(inherit-trees)が在れば
    木ごとに添える(ADR-DOE-BUILD-002 R3c)。"
   (<- inherits dict (inherit-trees request))
+  (<- sames frozenset (if inherits (inherit-same-commits request) (frozenset)))
   (var trees #())
   (for [repo request.env.repos]
     (<- roots tuple (bytecode-roots request.env editable repo.name))
     (when roots
       (<- declared tuple (repo-roots request.env repo.name))
       (:= trees (+ trees #((BytecodeTree :tree (.format "{}/{}" request.root repo.name) :roots roots :declared (bool declared)
-                                         :inherit (.get inherits repo.name)))))))
+                                         :inherit (.get inherits repo.name)
+                                         :inherit-same (and (in repo.name inherits) (in repo.name sames))))))))
   trees)
+
+
+(defk inherit-same-commits [request]
+  {:pre [(: request PrepareRequest)] :post [(: % frozenset)] :tags {:context "worker" :role "judgment"}}
+  "写し元の木(inherit-trees)を持つ repo のうち、写し元の root の宣言の同じ repo と commit が同じ物の名を求めるため。同じ repo の同じ
+   commit の木は中身が commit で決まる(tree-source の註)ので、焼く道具は file の同じさを読まずに全部の source を写し元と同じ中身と
+   扱える — 読み専用の mount で置いた木は root ごとに device(st_dev)が違い、同じ inode に見えない(前は依存の repo の木の全部が
+   変わった物と読まれ、業務の木の全部が照らしへ落ちた — 2026-11-24)。写し元の root が決まらない repo・commit の違う repo は入れない
+   (今までどおり file の同じさで見分ける)。"
+  (var same (frozenset))
+  (for [repo request.env.repos]
+    (<- found (| tuple None) (source-root request repo))
+    (when (and (is-not found None) repo.commit (= (. (get found 1) commit) repo.commit))
+      (:= same (| same (frozenset #(repo.name))))))
+  same)
 
 
 (defk bytecode-outcome [trees report state]
