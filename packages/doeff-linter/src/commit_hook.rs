@@ -27,7 +27,8 @@
 //!
 //! The child linter has a limit per run (default 20 seconds; 0 means no limit), and the commit is stopped if it is exceeded (exit code 1;
 //! the limit is measured in the child's CPU seconds -- on a busy machine only the wall seconds stretch, and with no limit 0-hit commits were cut off every time.
-//! For a child that does not finish without using CPU, a wall backstop limit [limit x WALL_BACKSTOP_FACTOR] is kept, and on machines where the child's CPU seconds cannot be read [Macs
+//! For a stopped child, a backstop limit [limit x WALL_BACKSTOP_FACTOR] is kept that counts only the wall seconds while no thread of the child or its descendants is
+//! in state R [a child waiting for a CPU under cpu.max, cpu.idle, or a low weight is R and is not counted], and on machines where the child's CPU seconds cannot be read [Macs
 //! without /proc] it is measured in wall seconds -- the decision is in the one place cut_measure;
 //! original issue #2723). Previously it let the commit through when exceeded, merely writing in one line what had been passed without checking -- workers did not
 //! re-verify commits that passed. When stopping, it writes in one line which comparison, on which tree, which rules, and
@@ -394,24 +395,91 @@ pub enum Measure {
     Cpu,
     /// On a machine where the child's CPU seconds cannot be read (a Mac without /proc), the wall seconds exceeded the limit.
     Wall,
-    /// The CPU seconds are within the limit, but the wall seconds exceeded the backstop limit (limit x WALL_BACKSTOP_FACTOR) -- a child that does not finish without using CPU.
+    /// The CPU seconds are within the limit, but the stalled wall seconds (the wall seconds while no thread of the child or its descendants was in state R -- running or
+    /// waiting for a CPU) exceeded the backstop limit (limit x WALL_BACKSTOP_FACTOR) -- a child that is stopped (lock, I/O, network) rather than waiting for a CPU.
     WallBackstop,
 }
 
-/// The multiplier of the wall backstop limit that cuts off a child that does not finish without using CPU (how many times the CPU-seconds limit). A child within the CPU-seconds limit is not cut off by wall
-/// until a core's share on a busy machine falls below 1/4 (node-h has 36 cores and load 73, giving a share of about 1/2).
+/// The multiplier of the backstop limit that cuts off a stopped child (how many times the CPU-seconds limit). The backstop counts only the stalled wall seconds -- the
+/// time while no thread of the child or its descendants is in state R. A child that is runnable but waiting for a CPU (cpu.max throttling, cpu.idle yielding, a low
+/// cpu.weight or nice) stays in R, so a busy machine's CPU priorities do not count toward it (on a machine at load 60+ the old plain-wall backstop of
+/// 740 s cut children that measured 0 hits when run without a limit).
 pub const WALL_BACKSTOP_FACTOR: u32 = 4;
 
-/// Pure: the decision whether to cut off one child linter run -- wall = wall seconds since it was started, cpu = the child's CPU seconds (None on machines where it cannot be read),
-/// limit = the limit. If CPU seconds can be read, measure by CPU seconds and look at wall only for the backstop limit (limit x WALL_BACKSTOP_FACTOR). If not, measure by wall.
-pub fn cut_measure(wall: Duration, cpu: Option<Duration>, limit: Duration) -> Option<Measure> {
+/// Pure: the decision whether to cut off one child linter run -- wall = wall seconds since it was started, stalled = the stalled wall seconds (unrunnable_step),
+/// cpu = the child's CPU seconds (None on machines where it cannot be read), limit = the limit. If CPU seconds can be read, measure by CPU seconds and look at the
+/// stalled wall seconds only for the backstop limit (limit x WALL_BACKSTOP_FACTOR). If not, measure by wall.
+pub fn cut_measure(wall: Duration, stalled: Duration, cpu: Option<Duration>, limit: Duration) -> Option<Measure> {
     match cpu {
         Some(cpu) if cpu >= limit => Some(Measure::Cpu),
-        Some(_) if wall >= limit * WALL_BACKSTOP_FACTOR => Some(Measure::WallBackstop),
+        Some(_) if stalled >= limit * WALL_BACKSTOP_FACTOR => Some(Measure::WallBackstop),
         Some(_) => None,
         None if wall >= limit => Some(Measure::Wall),
         None => None,
     }
+}
+
+/// Pure: adds one sampling interval to the stalled wall seconds -- runnable = whether some thread of the child or its descendants was in state R at the sample
+/// (None when the tree could not be read: counted as stalled, so an unreadable tree falls back to the plain wall backstop).
+pub fn unrunnable_step(stalled: Duration, interval: Duration, runnable: Option<bool>) -> Duration {
+    match runnable {
+        Some(true) => stalled,
+        _ => stalled + interval,
+    }
+}
+
+/// Pure: the sum of unrunnable_step over a list of samples (interval, runnable).
+pub fn unrunnable_wall(samples: &[(Duration, Option<bool>)]) -> Duration {
+    samples.iter().fold(Duration::ZERO, |stalled, &(interval, runnable)| unrunnable_step(stalled, interval, runnable))
+}
+
+/// Pure: the state letter (the 3rd field) of the contents of /proc/<pid>/task/<tid>/stat -- counted from after the last ')' as in cpu_of_stat.
+pub fn state_of_stat(text: &str) -> Option<char> {
+    text[text.rfind(')')? + 1..].split_whitespace().next()?.chars().next()
+}
+
+/// Pure: whether a thread state counts as running for the backstop -- only R (running or waiting for a CPU; a thread throttled by cpu.max or yielding under
+/// cpu.idle is R). S, D, T, t, Z, I, X and the rest count as stopped.
+pub fn is_runnable_state(state: char) -> bool {
+    state == 'R'
+}
+
+/// Pure: the pids in the contents of /proc/<pid>/task/<tid>/children (space-separated).
+pub fn children_of_text(text: &str) -> Vec<u32> {
+    text.split_whitespace().filter_map(|word| word.parse().ok()).collect()
+}
+
+/// Whether some thread of the process tree rooted at pid is in state R (Linux with /proc only). None when the root's threads cannot be read; a descendant that exits
+/// while being read is skipped.
+#[cfg(target_os = "linux")]
+fn tree_runnable(pid: u32) -> Option<bool> {
+    let mut stack = vec![pid];
+    let mut root = true;
+    while let Some(pid) = stack.pop() {
+        let tasks = match std::fs::read_dir(format!("/proc/{}/task", pid)) {
+            Ok(tasks) => tasks,
+            Err(_) if root => return None,
+            Err(_) => continue,
+        };
+        root = false;
+        for task in tasks.flatten() {
+            let dir = task.path();
+            if let Ok(stat) = std::fs::read_to_string(dir.join("stat")) {
+                if state_of_stat(&stat).is_some_and(is_runnable_state) {
+                    return Some(true);
+                }
+            }
+            if let Ok(children) = std::fs::read_to_string(dir.join("children")) {
+                stack.extend(children_of_text(&children));
+            }
+        }
+    }
+    Some(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tree_runnable(_pid: u32) -> Option<bool> {
+    None
 }
 
 /// Pure: reads CPU seconds from the contents of /proc/<pid>/stat -- the sum of utime, stime, cutime, and cstime (fields 14 to 17 of the whole; the unit is USER_HZ = 1/100
@@ -459,7 +527,7 @@ pub fn unmeasured_line(unmeasured: &Unmeasured) -> String {
         Measure::Cpu => format!("cut off at the CPU-seconds limit of {} s", secs),
         Measure::Wall => format!("cut off at the wall limit of {} s (child CPU seconds cannot be read on this machine)", secs),
         Measure::WallBackstop => format!(
-            "cut off at the wall backstop limit of {} s ({} times the CPU-seconds limit of {} s; a child that does not finish without using CPU)",
+            "cut off at the stalled-wall backstop limit of {} s ({} times the CPU-seconds limit of {} s; counted only while no thread of the child or its descendants was running or waiting for a CPU -- a stopped child)",
             secs * u64::from(WALL_BACKSTOP_FACTOR),
             WALL_BACKSTOP_FACTOR,
             secs
@@ -570,12 +638,17 @@ pub fn run_linter(linter: &Path, cwd: &Path, run: &LintRun, timeout: Option<Dura
     };
     let stdout = reader(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
     let stderr = reader(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    let mut stalled = Duration::ZERO;
+    let mut sampled = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if let Some(limit) = timeout {
-                    if let Some(measure) = cut_measure(started.elapsed(), child_cpu(child.id()), limit) {
+                    let now = Instant::now();
+                    stalled = unrunnable_step(stalled, now - sampled, tree_runnable(child.id()));
+                    sampled = now;
+                    if let Some(measure) = cut_measure(started.elapsed(), stalled, child_cpu(child.id()), limit) {
                         let _ = child.kill();
                         let _ = child.wait();
                         return Measured::TimedOut(Cut { side: run.side, rules: run.rules.clone(), limit, measure });
@@ -1878,20 +1951,114 @@ mod tests {
             .contains("1 rule(s) (DOEFF016) applied on the tip tree (working tree) was cut off at the wall limit of 1 s (child CPU seconds cannot be read on this machine)"));
         let idle = Cut { side: Side::Tip, rules: ids(&["DOEFF016"]), limit: Duration::from_secs(2), measure: Measure::WallBackstop };
         assert!(unmeasured_line(&Unmeasured { what: "the staged files".to_string(), cut: idle })
-            .contains("cut off at the wall backstop limit of 8 s (4 times the CPU-seconds limit of 2 s"));
+            .contains("cut off at the stalled-wall backstop limit of 8 s (4 times the CPU-seconds limit of 2 s; counted only while no thread"));
     }
 
     /// If CPU seconds can be read, measure by CPU seconds -- a child that only stretched in wall time due to load (wall 9 seconds, CPU 3 seconds, limit 4 seconds) is not cut off, and it is cut off once CPU seconds
-    /// reach the limit. Wall looks only at the backstop limit (4 times the limit). Machines where it cannot be read measure by wall as before.
+    /// reach the limit. The backstop looks only at the stalled wall seconds (4 times the limit): a child at wall 100 s that was mostly runnable is not cut off.
+    /// Machines where CPU seconds cannot be read measure by wall as before.
     #[test]
-    fn commit_hook_cut_measure_reads_cpu_seconds_and_keeps_a_wall_backstop() {
+    fn commit_hook_cut_measure_reads_cpu_seconds_and_keeps_a_stalled_wall_backstop() {
         let s = Duration::from_secs;
-        assert_eq!(cut_measure(s(9), Some(s(3)), s(4)), None);
-        assert_eq!(cut_measure(s(5), Some(s(4)), s(4)), Some(Measure::Cpu));
-        assert_eq!(cut_measure(s(15), Some(s(1)), s(4)), None);
-        assert_eq!(cut_measure(s(16), Some(s(1)), s(4)), Some(Measure::WallBackstop));
-        assert_eq!(cut_measure(s(3), None, s(4)), None);
-        assert_eq!(cut_measure(s(4), None, s(4)), Some(Measure::Wall));
+        assert_eq!(cut_measure(s(9), s(0), Some(s(3)), s(4)), None);
+        assert_eq!(cut_measure(s(5), s(0), Some(s(4)), s(4)), Some(Measure::Cpu));
+        assert_eq!(cut_measure(s(100), s(15), Some(s(1)), s(4)), None);
+        assert_eq!(cut_measure(s(100), s(16), Some(s(1)), s(4)), Some(Measure::WallBackstop));
+        assert_eq!(cut_measure(s(16), s(16), Some(s(1)), s(4)), Some(Measure::WallBackstop));
+        assert_eq!(cut_measure(s(3), s(3), None, s(4)), None);
+        assert_eq!(cut_measure(s(4), s(0), None, s(4)), Some(Measure::Wall));
+    }
+
+    /// The stalled wall seconds add an interval only when no thread was R at the sample; an unreadable tree (None) counts as stalled (the plain wall backstop).
+    #[test]
+    fn commit_hook_unrunnable_wall_counts_only_samples_with_no_runnable_thread() {
+        let ms = Duration::from_millis;
+        assert_eq!(unrunnable_wall(&[]), Duration::ZERO);
+        assert_eq!(unrunnable_wall(&[(ms(20), Some(true)), (ms(20), Some(true))]), Duration::ZERO);
+        assert_eq!(unrunnable_wall(&[(ms(20), Some(true)), (ms(30), Some(false)), (ms(40), None)]), ms(70));
+        assert_eq!(unrunnable_step(ms(5), ms(20), Some(false)), ms(25));
+    }
+
+    /// The state letter is read after the last ')' (the name may hold ')' and spaces); only R counts as runnable; children lists are space-separated pids.
+    #[test]
+    fn commit_hook_thread_state_and_children_are_read_from_proc_text() {
+        assert_eq!(state_of_stat("4242 (doeff (lin) ter) R 1 4242"), Some('R'));
+        assert_eq!(state_of_stat("4243 (sh) S 1 4243"), Some('S'));
+        assert_eq!(state_of_stat("no paren"), None);
+        assert!(is_runnable_state('R'));
+        for stopped in ['S', 'D', 'T', 't', 'Z', 'I', 'X'] {
+            assert!(!is_runnable_state(stopped), "{}", stopped);
+        }
+        assert_eq!(children_of_text("12 34 56 \n"), vec![12, 34, 56]);
+        assert_eq!(children_of_text(""), Vec::<u32>::new());
+    }
+
+    /// The first CPU this process may run on (Cpus_allowed_list of /proc/self/status), for pinning a child and a competitor to the same CPU.
+    #[cfg(target_os = "linux")]
+    fn first_allowed_cpu() -> Option<u32> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let list = status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?.trim();
+        list.split(|c| c == ',' || c == '-').next()?.parse().ok()
+    }
+
+    /// Writes an executable child script into a fresh dir.
+    #[cfg(target_os = "linux")]
+    fn child_script(name: &str, body: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_dir(&std::env::temp_dir(), name).unwrap();
+        let script = dir.join("child.sh");
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, script)
+    }
+
+    /// A child that cannot get a CPU is not cut off by the backstop: its grandchild runs at nice 19 pinned (taskset) to the same CPU as a nice-0 busy loop, so it
+    /// stays runnable (R) while waiting. With a 250 ms CPU limit (backstop 1 s), it runs past twice the backstop in wall time and its report is read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn commit_hook_run_linter_does_not_cut_a_child_waiting_for_a_cpu() {
+        let cpu = first_allowed_cpu().expect("Cpus_allowed_list");
+        let mut busy = Command::new("taskset")
+            .args(["-c", &cpu.to_string(), "sh", "-c", "while :; do :; done"])
+            .spawn()
+            .expect("taskset is needed for this test");
+        let body = format!(
+            "#!/bin/sh\nexec taskset -c {} nice -n 19 bash -c 'while [ $SECONDS -lt 3 ]; do :; done; printf \"{{\\\"done\\\": true}}\"'\n",
+            cpu
+        );
+        let (dir, script) = child_script("doeff-linter-starved-child", &body);
+        let run = LintRun { side: Side::Tip, rules: ids(&["DOEFF016"]), args: Vec::new() };
+        let limit = Duration::from_millis(250);
+        let started = Instant::now();
+        let measured = run_linter(&script, &dir, &run, Some(limit));
+        let wall = started.elapsed();
+        let _ = busy.kill();
+        let _ = busy.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wall >= limit * WALL_BACKSTOP_FACTOR * 2, "the child ran only {:?}, not past twice the backstop", wall);
+        match measured {
+            Measured::Report(report) => assert_eq!(report["done"], true),
+            Measured::TimedOut(cut) => panic!("a child waiting for a CPU was cut off by {:?} after {:?}", cut.measure, wall),
+            Measured::Failed(reason) => panic!("the child failed: {}", reason),
+        }
+    }
+
+    /// A stopped child (sleeping, no thread in R) is still cut off by the backstop -- with a 250 ms CPU limit, at about 1 s of stalled wall time.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn commit_hook_run_linter_cuts_a_sleeping_child_at_the_backstop() {
+        let (dir, script) = child_script("doeff-linter-sleeping-child", "#!/bin/sh\nsleep 30\nprintf '{}'\n");
+        let run = LintRun { side: Side::Tip, rules: ids(&["DOEFF016"]), args: Vec::new() };
+        let limit = Duration::from_millis(250);
+        let started = Instant::now();
+        let measured = run_linter(&script, &dir, &run, Some(limit));
+        let wall = started.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        match measured {
+            Measured::TimedOut(cut) => assert_eq!(cut.measure, Measure::WallBackstop),
+            _ => panic!("a sleeping child was not cut off by the backstop"),
+        }
+        assert!(wall >= limit * WALL_BACKSTOP_FACTOR && wall < Duration::from_secs(10), "cut after {:?}", wall);
     }
 
     /// A child linter gets a small rayon pool unless the caller chose one -- an unset or empty RAYON_NUM_THREADS becomes CHILD_THREADS, a set value is kept.
