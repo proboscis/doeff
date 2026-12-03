@@ -1479,6 +1479,40 @@
   (assert (= (. (.row s.workers "w") boot) "new")))
 
 
+(deftest test-the-old-generation-heartbeat-writes-the-peak-of-the-task-it-runs-across-the-generation-change
+  ;; 失敗ケース: 旧い世代で始まった切り離した task が、新しい世代の名乗りの後に山 3,192 MiB まで伸びて終わったが、退いた世代の
+  ;; heartbeat(absorb-superseded-heartbeat)が測りの taskPeakMiB を捨て、行の山は 315 MiB のまま残った。
+  (val joined (! (beat (ClusterState :machine-compartments ROOMS) "w" 0 :boot "old")))
+  (val put (! (put-detached (get joined 0) "job-across" 0 :lease 10.0)))
+  (val id (get (get put 2) "task"))
+  (val early (get (! (call (get put 0) "POST" "/heartbeat" 1000
+                           {"name" "w" "provides" ["net"] "versions" V "boot" "old"
+                            "measured" (| (get ROOM-JSONS 10) {"taskPeakMiB" {id 315}})
+                            "statuses" [{"name" (+ "task/" id) "phase" "running" "detail" ""}]})) 0))
+  (assert (= (. (.row early.tasks id) peak-mib) 315) (.row early.tasks id))
+  ;; 新しい世代が名乗り、その世代に別の task を置く。
+  (val renewed (get (! (beat early "w" 6000 :boot "new")) 0))
+  (val put-new (! (put-detached renewed "job-new" 6000 :lease 10.0)))
+  (val new-id (get (get put-new 2) "task"))
+  (val placed-new (get (! (beat (get put-new 0) "w" 6500 :boot "new" :statuses [{"name" (+ "task/" new-id) "phase" "running" "detail" ""}])) 0))
+  (assert (= (. (.row placed-new.workers "w") boot) "new"))
+  ;; 退いた世代の heartbeat: 走っている task の山が伸びた(3,192 MiB)。今の世代の task の id を名乗っても、その行は書かない。
+  (val grown (get (! (call placed-new "POST" "/heartbeat" 7000
+                           {"name" "w" "provides" ["net"] "versions" V "boot" "old"
+                            "measured" (| (get ROOM-JSONS 10) {"taskPeakMiB" {id 3192 new-id 9999}})
+                            "statuses" [{"name" (+ "task/" id) "phase" "running" "detail" ""}]})) 0))
+  (assert (= (. (.row grown.tasks id) peak-mib) 3192) (.row grown.tasks id))
+  (assert (!= (. (.row grown.tasks new-id) peak-mib) 9999) (.row grown.tasks new-id))
+  (assert (= (. (.row grown.workers "w") boot) "new"))
+  ;; 退いた世代の終わりの報告と、終わった task の最後の山(刻みより小さい伸びでも終わりの山は書く — worker の log の山と同じ値)。
+  (val ended (get (! (call grown "POST" "/heartbeat" 8000
+                           {"name" "w" "provides" ["net"] "versions" V "boot" "old"
+                            "measured" (| (get ROOM-JSONS 10) {"taskPeakMiB" {id 3200}})
+                            "statuses" [{"name" (+ "task/" id) "phase" "finished" "result" "R" "detail" ""}]})) 0))
+  (val done (.row ended.tasks id))
+  (assert (= #(done.phase done.boot done.peak-mib) #("finished" "old" 3200)) done))
+
+
 (deftest test-the-generation-order-survives-a-coordinator-restart
   (val reply-24 (! (beat (ClusterState :machine-compartments ROOMS) "w" 0 :boot "old")))
   (var s (get reply-24 0))

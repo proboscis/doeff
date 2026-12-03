@@ -750,14 +750,17 @@
                                           :retired-statuses (.with-writes retired (tuple (gfor key stopped (TableWrite key None)))))))
 
 
-(defk task-peaks-noted [tasks worker measured]
-  {:pre [(: tasks (get Table TaskRecord)) (: worker str) (: measured (| MeasuredLoad None))] :post [(: % (get Table TaskRecord))]
+(defk task-peaks-noted [tasks worker measured [boot None]]
+  {:pre [(: tasks (get Table TaskRecord)) (: worker str) (: measured (| MeasuredLoad None)) (: boot (| str None))] :post [(: % (get Table TaskRecord))]
    :tags {:context "coordinator" :role "judgment"}}
   "worker の heartbeat の測りが名乗る task ごとの山(measured.task-peak-MiB — worker が task ごとに測った山。名乗らない前の版の worker は
    今の使い measured.task-memory-MiB)で、その worker の task の測った山(peak-mib)を書き直すため(measured_room の頭の註の余裕
    PEAK-STEP-MIB の訳): 置いた行は、山が無いか名乗りが山 + PEAK-STEP-MIB 以上の時だけ(伸びる task の行を heartbeat ごとに書かない)。
    終わった行(ENDED-PHASES)は、山を名乗る worker(終わった task の最後の山も名乗り続ける)の名乗りが山より大きい時に 1 度だけ(終わりの
-   山は worker の log の山と同じ値になる — 今の使いは終わった行を書かない)。測りの無い・task の山も使いも名乗らない heartbeat は表のまま。"
+   山は worker の log の山と同じ値になる — 今の使いは終わった行を書かない)。測りの無い・task の山も使いも名乗らない heartbeat は表のまま。
+   boot = 退いた世代の heartbeat の世代(absorb-superseded-heartbeat — 世代交代を跨いで走る切り離した task の山も、その世代の測りで書く):
+   与えた時は、その世代に置いた task(same-boot)の行だけを書く(退いた世代の名乗りが今の世代に置いた task の山を書き換えない)。
+   None = 今の世代の heartbeat(worker の名で絞るだけ)。"
   (when (is measured None)
     (return tasks))
   (val peaks-told (is-not measured.task-peak-MiB None))
@@ -767,6 +770,7 @@
   (val writes (tuple (gfor #(id peak) (.items told)
                            :setv t (.row tasks id)
                            :if (and (is-not t None) (= t.worker worker)
+                                    (or (is boot None) (same-boot t boot))
                                     (or (and (in t.phase PLACED-PHASES)
                                              (or (is t.peak-mib None) (>= peak (+ t.peak-mib PEAK-STEP-MIB))))
                                         (and peaks-told (in t.phase ENDED-PHASES)
@@ -2969,7 +2973,7 @@
                                                   :statuses (.with-writes adopted.observations.statuses
                                                                           #((TableWrite name (replace current-report
                                                                                                       :jobs (! (rows-with-known-exits current-report.jobs known)))))))))
-              name boot statuses now
+              name boot statuses now body.measured
               ;; 退いた世代の報告も今の世代の報告と同じ形で持つ(受け渡しの間、job を今動かしている process の行 — elder-statuses-after)。
               (! (worker-report statuses now body.endpoint known body.pod-ip))
               ;; 新しい世代が名乗った後に届いた退いた世代の heartbeat は、その世代がまだ動いている証拠(heard-elder-overlap — 2026-11-11)。
@@ -3071,13 +3075,15 @@
 
 
 (defn #^ ClusterState absorb-superseded-heartbeat [#^ ClusterState state #^ str name #^ str boot #^ tuple statuses #^ int now
-                                                  #^ WorkerReport report #^ (| bool None) [overlapped None]]
+                                                  #^ (| MeasuredLoad None) measured #^ WorkerReport report #^ (| bool None) [overlapped None]]
   "退いた世代の process がまだ走らせている切り離した task を最後まで見届けるため: その世代に置いた task の終わりの報告と
    lease の延長だけを写す。worker の名乗り(生存・label・容量・版・世代)・job の状態の報告・drain は今の世代の物なので触らない。
    その世代が走らせている入れ替えの job の組(SupersededRun — 旧い Pod の preStop が待つ・AL-D2)と、組の job の行(report — この
    heartbeat の報告を worker-report の形にした物)も書き直す(elder-runs-written)。report は止まりの判じの材料(退いた世代から最後に
-   受けた報告 — ClusterObservations.retired-statuses)にも置き直す(sweep-stopped-generations — 報告を続ける間は止まったと判じない)。"
-  (setv heard (replace state :tasks (heard-tasks state name statuses now boot False None)
+   受けた報告 — ClusterObservations.retired-statuses)にも置き直す(sweep-stopped-generations — 報告を続ける間は止まったと判じない)。
+   measured = この heartbeat の測り: その世代に置いた task の測った山(task-peaks-noted)だけを行へ書く(worker の測り・空きは今の世代の
+   物なので書かない — 世代交代を跨いで走った task の行の山が worker の log の山より小さいまま残った)。"
+  (setv heard (replace state :tasks (run (task-peaks-noted (heard-tasks state name statuses now boot False None) name measured boot))
                              :observations (replace state.observations
                                                     :retired-statuses (.with-writes state.observations.retired-statuses
                                                                                     #((TableWrite (elder-key name boot) report))))))
