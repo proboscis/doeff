@@ -122,10 +122,11 @@
   answer)
 
 
-(defk settled [revision]
-  {:pre [(: revision str)] :post [(: % CodeView)] :tags {:context "doeff-cluster-test" :role "program"}}
-  "版の準備が終わる(準備中でない)まで 0.1 秒ずつ観測し、その版の答えを返すため(上限 60 秒)。"
-  (val deadline (+ (time.monotonic) 60))
+(defk settled [revision [scale 1.0]]
+  {:pre [(: revision str) (: scale float)] :post [(: % CodeView)] :tags {:context "doeff-cluster-test" :role "program"}}
+  "版の準備が終わる(準備中でない)まで 0.1 秒ずつ観測し、その版の答えを返すため(上限 60 秒 × scale — 機体の込み具合の倍率
+   deadline-scale-factor・ADR-DOE-ENFORCE-001 R6)。"
+  (val deadline (+ (time.monotonic) (* 60 scale)))
   (var found None)
   (while (and (is found None) (< (time.monotonic) deadline))
     (<- views tuple (ObserveCode))
@@ -136,11 +137,11 @@
   found)
 
 
-(defk prepared [revision]
-  {:pre [(: revision str)] :post [(: % CodeView)] :tags {:context "doeff-cluster-test" :role "program"}}
-  "版の準備を求め、終わるまで待つため。"
+(defk prepared [revision [scale 1.0]]
+  {:pre [(: revision str) (: scale float)] :post [(: % CodeView)] :tags {:context "doeff-cluster-test" :role "program"}}
+  "版の準備を求め、終わるまで待つため(scale = 待ちの上限の倍率 — settled)。"
   (<- (PrepareCode revision None))
-  (<- view CodeView (settled revision))
+  (<- view CodeView (settled revision scale))
   view)
 
 
@@ -197,18 +198,21 @@
   (assert (= (lfor e (.iterdir cache) :if (in ".broken." e.name) e) [])))
 
 
-(deftest test-next-revision-is-prepared-without-the-ready-tree [tmp-path monkeypatch]
+(deftest test-next-revision-is-prepared-without-the-ready-tree [tmp-path monkeypatch code-prepare-pycache #^ float deadline-scale-factor]
   ;; 次の版も、前の完成品から引き継がずに(.pyc は source の中身で引く保存先から書く — #3858)同じ検めを通って完成品になる。
   (val store (/ tmp-path "store"))
   (.setenv monkeypatch "DOEFF_HY_CODE_STORE" (str store))
+  ;; 保存先は空なので、焼く道具自身の import の .pyc は先に書いた dir から読む(無いと子のたびに道具の Hy を source から compile し、
+  ;; 1 回 約 28 秒 — 込んだ日の回で上限を越えた)。焼く木の .pyc の置き先(木の __pycache__ と保存先)はこの値に依らない。
+  (.setenv monkeypatch "PYTHONPYCACHEPREFIX" (str code-prepare-pycache))
   (setv #(repo rev1) (! (make-repo tmp-path)) cache (/ tmp-path "cache"))
   (<- settings (code-settings repo cache HY))
-  (assert (= (. (! (run-codes settings (prepared rev1))) state) CodeState.READY))
+  (assert (= (. (! (run-codes settings (prepared rev1 deadline-scale-factor))) state) CodeState.READY))
   (.write-text (/ repo "pkg" "n.py") "Y = 2\n")
   (<- (git repo "add" "."))
   (<- (git repo "-c" "user.name=t" "-c" "user.email=t@t" "commit" "-q" "-m" "c2"))
   (<- rev2 (git repo "rev-parse" "HEAD"))
-  (setv view (! (run-codes settings (prepared rev2))))
+  (setv view (! (run-codes settings (prepared rev2 deadline-scale-factor))))
   (assert (= view.state CodeState.READY) view.detail)
   (setv marker (json.loads (.read-text (/ cache rev2 MARKER))))
   (assert (= (get marker "pycs") 3))

@@ -150,6 +150,36 @@ def job_child_code_store(tmp_path_factory: pytest.TempPathFactory) -> None:
     )
 
 
+@pytest.fixture(scope="session")
+def code_prepare_pycache(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """焼く道具(_worker/entry/code_prepare.hy)自身の import の .pyc を 1 度だけ書いた dir(子の PYTHONPYCACHEPREFIX に渡す)。
+
+    空の Hy の code の置き場(DOEFF_HY_CODE_STORE)で道具を起こす検は、根の conftest の固定(PYTHONDONTWRITEBYTECODE=1)の下で
+    source の隣にも置き場にも使える code が無く、道具の import(約 28 本の Hy の module)を子のたびに source から compile し直していた
+    (1 回 約 28 秒 — 負荷の高い日の回で 60 秒の上限を越えた)。ここで書ける子 1 本が小さな木で道具を起こし、道具の import の .pyc を
+    一時の dir へ書く(checkout へは書かない)。置き場はこの子だけの一時の dir で、検の置き場は空のまま(検が見る hardlink の置き場を
+    汚さない)。道具は焼く木の .pyc を --pycache-prefix の無い時は木の __pycache__ と置き場へ書くので、この dir を渡しても焼く先は変わらない
+    (tests/test_code_prepare_content_store.py の rig と同じ形)。
+
+    scope は session: Hy の file の検は Module の node の下に無いので、module の scope を取れない(served_coordinator と同じ)。
+    """
+    base = tmp_path_factory.mktemp("code-prepare-pycache")
+    prefix, tree = base / "pyc", base / "tree"
+    (tree / "pkg").mkdir(parents=True)
+    (tree / "pkg" / "__init__.py").write_text("")
+    (tree / "pkg" / "m.hy").write_text("(setv X 1)\n")
+    tool = Path(__file__).resolve().parents[1] / "src" / "doeff_cluster" / "_worker" / "entry" / "code_prepare.hy"
+    completed = subprocess.run(
+        [
+            "env", "-u", "PYTHONDONTWRITEBYTECODE", f"PYTHONPYCACHEPREFIX={prefix}", f"DOEFF_HY_CODE_STORE={base / 'store'}",
+            sys.executable, "-m", "hy", str(tool), "--revision", "warm", "--tree", str(tree), "--roots", ".", "--jobs", "1",
+        ],
+        capture_output=True, text=True, cwd=tree, timeout=300, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return prefix
+
+
 @pytest.fixture
 def start_warm_child(job_child_code_store: None) -> Callable[..., subprocess.Popen[bytes]]:
     """待ちの子を起こす関数(tests/warm_child_rig.launch)— 温めた Hy の code の置き場を env に渡すため、job_child_code_store を要求する。

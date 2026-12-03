@@ -97,7 +97,9 @@
 (val PYTHON "3.14.3t")
 (val WHEEL-NAME "doeff_vm-0.1.0-cp314-cp314t-linux_x86_64.whl")
 ;; 偽の uv: 呼ばれた引数と、子が継いだ VIRTUAL_ENV・UV_CACHE_DIR・DOEFF_BOOT_FROM_ROOT(引き継いだ先の script か)を log へ 1 行。sync は root の venv の python(検の python へ渡すだけ)・
-;; hy(引数を FAKE_HY_LOG へ 1 行書き、file を起こす時 = 焼く道具は検の python の hy へ渡す・-m で役を起こす時は継いだ DOEFF_WHEEL_CACHE・
+;; hy(引数を FAKE_HY_LOG へ 1 行書き、file を起こす時 = 焼く道具は検の python の hy へ渡す — 呼び手が FAKE_HY_PYCACHE を置いた時は
+;; それを PYTHONPYCACHEPREFIX にして、道具自身の import の .pyc を先に書いた dir から読む・uv sync の焼きの子には渡さない・
+;; -m で役を起こす時は継いだ DOEFF_WHEEL_CACHE・
 ;; DOEFF_HY_CODE_STORE を「start wheels=… code=…」の 1 行で書いて終わり 3 で止まる — 検の役の起動は
 ;; root の準備の後で落ちる)・Hy の dist-info と、uv と同じく末尾に改行の無い .pth(root そのもの・root の中の dir・root の外の dir・import の行だけの
 ;; 物)を置く。build は本物の build の口と同じ形(source の中身の鍵で DOEFF_WHEEL_CACHE の doeff-vm-<鍵>/ を引き、無ければ置き、--out-dir に
@@ -108,7 +110,7 @@
                 "  sync) site=.venv/lib/python3.14t/site-packages\n"
                 "        mkdir -p .venv/bin \"$site/hy-1.0.0.dist-info\"\n"
                 "        printf '#!/bin/sh\\nexec %s \"$@\"\\n' \"$FAKE_UV_PYTHON\" >.venv/bin/python\n"
-                "        printf '#!/bin/sh\\necho \"$*\" >>\"$FAKE_HY_LOG\"\\n[ \"$1\" != -m ] || { echo \"start wheels=${DOEFF_WHEEL_CACHE:-} code=${DOEFF_HY_CODE_STORE:-}\" >>\"$FAKE_HY_LOG\"; exit 3; }\\nexec %s -m hy \"$@\"\\n' \"$FAKE_UV_PYTHON\" >.venv/bin/hy\n"
+                "        printf '#!/bin/sh\\necho \"$*\" >>\"$FAKE_HY_LOG\"\\n[ \"$1\" != -m ] || { echo \"start wheels=${DOEFF_WHEEL_CACHE:-} code=${DOEFF_HY_CODE_STORE:-}\" >>\"$FAKE_HY_LOG\"; exit 3; }\\n[ -z \"${FAKE_HY_PYCACHE:-}\" ] || export PYTHONPYCACHEPREFIX=\"$FAKE_HY_PYCACHE\"\\nexec %s -m hy \"$@\"\\n' \"$FAKE_UV_PYTHON\" >.venv/bin/hy\n"
                 "        chmod 755 .venv/bin/python .venv/bin/hy\n"
                 "        printf '%s' \"$PWD\" >\"$site/_editable_impl_doeff.pth\"\n"
                 "        printf '%s/packages/doeff-cluster/src' \"$PWD\" >\"$site/_editable_impl_doeff_cluster.pth\"\n"
@@ -248,7 +250,7 @@
   ;; 同じ機体に同じ名の worker の 2 つの世代が並ぶ時(AL-D2): 世代ごとの state(gen/<世代>/state)を持つ新しい世代の準備も、分け合う dir
   ;; (shared — 起動の script が組んだ wheel の保存先)の wheel を組まずに使う。直す前は wheel の保存先を state の下に固定していたので、
   ;; 世代ごとの state では保存先が空で、新しい世代が Rust の wheel を組み直した(組んだ = BUILT)。
-  [tmp-path monkeypatch]
+  [tmp-path monkeypatch #^ float deadline-scale-factor]
   (<- made tuple (doeff-source tmp-path))
   (val src (get made 0))
   (<- uv Path (fake-uv tmp-path))
@@ -257,7 +259,7 @@
   (monkeypatch.setenv "PYTHONDONTWRITEBYTECODE" "1")
   (val booted (subprocess.run [sys.executable "-m" "doeff_cluster._worker.entry.boot_wheel" "--root" (str src)
                                "--state" (str shared) "--uv-cache" (str (/ shared "uv-cache")) "--uv" (str uv)]
-                              :capture-output True :text True :timeout 60))
+                              :capture-output True :text True :timeout (* 60 deadline-scale-factor)))
   (assert (= booted.returncode 0) booted.stderr)
   (val generation-state (/ tmp-path "gen" "pod-2" "state"))
   (<- ready (| WheelReady EnvFailure) (worker-wheel generation-state (/ shared "uv-cache") uv (str (/ src native-wheel.DOEFF-VM-SOURCE))
@@ -292,7 +294,7 @@
 
 ;; --- 2・3 保存先は build の口の 1 つ -------------------------------------------------------------------
 
-(deftest test-the-worker-uses-the-wheel-the-boot-had-the-backend-store [tmp-path monkeypatch]
+(deftest test-the-worker-uses-the-wheel-the-boot-had-the-backend-store [tmp-path monkeypatch #^ float deadline-scale-factor]
   (<- made tuple (doeff-source tmp-path))
   (val src (get made 0))
   (<- uv Path (fake-uv tmp-path))
@@ -302,7 +304,7 @@
   (monkeypatch.setenv "PYTHONDONTWRITEBYTECODE" "1")
   (val booted (subprocess.run [sys.executable "-m" "doeff_cluster._worker.entry.boot_wheel" "--root" (str src)
                                "--state" (str state-dir) "--uv-cache" (str (/ state-dir "uv-cache")) "--uv" (str uv)]
-                              :capture-output True :text True :timeout 60))
+                              :capture-output True :text True :timeout (* 60 deadline-scale-factor)))
   (assert (= booted.returncode 0) booted.stderr)
   (assert (.startswith booted.stdout "組んだ ") booted.stdout)
   (<- (out-path src booted.stdout))
@@ -338,40 +340,43 @@
   (assert (= ready.origin WheelOrigin.UNREPORTED) ready))
 
 
-(deftest test-the-boot-entry-takes-no-tree-hash-arguments [tmp-path]
+(deftest test-the-boot-entry-takes-no-tree-hash-arguments [tmp-path #^ float deadline-scale-factor]
   ;; 反例: 起動の入口は --mirror・--commit(git の tree hash を読む材料)を受けない — 自前の鍵の道が残れば受けて赤。
   (val booted (subprocess.run [sys.executable "-m" "doeff_cluster._worker.entry.boot_wheel" "--root" (str tmp-path)
                                "--mirror" (str tmp-path) "--commit" "HEAD" "--state" (str (/ tmp-path "state"))
                                "--uv-cache" (str (/ tmp-path "uv-cache"))]
-                              :capture-output True :text True :timeout 60 :env (| (dict os.environ) {"PYTHONDONTWRITEBYTECODE" "1"})))
+                              :capture-output True :text True :timeout (* 60 deadline-scale-factor) :env (| (dict os.environ) {"PYTHONDONTWRITEBYTECODE" "1"})))
   (assert (= booted.returncode 2) booted.stderr)
   (assert (in "unrecognized arguments" booted.stderr) booted.stderr))
 
 
 ;; --- 4 boot.sh の 2 回 --------------------------------------------------------------------------
 
-(defk boot-once [tmp sha [role "records"] * [writes-bytecode False] [given #()]]
-  {:pre [(: tmp Path) (: sha str) (: role str) (: writes-bytecode bool) (: given tuple)] :post [(: % subprocess.CompletedProcess)]}
+(defk boot-once [tmp sha [role "records"] * [writes-bytecode False] [given #()] [scale 1.0] [pycache None]]
+  {:pre [(: tmp Path) (: sha str) (: role str) (: writes-bytecode bool) (: given tuple) (: scale float) (: pycache (| Path None))]
+   :post [(: % subprocess.CompletedProcess)]}
   "image の起動の script を role の役(既定 records)で起こす(root の準備の後は、root の venv の偽の hy が役の起動を断るので落ちる)。
    writes-bytecode = 呼び手の PYTHONDONTWRITEBYTECODE を空にする(本番の Pod と同じ — 準備の間の Python に立てるのは boot.sh の受け持ち)。
-   given = 呼び手が足す環境変数の (名 値) の組の列(配備の env や、件をまたいで同じ dir を渡すテストの呼び手が置く値)。"
+   given = 呼び手が足す環境変数の (名 値) の組の列(配備の env や、件をまたいで同じ dir を渡すテストの呼び手が置く値)。
+   scale = 上限 60 秒の倍率(機体の込み具合の deadline-scale-factor — ADR-DOE-ENFORCE-001 R6)。pycache = 焼く道具自身の import の .pyc を
+   先に書いた dir(conftest の code-prepare-pycache — 偽の hy が焼く道具を起こす時だけ PYTHONPYCACHEPREFIX にする・None = 渡さない)。"
   (subprocess.run ["sh" BOOT-SH]
-                  :env (| (dict given) {"PATH" (+ (str (/ tmp "bin")) ":/usr/bin:/bin") "HOME" (str tmp) "ROLE" role
+                  :env (| (dict given) (if (is pycache None) {} {"FAKE_HY_PYCACHE" (str pycache)}) {"PATH" (+ (str (/ tmp "bin")) ":/usr/bin:/bin") "HOME" (str tmp) "ROLE" role
                         "WORK_DIR" (str (/ tmp "work")) "WORKER_DOEFF_COMMIT" sha "WORKER_DOEFF_URL" (str (/ tmp "doeff"))
                         "FAKE_UV_LOG" (str (/ tmp "uv.log")) "FAKE_HY_LOG" (str (/ tmp "hy.log"))
                         "FAKE_UV_PYTHON" sys.executable "PYTHONDONTWRITEBYTECODE" (if writes-bytecode "" "1")
                         ;; 呼び手の venv(uv build の子へ継がせない物)
                         "VIRTUAL_ENV" (str (/ tmp "caller-venv"))})
-                  :capture-output True :text True :timeout 60))
+                  :capture-output True :text True :timeout (* 60 scale)))
 
 
-(deftest test-boot-sh-builds-the-wheel-once-and-reuses-it [tmp-path]
+(deftest test-boot-sh-builds-the-wheel-once-and-reuses-it [tmp-path #^ float deadline-scale-factor]
   (<- made tuple (doeff-source tmp-path))
   (val sha (get made 2))
   (<- (fake-uv tmp-path))
   (val state-dir (str (/ tmp-path "work" "state")))
   (val python (str (/ tmp-path "work" "boot" "roots" sha ".venv" "bin" "python")))
-  (<- first subprocess.CompletedProcess (boot-once tmp-path sha))
+  (<- first subprocess.CompletedProcess (boot-once tmp-path sha :scale deadline-scale-factor))
   (assert (in "root を準備した" first.stderr) first.stderr)
   (assert (in "組んだ" first.stderr) first.stderr)
   ;; 焼く道具の無い root(この検の doeff の root)は焼かずに注記だけで準備を終える。
@@ -389,7 +394,7 @@
           once)
   ;; 2 回目: root だけを消す(同じ node の次の Pod が別の commit の root を持つ時と同じ)— 口が保存先の wheel を使い、組まない。
   (shutil.rmtree (/ tmp-path "work" "boot" "roots" sha))
-  (<- second subprocess.CompletedProcess (boot-once tmp-path sha))
+  (<- second subprocess.CompletedProcess (boot-once tmp-path sha :scale deadline-scale-factor))
   (assert (in "root を準備した" second.stderr) second.stderr)
   (assert (in "使った" second.stderr) second.stderr)
   (<- twice tuple (uv-log tmp-path))
@@ -417,13 +422,13 @@
   (assert (in (.format " cache={} " shared) (get builds 0)) builds))
 
 
-(deftest test-boot-sh-gives-the-uv-cache-of-the-caller-to-its-uv-children [tmp-path]
+(deftest test-boot-sh-gives-the-uv-cache-of-the-caller-to-its-uv-children [tmp-path #^ float deadline-scale-factor]
   ;; 起動の script は呼び手が置いた DOEFF_UV_CACHE_DIR を root の準備の uv の子(sync・build・pip)の UV_CACHE_DIR にする(置かなければ
   ;; 既定 $WORK_DIR/state/uv-cache — 上の 4 の検)。
   (<- made tuple (doeff-source tmp-path))
   (<- (fake-uv tmp-path))
   (val shared (/ tmp-path "shared-uv-cache"))
-  (<- done subprocess.CompletedProcess (boot-once tmp-path (get made 2) :given #(#("DOEFF_UV_CACHE_DIR" (str shared)))))
+  (<- done subprocess.CompletedProcess (boot-once tmp-path (get made 2) :given #(#("DOEFF_UV_CACHE_DIR" (str shared))) :scale deadline-scale-factor))
   (assert (in "root を準備した" done.stderr) done.stderr)
   (<- log tuple (uv-log tmp-path))
   (val children (lfor line log :if (.startswith line #("sync" "build" "pip")) line))
@@ -436,12 +441,12 @@
 (val STUB-ROOT-SCRIPT "echo \"root の script: from=$DOEFF_BOOT_FROM_ROOT\"\n")
 
 
-(deftest test-the-image-script-only-extracts-and-hands-over [tmp-path]
+(deftest test-the-image-script-only-extracts-and-hands-over [tmp-path #^ float deadline-scale-factor]
   ;; 宣言した commit の起動の script が名乗るだけの物なら、uv は 1 度も呼ばれない — image の script は展開と引き継ぎだけをする。
   (<- made tuple (doeff-source tmp-path STUB-ROOT-SCRIPT))
   (val sha (get made 2))
   (<- (fake-uv tmp-path))
-  (<- done subprocess.CompletedProcess (boot-once tmp-path sha))
+  (<- done subprocess.CompletedProcess (boot-once tmp-path sha :scale deadline-scale-factor))
   (assert (= done.returncode 0) done.stderr)
   (assert (in "root の script: from=1" done.stdout) #(done.stdout done.stderr))
   (<- log tuple (uv-log tmp-path))
@@ -451,24 +456,24 @@
   (assert (not (.exists (/ root ".doeff-boot-ready"))) "準備は引き継いだ先の受け持ち"))
 
 
-(deftest test-the-handed-over-script-prepares-whether-or-not-it-differs [tmp-path]
+(deftest test-the-handed-over-script-prepares-whether-or-not-it-differs [tmp-path #^ float deadline-scale-factor]
   ;; 引き継ぐ先の script が image の script と同じ中身(cmp が同じ)でも、違う中身でも、準備(uv sync・build・pip)は引き継いだ先がする。
   (for [#(name script) #(#("same" None) #("changed" (+ (.read-text (Path BOOT-SH)) "# 版の違う起動の script\n")))]
     (val tmp (/ tmp-path name))
     (.mkdir tmp)
     (<- made tuple (doeff-source tmp script))
     (<- (fake-uv tmp))
-    (<- done subprocess.CompletedProcess (boot-once tmp (get made 2)))
+    (<- done subprocess.CompletedProcess (boot-once tmp (get made 2) :scale deadline-scale-factor))
     (assert (in "root を準備した" done.stderr) #(name done.stderr))
     (<- log tuple (uv-log tmp))
     (assert (= (len log) 3) #(name log))
     (assert (all (gfor line log (.endswith line " from=1"))) #(name log))))
 
 
-(deftest test-drain-neither-extracts-nor-prepares [tmp-path]
+(deftest test-drain-neither-extracts-nor-prepares [tmp-path #^ float deadline-scale-factor]
   (<- made tuple (doeff-source tmp-path))
   (<- (fake-uv tmp-path))
-  (<- done subprocess.CompletedProcess (boot-once tmp-path (get made 2) "drain"))
+  (<- done subprocess.CompletedProcess (boot-once tmp-path (get made 2) "drain" :scale deadline-scale-factor))
   (assert (!= done.returncode 0) done.stderr)
   (assert (in "drain は準備しない" done.stderr) done.stderr)
   (<- log tuple (uv-log tmp-path))
@@ -478,13 +483,13 @@
 
 ;; --- 8・9・10 起動の root の bytecode -----------------------------------------------------------------
 
-(deftest test-boot-sh-bakes-the-entry-closure-of-the-new-root [tmp-path]
+(deftest test-boot-sh-bakes-the-entry-closure-of-the-new-root [tmp-path code-prepare-pycache #^ float deadline-scale-factor]
   (<- made tuple (doeff-source tmp-path :bake True))
   (val sha (get made 2))
   (<- (fake-uv tmp-path))
   ;; 呼び手は PYTHONDONTWRITEBYTECODE を立てない(本番の Pod と同じ)— uv の焼きの子が .pth の module を timestamp の方式で先に書くと、
   ;; 焼く道具がその .py を焼く物から外す(下の flags の断言が赤になる)。
-  (<- done subprocess.CompletedProcess (boot-once tmp-path sha :writes-bytecode True))
+  (<- done subprocess.CompletedProcess (boot-once tmp-path sha :writes-bytecode True :scale deadline-scale-factor :pycache code-prepare-pycache))
   (<- log tuple (uv-log tmp-path))
   (val syncs (lfor line log :if (.startswith line "sync") line))
   (assert (and (= (len syncs) 1) (in "--compile-bytecode" (get syncs 0))) #("uv sync が site-packages の .pyc を焼かない" log))
@@ -514,7 +519,7 @@
   (assert (= revision sha) bakes))
 
 
-(deftest test-boot-sh-writes-the-unchanged-bytecode-of-the-next-root-from-the-store [tmp-path]
+(deftest test-boot-sh-writes-the-unchanged-bytecode-of-the-next-root-from-the-store [tmp-path code-prepare-pycache #^ float deadline-scale-factor]
   ;; 失敗ケース(#3858): 1 file だけ変えた次の版の root は、変わっていない file の .pyc を source の中身で引く保存先
   ;; ($WORK_DIR/state/doeff-hy-code-store — 起動の script の既定)から置き(stored)、変えた file だけを焼く。置く先は保存先の 1 つの
   ;; file への hardlink で、前の root からは引き継がない(前の root が消えた・別の /work でも同じに効く — ADR-DOE-BUILD-002 R3・R6)。
@@ -523,7 +528,7 @@
   (val src (get made 0))
   (val sha1 (get made 2))
   (<- (fake-uv tmp-path))
-  (<- first subprocess.CompletedProcess (boot-once tmp-path sha1))
+  (<- first subprocess.CompletedProcess (boot-once tmp-path sha1 :scale deadline-scale-factor :pycache code-prepare-pycache))
   (<- first-line str (prepared-line first.stderr))
   (assert (in "rebuilt=" first-line) first.stderr)
   (assert (.is-dir (/ tmp-path "work" "state" "doeff-hy-code-store")) #("起動の script の既定の保存先に code が足されていない" first.stderr))
@@ -532,7 +537,7 @@
   (.write-text (/ src ROOT-CLUSTER changed-rel) changed-text :encoding "utf-8")
   (<- (git src "commit" "-q" "-a" "-m" "1 file を変える"))
   (<- sha2 str (git src "rev-parse" "HEAD"))
-  (<- second subprocess.CompletedProcess (boot-once tmp-path sha2))
+  (<- second subprocess.CompletedProcess (boot-once tmp-path sha2 :scale deadline-scale-factor :pycache code-prepare-pycache))
   (val root2 (/ tmp-path "work" "boot" "roots" sha2))
   (val store (/ tmp-path "work" "state" "doeff-hy-code-store"))
   (for [rel (gfor r BAKED :if (!= r changed-rel) r)]
@@ -577,12 +582,12 @@
 
 ;; --- 12 wheel の保存先は役の process へ export する --------------------------------------------------------
 
-(deftest test-boot-sh-exports-the-wheel-store-the-worker-derives [tmp-path]
+(deftest test-boot-sh-exports-the-wheel-store-the-worker-derives [tmp-path #^ float deadline-scale-factor]
   ;; 反例: boot.sh が DOEFF_WHEEL_CACHE を export しなければ、起こす役の process(偽の hy の -m)に保存先が届かず赤。呼び手が別の値を
   ;; 置いても、worker が state dir から導く保存先と同じ path になる。
   (<- made tuple (doeff-source tmp-path))
   (<- (fake-uv tmp-path))
-  (<- done subprocess.CompletedProcess (boot-once tmp-path (get made 2) :given #(#("DOEFF_WHEEL_CACHE" (str (/ tmp-path "elsewhere"))))))
+  (<- done subprocess.CompletedProcess (boot-once tmp-path (get made 2) :given #(#("DOEFF_WHEEL_CACHE" (str (/ tmp-path "elsewhere")))) :scale deadline-scale-factor))
   (assert (in "root を準備した" done.stderr) done.stderr)
   (<- calls tuple (hy-log tmp-path))
   (val starts (lfor c calls :if (.startswith c "start ") c))
@@ -608,7 +613,7 @@
   (tuple (gfor line (.splitlines stderr) :if (in NOT-MARKED line) line)))
 
 
-(deftest test-a-failed-bake-leaves-no-ready-mark-and-fails-the-prepare-role [tmp-path]
+(deftest test-a-failed-bake-leaves-no-ready-mark-and-fails-the-prepare-role [tmp-path #^ float deadline-scale-factor]
   ;; 失敗ケース: 焼く道具が非 0 で終わる木と、0 で終わるが数の行を書かない木。前の boot.sh は焼けなくても印を置き、役 prepare は 0 で
   ;; root の path を出した(版上げの Program が READY-MARK-INCOMPLETE で断り続ける root が残った)。
   (for [#(name tool) #(#("exits" TOOL-EXITS) #("silent" TOOL-SILENT))]
@@ -617,7 +622,7 @@
     (<- made tuple (doeff-source tmp :tool tool))
     (val sha (get made 2))
     (<- (fake-uv tmp))
-    (<- done subprocess.CompletedProcess (boot-once tmp sha "prepare"))
+    (<- done subprocess.CompletedProcess (boot-once tmp sha "prepare" :scale deadline-scale-factor))
     (assert (not (.exists (/ tmp "work" "boot" "roots" sha READY))) #(name "焼けなかった root に完成の印を置いた" done.stderr))
     (<- lines tuple (not-marked-lines done.stderr))
     (assert (= (len lines) 1) #(name "印を置かない理由の 1 行が無い" done.stderr))
@@ -626,7 +631,7 @@
     (assert (= (.strip done.stdout) "") #(name "準備の済まない root の path を出した" done.stdout))))
 
 
-(deftest test-a-passing-bake-or-nothing-to-bake-leaves-the-ready-mark [tmp-path]
+(deftest test-a-passing-bake-or-nothing-to-bake-leaves-the-ready-mark [tmp-path #^ float deadline-scale-factor]
   ;; 焼きが通る木(数の行を書いて 0)と、焼く物が無い木(焼く道具が root に無い — 失敗ではない)は今までどおり印を置き、役 prepare は
   ;; 0 で root の path を出す。
   (for [#(name tool) #(#("passes" TOOL-PASSES) #("nothing" None))]
@@ -635,7 +640,7 @@
     (<- made tuple (doeff-source tmp :tool tool))
     (val sha (get made 2))
     (<- (fake-uv tmp))
-    (<- done subprocess.CompletedProcess (boot-once tmp sha "prepare"))
+    (<- done subprocess.CompletedProcess (boot-once tmp sha "prepare" :scale deadline-scale-factor))
     (val root (/ tmp "work" "boot" "roots" sha))
     (assert (= done.returncode 0) #(name done.stderr))
     (assert (.is-file (/ root READY)) #(name "焼きが通った root に完成の印が無い" done.stderr))
@@ -645,14 +650,14 @@
     (assert (in "root を準備した" done.stderr) #(name done.stderr))))
 
 
-(deftest test-a-role-that-keeps-starting-starts-on-an-unmarked-root-and-the-next-boot-rebuilds-its-venv [tmp-path]
+(deftest test-a-role-that-keeps-starting-starts-on-an-unmarked-root-and-the-next-boot-rebuilds-its-venv [tmp-path #^ float deadline-scale-factor]
   ;; 起動を続ける役(records)は焼けなかった root のまま起動する(偽の hy の -m の行)。drain は印の無い root でも venv の hy を使い、
   ;; 組み直さない。印の無い root の次の起動は .venv を組み直す(前の venv に置いた file が消え、uv sync がもう 1 回)。
   (<- made tuple (doeff-source tmp-path :tool TOOL-EXITS))
   (val sha (get made 2))
   (<- (fake-uv tmp-path))
   (val root (/ tmp-path "work" "boot" "roots" sha))
-  (<- first subprocess.CompletedProcess (boot-once tmp-path sha))
+  (<- first subprocess.CompletedProcess (boot-once tmp-path sha :scale deadline-scale-factor))
   (assert (not (.exists (/ root READY))) #("焼けなかった root に完成の印を置いた" first.stderr))
   (<- lines tuple (not-marked-lines first.stderr))
   (assert (= (len lines) 1) first.stderr)
@@ -660,10 +665,10 @@
   (assert (= (len (lfor c calls :if (.startswith c "start ") c)) 1) #("起動を続ける役が起動していない" calls first.stderr))
   (val left (/ root ".venv" "left-by-the-first-boot"))
   (.touch left)
-  (<- drained subprocess.CompletedProcess (boot-once tmp-path sha "drain"))
+  (<- drained subprocess.CompletedProcess (boot-once tmp-path sha "drain" :scale deadline-scale-factor))
   (assert (in "venv の hy をそのまま使う" drained.stderr) #("drain が印の無い root の venv を使わない" drained.stderr))
   (assert (.exists left) "drain が venv を組み直した")
-  (<- second subprocess.CompletedProcess (boot-once tmp-path sha))
+  (<- second subprocess.CompletedProcess (boot-once tmp-path sha :scale deadline-scale-factor))
   (assert (not (.exists left)) #("印の無い root の次の起動が .venv を組み直していない" second.stderr))
   (assert (not-in "準備済み" second.stderr) second.stderr)
   (<- log tuple (uv-log tmp-path))
