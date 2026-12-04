@@ -87,6 +87,7 @@ The channels a wrapper reads are fixed when it is built (``_Plan.channels`` is t
 """
 
 import logging
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -815,6 +816,16 @@ def _started_gaps_told(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
         if taken is True:
             handed = (*handed, start.channel)
         else:
+            if start.hand_over:
+                # A miss on a hand-over channel makes every reader there read again: the one line names the process,
+                # so the start that found no clean end (and so the end that left none) can be found in the logs.
+                _logger.warning(
+                    "source %r (pid %d): no clean end was left on %s (%s): a start gap is told there",
+                    plan.source,
+                    os.getpid(),
+                    start.channel,
+                    "the broker is unreachable" if isinstance(taken, BrokerUnreachable) else "none to take",
+                )
             gaps.mark(start.channel, start.kept)
     if handed:
         _logger.info(
@@ -909,7 +920,17 @@ def _handover_left(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
     """At a normal end with no gap left marked, leave word of the clean end on every start channel
     (``LeaveHandover``), so the next start there tells no gap. A channel still marked has a gap not told: nothing is
     left anywhere, and the next start tells it. What the broker cannot take is not left either (the same)."""
-    if not gaps._mut_channels:
+    if gaps._mut_channels:
+        handing = tuple(start.channel for start in plan.start_channels() if start.hand_over)
+        if handing:
+            _logger.warning(
+                "source %r (pid %d): ends with a gap still marked on %s: no clean end is left on %s",
+                plan.source,
+                os.getpid(),
+                ", ".join(sorted(gaps._mut_channels)),
+                ", ".join(handing),
+            )
+    else:
         for start in plan.start_channels():
             if not start.hand_over:
                 continue

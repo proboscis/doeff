@@ -185,3 +185,23 @@ def test_a_route_that_does_not_hand_over_tells_the_gap_after_a_clean_end_and_ask
     heard = run_on_virtual_clock(_first_heard_after_restart(broker, plain_sender(_ends_note())))
     assert heard == SourceMissed("law-reader", CHANNEL)
     assert asked == []
+
+
+def test_a_start_that_finds_no_clean_end_names_itself_in_one_warning(caplog: pytest.LogCaptureFixture) -> None:
+    # Every miss makes every reader of the channel read again: the start that missed says so in one warning line that
+    # names the source and the process, so the restart behind a gap can be found in the logs of the jobs.
+    broker = MemoryBroker()
+    with caplog.at_level("WARNING", logger="doeff_events._handlers.notice_events"):
+        run_on_virtual_clock(_sender(broker, Pure(None)))
+    misses = [r.getMessage() for r in caplog.records if "no clean end was left" in r.getMessage()]
+    assert len(misses) == 1, misses
+    assert repr(SENDER) in misses[0] and CHANNEL in misses[0] and "none to take" in misses[0], misses
+
+
+def test_a_start_that_takes_a_clean_end_warns_nothing(caplog: pytest.LogCaptureFixture) -> None:
+    broker = MemoryBroker()
+    run_on_virtual_clock(_sender(broker, Pure(None)))
+    before = len(caplog.records)
+    with caplog.at_level("WARNING", logger="doeff_events._handlers.notice_events"):
+        run_on_virtual_clock(_sender(broker, Pure(None)))
+    assert [r.getMessage() for r in caplog.records[before:]] == []
