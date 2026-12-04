@@ -6627,3 +6627,70 @@ fn lower_layer_uses_are_not_judged_without_the_declaration() {
     assert!(keys(&report, "DOEFF174").is_empty(), "{:?}", keys(&report, "DOEFF174"));
     assert!(report["rules"].as_array().unwrap().iter().any(|r| r["rule"] == "DOEFF174" && r["wired"] == false), "{}", report["rules"]);
 }
+
+/// One table-driven counterexample deftest per service (ADR R2 as revised on 2026-11-15): the broken handlers of every clause are rows of one `val`
+/// table, and a single deftest walks the table either through `:params` or a `for` loop. `form` = the deftest's shape, `rows` = the table rows
+/// (each is a broken handler that claims one clause). DOEFF164 and 167 follow the edges from the one deftest through the table to each broken handler,
+/// so neither asks for a separate deftest per clause.
+fn table_driven_counterexample_repo(form: &str, rows: &[&str]) -> tempfile::TempDir {
+    let table = format!("(val BREAKS [{}])\n", rows.join(" "));
+    let deftest = match form {
+        "params" => "(deftest test-billing-breaks [broken] {:params {\"broken\" BREAKS}} (with-handlers [broken] (run)))\n",
+        "for" => "(deftest test-billing-breaks [] (for [broken BREAKS] (with-handlers [broken] (run))))\n",
+        other => panic!("unknown form {}", other),
+    };
+    let test_file = format!(
+        "(import app.billing.intent.effects [Charge Refund])\n(import app.billing.entry.main [run])\n\
+         (defhandler broken-charge (Charge [] (resume 0)))\n(defhandler broken-refund (Refund [] (resume 0)))\n{}{}",
+        table, deftest
+    );
+    let files = [
+        ("app/foundation/host.hy", tags("shared", "foundation") + "(defk with-host [body] body)\n"),
+        ("app/billing/intent/effects.hy", "(import doeff [EffectBase])\n(defclass Charge [EffectBase])\n(defclass Refund [EffectBase])\n".to_string()),
+        ("app/billing/entry/main.hy", tags("billing", "entry") + "(import app.billing.intent.effects [Charge Refund])\n(defk run [] (Charge) (Refund))\n"),
+        ("app/billing/tests/test_breaks.hy", test_file),
+        (
+            "tables/COUNTEREXAMPLES/charge.txt",
+            "app/billing/tests/test_breaks.hy::broken-charge::app.billing.intent.effects.Charge\nA charge that returns 0\nbreaks: billing::B1\n".to_string(),
+        ),
+        (
+            "tables/COUNTEREXAMPLES/refund.txt",
+            "app/billing/tests/test_breaks.hy::broken-refund::app.billing.intent.effects.Refund\nA refund that returns 0\nbreaks: billing::B2\n".to_string(),
+        ),
+    ];
+    let dir = world_repo_with(&files, "", "[\"DOEFF143\", \"DOEFF164\", \"DOEFF167\"]");
+    let arch_path = dir.path().join("architecture.hy");
+    let fakes = ":foundation foundation\n  :verification-environment \"sim\"\n  :business-fakes {:simulation [\"app/sim/**\"] :assembly [\"app/*/entry/**\"] \
+                 :tests [\"**/tests/**\"] :production [\"app/**\"] :business-modules [\"app.billing\"] :counterexamples \"tables/COUNTEREXAMPLES\"}";
+    let text = std::fs::read_to_string(&arch_path).unwrap().replace(":foundation foundation", fakes).replace(
+        "(defservice billing \"Billing\" {:layers [core entry]})",
+        "(defservice billing \"Billing\" {:layers [core entry] :clauses [\"B1\" \"B2\"]})",
+    );
+    assert!(text.contains(":clauses [\"B1\" \"B2\"]"), "billing's declaration cannot be replaced:\n{}", text);
+    std::fs::write(&arch_path, text).unwrap();
+    dir
+}
+
+/// The one table-driven deftest covers every clause: green for DOEFF164 and 167 in both shapes (`:params` and `for`), with no deftest per clause.
+#[test]
+fn one_table_driven_counterexample_deftest_per_service_is_green() {
+    for form in ["params", "for"] {
+        let dir = table_driven_counterexample_repo(form, &["broken-charge", "broken-refund"]);
+        let (_, report) = editor(dir.path());
+        assert_eq!(report["errors"], serde_json::json!([]), "{}: {}", form, report["errors"]);
+        assert!(keys(&report, "DOEFF164").is_empty(), "{}: {}", form, report);
+        assert!(keys(&report, "DOEFF167").is_empty(), "{}: {}", form, report);
+    }
+}
+
+/// Counterexample: dropping a row from the table leaves its clause without a reaching deftest — DOEFF167 is red for that clause only,
+/// while DOEFF164 stays green (the service still has one counterexample).
+#[test]
+fn a_clause_whose_row_is_dropped_from_the_table_is_red() {
+    for form in ["params", "for"] {
+        let dir = table_driven_counterexample_repo(form, &["broken-charge"]);
+        let (_, report) = editor(dir.path());
+        assert!(keys(&report, "DOEFF164").is_empty(), "{}: {}", form, report);
+        assert_eq!(keys(&report, "DOEFF167"), vec!["architecture.hy::DOEFF167::billing::B2"], "{}: {}", form, report);
+    }
+}
