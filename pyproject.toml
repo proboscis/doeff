@@ -325,6 +325,14 @@ tests = [
     "tests/test_public_api_known_violations.py::test_the_known_table_only_shrinks_from_its_first_version",
 ]
 
+# Changes to the fixed baseline of the only-shrinks check pay for the check that it is the recorded file and for the only-shrinks check that reads it.
+[[tool.doeff.contract-tests]]
+prefix = "tests/data/public_api_known_violations_baseline.json"
+tests = [
+    "tests/test_public_api_known_violations.py::test_the_baseline_file_is_the_recorded_one",
+    "tests/test_public_api_known_violations.py::test_the_known_table_only_shrinks_from_its_first_version",
+]
+
 # Changes to the README header GIF and the example files shown in it (tools/readme_demo/digest.py and handlers.py) pay for checks that the example runs on current doeff,
 # that the GIF's 4 lines give the same answer as `python -m doeff demo`, and that the GIF stays within the target size. The examples are read by path, so import
 # reverse-dependencies do not select them (changes to doeff/cli/demo.py are selected by reverse-dependency, since the check imports demo).

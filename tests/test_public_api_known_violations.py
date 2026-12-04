@@ -14,8 +14,10 @@ by the key (module that shows the name, name). A submodule whose name does not s
    (the old door is closed — there is no definition to compare against). Adding a different definition to the root stays red.
 3. Table shape: every package of the inventory (the dirs under packages/ other than the parts inside doeff) is listed exactly once, with a scope of a defined value, and names are
    sorted and not duplicated within a group. The violations table has no allowed groups (allowed things live only in the allowed table, so the violations table can be empty).
-4. The violations table only shrinks: a name in a table "names" group must be a name present in the version at the commit that added this table (the first version in git history). A submodule
-   row must be one present in the version at the commit that added the submodule rows to the table. A violation that can only be added goes in "added names", with a reason written
+4. The violations table only shrinks: a name in a table "names" group must be a name present in the version at the commit that added this table (the first version). A submodule
+   row must be one present in the version at the commit that added the submodule rows to the table. Both versions are read from the fixed
+   baseline file tests/data/public_api_known_violations_baseline.json, not from git history (a history rewrite replaced rows of the old versions and
+   broke the reading — the check runs the same in a copy without .git); the baseline is never edited and its sha256 is pinned. A violation that can only be added goes in "added names", with a reason written
    one line each.
 5. Failure cases: build a throwaway package and confirm with the same matching that effects and handlers alone are green, adding one violation is red, removing it is green, fixing it but leaving it in the table is
    red, writing it in "added names" with a reason is green, adding a submodule without _ is red, moving a name from a submodule to the entry point is green
@@ -70,6 +72,7 @@ from __future__ import annotations
 
 import ast
 import collections
+import hashlib
 import importlib.util
 import json
 import os
@@ -88,6 +91,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 TABLE = ROOT / "tests" / "data" / "public_api_known_violations.json"
 ALLOWED = ROOT / "tests" / "data" / "public_api_allowed.json"
+#: Fixed counterpart of the only-shrinks check (the table's first version and the version that first added submodule rows).
+BASELINE = ROOT / "tests" / "data" / "public_api_known_violations_baseline.json"
+#: sha256 of BASELINE — the baseline is never edited.
+BASELINE_SHA256 = "78c9849ed818d6455925f85754b7f5efc777322338a865bebdd8d7483dea3b08"
 #: The inventory kinds that are outside the rule (outside effects and handlers).
 OUTSIDE_KINDS = frozenset({"other", "unclassified"})
 #: Scope of a package. Names of a package out of scope are not matched (it needs a basis).
@@ -764,90 +771,44 @@ def allowed_problems(allowed: AllowedTable, table: KnownTable) -> list[str]:
     ]
 
 
-def grown_names(
-    first: KnownTable, current: KnownTable, first_submodules: KnownTable | None = None
-) -> list[tuple[str, str, str]]:
-    """Names in the current "names" groups that are not in the "names" groups of the first version (where the table has grown).
+class Baseline(NamedTuple):
+    """The fixed counterpart of the only-shrinks check (tests/data/public_api_known_violations_baseline.json)."""
 
-    Public submodule rows are compared with the version at which the submodule rows were added to the table (first_submodules). While that version does not exist yet (before the commit
-    that adds submodule rows), they are not compared.
+    #: (package dir, module, name) of the "names" groups of the table's first version, without public submodule rows.
+    names: frozenset[tuple[str, str, str]]
+    #: (package dir, SUBMODULE, import name) of the version that first added public submodule rows.
+    submodules: frozenset[tuple[str, str, str]]
+
+
+def read_baseline(path: Path = BASELINE) -> Baseline:
+    """The baseline file as sets of keys. It is a file of the repo, so the check reads no git history (a rewritten history or
+    a copy without .git reads the same counterpart)."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return Baseline(
+        names=frozenset(
+            (package_dir, module, name)
+            for package_dir, modules in data["names"].items()
+            for module, names in modules.items()
+            for name in names
+        ),
+        submodules=frozenset(
+            (package_dir, SUBMODULE, name)
+            for package_dir, names in data["submodule_names"].items()
+            for name in names
+        ),
+    )
+
+
+def grown_names(baseline: Baseline, current: KnownTable) -> list[tuple[str, str, str]]:
+    """Names in the current "names" groups that are not in the baseline (where the table has grown).
+
+    Rows other than public submodule rows are compared with the first version's names, public submodule rows with the
+    version that first added submodule rows.
     """
     listed = listed_names(current)
-    names = {row for row in listed if row[1] != SUBMODULE} - listed_names(first)
-    submodules = (
-        {row for row in listed if row[1] == SUBMODULE} - listed_names(first_submodules)
-        if first_submodules is not None
-        else set()
-    )
+    names = {row for row in listed if row[1] != SUBMODULE} - baseline.names
+    submodules = {row for row in listed if row[1] == SUBMODULE} - baseline.submodules
     return sorted(names | submodules)
-
-
-def _git(*arguments: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(ROOT), *arguments], capture_output=True, text=True, check=True
-    ).stdout
-
-
-# The keys of the table before it was written in English (2026-11-05): versions read from git history are read with the
-# current keys, so the only-shrinks comparison keeps reading the first version.
-_KEYS_BEFORE_ENGLISH: dict[str, str] = {
-    "\u8aac\u660e": "description",
-    "\u7bc4\u56f2": "scope",
-    "\u540d": "names",
-    "\u8db3\u3057\u305f\u540d": "added_names",
-    "\u8a33": "reason",
-}
-
-
-def _with_current_keys(value: object) -> object:
-    """A table version read from git history, with the keys it had before the English rewrite renamed to the current ones."""
-    # Do not write a match statement: the commit hook's semgrep cannot read a match statement as syntax.
-    if isinstance(value, dict):
-        return {_KEYS_BEFORE_ENGLISH.get(key, key): _with_current_keys(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_with_current_keys(item) for item in value]
-    return value
-
-
-#: A whole row that the history rewrite of this repo replaced (rows of "added names" in the old versions).
-_REMOVED_ROW = "[removed]"
-
-
-def _version_at(commit: str, relative: str) -> KnownTable:
-    """The table at a commit. Rows the history rewrite replaced with ``[removed]`` are left out (the line alone is not JSON)."""
-    kept = [line for line in _git("show", f"{commit}:{relative}").splitlines() if line.strip() != _REMOVED_ROW]
-    return _with_current_keys(json.loads("\n".join(kept)))
-
-
-def first_version() -> KnownTable | None:
-    """The version at the commit that added the known table (the first version in git history). None while it is not yet committed."""
-    relative = TABLE.relative_to(ROOT).as_posix()
-    added = _git("log", "--diff-filter=A", "--format=%H", "--", relative).split()
-    if not added:
-        assert not _git("ls-files", "--", relative).strip(), (
-            f"{relative} is tracked but the commit that added it is not in the history — the counterpart for the only-shrinks comparison cannot be read"
-        )
-        return None
-    return _version_at(added[-1], relative)
-
-
-def first_submodule_version() -> KnownTable | None:
-    """The version at the commit that added public submodule rows to the known table (the first version in which the row's field string appears in history). None if there is none yet."""
-    relative = TABLE.relative_to(ROOT).as_posix()
-    marker = json.dumps(SUBMODULE)
-    added = _git("log", "--format=%H", "-S", marker, "--", relative).split()
-    if not added:
-        committed = subprocess.run(
-            ["git", "-C", str(ROOT), "show", f"HEAD:{relative}"],
-            capture_output=True,
-            text=True,
-            check=False,
-        ).stdout
-        assert marker not in committed, (
-            f"{relative} has submodule rows in its committed version but the commit that added them is not in the history — the counterpart for the only-shrinks comparison cannot be read"
-        )
-        return None
-    return _version_at(added[-1], relative)
 
 
 @pytest.mark.timeout(_PROBE_SECONDS + 20)
@@ -875,15 +836,44 @@ def test_the_allowed_table_is_well_formed() -> None:
 
 
 def test_the_known_table_only_shrinks_from_its_first_version() -> None:
-    """The table's "names" groups only shrink from the version at the commit that added the table (a name that can only be added goes in "added names" with a reason)."""
-    first = first_version()
-    if first is None:
-        return
-    grown = grown_names(first, _read_table(), first_submodule_version())
+    """The table's "names" groups only shrink from the fixed baseline file (a name that can only be added goes in "added names"
+    with a reason)."""
+    grown = grown_names(read_baseline(), _read_table())
     assert not grown, (
-        "The known table's \"names\" groups have names not in the first version — the table only shrinks. A name that can only be added goes in \"added names\" with a reason:\n"
+        f"The known table's \"names\" groups have names not in the baseline {BASELINE.relative_to(ROOT)} — the table only"
+        " shrinks. A name that can only be added goes in \"added names\" with a reason:\n"
         + "\n".join(f"  {package_dir} {module}.{name}" for package_dir, module, name in grown)
     )
+
+
+def test_the_baseline_file_is_the_recorded_one() -> None:
+    """The baseline records two past versions of the table and is never edited (a name added to it would let the table grow
+    unseen), so its sha256 is pinned here."""
+    digest = hashlib.sha256(BASELINE.read_bytes()).hexdigest()
+    assert digest == BASELINE_SHA256, (
+        f"{BASELINE.relative_to(ROOT)} changed (sha256 {digest}) — the baseline is fixed; a name the table can only add goes"
+        " in \"added names\" of the table with a reason"
+    )
+
+
+def test_a_name_not_in_the_baseline_put_into_the_real_table_turns_red() -> None:
+    """With the real baseline and the real table, a name the baseline lacks put into the "names" groups is named by the check
+    (the real table as it is is green)."""
+    table = _read_table()
+    package_dir, entry = next(iter(table["packages"].items()))
+    module = "not_in_the_baseline"
+    grown_table = cast(
+        KnownTable,
+        {
+            **table,
+            "packages": {
+                **table["packages"],
+                package_dir: {**entry, "names": {**entry["names"], "Violation — example": {module: ["added"]}}},
+            },
+        },
+    )
+    assert grown_names(read_baseline(), table) == []
+    assert grown_names(read_baseline(), grown_table) == [(package_dir, module, "added")]
 
 
 # --- Submodules named like a name the entry point shows (ADR-DOE-API-001 R34) ---
@@ -2672,24 +2662,27 @@ def test_an_allowed_row_without_a_reason_is_not_well_formed() -> None:
 
 
 def test_a_name_put_into_the_listed_groups_turns_red() -> None:
-    """Adding a name that is not in the first version to the "names" groups makes the only-shrinks check name it (removing is green)."""
-    first = _fixture_table({FIXTURE_ROOT: ["a", "b"]})
-    assert grown_names(first, _fixture_table({FIXTURE_ROOT: ["a"]})) == []
-    assert grown_names(first, _fixture_table({FIXTURE_ROOT: ["a", "b", "c"]})) == [
+    """Adding a name that is not in the baseline to the "names" groups makes the only-shrinks check name it (removing is green)."""
+    baseline = Baseline(names=frozenset(listed_names(_fixture_table({FIXTURE_ROOT: ["a", "b"]}))), submodules=frozenset())
+    assert grown_names(baseline, _fixture_table({FIXTURE_ROOT: ["a"]})) == []
+    assert grown_names(baseline, _fixture_table({FIXTURE_ROOT: ["a", "b", "c"]})) == [
         (FIXTURE_DIR, FIXTURE_ROOT, "c")
     ]
 
 
 def test_a_submodule_row_put_into_the_table_after_it_had_submodule_rows_turns_red() -> None:
-    """Submodule rows only shrink from the version at which the submodule rows were added (even if a row was not in the first version, it is not read as grown if it is in that version)."""
-    first = _fixture_table({FIXTURE_ROOT: ["a"]})
+    """Submodule rows only shrink from the baseline's submodule rows (the version at which the submodule rows were added)."""
+    baseline = Baseline(
+        names=frozenset(listed_names(_fixture_table({FIXTURE_ROOT: ["a"]}))),
+        submodules=frozenset({(FIXTURE_DIR, SUBMODULE, f"{FIXTURE_ROOT}.x")}),
+    )
     with_submodules = _fixture_table({FIXTURE_ROOT: ["a"], SUBMODULE: [f"{FIXTURE_ROOT}.x"]})
-    assert grown_names(first, with_submodules, with_submodules) == []
-    assert grown_names(first, _fixture_table({FIXTURE_ROOT: ["a"]}), with_submodules) == []
+    assert grown_names(baseline, with_submodules) == []
+    assert grown_names(baseline, _fixture_table({FIXTURE_ROOT: ["a"]})) == []
     more = _fixture_table(
         {FIXTURE_ROOT: ["a"], SUBMODULE: [f"{FIXTURE_ROOT}.x", f"{FIXTURE_ROOT}.y"]}
     )
-    assert grown_names(first, more, with_submodules) == [
+    assert grown_names(baseline, more) == [
         (FIXTURE_DIR, SUBMODULE, f"{FIXTURE_ROOT}.y")
     ]
 
