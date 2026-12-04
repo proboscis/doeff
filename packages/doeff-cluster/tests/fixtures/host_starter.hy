@@ -39,26 +39,19 @@
            :retired-ms (if (= lifetime "retired") RETIRED-MS None)))
 
 
-(deff main []  ; cannot be a defk: 子の process の入口(`__main__` が素の関数として呼ぶ)
-  {:pre [] :post [(: % None)] :tags {:context "doeff-cluster-test" :role "main"}}
-  "worker の役の本体: 本番の組みで job を起こし、SIGKILL まで待つため。"
-  (setv #(state tree out pid-path) (cut sys.argv 1 5))
-  (val hy-command (str (/ (. (Path sys.executable) parent) "hy")))
-  (val settings (run-on-host-settings (Path state) hy-command))
-  (run-on-host-sync settings (started-and-held tree out pid-path))
+(defk held-on-host [state tree out pid-path]
+  {:pre [(: state str) (: tree str) (: out str) (: pid-path str)] :post [(: % None)] :tags {:context "doeff-cluster-test" :role "program"}}
+  "検の state dir に本番と同じ置き方の設定を作り(tests/host_rig の host-settings)、process-host と本物の答え手の下で job を起こして
+   待つため(tests/host_rig の run-on-host)。"
+  (<- settings HostSettings (host-settings (Path state) :hy-command (str (/ (. (Path sys.executable) parent) "hy")) :policy SHORT))
+  (<- (run-on-host settings (started-and-held tree out pid-path)))
   None)
 
 
-(deff run-on-host-settings [#^ Path state #^ str hy-command]  ; cannot be a defk: 入口が Program の外で設定を組む
-  {:pre [(: state Path) (: hy-command str)] :post [(: % HostSettings)] :tags {:context "doeff-cluster-test" :role "entry"}}
-  "検の state dir に本番と同じ置き方の設定を作るため(tests/host_rig の host-settings を 1 回の run で解く)。"
-  (run (host-settings state :hy-command hy-command :policy SHORT)))
-
-
-(deff run-on-host-sync [#^ HostSettings settings program]  ; cannot be a defk: 入口が Program を 1 度だけ回す
-  {:pre [(: settings HostSettings)] :post [(: % None)] :tags {:context "doeff-cluster-test" :role "entry"}}
-  "program を process-host と本物の答え手の下で回すため(tests/host_rig の run-on-host)。"
-  (run (run-on-host settings program))
+(deff main []  ; cannot be a defk: 子の process の入口(`__main__` が素の関数として呼ぶ)
+  {:pre [] :post [(: % None)] :tags {:context "doeff-cluster-test" :role "main"}}
+  "worker の役の本体: 本番の組みで job を起こし、SIGKILL まで待つため。"
+  (run (held-on-host #* (cut sys.argv 1 5)))
   None)
 
 
