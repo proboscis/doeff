@@ -3,7 +3,8 @@
 
 worker は root が READY になったら、この入口を root の venv で起こす(今の task の子と同じ `uv run --no-sync --frozen --project <root> …`)。
 待ちの子は、入口(job_entry)と --preload に名指された module(実行環境の宣言の bytecodeEntries — 速さの手がかり)を読み込み、
-socket を開いて準備完了の印を書き、頼みを待つ。頼み 1 つ = task の子 1 本:
+socket を開いて準備完了の印を書き、頼みを待つ。入口を読めなければ起動を断るが、--preload の module を読めなければ名と訳を stderr と
+準備完了の印の preloadUnread に残して飛ばす(一覧は宣言の側に在り root の木より古い事がある)。頼み 1 つ = task の子 1 本:
   待ちの子 ── fork ──▶ A(setsid で group の先頭・子孫の引き取り手・log へ dup2・env と cwd を整える)
                           ├ fork ──▶ B(読み込み済みの入口の main を同じ process の中で走らせる)
                           └ exec ──▶ 見張り(worker/entry/warm_watch — shim と同じ見張り shim_code。読み込んだ module と heap の写しを
@@ -426,6 +427,45 @@ def served(listener: socket.socket, worker: int, wake: tuple[int, int], job_adj:
             handled(connection, closing, job_adj)
 
 
+@dataclass(frozen=True)
+class UnreadPreload:
+    """前もって読めなかった module の名と訳(準備完了の印の preloadUnread の 1 つ)。"""
+
+    module: str
+    error: str
+
+
+@dataclass(frozen=True)
+class Preloaded:
+    """前もって読む module を読んだ結末: 読めた名(順のまま)と、読めずに飛ばした名と訳。"""
+
+    loaded: tuple[str, ...]
+    unread: tuple[UnreadPreload, ...]
+
+
+def preloaded(names: tuple[str, ...]) -> Preloaded:
+    """前もって読む module(実行環境の宣言の bytecodeEntries — 速さの手がかり)を読み、読めた名と、読めなかった名と訳を分けるため。
+    読めない module は名を挙げて飛ばし、起動を断らない: 一覧は宣言の側に在って root の木より古い事がある(木から module を消した版の後に
+    宣言の一覧が残ると、前の形では一覧の 1 つで root の待ちの子が全部 起動を断り、その root の task が走れなかった)。
+    読まなかった module は、分かれた task が要る時に自分で読む(遅くなるだけで落ちない — 要らなければ読まれない)。"""
+    outcomes = tuple((name, preload_unread(name)) for name in names)
+    return Preloaded(
+        loaded=tuple(name for name, unread in outcomes if unread is None),
+        unread=tuple(unread for _name, unread in outcomes if unread is not None),
+    )
+
+
+def preload_unread(name: str) -> UnreadPreload | None:
+    """前もって読む module 1 つを読むため: 読めたら None、読めなければ名と訳を stderr に出して返す(起動は断らない)。"""
+    try:
+        module_named(name)
+    except Exception as error:  # noqa: BLE001 — 読めない理由は何でも名を挙げて飛ばす(速さの手がかりで、起動の条件でない)
+        reason = f"{type(error).__name__}: {error}"
+        print(f"warm_child: 前もって読む module {name} を読めないので飛ばす: {reason}", file=sys.stderr, flush=True)
+        return UnreadPreload(module=name, error=reason)
+    return None
+
+
 def refused_start(reason: str) -> NoReturn:
     """起動を名を挙げて断るため(準備完了の印は書かない — worker は起動の失敗として名乗る)。"""
     print(f"warm_child: 起動を断る: {reason}", file=sys.stderr, flush=True)
@@ -442,12 +482,12 @@ def main() -> None:
     options = parser.parse_args()
     os.umask(0o077)
     reading = _live_vm_objects()  # まだ run を 1 つも走らせていない — 数は読む run 自身の物だけ
-    modules = tuple(dict.fromkeys((JOB_ENTRY, *options.preload)))
-    for name in modules:
-        try:
-            module_named(name)
-        except Exception as error:  # noqa: BLE001 — 読めない理由は何でも名を挙げて起動を断る
-            refused_start(f"前もって読む module {name} を読めない: {type(error).__name__}: {error}")
+    try:
+        module_named(JOB_ENTRY)
+    except Exception as error:  # noqa: BLE001 — 入口を読めない理由は何でも名を挙げて起動を断る
+        refused_start(f"入口の module {JOB_ENTRY} を読めない: {type(error).__name__}: {error}")
+    preload = preloaded(tuple(name for name in dict.fromkeys(options.preload) if name != JOB_ENTRY))
+    modules = (JOB_ENTRY, *preload.loaded)
     threads = thread_count()
     if threads != 1:
         refused_start(f"読み込みの後に thread が {threads} 本ある — fork できない")
@@ -486,6 +526,8 @@ def main() -> None:
         "socket": options.socket,
         "modules": len(sys.modules),
         "preloaded": list(modules),
+        # 前もって読めなかった module の名と訳(速さの手がかりなので飛ばした — 分かれた task が要れば自分で読む)。
+        "preloadUnread": [{"module": item.module, "error": item.error} for item in preload.unread],
         "threads": thread_count(),
         "vmLive": list(_vm_live_beyond(reading)),
         "gcFrozen": gc.get_freeze_count(),

@@ -405,14 +405,24 @@ def test_the_warm_child_keeps_no_request_env(place: Path, start_warm_child: Star
         stopped(warm)
 
 
-def test_an_unreadable_preload_refuses_the_start_by_name(place: Path, start_warm_child: StartWarmChild) -> None:
-    """前もって読めない module は、名を挙げて起動を断る(準備完了の印を書かない)。"""
-    warm = started(place, start_warm_child, preload=("tests.fixtures.no_such_module_for_warm_child",))
+def test_an_unreadable_preload_is_skipped_by_name_and_the_task_still_runs(place: Path, start_warm_child: StartWarmChild) -> None:
+    """失敗ケース: 前もって読む一覧(実行環境の宣言の bytecodeEntries)に root の木に無い module が在っても、待ちの子は名と訳を残して
+    飛ばし、準備完了になって task を走らせる(木から module を消した版の後に宣言に残った古い一覧の 1 つで、
+    root の待ちの子が全部 起動を断り、その root の task が走れなかった。前の形では終了 code 3 で準備完了の印が無く failing)。"""
+    missing = "tests.fixtures.no_such_module_for_warm_child"
+    warm = started(place, start_warm_child, preload=(missing, JOB))
     try:
-        assert warm.process.wait(timeout=READY_SECONDS) == 3
-        assert not warm.ready.exists()
-        assert warm.process.stderr is not None
-        assert "tests.fixtures.no_such_module_for_warm_child" in warm.process.stderr.read().decode(errors="replace")
+        seen = stderr_until(warm, "準備完了", READY_SECONDS)
+        assert warm.ready.exists(), seen
+        assert f"前もって読む module {missing} を読めないので飛ばす" in seen, seen
+        facts = json.loads(warm.ready.read_text())
+        assert facts["preloaded"] == ["doeff_cluster._worker.entry.job_entry", JOB], facts
+        unread = facts["preloadUnread"]
+        assert isinstance(unread, list) and [item["module"] for item in unread] == [missing], facts
+        assert "ModuleNotFoundError" in unread[0]["error"], facts
+        out = place / "facts.json"
+        ended(forked_job(warm, "a", ["inspect", str(out)]))
+        assert out.exists()
     finally:
         stopped(warm)
 
