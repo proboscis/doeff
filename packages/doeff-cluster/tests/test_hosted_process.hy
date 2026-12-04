@@ -15,6 +15,7 @@
 (require doeff-hy.macros [deftest defk defhandler <- val var])
 (val MODULE-TAGS {:context "doeff-cluster-test" :role "program"})
 (import json)
+(import subprocess)
 (import os)
 (import shutil)
 (import signal)
@@ -23,7 +24,7 @@
 (import doeff [Program with-handlers])
 (import doeff_core_effects [scheduled Spawn])
 (import doeff_core_effects [os-proc-table-handler])
-(import doeff_core_effects [FileFailed PathKind PathStat ReadText StatPath])
+(import doeff_core_effects [FileFailed ListDirectory PathKind PathStat ReadText StatPath])
 (import doeff_core_effects [EnvEntry EnvMode PollProcess ProcessExited ProcessNotChild ProcessRunning ProcessStarted ProcessNotStarted StartProcess
                             StopProcess ReadProcTable])
 (import doeff_time [Delay])
@@ -412,3 +413,100 @@
   (assert (= unplaced.exit-code 125) unplaced)
   (assert (is-not unplaced.detail None) unplaced)
   (assert (in (str (/ layer "c-broken" "cgroup.procs")) unplaced.detail) unplaced))
+
+
+;; 筋書き 5(終わった物の忘れ — card の本番の形: 持ち主が居る間に自分で終わった預かりの process の置き場と表の行が積もり、一覧と置き場の
+;; 根の走査が遅れた): 持ち主の居る自分で終わった 1 本は、保つ間の内は終わりの code ごと一覧に見え、保つ間を過ぎると置き場ごと消えて一覧
+;; からも消える。前の世代の終わった記録を積んだ置き場の根は、新しい宿の最初の一覧で覚え直して終わりを観測し、保つ間 0 なら同じ一覧で
+;; 全部忘れる(答えにも根にも残らない)。
+(val STALE-COUNT 200)
+
+
+(defk self-ended-scene [beat]
+  {:pre [(: beat Beat)] :post [(: % dict)] :tags {:context "doeff-cluster-test" :role "program"}}
+  "持ち主 kept の居る拍で、すぐ自分で終わる 1 本と眠る 1 本を起こし、終わった 1 本が保つ間の内は一覧に見え、過ぎると消えるまでを読む。"
+  (setv beat.desired (DesiredJobs :jobs #((JobSpec :name "kept" :entry "e" :args #() :revision "r"))))
+  (<- (ReadDesired))
+  (<- quick HostedProcess
+      (LaunchHosted (HostedLaunch :argv #("sh" "-c" "exit 3") :owner "kept"
+                                  :env #((EnvEntry :name "PATH" :value (os.environ.get "PATH" ""))))))
+  (<- sleeper HostedProcess (launched-one "kept"))
+  (<- ended HostedProcess (ended-view quick.id WAIT-SECONDS))
+  (<- place-while-kept bool (place-exists quick.place))
+  (<- after tuple (forgotten-until quick.id WAIT-SECONDS))
+  (<- place-after bool (place-exists quick.place))
+  (<- (StopHosted sleeper.id))
+  {"quick" quick "sleeper" sleeper "ended" ended "keptPlace" place-while-kept "after" after "afterPlace" place-after})
+
+
+(defk place-exists [place]
+  {:pre [(: place str)] :post [(: % bool)] :tags {:context "doeff-cluster-test" :role "entry"}}
+  "置き場の dir が在るかを読むため。"
+  (<- seen (| PathStat FileFailed) (StatPath place))
+  (and (isinstance seen PathStat) (!= seen.kind PathKind.MISSING)))
+
+
+(defk forgotten-until [id seconds]
+  {:pre [(: id str) (: seconds int)] :post [(: % tuple)] :tags {:context "doeff-cluster-test" :role "program"}}
+  "拍を回しながら一覧を読み、id が一覧から消えるまで待つため(上限 seconds 秒)。答え = 消えた後の一覧。"
+  (for [_ (range (* seconds 20))]
+    (<- (ReadDesired))
+    (<- (ObserveWorld))
+    (<- listed tuple (ListHosted))
+    (when (not (any (gfor p listed (= p.id id))))
+      (return listed))
+    (<- (Delay 0.05)))
+  (raise (AssertionError (.format "終わった {} が {} 秒の内に一覧から消えない" id seconds))))
+
+
+(deftest test-a-self-ended-hosted-process-is-forgotten-after-the-keep-time-while-its-owner-lives [tmp-path]
+  {:skip-if (not LINUX) :skip-reason NOT-LINUX}
+  (<- base HostedSettings (settings-of tmp-path))
+  (val settings (HostedSettings :root base.root :generation base.generation :stop-grace-ms GRACE-MS :ended-keep-ms 1500))
+  (val beat (Beat None (WorldView :codes #() :processes #())))
+  (val cell (HostedCell))
+  (val seen (! (on-real-host tmp-path settings cell (self-ended-scene beat) beat)))
+  (val quick (get seen "quick"))
+  (val ended (get seen "ended"))
+  ;; 保つ間の内: 終わりの code ごと一覧に見え、置き場も在る(頼み手が終わりの訳を引ける)。
+  (assert (= #(ended.ended ended.exit-code) #(True 3)) ended)
+  (assert (get seen "keptPlace") seen)
+  ;; 保つ間の後: 持ち主 kept は居るまま、一覧からも表からも置き場からも消える。眠る 1 本は残る。
+  (assert (= (tuple (gfor p (get seen "after") p.id)) #((. (get seen "sleeper") id))) seen)
+  (assert (not (get seen "afterPlace")) seen)
+  (assert (not-in quick.id cell.entries) (tuple cell.entries)))
+
+
+(defk listed-and-left [root]
+  {:pre [(: root str)] :post [(: % tuple)] :tags {:context "doeff-cluster-test" :role "program"}}
+  "新しい宿で一覧を 1 度読み、置き場の根に残る dir の名を読むため。答え = #(一覧 根に残る名の列)。"
+  (<- listed tuple (ListHosted))
+  (<- left (| tuple FileFailed) (ListDirectory root))
+  #(listed (if (isinstance left tuple) (tuple (gfor e left e.name)) left)))
+
+
+(deftest test-a-new-worker-forgets-ended-records-left-in-the-place-root-and-lists-only-the-living [tmp-path]
+  {:skip-if (not LINUX) :skip-reason NOT-LINUX}
+  (<- base HostedSettings (settings-of tmp-path))
+  ;; 前の世代が起こして終わった記録 STALE-COUNT 個(pid は終わった子 — process の表に同じ pid と印の行が無い)と、生きている 1 本。
+  (val dead (subprocess.Popen ["true"]))
+  (.wait dead)
+  (val first (! (on-real-host tmp-path base (HostedCell) (launched-one "kept"))))
+  (assert (isinstance first HostedProcess) first)
+  (for [n (range STALE-COUNT)]
+    (val id (.format "h-{:016x}" n))
+    (val place (/ (Path base.root) id))
+    (.mkdir place)
+    (.write-text (/ place "hosted.json")
+                 (json.dumps {"id" id "pid" dead.pid "startTicks" 1 "owner" "kept" "place" (str place) "startedMs" 1 "generation" "0123456789ab"})))
+  (val settings (HostedSettings :root base.root :generation base.generation :stop-grace-ms GRACE-MS :ended-keep-ms 0))
+  (val cell (HostedCell))
+  (val got (! (on-real-host tmp-path settings cell (listed-and-left base.root))))
+  (val listed (get got 0))
+  (val left (get got 1))
+  (print (.format "stale records {} -> listed {} left {}" STALE-COUNT (len listed) (len left)))
+  ;; 答えも表も根も、生きている 1 本だけ(終わった STALE-COUNT 個を数えない)。
+  (assert (= (tuple (gfor p listed p.id)) #(first.id)) listed)
+  (assert (= (tuple cell.entries) #(first.id)) (tuple cell.entries))
+  (assert (= left #(first.id)) left)
+  (! (on-real-host tmp-path settings cell (adopted-and-stopped first.id))))

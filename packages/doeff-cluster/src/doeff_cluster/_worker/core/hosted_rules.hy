@@ -13,6 +13,11 @@
 ;;; process を含む)が終わらずに居れば、持ち主は居る。どちらも無ければ居ない — 宣言から消え、process も全部終わった(居なくなった
 ;;; process の client は持ち主の job の process だけなので、client も無い)。時間の上限では判じない。job の process が落ちて起こし直しを
 ;;; 待つ間・版の入れ替えの間は宣言に名が在るので止めない。
+;;;
+;;; 終わった物の忘れ(hosted-ended-expired): 持ち主が居る間に自分で終わった預かりの process も、終わりを観測してから ENDED-KEEP-MS を
+;;; 過ぎたら、宿が置き場を消して表から忘れる(Kubernetes の Job の ttlSecondsAfterFinished と同じ向き — 終わりの code と訳を頼み手が
+;;; 一覧で読める間だけ保つ)。忘れないと置き場の dir と表の行が終わった数だけ積もり、置き場の根の走査と一覧の答えが積もった数に比例して
+;;; 遅くなる(2026-12-01 の本番 — 置き場の dir 約 4 万個の 95% が 6 時間より前に終わった物で、一覧が答えずに切れた)。
 (require doeff-hy.macros [defk val])
 (require doeff-hy.record [defrecord])
 (val MODULE-TAGS {:context "worker" :role "judgment"})
@@ -40,6 +45,9 @@
 (val SOCKET-VAR "DOEFF_WORKER_HOSTED_SOCKET")
 ;; 止めの TERM から KILL までの猶予(ms)。
 (val STOP-GRACE-MS 5000)
+;; 終わった預かりの process を、終わりを観測してから忘れるまで保つ間(ms — 頭の註の終わった物の忘れ)。頼み手が終わりの code と訳を
+;; 一覧で読む間(起こした直後に終わった物の訳を引く・掃除が終わった物を見分ける)より長く、積もる数(終わる数 × 保つ間)を小さく保つ。
+(val ENDED-KEEP-MS 600000)
 ;; 口の socket の dir の名に入れる、置き場の根の sha256 の頭の桁数(warm_rules の WARM-SOCKET-DIGITS と同じ 96 bit)。
 (val SOCKET-DIGITS 24)
 ;; 層の下の子の名の形(job_cgroup の job-subgroup-name と同じ字の組 — 名の長さの上限も同じ SUBGROUP-NAME-MAX)。
@@ -179,3 +187,10 @@
   {:pre [(: records tuple) (: owners frozenset)] :post [(: % tuple)] :tags {:context "worker" :role "judgment"}}
   "持ち主の居ない預かりの process の id を並べるため。records = 覚えている記録(HostedRecord)の列・owners = hosted-owners の答え。"
   (tuple (gfor record records :if (not-in record.owner owners) record.id)))
+
+
+(defk hosted-ended-expired [ended-ms now keep-ms]
+  {:pre [(: ended-ms (| int None)) (: now int) (: keep-ms int)] :post [(: % bool)] :tags {:context "worker" :role "judgment"}}
+  "終わった預かりの process を忘れる時かを判じるため(頭の註の終わった物の忘れ): ended-ms = 終わりを観測した刻(None = まだ終わって
+   いない)・now = 今・keep-ms = 保つ間。"
+  (and (is-not ended-ms None) (>= (- now ended-ms) keep-ms)))

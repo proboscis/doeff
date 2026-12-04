@@ -7,7 +7,7 @@
 (import doeff_cluster._shared.intent.hosted_model [HostedLaunch HostedProcess HostedRefused LaunchHosted ListHosted StopHosted])
 (import doeff_cluster._worker.intent.worker_model [ProcessView])
 (import doeff_cluster._worker.core.hosted_rules [HostedRecord UNPLACED-CODE UNPLACED-MARK hosted-id-of hosted-id? hosted-layer-procs
-                                                 hosted-orphans hosted-owners hosted-place-of hosted-root-of hosted-socket-of
+                                                 hosted-ended-expired hosted-orphans hosted-owners hosted-place-of hosted-root-of hosted-socket-of
                                                  hosted-subgroup-procs inner-node-refusal unplaced-detail])
 (import doeff_cluster._worker.protocol.hosted_host [HostedAsk hosted-answer-of hosted-answer-text hosted-request-of hosted-request-text
                                                    record-of record-text])
@@ -162,3 +162,12 @@
   (<- body str (record-text placed))
   (<- read (record-of body))
   (assert (= read placed) read))
+
+
+(deftest test-an-ended-hosted-process-is-forgotten-only-after-the-keep-time
+  ;; 終わっていない物は忘れない・終わった物は保つ間の内は保ち、過ぎたら忘れる(持ち主の有無に依らない)。
+  (<- running bool (hosted-ended-expired None 10000000 0))
+  (<- kept bool (hosted-ended-expired 1000 1500 600))
+  (<- due bool (hosted-ended-expired 1000 1600 600))
+  (<- at-once bool (hosted-ended-expired 1000 1000 0))
+  (assert (= #(running kept due at-once) #(False False True True)) #(running kept due at-once)))

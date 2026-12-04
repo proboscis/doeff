@@ -24,6 +24,11 @@
 ;;; process に TERM を送り、猶予(stop-grace-ms)の後の拍でも残れば KILL を送り、終わった物の置き場を消して忘れる(拍を猶予の間
 ;;; 止めない)。退いた世代と止まり始めた worker は止めない — 次の世代が覚え直して判じる。
 ;;;
+;;; 終わった物の忘れ: 持ち主が居る間に自分で終わった物も、終わりを観測してから settings.ended-keep-ms を過ぎたら、置き場を消して表から
+;;; 忘れる(worker/core/hosted_rules の頭の註 — 置き場の根の走査と一覧の答えを、終わった数に比例させない)。表の掃除は覚え直しと
+;;; 終わりの観測(cell-refreshed — 頼みの度と拍の度)の続きで行う。置き場を消せない物は表に残して保つ間の後にもう一度消す(dir が
+;;; 残ったまま忘れると、次の走査が覚え直して記録を読み直す)。
+;;;
 ;;; 表は入れ物(HostedCell)が持つ: 口の頼みは拍の外の task が答え(worker/entry/hosted_socket)、持ち主不在の止めは拍が答えるので、2 つの
 ;;; task が同じ表を読み書きする。session の値は節の頭で読んだ写しなので、効果を待つ間に他の task が書いた物を失う — 入れ物を効果の後に
 ;;; 読み直して合わせる。
@@ -43,8 +48,8 @@
 (import doeff_cluster._shared.intent.hosted_model [HostedLaunch HostedProcess HostedRefused LaunchHosted StopHosted ListHosted])
 (import doeff_cluster._worker.intent.worker_model [DesiredJobs DesiredUnreadable ReadDesired ObserveWorld WorldView])
 (import posixpath)
-(import doeff_cluster._worker.core.hosted_rules [HostedRecord ID-BYTES ID-VAR OUTPUT-NAME PLACE-VAR RECORD-NAME STOP-GRACE-MS UNPLACED-CODE
-                                                 hosted-id-of hosted-id? hosted-layer-procs hosted-orphans hosted-owners hosted-place-of
+(import doeff_cluster._worker.core.hosted_rules [ENDED-KEEP-MS HostedRecord ID-BYTES ID-VAR OUTPUT-NAME PLACE-VAR RECORD-NAME STOP-GRACE-MS
+                                                 UNPLACED-CODE hosted-ended-expired hosted-id-of hosted-id? hosted-layer-procs hosted-orphans hosted-owners hosted-place-of
                                                  hosted-placed-argv hosted-subgroup-procs inner-node-refusal unplaced-detail])
 
 ;; 頼みと答えの綴りの版(口の 1 行の欄 v)。
@@ -56,25 +61,29 @@
 (defrecord HostedSettings
   "預かりの process の宿の設定(worker の組み立ての入口 main が作る): root = 置き場の根(worker/core/hosted_rules の hosted-root-of —
    世代をまたいで分け合う dir の下)・generation = この worker の世代の印(記録に書く)・layers = cgroup の層の名 → その層の
-   cgroup.procs(None = 層の宣言の無い worker — 層を頼まれても今の置き方のまま起こす)・stop-grace-ms = 止めの TERM から KILL までの猶予。"
+   cgroup.procs(None = 層の宣言の無い worker — 層を頼まれても今の置き方のまま起こす)・stop-grace-ms = 止めの TERM から KILL までの猶予・
+   ended-keep-ms = 終わった物を忘れるまで保つ間(頭の註の終わった物の忘れ)。"
   {:tags {:context "worker" :role "type"}}
   (#^ str root)
   (#^ str generation)
   (setv #^ (| (get dict #(str str)) None) layers None)
-  (setv #^ int stop-grace-ms STOP-GRACE-MS))
+  (setv #^ int stop-grace-ms STOP-GRACE-MS)
+  (setv #^ int ended-keep-ms ENDED-KEEP-MS))
 
 
 (defrecord HostedEntry
   "宿が覚えている 1 本: record = 置き場の記録・own = この宿が起こした子(PollProcess で終わりと code を拾える)・ended = 終わりを観測した・
    exit-code = 終わりの code(own の子だけ)・term-ms = 持ち主不在の止めで TERM を送った刻(None = 送っていない)・detail = 層へ移れずに
-   終わった訳(hosted_rules の unplaced-detail — own の子だけ)。"
+   終わった訳(hosted_rules の unplaced-detail — own の子だけ)・ended-ms = 終わりを観測した刻(None = 終わっていない — 頭の註の
+   終わった物の忘れの起点)。"
   {:tags {:context "worker" :role "type"}}
   (#^ HostedRecord record)
   (#^ bool own)
   (setv #^ bool ended False)
   (setv #^ (| int None) exit-code None)
   (setv #^ (| int None) term-ms None)
-  (setv #^ (| str None) detail None))
+  (setv #^ (| str None) detail None)
+  (setv #^ (| int None) ended-ms None))
 
 
 (defclass HostedCell []
@@ -381,9 +390,11 @@
 
 (defk observed [entries]
   {:pre [(: entries tuple)] :post [(: % dict)] :tags {:context "worker" :role "protocol"}}
-  "終わりをまだ観測していない預かりの process の今を読むため(頭の註の終わりの観測)。答え = 変わった id → HostedEntry。"
+  "終わりをまだ観測していない預かりの process の今を読むため(頭の註の終わりの観測)。答え = 変わった id → HostedEntry(終わった物は
+   観測した刻 ended-ms も持つ — 頭の註の終わった物の忘れの起点)。"
   (var changed {})
   (var rows None)
+  (<- now int (now-epoch-ms))
   (for [entry entries]
     (when (not entry.ended)
       (var polled None)
@@ -393,7 +404,8 @@
       (cond
         (isinstance polled ProcessExited)
           (do (<- detail (| str None) (unplaced-of entry polled.exit-code))
-              (:= changed (| changed {entry.record.id (replace entry :ended True :exit-code polled.exit-code :detail detail)})))
+              (:= changed (| changed {entry.record.id (replace entry :ended True :exit-code polled.exit-code :detail detail
+                                                                :ended-ms now)})))
         (isinstance polled ProcessRunning) None
         True
           (do (when (is rows None)
@@ -401,7 +413,7 @@
                 (:= rows read))
               (val alive (any (gfor row rows :if (and (= row.pid entry.record.pid) (= row.start-ticks entry.record.start-ticks)) True)))
               (when (not alive)
-                (:= changed (| changed {entry.record.id (replace entry :ended True)})))))))
+                (:= changed (| changed {entry.record.id (replace entry :ended True :ended-ms now)})))))))
   changed)
 
 
@@ -475,6 +487,33 @@
           (setv cell.entries (| found cell.entries))))
   (<- changed dict (observed (tuple (.values cell.entries))))
   (setv cell.entries (dfor #(k v) (.items cell.entries) k (.get changed k v)))
+  (<- (ended-forgotten settings cell))
+  None)
+
+
+(defk ended-forgotten [settings cell]
+  {:pre [(: settings HostedSettings) (: cell HostedCell)] :post [(: % None)] :tags {:context "worker" :role "protocol"}}
+  "終わりを観測してから保つ間を過ぎた預かりの process の置き場を消し、表から忘れるため(頭の註の終わった物の忘れ — 持ち主が居ても
+   忘れる)。置き場を消せず dir が残る物は表に残し、保つ間の後にもう一度消す。効果の後に入れ物を読み直して合わせる(頭の註)。"
+  (<- now int (now-epoch-ms))
+  (var forgotten #())
+  (var retried {})
+  (for [entry (tuple (.values cell.entries))]
+    (<- expired bool (hosted-ended-expired entry.ended-ms now settings.ended-keep-ms))
+    (when expired
+      (<- removed (| FileFailed None) (RemoveTree entry.record.place))
+      (var gone (is removed None))
+      (when (not gone)
+        (<- seen (| PathStat FileFailed) (StatPath entry.record.place))
+        (:= gone (and (isinstance seen PathStat) (= seen.kind PathKind.MISSING))))
+      (if gone
+          (do (:= forgotten (+ forgotten #(entry.record.id)))
+              (<- (slog (.format "worker: hosted-ended-forgotten id={} pid={} owner={} exit={}" entry.record.id entry.record.pid
+                                 entry.record.owner entry.exit-code))))
+          (do (:= retried (| retried {entry.record.id (replace entry :ended-ms now)}))
+              (<- (slog (.format "worker: hosted-ended-unremoved id={} place={} detail={}" entry.record.id entry.record.place removed.detail)
+                        :level "warning"))))))
+  (setv cell.entries (dfor #(k v) (.items cell.entries) :if (not-in k forgotten) k (.get retried k v)))
   None)
 
 
