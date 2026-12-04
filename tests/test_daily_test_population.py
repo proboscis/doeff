@@ -576,7 +576,7 @@ def test_hy_test_outside_every_population_is_red_until_its_root_is_declared(
     assert f"{sim}/test_on_sim.hy" in _test_named_files(tmp_path), (
         "a `.hy` test outside the population is not counted as a test file -- R8"
     )
-    # The Makefile's default root (doeff-cluster's sim) is not in the model tree -- this dir is outside the population.
+    # The Makefile declares no extra root today, and the model tree has none -- this dir is outside the population until declared.
     with pytest.raises(AssertionError, match=re.escape(f"{sim}/test_on_sim.hy")):
         _assert_every_test_file_belongs_to_a_daily_population(tmp_path, _population_roots(tmp_path))
     declared = _population_roots(tmp_path, (f"PACKAGE_EXTRA_TEST_ROOTS={sim}",))

@@ -21,7 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 #: Line 1 of a .pyi the tool makes (doeff_hy._static_stub.MARK_HEAD — kept as text so this check does not import Hy).
 MARK_HEAD = "# doeff_hy._static_stub "
 HOOK = ROOT / "tools" / "doeff_hy_stub_hook.py"
-BOOT = ROOT / "packages" / "doeff-cluster" / "deploy" / "boot.sh"
+#: The environment variable that turns the hook off (read from the hook as text, so this check does not import it).
+STUBS_ENV = (HOOK.read_text(encoding="utf-8").split('STUBS_ENV = "', 1)[1]).split('"', 1)[0]
 
 
 @dataclass(frozen=True)
@@ -99,16 +100,6 @@ def test_the_package_build_runs_the_hook_on_what_the_stubs_depend_on(package: Pa
     assert ignored.stdout.split() == probe
 
 
-def test_the_worker_turns_the_hook_off_for_the_roots_it_prepares() -> None:
-    # The roots a doeff-cluster worker prepares run programs and are never type-checked; with the hook on, each uv sync there expanded every .hy
-    # (about 100 seconds and four expansion processes for doeff-cluster from a cold cache).
-    from doeff_cluster._shared.core import native_wheel
-
-    hook = (HOOK.read_text(encoding="utf-8").split('STUBS_ENV = "', 1)[1]).split('"', 1)[0]
-    assert hook == native_wheel.STUBS_ENV
-    assert (hook, "off") in {(v.name, v.value) for v in native_wheel.uv_environment("/state", "/cache")}
-
-
 class _StartedError(Exception):
     """Raised by the recorded subprocess.run in place of starting the expansion process (carries the command)."""
 
@@ -149,23 +140,10 @@ def _hook_command(monkeypatch: pytest.MonkeyPatch, package: Path) -> tuple[str, 
 def test_the_hook_starts_no_expansion_when_turned_off(monkeypatch: pytest.MonkeyPatch) -> None:
     # With STUBS_ENV=off the hook returns before it starts doeff_hy._static_stub --build, so no expansion process is started; without it the
     # same call does start one (the probe sees the command — only the hook module's subprocess is replaced).
-    from doeff_cluster._shared.core import native_wheel
-
-    package = ROOT / "packages" / "doeff-cluster"
-    monkeypatch.delenv(native_wheel.STUBS_ENV, raising=False)
+    package = sorted(_stub_packages())[0]
+    monkeypatch.delenv(STUBS_ENV, raising=False)
     command = _hook_command(monkeypatch, package)
     assert command is not None
     assert command[2:4] == ("doeff_hy._static_stub", "--build")
-    monkeypatch.setenv(native_wheel.STUBS_ENV, "off")
+    monkeypatch.setenv(STUBS_ENV, "off")
     assert _hook_command(monkeypatch, package) is None
-
-
-def test_the_boot_script_turns_the_hook_off_for_the_root_it_prepares() -> None:
-    # The boot script's own uv sync of the worker root is the other path that builds a root: with the hook on there, the prepare layer's
-    # expansion processes went over its memory limit and the build died with BrokenProcessPool (node-d, 2026-11-07).
-    from doeff_cluster._shared.core import native_wheel
-
-    syncs = [line for line in BOOT.read_text(encoding="utf-8").splitlines() if " uv sync " in line and not line.lstrip().startswith("#")]
-    roots = [line for line in syncs if "--package doeff-cluster" in line]
-    assert len(roots) == 1, syncs
-    assert f" {native_wheel.STUBS_ENV}=off " in roots[0].split(" uv sync ", 1)[0] + " "

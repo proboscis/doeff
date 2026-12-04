@@ -125,16 +125,7 @@ def test_make_lint_doeff_propagates_missing_and_tool_failure(
 ) -> None:
     if tool_status is not None:
         _tool(tmp_path, "doeff-linter", tool_status)
-    # The packages/doeff-cluster stage (#2031, #2683) compares warnings with a baseline, so give it an empty baseline matching the fake linter (which reports nothing),
-    # and add to the search path the uv that runs the comparison script (the real doeff-linter is not put on the search path).
-    baseline: Path = tmp_path / "empty-baseline.json"
-    baseline.write_text("{}", encoding="utf-8")
-    uv: str | None = shutil.which("uv")
-    assert uv is not None, "uv is required (to run the comparison script)"
-    environment: tuple[EnvEntry, ...] = (
-        *_environment(tmp_path, f"{tmp_path}:{Path(uv).parent}:/usr/bin:/bin"),
-        EnvEntry(name="DOEFF_CLUSTER_WARNING_BASELINE", value=str(baseline)),
-    )
+    environment: tuple[EnvEntry, ...] = _environment(tmp_path, f"{tmp_path}:/usr/bin:/bin")
     result: ProcessOutcome = _run_child(
         ("/usr/bin/make", "-f", str(ROOT / "Makefile"), "lint-doeff"), tmp_path, environment,
     )
@@ -144,10 +135,7 @@ def test_make_lint_doeff_propagates_missing_and_tool_failure(
         assert not (tmp_path / "calls.jsonl").exists()
     else:
         calls: list[list[str]] = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()]
-        assert calls[0] == ["doeff-linter", "--no-log", "doeff/", "packages/"]
-        assert calls[1] == ["doeff-linter", "--no-log"]  # the whole package, in the packages/doeff-cluster dir
-        if tool_status == 0:
-            assert calls[2] == ["doeff-linter", "--no-log", "--output-format", "json"]  # comparison with the warning baseline
+        assert calls == [["doeff-linter", "--no-log", "doeff/", "packages/"]]
 
 
 def _commit_fake_crate(repository: Path, directory: Path) -> str:
@@ -316,7 +304,18 @@ def test_hy_only_hook_runs_real_semgrep_handler_boundary_rule(
 PLAIN_HOOK: Path = ROOT / "scripts" / "git-hooks" / "pre-commit"
 # Alias of the pre-commit entries the plain hook fires -- every semgrep entry in .pre-commit-config.yaml carries this alias.
 PLAIN_HOOK_ALIAS: str = "semgrep-rules"
-VOCABULARY_RULE: str = "doeff-packages-have-no-application-vocabulary"
+VOCABULARY_RULE: str = "sample-packages-have-no-application-vocabulary"
+# The sample repo's only rule, written here: the vocabulary rule this check used to copy from .semgrep.yaml left with the two packages it covered
+# (doeff-cluster, doeff-records — now in another repo). The plain hook is what is checked, so any generic rule that matches by path does.
+SAMPLE_PACKAGES: tuple[str, str] = ("doeff-generic-a", "doeff-generic-b")
+VOCABULARY_RULE_BODY: dict[str, object] = {
+    "id": VOCABULARY_RULE,
+    "languages": ["generic"],
+    "severity": "ERROR",
+    "message": "General-purpose packages do not write the words of the business systems built on top of them.",
+    "pattern-regex": "(?i)(?<![a-z])(agora|kanban|controllers/|controllers\\.)",
+    "paths": {"include": [f"/packages/{package}/**" for package in SAMPLE_PACKAGES]},
+}
 # uv.lock of the plain hook's sample repo -- tool versions are decided by the tree's uv.lock (#2906). The fake uv routes without looking at versions.
 FAKE_LOCKED: dict[str, str] = {"semgrep": FAKE_VERSIONS["semgrep"], "pre-commit": "0.0.0-fake"}
 
@@ -324,7 +323,7 @@ FAKE_LOCKED: dict[str, str] = {"semgrep": FAKE_VERSIONS["semgrep"], "pre-commit"
 def _plain_hook_repository(
     directory: Path, changed: str, source: str, rule_packages: tuple[str, ...] = (), *, fake_linter: bool = False,
 ) -> Path:
-    """Copy what the plain hook reads (tracked files under scripts/, the hook config, the tree's Python declaration) and a .semgrep.yaml with only the application-vocabulary rule
+    """Copy what the plain hook reads (tracked files under scripts/, the hook config, the tree's Python declaration) and a .semgrep.yaml with only the sample application-vocabulary rule
     into a committed repo, and stage only `changed` (the ledger cross-check fires only for commits touching docs/adr and .semgrep.yaml).
     rule_packages = packages added only to the sample repo rule's paths.include (entries stay as copied -- the shape of a change that adds a package to the rule).
     fake_linter = commit a fake linter crate and write its key into the (empty) baseline (the fake linter placed by _tool is found as the dev build)."""
@@ -337,8 +336,7 @@ def _plain_hook_repository(
     for name in (*tracked, ".pre-commit-config.yaml", ".python-version"):
         (repository / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / name, repository / name)
-    rules = yaml.safe_load((ROOT / ".semgrep.yaml").read_text())["rules"]
-    vocabulary = [rule for rule in rules if rule["id"] == VOCABULARY_RULE]
+    vocabulary = [json.loads(json.dumps(VOCABULARY_RULE_BODY))]
     vocabulary[0]["paths"]["include"].extend(f"/packages/{package}/**" for package in rule_packages)
     (repository / ".semgrep.yaml").write_text(yaml.safe_dump({"rules": vocabulary}), encoding="utf-8")
     (repository / "uv.lock").write_text(
@@ -405,12 +403,12 @@ def _plain_hook(directory: Path, changed: str, source: str, rule_packages: tuple
 # 0e39b2cbd), and a document the framework passes from outside Python and Hy -- 3 cases. A document whose name is outside ASCII is stopped too (git by default prints such a name
 # quoted -- a hook that reads and selects staged names itself would silently pass it there).
 @pytest.mark.parametrize(("changed", "source"), [
-    pytest.param("packages/doeff-cluster/src/doeff_cluster/example.hy",
+    pytest.param("packages/doeff-generic-a/src/doeff_generic_a/example.hy",
                  ";; restart lease (card ki-0 of agora-controllers)\n(setv value 1)\n", id="hy-comment"),
-    pytest.param("packages/doeff-records/tests/test_example.py",
+    pytest.param("packages/doeff-generic-b/tests/test_example.py",
                  '"""Daily red of the consumer repo (agora-controllers)."""\n\nvalue = 1\n', id="python-docstring"),
-    pytest.param("packages/doeff-records/README.md", "declaration field (kanban row of agora)\n", id="document"),
-    pytest.param("packages/doeff-records/résumé.md", "declaration field (kanban row of agora)\n", id="document-non-ascii-name"),
+    pytest.param("packages/doeff-generic-b/README.md", "declaration field (kanban row of agora)\n", id="document"),
+    pytest.param("packages/doeff-generic-b/résumé.md", "declaration field (kanban row of agora)\n", id="document-non-ascii-name"),
 ])
 def test_plain_hook_stops_staged_application_vocabulary(tmp_path: Path, changed: str, source: str) -> None:
     result: ProcessOutcome = _plain_hook(tmp_path, changed, source)
@@ -420,9 +418,9 @@ def test_plain_hook_stops_staged_application_vocabulary(tmp_path: Path, changed:
 
 
 @pytest.mark.parametrize(("changed", "source"), [
-    pytest.param("packages/doeff-cluster/src/doeff_cluster/example.hy",
+    pytest.param("packages/doeff-generic-a/src/doeff_generic_a/example.hy",
                  ";; restart lease (card ki-0)\n(setv value 1)\n", id="hy-comment"),
-    pytest.param("packages/doeff-records/README.md", "declaration field (#2830)\n", id="document"),
+    pytest.param("packages/doeff-generic-b/README.md", "declaration field (#2830)\n", id="document"),
 ])
 def test_plain_hook_passes_staged_file_without_findings(tmp_path: Path, changed: str, source: str) -> None:
     result: ProcessOutcome = _plain_hook(tmp_path, changed, source)
