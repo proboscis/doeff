@@ -43,10 +43,17 @@
     (finish #(lifetime))))
 
 
+(defk started-once [spec]
+  {:pre [(: spec JobSpec)] :post [(: % object)] :tags {:context "doeff-cluster-test" :role "program"}}
+  "spec の job を 1 本起こす Program(寿命の検で、外へ届く StartProcess を読むため)。"
+  (<- started (StartJob spec 1 PACKAGE))
+  started)
+
+
 (defk lifetime-of [settings spec]
   {:pre [(: settings HostSettings) (: spec JobSpec)] :post [(: % ChildLifetime)] :tags {:context "doeff-cluster-test" :role "program"}}
   "process-host が spec の job の shim を起こす StartProcess の寿命を求めるため。"
-  (<- reached tuple (run-on-host settings (StartJob spec 1 PACKAGE) :around #(lifetime-reached)))
+  (<- reached tuple (run-on-host settings (started-once spec) :around #(lifetime-reached)))
   (get reached 0))
 
 

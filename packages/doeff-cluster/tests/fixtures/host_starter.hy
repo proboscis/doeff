@@ -32,7 +32,7 @@
   None)
 
 
-(deff #^ JobSpec spec-of [#^ str out #^ str lifetime]  ; cannot be a defk: 宣言の値を組むだけの純粋な変換
+(deff spec-of [#^ str out #^ str lifetime]  ; cannot be a defk: 宣言の値を組むだけの純粋な変換
   {:pre [(: out str) (: lifetime str)] :post [(: % JobSpec)] :tags {:context "doeff-cluster-test" :role "entry"}}
   "知らせの型の名を out へ足す notice_listener の handoff の service を、寿命の宣言 lifetime(retired | plain)で作るため。"
   (JobSpec "svc" "tests.fixtures.notice_listener" #(out) "rev-a" :handoff True
@@ -42,14 +42,14 @@
 (deff main []  ; cannot be a defk: 子の process の入口(`__main__` が素の関数として呼ぶ)
   {:pre [] :post [(: % None)] :tags {:context "doeff-cluster-test" :role "main"}}
   "worker の役の本体: 本番の組みで job を起こし、SIGKILL まで待つため。"
-  (val #(state tree out pid-path) (cut sys.argv 1 5))
+  (setv #(state tree out pid-path) (cut sys.argv 1 5))
   (val hy-command (str (/ (. (Path sys.executable) parent) "hy")))
   (val settings (run-on-host-settings (Path state) hy-command))
   (run-on-host-sync settings (started-and-held tree out pid-path))
   None)
 
 
-(deff #^ HostSettings run-on-host-settings [#^ Path state #^ str hy-command]  ; cannot be a defk: 入口が Program の外で設定を組む
+(deff run-on-host-settings [#^ Path state #^ str hy-command]  ; cannot be a defk: 入口が Program の外で設定を組む
   {:pre [(: state Path) (: hy-command str)] :post [(: % HostSettings)] :tags {:context "doeff-cluster-test" :role "entry"}}
   "検の state dir に本番と同じ置き方の設定を作るため(tests/host_rig の host-settings を 1 回の run で解く)。"
   (run (host-settings state :hy-command hy-command :policy SHORT)))

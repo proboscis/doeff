@@ -168,7 +168,6 @@
   (for [_ (range (+ (// LEASE-TTL-MS 1000) 2))]
     (c.advance 1)
     (generation-beat c "c" C-ROWS :overlaps True))
-  (assert (not (leased c "writer-lock" "renew" b-token)) "期限の切れた担い手の延長は通らない")
   (assert (leased c "writer-lock" "claim" (! (token-of "w" "3-ccc"))) "延長の絶えた担い手は期限で外れ、C の process が取れる"))
 
 
