@@ -9,7 +9,7 @@
 
 use serde_json::Value;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
@@ -76,6 +76,23 @@ fn repo() -> tempfile::TempDir {
     dir
 }
 
+/// Adds a worktree of `main`'s HEAD at `<new temp dir>/<name>` (a different path, inode and modification time per worktree -- the shape of a cold new worktree) and, as git
+/// normally does, puts the stat of aged files back into the index (the shape after running `git status` or similar in the worktree; `registry_remembered.rs` makes its fresh worktree the same way).
+/// Right after `git worktree add`, the files whose mtime falls in the same timestamp tick as the index are racy: git smudges their rows and `GitIndex::blob_of` does not trust a row at or
+/// after the index's mtime, so those files are read every time. How many share that tick depends on the machine's timestamp granularity and speed (23-39 of 83 files on spot, 2026-12-01),
+/// which made the counts of files read in a fresh worktree vary from run to run.
+fn fresh_worktree(main: &Path, name: &str) -> (tempfile::TempDir, PathBuf) {
+    let parent = tempfile::TempDir::new().unwrap();
+    let fresh = parent.path().join(name);
+    git(main, &["worktree", "add", "-q", "--detach", fresh.to_str().unwrap()]);
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    for entry in walkdir::WalkDir::new(&fresh).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_file() && !e.path().components().any(|c| c.as_os_str() == ".git")) {
+        std::fs::File::options().write(true).open(entry.path()).unwrap().set_modified(old).unwrap();
+    }
+    git(&fresh, &["update-index", "-q", "--refresh"]);
+    (parent, fresh)
+}
+
 /// A single-file run (`--stdin --path`). (editor-json, stderr).
 fn single(root: &Path, cache: &Path, rel: &str) -> (Value, String) {
     let source = std::fs::read_to_string(root.join(rel)).unwrap();
@@ -136,9 +153,7 @@ fn a_fresh_worktree_does_not_read_files_another_worktree_already_read() {
     let (first, stderr) = single(main.path(), cache.path(), HOF);
     assert!(scan_reads(&stderr) >= FILLERS, "the first working tree reads everything: {stderr}");
 
-    let parent = tempfile::TempDir::new().unwrap();
-    let fresh = parent.path().join("fresh");
-    git(main.path(), &["worktree", "add", "-q", "--detach", fresh.to_str().unwrap()]);
+    let (_parent, fresh) = fresh_worktree(main.path(), "fresh");
     let (second, stderr) = single(&fresh, cache.path(), HOF);
     let read = scan_reads(&stderr);
     assert!(read <= FILLERS / 4, "read the contents of {read} files in a cold working tree (of {} files): {stderr}", FILLERS + 3);
@@ -153,9 +168,7 @@ fn a_file_changed_in_the_worktree_is_read_not_remembered() {
     let (before, _) = single(main.path(), cache.path(), HOF);
     assert!(!keys(&before).is_empty() || before["violations"].is_array());
 
-    let parent = tempfile::TempDir::new().unwrap();
-    let fresh = parent.path().join("fresh");
-    git(main.path(), &["worktree", "add", "-q", "--detach", fresh.to_str().unwrap()]);
+    let (_parent, fresh) = fresh_worktree(main.path(), "fresh");
     // The caller stops calling rows-by-text (do not keep the same size).
     write(&fresh, "app/core/user.hy", "(defn plain [] 1)\n");
     let (after, stderr) = single(&fresh, cache.path(), HOF);
@@ -174,9 +187,7 @@ fn a_fresh_worktree_reads_the_spellings_from_a_few_chunks_not_one_object_per_fil
     let main = repo();
     let cache = tempfile::TempDir::new().unwrap();
     let (first, _) = single(main.path(), cache.path(), HOF);
-    let parent = tempfile::TempDir::new().unwrap();
-    let fresh = parent.path().join("fresh");
-    git(main.path(), &["worktree", "add", "-q", "--detach", fresh.to_str().unwrap()]);
+    let (_parent, fresh) = fresh_worktree(main.path(), "fresh");
     let (second, stderr) = single(&fresh, cache.path(), HOF);
     let chunks = scan_count(&stderr, "chunks");
     let missed = scan_count(&stderr, "missed");
@@ -232,9 +243,7 @@ fn a_fresh_worktree_finds_the_failure_declarations_without_reading_the_repo() {
     let (first, stderr) = single(main.path(), cache.path(), NEEDS);
     assert!(keys(&first).iter().any(|k| k.contains("DOEFF122")), "DOEFF122 does not hit needs.hy (error in the test's material)\n{stderr}");
     assert!(count_of(&stderr, "failure-types.collect", "read") >= FILLERS, "the first working tree reads everything: {stderr}");
-    let parent = tempfile::TempDir::new().unwrap();
-    let fresh = parent.path().join("fresh");
-    git(main.path(), &["worktree", "add", "-q", "--detach", fresh.to_str().unwrap()]);
+    let (_parent, fresh) = fresh_worktree(main.path(), "fresh");
     let (second, stderr) = single(&fresh, cache.path(), NEEDS);
     let read = count_of(&stderr, "failure-types.collect", "read");
     assert!(read <= FILLERS / 4, "read the contents of {read} files in a cold working tree (of {} files): {stderr}", FILLERS + 4);
@@ -278,9 +287,7 @@ fn a_fresh_worktree_builds_the_class_index_without_reading_the_repo() {
     let (first, stderr) = single(main.path(), cache.path(), HANDLERS);
     assert!(keys(&first).iter().any(|k| k.contains("DOEFF142")), "DOEFF142 does not hit handlers.hy (error in the test's material)\n{stderr}");
     assert!(count_of(&stderr, "handler-argument-classes.scan", "read") >= 2 * FILLERS, "the first working tree reads everything: {stderr}");
-    let parent = tempfile::TempDir::new().unwrap();
-    let fresh = parent.path().join("fresh");
-    git(main.path(), &["worktree", "add", "-q", "--detach", fresh.to_str().unwrap()]);
+    let (_parent, fresh) = fresh_worktree(main.path(), "fresh");
     let (second, stderr) = single(&fresh, cache.path(), HANDLERS);
     let read = count_of(&stderr, "handler-argument-classes.scan", "read");
     assert!(read <= FILLERS / 2, "read the contents of {read} files in a cold working tree (of {} files): {stderr}", 2 * FILLERS + 4);
@@ -299,13 +306,7 @@ fn a_worktree_of_a_later_commit_misses_only_the_changed_file() {
     let old = SystemTime::now() - Duration::from_secs(3600);
     std::fs::File::options().write(true).open(main.path().join("app/core/filler7.hy")).unwrap().set_modified(old).unwrap();
     git(main.path(), &["commit", "-q", "-am", "change one file"]);
-    let parent = tempfile::TempDir::new().unwrap();
-    let later = parent.path().join("later");
-    git(main.path(), &["worktree", "add", "-q", "--detach", later.to_str().unwrap()]);
-    for entry in walkdir::WalkDir::new(&later).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_file() && !e.path().components().any(|c| c.as_os_str() == ".git")) {
-        std::fs::File::options().write(true).open(entry.path()).unwrap().set_modified(old).unwrap();
-    }
-    git(&later, &["update-index", "-q", "--refresh"]);
+    let (_parent, later) = fresh_worktree(main.path(), "later");
     let (report, stderr) = single(&later, cache.path(), HOF);
     assert_eq!(scan_count(&stderr, "missed"), 1, "the blob not in the table is not just the one changed file: {stderr}");
     // The only contents read are the changed file and the 2 files (hof.hy, user.hy) read for analysis because they spell the callee's name.
@@ -332,9 +333,7 @@ fn split_declarations_are_read_in_a_fresh_blob_backed_worktree() {
     let cache = tempfile::tempdir().unwrap();
     let (first, _) = single(main.path(), cache.path(), HOF);
     assert!(first["violations"].as_array().unwrap().iter().any(|v| v["rule"] == "DOEFF150"), "{first}");
-    let parent = tempfile::tempdir().unwrap();
-    let fresh = parent.path().join("fresh");
-    git(main.path(), &["worktree", "add", "-q", "--detach", fresh.to_str().unwrap()]);
+    let (_parent, fresh) = fresh_worktree(main.path(), "fresh");
     let (second, stderr) = single(&fresh, cache.path(), HOF);
     assert_eq!(keys(&first), keys(&second));
     assert!(scan_reads(&stderr) <= FILLERS / 4, "{stderr}");
