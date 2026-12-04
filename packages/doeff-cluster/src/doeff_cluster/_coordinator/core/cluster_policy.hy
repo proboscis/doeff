@@ -35,6 +35,7 @@
 (import doeff_cluster._coordinator.intent.request_bodies [LeaseBody TaskResultBody BoardWrite HeartbeatBody EnvsReport StatusRow TaskBody MeasuredLoad])
 (import doeff_cluster._coordinator.core.cluster_rules [required-field int-field])
 (import doeff_cluster._shared.intent.semaphore_model [SEMAPHORE-PREFIX])
+(import doeff_cluster._shared.core.job_rules [outlives-worker])
 (import doeff_cluster._shared.core.lease_rules [lease-op semaphore-write-refusal semaphore-key semaphore-row-expiry drop-holders lease-holder holder-tokens-prefix live-instances])
 (import doeff_cluster._shared.intent.readiness_model [RETIREMENT-HOLD])
 (import doeff_cluster._shared.core.board_rules [board-allows board-ttl-refusal])
@@ -678,15 +679,25 @@
 ;; lease の窓(ClusterTiming.lease-ms — 今の世代の生死の窓と同じ)を越えて黙った世代を止まったと判じ、その報告の process の担い手を
 ;; 外す(sweep-stopped-generations — 調停の拍ごと)。報告を続ける退いた世代は止まったと判じないので、担い手を外さず延長も通す(AL-D2e)。
 
-(defk generation-holder-prefixes [report]
-  {:pre [(: report (| WorkerReport None))] :post [(: % tuple)] :tags {:context "coordinator" :role "judgment"}}
+;;
+;; 世代より長く生きる process(2026-11-19 の本番): 退きの寿命を宣言した handoff の service(job_rules.outlives-worker)は、worker の
+;; process が消えても止まらず、寿命の上限まで自分で lease を延ばし続ける(worker の入れ物 shim の --orphan-seconds)。その世代の黙りや
+;; 次の世代の名乗りはその process の終わりの印でないので、その担い手は外さない(外すと延長が lost と答えられ、生きている process の
+;; 仕事が切れた — 黙りの約 38 秒後に担い手が一斉に外れた)。process が止まれば延長が絶え、担い手は自分の期限で行から外れる
+;; (sweep-board)。返し(release)と配る担当の柵の道は今まで通り。
+
+(defk generation-holder-prefixes [report jobs]
+  {:pre [(: report (| WorkerReport None)) (: jobs tuple)] :post [(: % tuple)] :tags {:context "coordinator" :role "judgment"}}
   "worker の最新の報告 report の行のうち process の世代の名を持つ物から、その process が名乗った担い手の token の頭を求めるため。
-   担い手の job の名は子が名乗った名(入れ替えで退いた process は元の名 retired-from — worker の ReleaseLeases と同じ)。"
+   担い手の job の名は子が名乗った名(入れ替えで退いた process は元の名 retired-from — worker の ReleaseLeases と同じ)。
+   宣言 jobs(ClusterJob の列)で worker より長く生きる job(outlives-worker)の process は除く(節の頭の註)。"
+  (val outliving (frozenset (gfor job jobs :if (outlives-worker job.spec) job.spec.name)))
   (match report
     None #()
     _ (tuple (gfor row report.jobs
-                   :if row.instance
-                   (holder-tokens-prefix (lease-holder (or row.retired-from row.name) row.instance))))))
+                   :setv job (or row.retired-from row.name)
+                   :if (and row.instance (not-in job outliving))
+                   (holder-tokens-prefix (lease-holder job row.instance))))))
 
 
 (defk holders-dropped [row prefixes]
@@ -702,11 +713,13 @@
   (if changed current None))
 
 
-(defk board-without-generation-holders [board report]
-  {:pre [(: board (get Table BoardRow)) (: report (| WorkerReport None))] :post [(: % tuple)] :tags {:context "coordinator" :role "judgment"}}
+(defk board-without-generation-holders [board report jobs]
+  {:pre [(: board (get Table BoardRow)) (: report (| WorkerReport None)) (: jobs tuple)] :post [(: % tuple)]
+   :tags {:context "coordinator" :role "judgment"}}
   "worker の前の世代の最新の報告 report の process が持っていた担い手を、盤 board の lease の行から外す書き(TableWrite の列)を求めるため(頭の註)。
+   宣言 jobs の worker より長く生きる job の process の担い手は外さない(generation-holder-prefixes)。
    変わった行は版を 1 進める(POST /leases の書きと同じ)。外す物が無ければ空の列。"
-  (! (board-without-holders board (! (generation-holder-prefixes report)))))
+  (! (board-without-holders board (! (generation-holder-prefixes report jobs)))))
 
 
 (defk board-without-holders [board prefixes]
@@ -744,7 +757,7 @@
     (return state))
   (var prefixes #())
   (for [key stopped]
-    (:= prefixes (+ prefixes (! (generation-holder-prefixes (.row retired key))))))
+    (:= prefixes (+ prefixes (! (generation-holder-prefixes (.row retired key) state.jobs)))))
   (val written (board-written state (! (board-without-holders state.board prefixes))))
   (replace written :observations (replace written.observations
                                           :retired-statuses (.with-writes retired (tuple (gfor key stopped (TableWrite key None)))))))
@@ -3030,7 +3043,7 @@
                     (alive now previous lease-ms))
         revived (= order GenerationOrder.REVIVED)
         freed (if (or (and (= order GenerationOrder.NEWER) (not elder)) revived)
-                  (! (board-without-generation-holders adopted.board previous-report))
+                  (! (board-without-generation-holders adopted.board previous-report adopted.jobs))
                   #())
         board-state (board-written adopted freed)
         ;; 今の世代に戻した世代(REVIVED)は、もう退いた世代でない — その世代の組(SupersededRun)・組の job の行・止まりの判じの材料を外す。

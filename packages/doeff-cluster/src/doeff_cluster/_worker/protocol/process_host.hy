@@ -45,6 +45,8 @@
 (import doeff_core_effects [AwaitProcessExit])
 (import doeff_core_effects [AwaitWarmChildExit])
 (import doeff_cluster._worker.core.launch [JobLaunch child-entry-place job-launch orphan-seconds-of spec-program-file CHILD-ENV-ALLOWED CHILD-ENV-PREFIXES])
+(import doeff_cluster._shared.core.job_rules [outlives-worker])
+(import doeff_core_effects [ChildLifetime])
 (import doeff_cluster._worker.core.shim_timing [ShimSpans shim-deadline-ms])
 (import doeff_core_effects [ForkFromWarm PollWarmChild SignalWarmChild WriteWarmChildInput WarmRefused WarmRunning WarmExited WarmLost])
 (import doeff_cluster._worker.core.warm_rules [WarmPlace warm-place])
@@ -640,8 +642,14 @@
                                    :fork (ForkedFrom :start-ticks forked.start-ticks :exit-path exit-path :holds-input held)
                                    :group group))))
       (do (<- argv tuple (shim-argv settings spec plan.argv job-procs))
+          ;; worker より長く生きる service(outlives-worker)は StartProcess の lifeline に載せない(ChildLifetime.OUTLIVES-STARTER)。
+          ;; 載せると worker の消失の EOF で lifeline の見張りが shim の group へ TERM を送り、shim の --orphan-seconds の退きを
+          ;; 打ち消す(2026-11-18〜21 の本番 — 消失の 16〜91ms 後に signal 15、shim の猶予の 8.5 秒後に KILL)。その寿命と片づけは
+          ;; shim が 1 人で持つ(入力の EOF を退きとして待ち、期限で止める — shim の頭の註の (b))。他の job は今まで通り lifeline にも
+          ;; 載せる(shim の入力の EOF と同じ止めを、shim が先に落ちた時の守りとして重ねる)。
+          (val lifetime (if (outlives-worker spec) ChildLifetime.OUTLIVES-STARTER ChildLifetime.WITH-STARTER))
           (<- answer (StartProcess :argv argv :cwd plan.cwd :env plan.env :env-mode plan.env-mode :stdout-path log :stderr-path log
-                                   :process-group True :hold-stdin True :reap-group True))
+                                   :process-group True :hold-stdin True :reap-group True :lifetime lifetime))
           (:= started (if (isinstance answer ProcessNotStarted)
                           (JobNotStarted :name spec.name :warm-key None :detail (+ "子を起こせない: " answer.detail) :at-ms started-ms)
                           (Started :view (ProcessView spec.name spec action.attempt answer.pid started-ms :instance instance) :fork None

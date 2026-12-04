@@ -9,6 +9,7 @@
 ;;     報告し続ける A の担い手は残り、延長も通る。A も後で黙れば、同じ判じで A の担い手も外れる。
 ;;   2 C の名乗りが B の沈黙の窓より後なら、名乗りの歩の中で外れる。
 ;;   3 次に起きる刻(tick-due)は、退いた世代の沈黙の窓が切れる刻を数える(静かな区間でも、その刻に起きて外す)。
+;;   4・5 退きの寿命を宣言した service(worker より長く生きる)の process の担い手は、世代の黙りでも名乗りでも外さない(file の末の節)。
 (require doeff-hy.macros [deftest defk val var <-])
 (val MODULE-TAGS {:context "doeff-cluster-test" :role "test"})
 (import tests.test_drain [Coord T])
@@ -16,6 +17,9 @@
 (import doeff_cluster [http-request])
 (import doeff_cluster [lease-holder holder-tokens-prefix])
 (import doeff_cluster [ClusterState])
+(import dataclasses [replace])
+(import doeff_cluster [JobSpec])
+(import doeff_cluster._coordinator.intent.cluster_model [ClusterJob])
 (import doeff_cluster [tick] doeff_cluster._coordinator.core.api_policy [tick-due])
 (import doeff_cluster._shared.intent.due_model [DueAt DueNow DueNever])
 (import doeff_cluster._coordinator.intent.cluster_model [Watcher WatchRefusal WatchStep])
@@ -130,3 +134,56 @@
   (<- ticked ClusterState (tick c.state c.now T))
   (setv c.state ticked)
   (assert (= (holders-of c "writer-lock") #()) (holders-of c "writer-lock")))
+
+
+;; 世代より長く生きる process(2026-11-19 の本番): 退きの寿命を宣言した handoff の service(job_rules.outlives-worker)は、worker の process が
+;; 消えても止まらず、自分で lease を延ばし続ける。その世代の黙り(sweep-stopped-generations)や次の世代の名乗り(board-without-generation-holders)
+;; でその process の担い手を外すと、延長が lost と答えられ、生きている process の仕事が切れた(黙りの約 38 秒後に担い手が一斉に外れた)。
+;; 直した後は、その job の process の担い手は外さず、延長が絶えた後は担い手自身の期限で外れる。
+;;   4 B が黙っても、自分で延ばし続ける B の process(寿命を宣言した service)の担い手は残り、延長が通る。延長が絶えれば期限で外れて C が取れる。
+;;   5 重なりを名乗らない新しい世代の名乗りでも、寿命を宣言した service の前の世代の process の担い手は外さない(宣言しない job は今まで通り外す)。
+
+(defk outliving-declared [c]
+  {:pre [(: c Coord)] :post [(: % None)] :tags {:context "doeff-cluster-test" :role "entry"}}
+  "w を退きの寿命を宣言した handoff の service(worker より長く生きる job)として宣言した状態へ進めるため。"
+  (setv c.state (replace c.state :jobs #((ClusterJob (JobSpec "w" "m" #() "rev" :handoff True :retired-ms 600000) :peak-mib 200 :settle-mib 100))))
+  None)
+
+
+(deftest test-a-silent-generation-keeps-the-holders-of-a-service-that-outlives-the-worker
+  ;; 失敗ケース: 直す前は B の沈黙が窓を越えた拍に、自分で延ばしている B の process の担い手が外れ、延長が lost と答えられた。
+  (<- #(c _) tuple (elder-retiring-while-b-holds))
+  (! (outliving-declared c))
+  (val b-token (! (token-of "w" "2-bbb")))
+  (c.advance 1)
+  (generation-beat c "c" C-ROWS :overlaps True)
+  (for [_ (range (+ (// T.lease-ms 1000) 2))]
+    (c.advance 1)
+    (generation-beat c "a" A-ROWS)
+    (generation-beat c "c" C-ROWS :overlaps True)
+    (assert (leased c "writer-lock" "renew" b-token) "worker の消えた後も自分で延ばす process の延長は通る"))
+  (assert (= (holders-of c "writer-lock") #(b-token)) #("B の沈黙で寿命を宣言した service の担い手を外さない" (holders-of c "writer-lock")))
+  (assert (not (leased c "writer-lock" "claim" (! (token-of "w" "3-ccc")))) "B の process が持つ間は C の process は取れない")
+  ;; B の process が止まる(延長が絶える): 担い手は自分の期限で外れ、C の process が取れる。
+  (for [_ (range (+ (// LEASE-TTL-MS 1000) 2))]
+    (c.advance 1)
+    (generation-beat c "c" C-ROWS :overlaps True))
+  (assert (not (leased c "writer-lock" "renew" b-token)) "期限の切れた担い手の延長は通らない")
+  (assert (leased c "writer-lock" "claim" (! (token-of "w" "3-ccc"))) "延長の絶えた担い手は期限で外れ、C の process が取れる"))
+
+
+(deftest test-a-new-generation-keeps-only-the-holders-of-a-service-that-outlives-the-worker
+  ;; 重なりを名乗らない新しい世代 B の名乗り(前の世代 A の終わりの印)で、宣言しない job の担い手は今まで通り外し、寿命を宣言した
+  ;; service の担い手は残す。
+  (for [#(declared kept) #(#(False #()) #(True #("held")))]
+    (val c (Coord #()))
+    (when declared (! (outliving-declared c)))
+    (generation-beat c "a" A-ROWS)
+    (val a-token (! (token-of "w" "1-aaa")))
+    (assert (leased c "elder-lock" "claim" a-token))
+    (c.advance 1)
+    (generation-beat c "b" B-ROWS)
+    (assert (= (. (.row c.state.workers "node-a") boot) "b"))
+    (val holders (holders-of c "elder-lock"))
+    (assert (= (if holders #("held") #()) kept) #(declared holders))
+    (assert (= (leased c "elder-lock" "renew" a-token) declared) #(declared "延長は寿命を宣言した service の process だけ通る"))))

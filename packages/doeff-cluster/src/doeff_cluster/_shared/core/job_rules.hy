@@ -115,3 +115,13 @@
    指紋)も受ける: 鍵の欄を読まない古い worker は版で計った指紋を報告し、その指紋が合うのは宣言の版そのもので起こした process だけ。"
   (or (= reported (spec-hash spec))
       (and (is-not spec.content None) (= reported (spec-hash (replace spec :content None))))))
+
+
+(defn #^ bool outlives-worker [#^ JobSpec spec]  ; cannot be a defk: 純粋な判断の warm-start と coordinator の lease の掃除(Program の外の関数)が呼ぶ
+  "worker が消えても job を止めず、退いた process と同じに寿命の上限まで回すかを、宣言から決めるため(定義点は
+   ここ 1 つ)。退きの寿命の上限 retired-ms を持つ handoff の service だけが真: worker の世代の入れ替えでは、その job の旧い process は
+   退いて寿命の上限まで回る(policy の retired-actions)ので、worker が落ちた時も同じ寿命で回す。他の job(task・recreate・寿命を宣言しない
+   handoff)は偽(消失ですぐ止める — 今まで通り)。真の job は worker の process の寿命に結ばない: worker は lifeline に載せずに
+   起こし(process_host)、coordinator は黙った世代の掃除でその process の lease の担い手を外さない(cluster_policy — 自分で延ばす間は保ち、
+   止まれば期限で外れる)。"
+  (and (not spec.once) spec.handoff (is-not spec.retired-ms None)))

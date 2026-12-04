@@ -16,6 +16,9 @@
 (import doeff_cluster._shared.intent.runtime_env_model [WITHHELD-ENV-NAMES])
 (import doeff_cluster._worker.intent.worker_model [CodeLayout])
 (import doeff_cluster._shared.core.runtime_env [root-venv ROOT-VENV])
+;; worker の消失を越えて回る job かの判断は coordinator の lease の掃除も読むので共有の層に置く。
+;; ここからも同じ名で引ける(warm_rules・sim の import)。
+(import doeff_cluster._shared.core.job_rules [outlives-worker])
 
 
 (defk entry-place-of-marker [text]
@@ -161,14 +164,6 @@
   "Program の job 1 本の子へ渡す cache の file の path を返すため(Program の cache の dir program-dir の下の spec-program-name)。"
   (<- name str (spec-program-name spec))
   (/ program-dir name))
-
-
-(defn #^ bool outlives-worker [#^ JobSpec spec]  ; cannot be a defk: 純粋な判断の warm-start(Program の外の関数)が呼ぶ
-  "worker が消えても job を止めず、退いた process と同じに寿命の上限まで回すかを、宣言から決めるため(定義点は
-   ここ 1 つ)。退きの寿命の上限 retired-ms を持つ handoff の service だけが真: worker の世代の入れ替えでは、その job の旧い process は
-   退いて寿命の上限まで回る(policy の retired-actions)ので、worker が落ちた時も同じ寿命で回す。他の job(task・recreate・寿命を宣言しない
-   handoff)は偽(消失ですぐ止める — 今まで通り)。"
-  (and (not spec.once) spec.handoff (is-not spec.retired-ms None)))
 
 
 (defk orphan-seconds-of [spec]
