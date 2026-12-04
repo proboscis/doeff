@@ -346,7 +346,8 @@ def test_a_script_the_linter_names_does_not_also_declare() -> None:
 
 def test_the_linter_reach_holds_hy_tests() -> None:
     watched = _watched_hy_sources()
-    assert len(watched) > 400, "the reach of DOEFF211 lost most of the Hy tests"
+    # 101 Hy files on 2026-12-05, after doeff-cluster and doeff-records (732 .hy) moved to doeff-agent-tools.
+    assert len(watched) > 80, "the reach of DOEFF211 lost most of the Hy tests"
     assert [
         sample for sample in HY_RULE_SAMPLES if any(_is_under(path, sample) for path in watched)
     ] == []

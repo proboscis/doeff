@@ -14,7 +14,7 @@ from doeff_hy._static_stub import generated
 CHECKOUT = Path(__file__).resolve().parents[3]
 
 #: The packages whose build makes the .pyi of their .hy ([tool.hatch.build.hooks.custom] stub-dirs).
-STUB_PACKAGES = ("doeff-cluster", "doeff-core-effects", "doeff-hy", "doeff-records")
+STUB_PACKAGES = ("doeff-core-effects", "doeff-hy")
 
 #: Line 1 of a kept hand-written .pyi starts with this, followed by what the tool cannot make.
 KEPT_HEAD = "# Hand-written stub kept: "
@@ -22,8 +22,6 @@ KEPT_HEAD = "# Hand-written stub kept: "
 #: The hand-written .pyi kept next to a .hy (relative to the checkout) — the reason is on line 1 of each.
 KEPT = frozenset(
     {
-        # ByteLog / DeltaStore are ABCs whose membership is structural (MethodShape.__subclasshook__); the tool renders nominal classes.
-        "packages/doeff-cluster/src/doeff_cluster/_coordinator/protocol/store.pyi",
         # The recursive JSON aliases differ from the runtime one-level FrozenJson union; FrozenMap's V is covariant with a default.
         "packages/doeff-hy/src/doeff_hy/_frozen.pyi",
         # parse / parse-json answer the type passed in (type[_W] -> _W | Malformed); a defk cannot say that.
