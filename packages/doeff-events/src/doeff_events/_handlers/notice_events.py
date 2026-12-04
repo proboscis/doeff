@@ -30,7 +30,11 @@ What the wrapper does:
   wrapper turns into ``SourceMissed`` so its program catches up once from its records. A gap is told when the
   broker is back (one task waits for ``AwaitBrokerBack``), before the next ``Publish`` that gets through, and on
   the channels of ``MarkGap.start_channels`` when the sender starts (its previous process may have ended with a
-  mark). While another task is telling the gaps, a ``Publish`` waits until it is done, so nothing arrives before
+  mark) — but on a start channel where the previous process left word of a clean end: a body that ends normally
+  with no mark leaves one word per start channel with the broker (``LeaveHandover``), and a start that takes one
+  (``TakeHandover``) tells no gap there. A process that winds its body down when asked to stop (a deploy's
+  restart) so no longer makes every reader catch up; a process that fell, was cancelled, or ended holding a mark
+  leaves nothing, and its next start tells the gap as before. While another task is telling the gaps, a ``Publish`` waits until it is done, so nothing arrives before
   the gap it follows. The marks belong to one wrapped body and are bounded by the number of channels. When the
   next ``Publish`` told every gap, the task waiting for the return is stopped. When nothing can answer
   ``AwaitBrokerBack``, that task fails, the marks stay for the next ``Publish``, and the failure is raised when
@@ -135,9 +139,11 @@ from doeff_events._effects.notices import (
     BrokerUnreachable,
     ChannelSubscription,
     CloseSubscription,
+    LeaveHandover,
     NextAnnouncement,
     ReadBrokerPatience,
     SubscribeChannels,
+    TakeHandover,
 )
 
 if TYPE_CHECKING:
@@ -260,6 +266,15 @@ class NoticeSourceStopped(RuntimeError):
 
 
 @dataclass(frozen=True)
+class _StartChannel:
+    """A channel a sender tells a gap on when it starts (``MarkGap.start_channels``); ``kept`` = a route that names it
+    is a kept route, so its gap notice goes to the channel's log too."""
+
+    channel: str
+    kept: bool
+
+
+@dataclass(frozen=True)
 class _Plan:
     """A checked set of arguments of one wrapper: the source's name, the routes, the channels it reads
     (first-seen order, no repeats), those of them that are kept channels (read from their log as the reader named
@@ -276,6 +291,16 @@ class _Plan:
     def subscribing(self) -> SubscribeChannels:
         """The subscription of this wrapper's reads (its kept channels read as the reader ``source``)."""
         return SubscribeChannels(self.channels, kept=self.kept, reader=self.source if self.kept else None)
+
+    def start_channels(self) -> tuple[_StartChannel, ...]:
+        """The start channels of the ``MarkGap`` routes (first-seen order, no repeats — routes that share a channel
+        tell and hand over one gap there)."""
+        found: dict[str, bool] = {}
+        for route in self.routes:
+            if isinstance(route.when_unsent, MarkGap):
+                for channel in route.when_unsent.start_channels:
+                    found[channel] = found.get(channel, False) or route.kept
+        return tuple(_StartChannel(channel, kept) for channel, kept in found.items())
 
     def route_of(self, event: object) -> NoticeRoute[object] | None:
         """The route an event is sent by (by its exact type), or ``None`` for an event that stays in the process."""
@@ -763,12 +788,22 @@ def _stopped_tasks(tasks: "tuple[Task[object], ...]") -> "EffectGenerator[Except
 
 @do
 def _started_gaps_told(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
-    """Tell a gap on every start channel of the routes (what the previous process may have ended holding);
+    """Tell a gap on every start channel of the routes (what the previous process may have ended holding), but on
+    one whose word of a clean end is taken (``TakeHandover`` — the previous process ended with nothing unsent there);
     what the broker cannot take stays marked for the return or the next ``Publish``."""
-    for route in plan.routes:
-        if isinstance(route.when_unsent, MarkGap):
-            for channel in route.when_unsent.start_channels:
-                gaps.mark(channel, route.kept)
+    handed: tuple[str, ...] = ()
+    for start in plan.start_channels():
+        taken = yield TakeHandover(start.channel, plan.source)
+        if taken is True:
+            handed = (*handed, start.channel)
+        else:
+            gaps.mark(start.channel, start.kept)
+    if handed:
+        _logger.info(
+            "source %r: the previous process ended with nothing unsent on %s: no start gap told there",
+            plan.source,
+            ", ".join(handed),
+        )
     if gaps._mut_channels:
         refused = yield _through_exit(gaps, _gaps_told(plan, gaps))
         if refused is not None:
@@ -847,7 +882,20 @@ def _run(plan: _Plan, body: "Program[_T]") -> "EffectGenerator[_T]":
     if failed is not None:
         # A task fell while the body did not wait: the failure is not dropped.
         raise failed
+    yield _handover_left(plan, gaps)
     return answer
+
+
+@do
+def _handover_left(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
+    """At a normal end with no gap left marked, leave word of the clean end on every start channel
+    (``LeaveHandover``), so the next start there tells no gap. A channel still marked has a gap not told: nothing is
+    left anywhere, and the next start tells it. What the broker cannot take is not left either (the same)."""
+    if not gaps._mut_channels:
+        for start in plan.start_channels():
+            left = yield LeaveHandover(start.channel, plan.source)
+            if isinstance(left, BrokerUnreachable):
+                break
 
 
 # Bare Program (Program[Any, Any]): a partial cannot carry the body's result type to its call; the factory's ProgramHandler does.
@@ -891,7 +939,8 @@ def broker_patience_handler(patience: BrokerPatience) -> "ProgramHandler":
 
 # Every effect one wrapper performs around the body: the subscription and the wait for notices (``SubscribeChannels``,
 # ``NextAnnouncement``, ``AckAnnouncement`` of a kept channel's notice, ``CloseSubscription``), sending a routed
-# event (``Announce``), what the source task publishes
+# event (``Announce``), taking and leaving the word of a clean end on the start channels (``TakeHandover``,
+# ``LeaveHandover``), what the source task publishes
 # on the bus (``PublishEffect`` — the received events and ``SourceStarted`` / ``SourceStalled`` / ``SourceResumed`` /
 # ``SourceFailed``), getting past an outage (``ReadBrokerPatience`` asked when an outage begins,
 # ``AwaitBrokerBack``, ``GetTimeEffect``, ``WaitWithinEffect``, the watcher task's ``CreatePromise`` /
@@ -905,6 +954,8 @@ NOTICE_EVENTS_EFFECTS = (
     AckAnnouncement,
     CloseSubscription,
     Announce,
+    TakeHandover,
+    LeaveHandover,
     PublishEffect,
     ReadBrokerPatience,
     AwaitBrokerBack,

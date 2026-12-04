@@ -202,6 +202,50 @@ class ProbeBroker(EffectBase["None | BrokerUnreachable"]):
 
 
 @dataclass(frozen=True)
+class LeaveHandover(EffectBase["None | BrokerUnreachable"]):
+    """Leave word with the broker that a process sending as ``source`` ended with nothing unsent on ``channel``: its
+    body returned and no gap was left marked. The broker counts the words per ``(channel, source)`` and forgets them
+    ``handover_seconds`` (the handler's — default ``HANDOVER_SECONDS``) after the last one was left, so a word nobody
+    took (a process that does not start again) does not stand for a later stop.
+
+    Asked by ``notice_events_handler`` when a wrapped body that has ``MarkGap.start_channels`` ends normally — once per
+    start channel. The answer is ``None``, or ``BrokerUnreachable`` (then nothing is left, and the next start tells
+    its gap as before)."""
+
+    channel: str
+    source: str
+
+    def __post_init__(self) -> None:
+        _named(self.channel, "LeaveHandover.channel")
+        _named(self.source, "LeaveHandover.source")
+
+
+@dataclass(frozen=True)
+class TakeHandover(EffectBase["bool | BrokerUnreachable"]):
+    """Take one word a previous process sending as ``source`` left on ``channel`` (``LeaveHandover``): ``True`` when
+    one was there and is taken now, ``False`` when none was (or every one was taken, or forgotten).
+
+    Asked by ``notice_events_handler`` when a wrapped body starts, once per start channel: a start channel whose word
+    is taken tells no start gap — the process before it ended with nothing unsent there. The words are counted, not
+    named: processes that share the source take each other's words, and as many starts skip the gap as clean ends
+    left words, so every start beyond them tells its gap. ``BrokerUnreachable`` is answered as ``False`` would be."""
+
+    channel: str
+    source: str
+
+    def __post_init__(self) -> None:
+        _named(self.channel, "TakeHandover.channel")
+        _named(self.source, "TakeHandover.source")
+
+
+# How long the broker keeps the words of clean ends (``LeaveHandover``) after the last one was left — the default of
+# both handlers. A process that ended cleanly for a deploy is started again within seconds (a few seconds from the
+# end to the next start, measured on a deployment that restarts about twenty processes at once); a word older than
+# this stands for nothing.
+HANDOVER_SECONDS: Final = 120.0
+
+
+@dataclass(frozen=True)
 class BrokerPatience:
     """How long a notice source waits for an unreachable broker before it fails — the answer of
     ``ReadBrokerPatience``. ``seconds`` is counted from the first failure; ``0`` = it does not wait (it fails at the
