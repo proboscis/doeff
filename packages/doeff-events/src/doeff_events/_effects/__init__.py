@@ -10,10 +10,12 @@ from doeff_events._effects.notices import (
     BrokerUnreachable,
     ChannelSubscription,
     CloseSubscription,
+    LeaveHandover,
     NextAnnouncement,
     ProbeBroker,
     ReadBrokerPatience,
     SubscribeChannels,
+    TakeHandover,
 )
 from doeff_events._effects.timers import (
     ArmedTimer,
@@ -75,6 +77,7 @@ __all__ = [
     "CountQueuedEffect",
     "DisarmTimer",
     "DisarmTimerEffect",
+    "LeaveHandover",
     "NextAnnouncement",
     "ProbeBroker",
     "Publish",
@@ -89,6 +92,7 @@ __all__ = [
     "SourceStarted",
     "StopArrived",
     "SubscribeChannels",
+    "TakeHandover",
     "TimerFired",
     "WaitForEvent",
     "WaitForEventEffect",

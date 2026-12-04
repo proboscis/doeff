@@ -42,7 +42,7 @@ was after a lost connection and is handed again what it did not acknowledge (``t
 and the kept tests of ``tests/test_notice_laws_redis.py`` pin it on both brokers).
 
 Upper-layer laws take an ``EventLawHarness`` (how to run a program as one process of the system, and how to take
-the broker away and bring it back); the lower-layer law takes the prefix of the names it may use and runs under
+the broker away and bring it back); the lower-layer laws take the prefix of the names they may use and run under
 a lower-layer handler.
 """
 
@@ -61,7 +61,14 @@ from doeff_events._effects.events import (
     SourceStarted,
     WaitForEvent,
 )
-from doeff_events._effects.notices import Announce, Announcement, NextAnnouncement, SubscribeChannels
+from doeff_events._effects.notices import (
+    Announce,
+    Announcement,
+    LeaveHandover,
+    NextAnnouncement,
+    SubscribeChannels,
+    TakeHandover,
+)
 from doeff_events._handlers.notice_events import MarkGap, NoticeGapMarked, NoticeGapTold, NoticeRoute, NoticeSent
 
 if TYPE_CHECKING:
@@ -210,6 +217,29 @@ def law_notice_reaches_only_current_subscribers(prefix: str) -> "EffectGenerator
     _require(late == 1, f"{law} (receivers after the subscription)", late)
     heard: Announcement = yield NextAnnouncement(subscription)
     _require(heard == Announcement(channel, "law", "late"), law, heard)
+
+
+@do
+def law_clean_ends_are_taken_once_each(prefix: str) -> "EffectGenerator[None]":
+    """Every word of a clean end left for a channel and source is taken by exactly one start: two words left, two
+    takes answer ``True`` and the third ``False``; a word left for another source or channel is not taken."""
+    law = "clean-ends-are-taken-once-each"
+    channel = f"{prefix}:handed"
+    source = f"{prefix}-sender"
+    none_yet = yield TakeHandover(channel, source)
+    _require(none_yet is False, f"{law} (before any word)", none_yet)
+    for _ in range(2):
+        left = yield LeaveHandover(channel, source)
+        _require(left is None, f"{law} (leaving a word)", left)
+    other = yield LeaveHandover(f"{prefix}:elsewhere", source)
+    _require(other is None, f"{law} (leaving a word on another channel)", other)
+    taken = (
+        (yield TakeHandover(channel, source)),
+        (yield TakeHandover(channel, source)),
+        (yield TakeHandover(channel, source)),
+        (yield TakeHandover(channel, f"{prefix}-another-sender")),
+    )
+    _require(taken == (True, True, False, False), law, taken)
 
 
 @dataclass(frozen=True)
@@ -397,5 +427,5 @@ GAP_LAWS: Final = (
 )
 """The laws of a sender the broker could not take a notice from (each takes a ``GapLawHarness``)."""
 
-BROKER_LAWS: Final = (law_notice_reaches_only_current_subscribers,)
+BROKER_LAWS: Final = (law_notice_reaches_only_current_subscribers, law_clean_ends_are_taken_once_each)
 """The lower-layer laws (each takes the prefix of the names it may use)."""

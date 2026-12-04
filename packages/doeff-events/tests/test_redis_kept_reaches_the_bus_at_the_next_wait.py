@@ -245,6 +245,7 @@ def test_an_entry_added_while_the_subscriber_reacts_is_taken_at_its_next_wait() 
         TIMEOUT_SECONDS,
         SILENCE_SECONDS,
         REDELIVER_SECONDS,
+        120.0,
     )
     events = patient_notice_events("subscriber", _routes(), TIMEOUT_SECONDS)
     queue = subscribed_event_handler(EventBus(), "subscriber", (InputNote, HostReport, SourceStarted))

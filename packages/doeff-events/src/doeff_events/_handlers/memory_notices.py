@@ -19,6 +19,11 @@ handler (one process) keeps, per reader name, the position read up to in each ke
 out without an acknowledgement. A wait on a subscription that holds unacknowledged notices has a deadline (one
 ``WaitWithin`` until the oldest is due, under the clock handler outside — a virtual clock in the emulated
 environment); the due notice is then handed out again.
+
+Words of clean ends (``LeaveHandover`` / ``TakeHandover``): the broker counts them per channel and source. They
+are never forgotten here (the Redis handler forgets them after its ``handover_seconds``): reading the clock for them
+would make every composition that sends through this broker place a clock, and an emulated world is short. A cut does
+not empty them; while the broker is cut both answer ``BrokerUnreachable``.
 """
 
 from dataclasses import dataclass
@@ -39,9 +44,11 @@ from doeff_events._effects.notices import (
     BrokerUnreachable,
     ChannelSubscription,
     CloseSubscription,
+    LeaveHandover,
     NextAnnouncement,
     ProbeBroker,
     SubscribeChannels,
+    TakeHandover,
 )
 from doeff_events._handlers._kept_readers import KeptReaders
 
@@ -133,7 +140,7 @@ class MemoryBroker:
     """The state of an in-memory notice broker. Programs never see it; ``memory_notice_handler`` is its only
     user, and ``cut_broker`` / ``restore_broker`` / ``hold_broker`` / ``release_broker`` are the test controls."""
 
-    __slots__ = ("_mut_back_waiters", "_mut_down", "_mut_held", "_mut_listeners", "_mut_logs")
+    __slots__ = ("_mut_back_waiters", "_mut_down", "_mut_handovers", "_mut_held", "_mut_listeners", "_mut_logs")
 
     def __init__(self) -> None:
         """Start a reachable broker with no subscriber."""
@@ -144,6 +151,22 @@ class MemoryBroker:
         self._mut_held: tuple[Promise[object], ...] | None = None
         # The log of each kept channel, oldest first (a notice's receipt is its place in the log, from "1").
         self._mut_logs: dict[str, tuple[Announcement, ...]] = {}
+        # The words of clean ends per (channel, source) — ``LeaveHandover`` adds one, ``TakeHandover`` takes one.
+        self._mut_handovers: dict[tuple[str, str], int] = {}
+
+    def leave_handover(self, effect: LeaveHandover) -> None:
+        """Add one word of a clean end for ``effect``'s channel and source."""
+        key = (effect.channel, effect.source)
+        self._mut_handovers = {**self._mut_handovers, key: self._mut_handovers.get(key, 0) + 1}
+
+    def take_handover(self, effect: TakeHandover) -> bool:
+        """Take one word of a clean end for ``effect``'s channel and source: ``True`` when one was held."""
+        key = (effect.channel, effect.source)
+        held = self._mut_handovers.get(key, 0)
+        if held <= 0:
+            return False
+        self._mut_handovers = {**self._mut_handovers, key: held - 1}
+        return True
 
     @property
     def held(self) -> bool:
@@ -344,7 +367,9 @@ def memory_notice_handler(broker: MemoryBroker, redeliver_seconds: float = KEPT_
         | AckAnnouncement
         | CloseSubscription
         | AwaitBrokerBack
-        | ProbeBroker,
+        | ProbeBroker
+        | LeaveHandover
+        | TakeHandover,
         k: K,
     ) -> "EffectGenerator[object]":
         """Answer one broker operation; while the broker is cut, answer ``BrokerUnreachable`` to all but the wait
@@ -375,8 +400,14 @@ def memory_notice_handler(broker: MemoryBroker, redeliver_seconds: float = KEPT_
                 acking = readers.of(acked)
                 if acking is not None:
                     acking.acknowledged(notice)
-            case Announce() | SubscribeChannels() | NextAnnouncement() if broker.down is not None:
+            case Announce() | SubscribeChannels() | NextAnnouncement() | LeaveHandover() | TakeHandover() if (
+                broker.down is not None
+            ):
                 answer = broker.down
+            case LeaveHandover():
+                broker.leave_handover(effect)
+            case TakeHandover():
+                answer = broker.take_handover(effect)
             case Announce():
                 announced = broker.announce(effect)
                 answer, wakes = announced.receivers, announced.wakes

@@ -1,0 +1,187 @@
+"""The start gap of a sender is told only when its previous process may have ended holding a gap: a wrapped body that
+ends normally with no mark leaves word of the clean end (``LeaveHandover``), and the next start of the same source
+takes it (``TakeHandover``) instead of telling the gap. A body that fails, or ends holding a mark, leaves nothing.
+All on the in-memory broker and a virtual clock (the Redis handler's forgetting of old words is kept by the broker law
+``law_clean_ends_are_taken_once_each`` and the key's expiry).
+
+No ``from __future__ import annotations`` here: the VM reads a handler's effect types from the annotation of its
+first parameter.
+"""
+
+from typing import TYPE_CHECKING
+
+import pytest
+from doeff_core_effects import CompletePromise, CreatePromise, Spawn, Wait
+from doeff_events import (
+    EventBus,
+    LeaveHandover,
+    MarkGap,
+    MemoryBroker,
+    NoticeGapMarked,
+    NoticeRoute,
+    Publish,
+    SourceMissed,
+    SourceStarted,
+    TakeHandover,
+    WaitForEvent,
+    cut_broker,
+    memory_notice_handler,
+    subscribed_event_handler,
+)
+from doeff_events._notice_laws import LawNote, law_routes
+from events_test_support import patient_notice_events
+from notice_law_support import PATIENCE_SECONDS, PREFIX, run_on_virtual_clock
+
+from doeff import Program, Pure, do
+
+if TYPE_CHECKING:
+    from doeff import EffectGenerator
+
+CHANNEL = f"{PREFIX}:note"
+SENDER = "law-sender"
+
+
+def _starting_routes() -> "tuple[NoticeRoute[object], ...]":
+    """The law routes, each telling a gap on the note channel when its sender starts (two routes share the channel:
+    one gap and one word per channel, not per route)."""
+    return tuple(
+        NoticeRoute(
+            r.event_type,
+            r.wire_name,
+            r.channel,
+            r.encode,
+            r.decode,
+            MarkGap(start_channels=(CHANNEL,), hand_over=True),
+        )
+        for r in law_routes(PREFIX)
+    )
+
+
+def _sender(broker: MemoryBroker, body: "Program[object]") -> "Program[object]":
+    """One process of the sender: its own bus, the shared broker, the wrapper with start channels around ``body``."""
+    events = patient_notice_events(SENDER, _starting_routes(), PATIENCE_SECONDS)
+    handler = memory_notice_handler(broker)
+    return subscribed_event_handler(EventBus(), SENDER)(handler(events(body)))
+
+
+def _reader(broker: MemoryBroker, body: "Program[object]") -> "Program[object]":
+    """A reader of the note channel, as a process of its own."""
+    events = patient_notice_events("law-reader", law_routes(PREFIX), PATIENCE_SECONDS)
+    queue = subscribed_event_handler(EventBus(), "law-reader", (SourceStarted, SourceMissed, LawNote))
+    return queue(memory_notice_handler(broker)(events(body)))
+
+
+@do
+def _first_heard_after_restart(broker: MemoryBroker, restarted: "Program[object]") -> "EffectGenerator[object]":
+    """Start a reader, then the restarted sender (which publishes the end note): answer the first thing the reader
+    hears — ``SourceMissed`` when the sender told a start gap, the end note when it did not."""
+    ready = yield CreatePromise()
+
+    @do
+    def reads() -> "EffectGenerator[object]":
+        yield WaitForEvent(SourceStarted)
+        yield CompletePromise(ready, None)
+        return (yield WaitForEvent(SourceMissed, LawNote))
+
+    reader = yield Spawn(_reader(broker, reads()))
+    yield Wait(ready.future)
+    yield restarted
+    return (yield Wait(reader))
+
+
+@do
+def _ends_note() -> "EffectGenerator[None]":
+    yield Publish(LawNote("end"))
+
+
+def test_a_start_after_a_clean_end_tells_no_gap() -> None:
+    # The previous process's body returned with nothing marked: it left word, and the next start takes it.
+    broker = MemoryBroker()
+    run_on_virtual_clock(_sender(broker, Pure(None)))
+    heard = run_on_virtual_clock(_first_heard_after_restart(broker, _sender(broker, _ends_note())))
+    assert heard == LawNote("end")
+
+
+def test_only_one_start_skips_the_gap_per_clean_end() -> None:
+    # One word per clean end: the first start takes it, the second (nothing ended cleanly before it) tells the gap.
+    broker = MemoryBroker()
+    run_on_virtual_clock(_sender(broker, Pure(None)))
+    run_on_virtual_clock(_sender(broker, Pure(None)))
+    taken = run_on_virtual_clock(memory_notice_handler(broker)(_takes_twice()))
+    assert taken == (True, False)
+
+
+@do
+def _takes_twice() -> "EffectGenerator[tuple[object, object]]":
+    # The second clean end above left one word again: take it, then find none.
+    return ((yield TakeHandover(CHANNEL, SENDER)), (yield TakeHandover(CHANNEL, SENDER)))
+
+
+def test_a_start_after_a_failed_body_tells_the_gap() -> None:
+    # A body that raised may have ended between its write and its notice: it leaves nothing.
+    broker = MemoryBroker()
+
+    @do
+    def falls() -> "EffectGenerator[None]":
+        yield Pure(None)
+        raise RuntimeError("the process fell")
+
+    with pytest.raises(RuntimeError, match="the process fell"):
+        run_on_virtual_clock(_sender(broker, falls()))
+    heard = run_on_virtual_clock(_first_heard_after_restart(broker, _sender(broker, _ends_note())))
+    assert heard == SourceMissed("law-reader", CHANNEL)
+
+
+def test_a_body_that_ends_holding_a_mark_leaves_no_word() -> None:
+    # The broker refused a send and was not back before the body ended: the gap is not told, so nothing is left.
+    broker = MemoryBroker()
+
+    @do
+    def loses_a_send() -> "EffectGenerator[None]":
+        yield cut_broker(broker, "the broker went away")
+        sent = yield Publish(LawNote("lost"))
+        assert isinstance(sent, NoticeGapMarked), sent
+
+    run_on_virtual_clock(_sender(broker, loses_a_send()))
+    from doeff_events import restore_broker
+
+    run_on_virtual_clock(restore_broker(broker))
+    heard = run_on_virtual_clock(_first_heard_after_restart(broker, _sender(broker, _ends_note())))
+    assert heard == SourceMissed("law-reader", CHANNEL)
+
+
+def test_a_route_that_does_not_hand_over_tells_the_gap_after_a_clean_end_and_asks_the_broker_nothing_new() -> None:
+    # Without MarkGap.hand_over the start gap is told on every start, and neither LeaveHandover nor TakeHandover is
+    # asked — a test's own answerer of Announce that knows neither keeps working.
+    broker = MemoryBroker()
+    plain = tuple(
+        NoticeRoute(
+            r.event_type,
+            r.wire_name,
+            r.channel,
+            r.encode,
+            r.decode,
+            MarkGap(start_channels=(CHANNEL,)),
+        )
+        for r in law_routes(PREFIX)
+    )
+    asked: list[object] = []
+
+    @do
+    def refuses_handover(effect: LeaveHandover | TakeHandover, k) -> "EffectGenerator[object]":
+        asked.append(effect)
+        raise AssertionError(f"a route that does not hand over asked {effect!r}")
+        yield
+
+    from doeff import handler as program_handler
+
+    def plain_sender(body: "Program[object]") -> "Program[object]":
+        events = patient_notice_events(SENDER, plain, PATIENCE_SECONDS)
+        return subscribed_event_handler(EventBus(), SENDER)(
+            memory_notice_handler(broker)(program_handler(refuses_handover)(events(body)))
+        )
+
+    run_on_virtual_clock(plain_sender(Pure(None)))
+    heard = run_on_virtual_clock(_first_heard_after_restart(broker, plain_sender(_ends_note())))
+    assert heard == SourceMissed("law-reader", CHANNEL)
+    assert asked == []

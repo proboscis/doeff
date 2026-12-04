@@ -91,6 +91,10 @@ How it talks to Redis:
   subscriber's own wait had ended (a zero ``Delay`` is one ``Await`` too): an entry added during the reaction
   reached the bus one or two waits later (agora's turn-dispatcher, 2026-11-17: 4.0 to 5.7 s after its ``XADD``,
   with reactions of 1.4 to 3 s). Now the source puts everything that came before the wait on the bus within it.
+- Words of clean ends are a counter under the key ``doeff-events:handover:<source>:<channel>``: ``LeaveHandover`` is
+  ``INCR`` and ``EXPIRE`` of ``handover_seconds`` in one ``MULTI``, ``TakeHandover`` one script that decrements the
+  counter only when it is above zero (``1`` = taken). Both go through the sending client, held to
+  ``timeout_seconds`` like ``Announce``.
 """
 
 import asyncio
@@ -109,6 +113,7 @@ from doeff_time import Delay, DelayEffect, GetTime, GetTimeEffect
 from doeff import K, Pass, Program, Resume, do
 from doeff import handler as _program_handler
 from doeff_events._effects.notices import (
+    HANDOVER_SECONDS,
     KEPT_REDELIVERY_SECONDS,
     AckAnnouncement,
     Announce,
@@ -117,9 +122,11 @@ from doeff_events._effects.notices import (
     BrokerUnreachable,
     ChannelSubscription,
     CloseSubscription,
+    LeaveHandover,
     NextAnnouncement,
     ProbeBroker,
     SubscribeChannels,
+    TakeHandover,
 )
 from doeff_events._handlers._kept_readers import KeptReaders
 
@@ -157,11 +164,27 @@ _logger = logging.getLogger(__name__)
 KEPT_LOG_LENGTH: Final = 10000
 # The key of a kept channel's stream (a prefix keeps the streams apart from any other key of the database).
 KEPT_KEY_PREFIX: Final = "doeff-events:kept:"
+# The key of the words of clean ends of one source on one channel (``LeaveHandover`` / ``TakeHandover``).
+HANDOVER_KEY_PREFIX: Final = "doeff-events:handover:"
+# Take one word when the counter holds one: a check and a decrement the server runs as one step, so two starts never
+# take the same word.
+_TAKE_HANDOVER_SCRIPT: Final = (
+    "local held = tonumber(redis.call('GET', KEYS[1]) or '0') "
+    "if held > 0 then redis.call('DECR', KEYS[1]) return 1 end "
+    "return 0"
+)
 
 # Every lower-layer effect the Redis handler answers: the annotation of ``_broker_handler``'s clauses (the VM skips the
 # handler for any other effect) and the declaration of the factory ``redis_notice_handler`` read this one union.
 RedisNoticeAnswer: TypeAlias = (
-    Announce | SubscribeChannels | NextAnnouncement | AckAnnouncement | CloseSubscription | ProbeBroker
+    Announce
+    | SubscribeChannels
+    | NextAnnouncement
+    | AckAnnouncement
+    | CloseSubscription
+    | ProbeBroker
+    | LeaveHandover
+    | TakeHandover
 )
 REDIS_NOTICE_ANSWERS: Final[tuple[type, ...]] = get_args(RedisNoticeAnswer)
 # Every effect the Redis handler performs: each answer is one ``Await`` of a redis-py coroutine, and closing the
@@ -417,6 +440,28 @@ async def _announce(client: "Redis", effect: Announce) -> int:
     if isinstance(receivers, bool) or not isinstance(receivers, int):
         raise BrokerAnswerMalformed(f"PUBLISH must answer the number of receivers, got {receivers!r}")
     return receivers
+
+
+def _handover_key(channel: str, source: str) -> str:
+    """The key of the words of clean ends of ``source`` on ``channel``."""
+    return f"{HANDOVER_KEY_PREFIX}{source}:{channel}"
+
+
+async def _handover_left(client: "Redis", effect: LeaveHandover, keep_seconds: float) -> None:
+    """``INCR`` the words of clean ends and keep them ``keep_seconds`` from now (``EXPIRE``), in one ``MULTI``."""
+    key = _handover_key(effect.channel, effect.source)
+    async with client.pipeline(transaction=True) as pipe:
+        pipe.incr(key)
+        pipe.expire(key, max(1, round(keep_seconds)))
+        await pipe.execute()
+
+
+async def _handover_taken(client: "Redis", effect: TakeHandover) -> bool:
+    """Take one word of a clean end when the counter holds one (``_TAKE_HANDOVER_SCRIPT``): ``True`` when taken."""
+    taken: object = await client.eval(_TAKE_HANDOVER_SCRIPT, 1, _handover_key(effect.channel, effect.source))
+    if isinstance(taken, bool) or taken not in (0, 1):
+        raise BrokerAnswerMalformed(f"the take of a word of a clean end must answer 0 or 1, got {taken!r}")
+    return taken == 1
 
 
 async def _reached(client: "Redis") -> None:
@@ -835,13 +880,18 @@ def _next_of(
 
 
 def _broker_handler(
-    sending: "Redis", receiving: "Redis", timeout_seconds: float, silence_seconds: float, redeliver_seconds: float
+    sending: "Redis",
+    receiving: "Redis",
+    timeout_seconds: float,
+    silence_seconds: float,
+    redeliver_seconds: float,
+    handover_seconds: float,
 ) -> "ProgramHandler":
     """The handler that answers the lower-layer effects: ``Announce`` from ``sending``, subscriptions from
     ``receiving`` made and closed within ``timeout_seconds`` and whose connections count as lost after
     ``silence_seconds`` without an answer (see the module's notes on the two clients and on a half-open
-    connection), and kept channels' notices handed out again after ``redeliver_seconds`` without an
-    acknowledgement."""
+    connection), kept channels' notices handed out again after ``redeliver_seconds`` without an
+    acknowledgement, and the words of clean ends kept ``handover_seconds``."""
     listening: tuple[_Listening, ...] = ()
     readers: KeptReaders[_KeptReader] = KeptReaders(_KeptReader)
 
@@ -857,6 +907,10 @@ def _broker_handler(
                 answer = yield Await(_attempt(partial(_announce, sending, effect)))
             case ProbeBroker():
                 answer = yield Await(_attempt(partial(_reached, sending)))
+            case LeaveHandover():
+                answer = yield Await(_attempt(partial(_handover_left, sending, effect, handover_seconds)))
+            case TakeHandover():
+                answer = yield Await(_attempt(partial(_handover_taken, sending, effect)))
             case SubscribeChannels():
                 made = yield _subscribed(receiving, effect, readers, timeout_seconds)
                 if isinstance(made, _Failed):
@@ -903,7 +957,12 @@ async def _close(sending: "Redis", receiving: "Redis") -> None:
 
 @do
 def _run(
-    url: str, timeout_seconds: float, silence_seconds: float, redeliver_seconds: float, body: "Program[_T]"
+    url: str,
+    timeout_seconds: float,
+    silence_seconds: float,
+    redeliver_seconds: float,
+    handover_seconds: float,
+    body: "Program[_T]",
 ) -> "EffectGenerator[_T]":
     """Make the clients, run the body under the handler, and close the clients when the body ends."""
     sending = _client(url, 1, timeout_seconds, calls_end=True)
@@ -911,7 +970,9 @@ def _run(
     # The close runs on an exception and on the normal end, not in ``finally``: yielding inside the GeneratorExit
     # of a discarded process is an error (the same reason as doeff-records' sources).
     try:
-        answer = yield _broker_handler(sending, receiving, timeout_seconds, silence_seconds, redeliver_seconds)(body)
+        answer = yield _broker_handler(
+            sending, receiving, timeout_seconds, silence_seconds, redeliver_seconds, handover_seconds
+        )(body)
     except Exception:
         yield Await(_OnAwait(partial(_close, sending, receiving)))
         raise
@@ -931,6 +992,7 @@ def redis_notice_handler(
     timeout_seconds: float,
     silence_seconds: float = SUBSCRIPTION_SILENCE_SECONDS,
     redeliver_seconds: float = KEPT_REDELIVERY_SECONDS,
+    handover_seconds: float = HANDOVER_SECONDS,
 ) -> "ProgramHandler":
     """Build the handler that answers the lower-layer notice effects from the Redis server at ``url``
     (for example ``redis://agora-events:6379/0``). ``timeout_seconds`` = how long a connection may take to be made,
@@ -941,17 +1003,22 @@ def redis_notice_handler(
     nothing (no notice, no answer to ``PING``) before it counts as lost — so a half-open connection is told as
     ``BrokerUnreachable`` within it. The default ``SUBSCRIPTION_SILENCE_SECONDS`` (7 s) is
     the target of agora's read replica keeper. ``redeliver_seconds`` = how long a kept channel's notice handed to
-    its reader waits for the acknowledgement before it is handed out again (default ``KEPT_REDELIVERY_SECONDS``)."""
+    its reader waits for the acknowledgement before it is handed out again (default ``KEPT_REDELIVERY_SECONDS``).
+    ``handover_seconds`` = how long the server keeps the words of clean ends after the last one was left
+    (``LeaveHandover`` — default ``HANDOVER_SECONDS``)."""
     if not isinstance(url, str) or not url:
         raise ValueError("redis_notice_handler: url must be a non-empty string")
     for name, seconds in (
         ("timeout_seconds", timeout_seconds),
         ("silence_seconds", silence_seconds),
         ("redeliver_seconds", redeliver_seconds),
+        ("handover_seconds", handover_seconds),
     ):
         if isinstance(seconds, bool) or not isinstance(seconds, int | float) or seconds <= 0:
             raise ValueError(f"redis_notice_handler: {name} must be a number > 0, got {seconds!r}")
-    return _BodyWrapper(_run, url, float(timeout_seconds), float(silence_seconds), float(redeliver_seconds))
+    return _BodyWrapper(
+        _run, url, float(timeout_seconds), float(silence_seconds), float(redeliver_seconds), float(handover_seconds)
+    )
 
 
 # The declaration doeff-effect-analyzer reads for the factory (it cannot read the handler made inside it): it answers
