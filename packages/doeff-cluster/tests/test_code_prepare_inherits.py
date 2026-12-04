@@ -46,6 +46,30 @@ if _LOG:
         return _original(self, data, path, *args, **kwargs)
 
     _machinery.SourceFileLoader.source_to_code = source_to_code
+
+_OPEN_LOG = os.environ.get("BAKE_OPEN_LOG")
+_OPEN_ROOT = os.environ.get("BAKE_OPEN_ROOT")
+if _OPEN_LOG and _OPEN_ROOT:
+    import sys as _sys
+
+    _busy = []
+
+    def _count_open(event, args):
+        if event != "open" or _busy or not args or not isinstance(args[0], str):
+            return
+        if not args[0].startswith(_OPEN_ROOT + "/"):
+            return
+        mode = args[1] if len(args) > 1 else "r"
+        if isinstance(mode, str) and any(c in mode for c in "wax+"):
+            return
+        _busy.append(1)
+        try:
+            with open(_OPEN_LOG, "a") as log:
+                log.write(args[0] + "\\n")
+        finally:
+            _busy.pop()
+
+    _sys.addaudithook(_count_open)
 """
 
 _LEAVES = ("l1", "l2", "l3", "l4", "l5")
@@ -127,11 +151,15 @@ class _Bake:
     stderr: str
 
 
-def _tool(tree: Path, store: Path, rig: _Rig, compiled: Path, *, inherit: Path | None, write: bool = False) -> subprocess.CompletedProcess[str]:
-    """本番の準備と同じ引数の形で道具を起こす(--entries app.main・在れば --inherit)。"""
+def _tool(
+    tree: Path, store: Path, rig: _Rig, compiled: Path, *, inherit: Path | None, write: bool = False, opens: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """本番の準備と同じ引数の形で道具を起こす(--entries app.main・在れば --inherit)。opens = 木の下の file を読みで開いた path を 1 行ずつ
+    書く file(道具の外の audit hook が数える — 書きの開きは数えない)。"""
     return subprocess.run(
         [
             "env", *(["-u", "PYTHONDONTWRITEBYTECODE"] if write else ["PYTHONDONTWRITEBYTECODE=1"]), f"PYTHONPYCACHEPREFIX={rig.prefix}",
+            *([f"BAKE_OPEN_LOG={opens}", f"BAKE_OPEN_ROOT={tree}"] if opens is not None else []),
             f"DOEFF_HY_CODE_STORE={store}", f"PYTHONPATH={rig.hook}", f"BAKE_COMPILED_LOG={compiled}",
             sys.executable, "-m", "hy", str(TOOL), "--revision", "r", "--tree", str(tree), "--roots", ".", "--jobs", "1",
             "--entries", "app.main", *(["--inherit", str(inherit)] if inherit is not None else []),
@@ -140,10 +168,10 @@ def _tool(tree: Path, store: Path, rig: _Rig, compiled: Path, *, inherit: Path |
     )
 
 
-def _bake(tree: Path, store: Path, rig: _Rig, *, inherit: Path | None) -> _Bake:
+def _bake(tree: Path, store: Path, rig: _Rig, *, inherit: Path | None, opens: Path | None = None) -> _Bake:
     """道具を起こし、compile した木の中の Hy の source と報告の行の数を返す。"""
     compiled = tree.parent / f"{tree.name}.compiled.log"
-    completed = _tool(tree, store, rig, compiled, inherit=inherit)
+    completed = _tool(tree, store, rig, compiled, inherit=inherit, opens=opens)
     assert completed.returncode == 0, completed.stderr
     lines = compiled.read_text().split() if compiled.exists() else []
     names = sorted({str(Path(line).relative_to(tree)) for line in lines if Path(line).is_relative_to(tree)})
@@ -278,3 +306,57 @@ def test_d_reported_counts_carries_carried_trusted_checked_and_carry_seconds(fir
     plain_counts = run(reported_counts(plain_baked.stderr, (BytecodeTree(tree=str(plain), roots=(".",), declared=True),)))
     assert plain_counts is not None
     assert (plain_counts.carried, plain_counts.trusted, plain_counts.checked, plain_counts.carry_seconds) == (None, None, None, None)
+
+
+#: 引き継ぎの表の file の名(焼きの道具が木の記録の dir — 置き場の無い回は木の根 — に置く)。
+_CARRY_TABLE = ".doeff-carry-table.json"
+
+
+def _source_opens(opens: Path, tree: Path) -> list[str]:
+    """木の下で読みで開いた source と .pyc(.py・.hy・.pyc — 焼きの記録の隠し file と道具の一時 file は除く)の相対 path(開いた回数だけ並ぶ)。"""
+    if not opens.exists():
+        return []
+    rels = [str(Path(line).relative_to(tree)) for line in opens.read_text().split()]
+    return [rel for rel in rels if not rel.startswith(".") and rel.endswith((".py", ".hy", ".pyc"))]
+
+
+def test_e_unchanged_sources_are_kept_from_the_carry_table_without_reading_them(first: _First, rig: _Rig, tmp_path: Path) -> None:
+    """受入 c007d0f21: 写し元から 1 file だけが変わった版では、焼きの道具と準備の道具が木の下で読みで開く source と .pyc の数が、変わった
+    file の数の 4 倍以下になる(上限 = 4 × 変わった数 — 変わった source の閉包の読み・焼きの読み・照らし・置いた .pyc の読みの 4 つ)。
+    変わらない source は写し元の引き継ぎの表の行と stat だけで照らさずに残す(table_trusted = 変わらない数・read_judged = 0)。
+    直す前は、写し元から置いた .pyc の全部について .pyc と source を 1 本ずつ読んだ(開く数 ≒ 2 × 木の source の数 — 回転の HDD の上で
+    約 4,630 本に 531 秒・zeus-native 2026-12-04)。"""
+    assert (first.tree / _CARRY_TABLE).is_file()
+    changed = {"l1/leaf.hy": f"; {first.salt}\n(setv value 3000)\n"}
+    second = tmp_path / "second"
+    _copy_tree(first.tree, second, changed)
+    opens = tmp_path / "second.opens.log"
+    baked = _bake(second, first.store, rig, inherit=first.tree, opens=opens)
+    read = _source_opens(opens, second)
+    assert len(read) <= 4 * len(changed), read
+    match = re.search(r"引き継ぎの表: table_trusted=(\d+) read_judged=(\d+)", baked.stderr)
+    assert match is not None, baked.stderr
+    assert int(match.group(2)) == 0 and int(match.group(1)) == baked.carried["trusted"], (match.groups(), baked.carried)
+    assert baked.compiled == sorted(changed), baked.compiled
+    assert (second / _CARRY_TABLE).is_file()
+    assert _import_total(second, rig, first.store) == 2 + 10 + 100 + 3000 + 4 * 1000
+
+
+def test_f_without_a_usable_carry_table_the_carry_reads_and_checks_as_before(first: _First, rig: _Rig, tmp_path: Path) -> None:
+    """fallback: 写し元の引き継ぎの表が無い・壊れた・環境の印が違う時は、黙って照らさずに残さず、今までどおり .pyc と source を読んで
+    決める(table_trusted = 0・read_judged = 置いた数)。表の行の .pyc が別の file に置き換わった物(inode が違う)も読んで決める。"""
+    for name, text in (("missing", None), ("broken", "{not json"), ("other", '{"tag": "doeff-cluster/carry-table/0", "rows": {}}')):
+        origin = tmp_path / f"origin-{name}"
+        _copy_tree(first.tree, origin, {})
+        _bake(origin, first.store, rig, inherit=None)
+        if text is None:
+            (origin / _CARRY_TABLE).unlink()
+        else:
+            (origin / _CARRY_TABLE).write_text(text)
+        second = tmp_path / f"second-{name}"
+        _copy_tree(origin, second, {"l2/leaf.hy": f"; {first.salt}\n(setv value 4000)\n"})
+        baked = _bake(second, first.store, rig, inherit=origin)
+        match = re.search(r"引き継ぎの表: table_trusted=(\d+) read_judged=(\d+)", baked.stderr)
+        assert match is not None, baked.stderr
+        assert int(match.group(1)) == 0 and int(match.group(2)) == baked.carried["carried"], (name, match.groups(), baked.carried)
+        assert _import_total(second, rig, first.store) == 2 + 10 + 100 + 4000 + 4 * 1000, name

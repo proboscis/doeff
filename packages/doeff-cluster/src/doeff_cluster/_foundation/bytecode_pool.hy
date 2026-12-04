@@ -56,6 +56,7 @@
 (import argparse)
 (import importlib.machinery)
 (import importlib.util)
+(import json)
 (import marshal)
 (import multiprocessing)
 (import os)
@@ -90,6 +91,17 @@
 ;; 焼かない子は焼く子の memory の山(bake_plan の BAKE-CHILD-BYTES)を持たないので、焼く並列数を決めた memory の空きの内に収まる。
 (setv FETCH-JOBS-PER-JOB 4)
 (setv FETCH-JOBS-CEILING 32)
+;; 引き継ぎの表(木ごとに 1 つ — 木の記録の dir の隠し file・ADR-DOE-BUILD-002 R3c の改め 2026-12-04):置いた .pyc ごとに 1 行
+;; `相対 path → [source の device inode 大きさ 時刻(ns) .pyc の device inode 大きさ 記録の依る module の list か null]`(.pyc の時刻は
+;; keep-mark が進めるので載せない — .pyc は置き換えでしか変わらない R6 ので、同じ device の同じ inode は表を書いた時の中身)。次の準備は、写し元と同じ file の
+;; source について、この行と stat だけで照らさずに残すかを決め、.pyc と source を読まない。前は 1 本ごとに .pyc と source を読んで頭と記録を
+;; 照らしたので、読みの遅い置き場(回転の HDD の上の loop・約 50 回/秒)では約 4,630 本の照らしが 531 秒かかり、準備の止めの閾 600 秒に
+;; 当たり続けた(zeus-native 2026-12-02〜04 に 37 回)。形の印(行の形か読み方を変えたら末尾の番号を上げる)と、
+;; 表を読んでよい環境の印(Hy の版・cache の印・.pyc の magic — 違う表は読まない)を載せる。
+(setv CARRY-TABLE ".doeff-carry-table.json")
+(setv CARRY-TABLE-TAG "doeff-cluster/carry-table/1")
+;; carry の歩みで進みの印を進める間隔(本数)— 読みの遅い置き場で引き継ぎが長くても、停滞の閾に当たらない。
+(setv CARRY-PROGRESS-EVERY 64)
 
 
 (defn #^ ModuleType guard-module []  ; cannot be a defk: root の版の doeff の macro を使わない道具の素の関数(頭の註)
@@ -176,69 +188,98 @@
   module)
 
 
-(defn #^ bool current-pyc [#^ str tree #^ str rel]  ; cannot be a defk: root の版の doeff の macro を使わない道具の素の関数(頭の註)
+(defn #^ (| list None) dependency-row [#^ str source #^ bytes pyc]  ; cannot be a defk: 親と pool の子が呼ぶ素の関数
+  "置いた .pyc の記録の依る module(root の guard の bytecode_dependency_modules — Python の source は空)を、引き継ぎの表の行の欄に
+   綴るため(名の順の list)。その名を出さない古い root の guard と、記録を module で判じられない .pyc は None(次の準備は照らしへ回す)。"
+  (setv modules-of (getattr (guard-module) "bytecode_dependency_modules" None))
+  (when (not (callable modules-of))
+    (return None))
+  (setv modules (modules-of source pyc))
+  (if (is modules None) None (sorted modules)))
+
+
+(defn #^ list table-row [source-stat pyc-stat #^ (| list None) modules]  ; cannot be a defk: 親と pool の子が呼ぶ素の組み立て
+  "引き継ぎの表の 1 行(頭の註 CARRY-TABLE)を、source と .pyc の stat と記録の依る module から組むため。"
+  [source-stat.st-dev source-stat.st-ino source-stat.st-size source-stat.st-mtime-ns pyc-stat.st-dev pyc-stat.st-ino pyc-stat.st-size
+   modules])
+
+
+(defn #^ tuple current-pyc [#^ str tree #^ str rel]  ; cannot be a defk: root の版の doeff の macro を使わない道具の素の関数(頭の註)
   "木に既に在る source 1 つの .pyc が、今の source の hash と今の環境の macro の記録に合うか — 合えば焼き直さずに残すため(.pyc か source を
    読めない時は偽 = 用意する)。照らし方は import の読みの口と同じ root の guard の bytecode_is_current(記録の macro の提供元は module 名から
-   今の import の路で引き直す — prepare-path の後に呼ぶ)。"
-  (setv source (posixpath.join tree rel))
+   今の import の路で引き直す — prepare-path の後に呼ぶ)。答え = #(合うか 引き継ぎの表の行か None)— 行は読んだ .pyc から組む(読み直さない)。"
+  (setv source (posixpath.join tree rel)
+        cache (own-pyc source))
   (try
-    (setv existing (.read-bytes (Path (own-pyc source)))
+    (setv existing (.read-bytes (Path cache))
           data (.read-bytes (Path source)))
-    (.bytecode-is-current (guard-module) source existing data)
-    (except [OSError] False)))
+    (when (not (.bytecode-is-current (guard-module) source existing data))
+      (return #(False None)))
+    #(True (table-row (os.stat source) (os.stat cache) (dependency-row source existing)))
+    (except [OSError] #(False None))))
 
 
-(defn #^ bool same-file [#^ str here #^ str there]  ; cannot be a defk: root の版の doeff の macro を使わない道具の素の関数(頭の註)
-  "2 つの path が同じ file(同じ device の同じ inode)か — 準備が写し元の木から hardlink で写した source は、写し元の file と同じ file
-   (中身が変わらない)。どちらかを読めなければ偽。"
-  (try
-    (os.path.samestat (os.stat here) (os.stat there))
-    (except [OSError] False)))
-
-
-(defn #^ bool carry-pyc [#^ str tree #^ str source #^ str rel]  ; cannot be a defk: 焼く前に親が呼ぶ素の file の置き
-  "新しい木 tree の source rel が写し元の木 source の rel と同じ file なら、写し元の .pyc を tree の同じ置き場へ hardlink で置くため
-   (置いたか — 写し元に .pyc が無い・置けない時は偽で、その物は今までどおり保存先の道で用意する — 置き場が別の file system の時も)。
-   別の名に link してから置き換える(写し元の .pyc と保存先の .pyc は書き換えない — R6)。既に同じ file が置かれていれば置き直さない。
-   写し元の .pyc は写し元の root の置き場(--inherit-pycache-prefix)から引く。"
+(defn #^ (| tuple None) carry-pyc [#^ str tree #^ str source #^ str rel]  ; cannot be a defk: 焼く前に親が呼ぶ素の file の置き
+  "新しい木 tree の source rel が写し元の木 source の rel と同じ file(同じ device の同じ inode — 準備が hardlink で写した、中身の変わらない
+   source)なら、写し元の .pyc を tree の同じ置き場へ hardlink で置くため。答え = 置いた時は #(source の stat 写し元の .pyc の stat)
+   (引き継ぎの表と照らす材料 — 読みは stat だけ)、写し元に .pyc が無い・置けない・同じ file でない時は None で、その物は今までどおり
+   保存先の道で用意する — 置き場が別の file system の時も。別の名に link してから置き換える(写し元の .pyc と保存先の .pyc は書き換えない
+   — R6)。既に同じ file が置かれていれば置き直さない。写し元の .pyc は写し元の root の置き場(--inherit-pycache-prefix)から引く。"
   (setv here (posixpath.join tree rel)
         origin (pyc-path (posixpath.join source rel) (get PYCACHE-PREFIXES "inherit"))
         target (own-pyc here)
         temporary (.format "{}.{}.carry" target (os.getpid)))
-  (when (not (same-file here (posixpath.join source rel)))
-    (return False))
+  (try
+    (setv here-stat (os.stat here)
+          there-stat (os.stat (posixpath.join source rel)))
+    (except [OSError]
+      (return None)))
+  (when (not (os.path.samestat here-stat there-stat))
+    (return None))
   (try
     (setv seen (os.stat origin))
     (except [OSError]
-      (return False)))
+      (return None)))
   (when (and (os.path.lexists target) (os.path.samestat (os.lstat target) seen))
-    (return True))
+    (return #(here-stat seen)))
   (try
     (os.makedirs (posixpath.dirname target) :exist-ok True)
     (os.link origin temporary)
     (os.replace temporary target)
-    True
+    #(here-stat seen)
     (except [OSError]
       (when (os.path.lexists temporary)
         (os.unlink temporary))
-      False)))
+      None)))
 
 
-(defn #^ bool carried-current [#^ str tree #^ str rel #^ frozenset changed]  ; cannot be a defk: root の版の doeff の macro を使わない道具の素の関数(頭の註)
-  "写し元から置いた .pyc を照らさずに残せるか(偽 = 照らしで決める — current-pyc)。頭が今の source の checked hash の頭(pyc-head)と
-   同じで、root の guard の bytecode_dependency_modules が答える記録の依る module(Python の source は空)が changed と重ならない時だけ真。
-   その名を出さない古い root の guard と、記録を module で判じられない .pyc(None)は照らしへ回す。"
-  (setv source (posixpath.join tree rel)
-        modules-of (getattr (guard-module) "bytecode_dependency_modules" None))
+(defn #^ bool table-trusted [row here-stat pyc-stat #^ frozenset changed]  ; cannot be a defk: 焼く前に親が呼ぶ素の判断
+  "写し元の引き継ぎの表の行 row だけで(.pyc も source も読まずに)、置いた .pyc を照らさずに残せるか。行の source が今の source と同じ
+   file の同じ大きさと時刻(here-stat — 写し元と同じ inode)で、行の .pyc が置いた .pyc と同じ inode と大きさ(pyc-stat — .pyc は置き換え
+   でしか変わらない R6 ので、同じ inode は行を書いた時の中身)で、行の記録の依る module が判じられて changed と重ならない時だけ真。
+   行が無い・形が違う・どれかが違う時は偽(今までどおり読んで決める — carried-current)。"
+  (and (isinstance row list) (= (len row) 8)
+       (= (cut row 0 7) (cut (table-row here-stat pyc-stat None) 0 7))
+       (isinstance (get row 7) list)
+       (all (gfor m (get row 7) (isinstance m str)))
+       (not (& (frozenset (get row 7)) changed))))
+
+
+(defn #^ tuple carried-current [#^ str tree #^ str rel #^ frozenset changed]  ; cannot be a defk: root の版の doeff の macro を使わない道具の素の関数(頭の註)
+  "写し元から置いた .pyc を照らさずに残せるか(偽 = 照らしで決める — current-pyc)— 写し元の表に合う行の無い物だけを読んで決める。
+   頭が今の source の checked hash の頭(pyc-head)と同じで、root の guard の bytecode_dependency_modules が答える記録の依る module
+   (Python の source は空)が changed と重ならない時だけ真。その名を出さない古い root の guard と、記録を module で判じられない .pyc
+   (None)は照らしへ回す。答え = #(残せるか 記録の依る module の list か None)。"
+  (setv source (posixpath.join tree rel))
   (try
     (setv pyc (.read-bytes (Path (own-pyc source)))
           data (.read-bytes (Path source)))
     (except [OSError]
-      (return False)))
-  (when (or (not (callable modules-of)) (!= (cut pyc 0 PYC-HEAD-BYTES) (pyc-head data)))
-    (return False))
-  (setv modules (modules-of source pyc))
-  (and (is-not modules None) (not (& modules changed))))
+      (return #(False None))))
+  (when (!= (cut pyc 0 PYC-HEAD-BYTES) (pyc-head data))
+    (return #(False None)))
+  (setv modules (dependency-row source pyc))
+  #((and (is-not modules None) (not (& (frozenset modules) changed))) modules))
 
 
 (defn #^ (| str None) keep-mark [#^ (| str None) store #^ str tree #^ str rel #^ str name]  ; cannot be a defk: 照らさずに残した物ごとに親が呼ぶ素の関数
@@ -329,6 +370,14 @@
       (share-reason (str error)))))
 
 
+(defn #^ (| list None) placed-row [#^ str source source-stat #^ bytes pyc]  ; cannot be a defk: process の pool の子が呼ぶ素の組み立て
+  "置いた .pyc の引き継ぎの表の行を、読んだ source の stat(読んだ file の fstat — 中身と同じ時点)と置いた .pyc の stat と、置いた .pyc
+   の bytes の記録から組むため(読み直さない)。置いた .pyc の stat を読めなければ None(その物は表に載らず、次の準備は読んで照らす)。"
+  (try
+    (table-row source-stat (os.stat (own-pyc source)) (dependency-row source pyc))
+    (except [OSError] None)))
+
+
 (defn #^ tuple bake-one [#^ (| str None) store share #^ bool look-only #^ str tree #^ str rel #^ str name]  ; cannot be a defk: process の pool の子が素の関数として呼ぶ
   "焼く物 1 つを用意し、#(結果 理由) を返すため。結果 = \"stored\"(保存先の code から .pyc を置いた — 置き方の理由は place-pyc)・
    \"fetched\"(分け合う保存先の code から .pyc を置いた — ほかの機体が焼いた物)・
@@ -345,9 +394,9 @@
    焼き直した)。"
   (setv source (posixpath.join tree rel))
   (try
-    (with [f (open source "rb")] (setv data (.read f)))
+    (with [f (open source "rb")] (setv data (.read f) source-stat (os.fstat (.fileno f))))
     (except [error OSError]
-      (return #("failed" (str error)))))   ; 読めない source の文は file の効果の断りと同じ形(OSError の文)
+      (return #("failed" (str error) None))))   ; 読めない source の文は file の効果の断りと同じ形(OSError の文)
   (setv code-store (get sys.modules STORE-MODULE-NAME))
   (setv key (if (is store None)
                 None
@@ -367,17 +416,19 @@
       ;; 2 回り目(look-only が偽 — 1 回り目で機体にも分け合う保存先にも無かった物)で機体の保存先に在るのは、
       ;; 先に焼いた file の require が compile して機体の保存先へ足した macro の定義元等。分け合う保存先へも置く。
       (setv shared-problem (if (and (not look-only) sharing) (published share key (marshal.loads found) found) None))
-      (return #("stored" (joined-reasons (place-pyc store source (.data-pyc code-store head found)) shared-problem))))
+      (setv pyc (.data-pyc code-store head found))
+      (return #("stored" (joined-reasons (place-pyc store source pyc) shared-problem) (placed-row source source-stat pyc))))
     ;; 機体の保存先に合う code が無い — ほかの機体が焼いて分け合う保存先へ置いた code を取り寄せる(照らしは機体の保存先と同じ current)。
     (when sharing
       (setv #(shared fetch-reason) (shared-entry share store key current))
       (when (is-not shared None)
-        (return #("fetched" (joined-reasons fetch-reason (place-pyc store source (.data-pyc code-store head shared))))))))
+        (setv pyc (.data-pyc code-store head shared))
+        (return #("fetched" (joined-reasons fetch-reason (place-pyc store source pyc)) (placed-row source source-stat pyc))))))
   (when look-only
-    (return #("missed" fetch-reason)))
+    (return #("missed" fetch-reason None)))
   (setv #(compiled reason) (compiled-pyc name source data))
   (when (is compiled None)
-    (return #("failed" reason)))
+    (return #("failed" reason None)))
   (setv placed (place-pyc store source compiled))
   ;; entry の中身は焼いた .pyc の頭の後ろの bytes そのもの — 次の root が entry から置く .pyc が今置いた .pyc と同じ bytes になり、保存先の
   ;; 1 つの file を分け合う(marshal し直すと bytes が変わり得る)。
@@ -386,7 +437,7 @@
   (setv problem (if (is key None) None (.add-code code-store store key code body)))
   ;; 焼いたらすぐ分け合う保存先へ置く — 同じ root を同時に準備している機体が、この後の取り寄せで同じ物を焼かない。
   (setv shared-problem (if (and sharing (is (get SHARE-DOWN "reason") None)) (published share key code body) None))
-  #("rebuilt" (joined-reasons fetch-reason problem placed shared-problem)))
+  #("rebuilt" (joined-reasons fetch-reason problem placed shared-problem) (placed-row source source-stat compiled)))
 
 
 (defn #^ tuple pooled [#^ tuple work #^ int jobs #^ tuple paths one #^ (| str None) progress]  ; cannot be a defk: process の pool を回す
@@ -435,20 +486,89 @@
   (if (<= jobs 1) 1 (min FETCH-JOBS-CEILING (* jobs FETCH-JOBS-PER-JOB))))
 
 
-(defn #^ tuple carry [#^ tuple items #^ dict inherits #^ frozenset changed #^ (| str None) store]  ; cannot be a defk: 焼く前に親が呼ぶ素の関数
-  "写し元の木の在る木の items(#(木の path 相対 path module 名) の列)に、写し元の .pyc を置き(carry-pyc)、照らさずに残せる物
-   (carried-current)の保存先の印を進めるため(頭の註 --inherit)。答え = #(items と同じ順の、照らさずに残すか の列 置いた数
-   印を進められなかった理由の列 引き継ぎの合計秒 hardlink の秒 照らし省略の判定の秒 保存先の印の秒)。inherits = 木の path → 写し元の木の path(--inherit)。"
+(defn #^ str records-of [#^ str tree #^ (| str None) prefix]  ; cannot be a defk: 親が呼ぶ path の計算
+  "木 1 つの焼きの記録の dir(置き場 prefix の下に木の絶対 path を写した dir — bake_plan の records-dir と同じ規則・None は木そのもの)。"
+  (if (is prefix None) tree (posixpath.join prefix (.lstrip tree "/"))))
+
+
+(defn #^ dict table-scope []  ; cannot be a defk: 親が呼ぶ素の関数
+  "引き継ぎの表を読んでよい環境の印(Hy の版・cache の印・.pyc の magic — 頭の註 CARRY-TABLE)。"
+  {"tag" CARRY-TABLE-TAG "hy" hy.__version__ "cache" (or sys.implementation.cache-tag "")
+   "magic" (.hex importlib.util.MAGIC-NUMBER)})
+
+
+(defn #^ dict read-carry-table [#^ str tree #^ (| str None) prefix]  ; cannot be a defk: 焼く前に親が呼ぶ素の読み
+  "写し元の木の引き継ぎの表を 相対 path → 行 の dict にするため(1 file の読み)。無い・JSON でない・環境の印が違う表は空(その木の物は
+   今までどおり読んで照らす — 黙って照らさずに残す事はない)。"
+  (try
+    (with [f (open (posixpath.join (records-of tree prefix) CARRY-TABLE) "r" :encoding "utf-8")]
+      (setv parsed (json.load f)))
+    (except [#(OSError ValueError)]
+      (return {})))
+  (setv scope (table-scope))
+  (if (and (isinstance parsed dict) (all (gfor #(k v) (.items scope) (= (.get parsed k) v))) (isinstance (.get parsed "rows") dict))
+      (get parsed "rows")
+      {}))
+
+
+(defn #^ (| str None) write-carry-tables [#^ dict rows]  ; cannot be a defk: 焼いた後に親が呼ぶ素の書き
+  "木ごとの引き継ぎの表を、木の記録の dir へ一時 file から置き換えて書くため(rows = 木の path → 相対 path → 行)。答え = 書けなかった
+   理由か None(書けない時も準備は落とさない — 次の準備がその木の物を読んで照らすだけ)。"
+  (setv problems [])
+  (for [#(tree table) (.items rows)]
+    (setv directory (records-of tree (get PYCACHE-PREFIXES "own"))
+          path (posixpath.join directory CARRY-TABLE)
+          temporary (.format "{}.{}.tmp" path (os.getpid)))
+    (try
+      (os.makedirs directory :exist-ok True)
+      (with [f (open temporary "w" :encoding "utf-8")]
+        (json.dump (| (table-scope) {"rows" table}) f :ensure-ascii False))
+      (os.replace temporary path)
+      (except [error OSError]
+        (.append problems (.format "引き継ぎの表を書けない(次の準備はこの木の物を読んで照らす): {}" error)))))
+  (if problems (.join "; " problems) None))
+
+
+(defn #^ tuple carry [#^ tuple items #^ dict inherits #^ frozenset changed #^ (| str None) store #^ (| str None) [progress None]]  ; cannot be a defk: 焼く前に親が呼ぶ素の関数
+  "写し元の木の在る木の items(#(木の path 相対 path module 名) の列)に、写し元の .pyc を置き(carry-pyc)、照らさずに残せる物の保存先の
+   印を進めるため(頭の註 --inherit)。照らさずに残すかは、まず写し元の引き継ぎの表の行と stat だけで決め(table-trusted — .pyc も
+   source も読まない)、表に合う行の無い物だけを読んで決める(carried-current)。CARRY-PROGRESS-EVERY 本ごとに進みの印を進める。
+   答え = #(items と同じ順の、照らさずに残すか の列 置いた数 印を進められなかった理由の列 引き継ぎの合計秒 hardlink の秒 照らし省略の
+   判定の秒 保存先の印の秒 items と同じ順の引き継ぎの表の行か None の列 表だけで残した数 読んで決めた数)。
+   inherits = 木の path → 写し元の木の path(--inherit)。"
   (setv t0 (time.monotonic)
-        carried (tuple (gfor #(tree rel _) items
-                             :setv source (.get inherits tree)
-                             (and (is-not source None) (carry-pyc tree source rel))))
-        t1 (time.monotonic)
-        trusted (tuple (gfor #(#(tree rel _) placed) (zip items carried) (and placed (carried-current tree rel changed))))
-        t2 (time.monotonic)
+        tables (dfor source (set (.values inherits)) source (read-carry-table source (get PYCACHE-PREFIXES "inherit")))
+        placed [])
+  (for [#(index #(tree rel _)) (enumerate items)]
+    (setv source (.get inherits tree))
+    (.append placed (if (is source None) None (carry-pyc tree source rel)))
+    (when (= (% (+ index 1) CARRY-PROGRESS-EVERY) 0)
+      (mark-progress progress)))
+  (setv t1 (time.monotonic)
+        trusted []
+        rows []
+        from-table 0
+        read 0)
+  (for [#(index #(#(tree rel _) stats)) (enumerate (zip items placed))]
+    (cond
+      (is stats None)
+        (do (.append trusted False) (.append rows None))
+      (table-trusted (.get (get tables (get inherits tree)) rel) #* stats changed)
+        (do (.append trusted True)
+            (.append rows (table-row #* stats (get (.get (get tables (get inherits tree)) rel) 7)))
+            (+= from-table 1))
+      True
+        (do (setv #(keep modules) (carried-current tree rel changed))
+            (+= read 1)
+            (.append trusted keep)
+            (.append rows (if keep (table-row #* stats modules) None))))
+    (when (= (% (+ index 1) CARRY-PROGRESS-EVERY) 0)
+      (mark-progress progress)))
+  (setv t2 (time.monotonic)
         marks (tuple (gfor #(item keep) (zip items trusted) :if keep (keep-mark store #* item)))
         t3 (time.monotonic))
-  #(trusted (sum carried) (tuple (gfor m marks :if m m)) (- t3 t0) (- t1 t0) (- t2 t1) (- t3 t2)))
+  #((tuple trusted) (sum (gfor p placed (is-not p None))) (tuple (gfor m marks :if m m)) (- t3 t0) (- t1 t0) (- t2 t1) (- t3 t2)
+    (tuple rows) from-table read))
 
 
 (defn #^ tuple bake [#^ tuple items #^ int jobs #^ tuple paths #^ (| str None) store #^ (| str None) progress share
@@ -466,9 +586,11 @@
    inherits・changed = 写し元の木と、写し元から変わった module(頭の註 --inherit — carry)。写し元から置いた .pyc のうち、照らさずに
    残せる物は照らさず、残りは今までどおり照らす(焼かずに残した物の列に入る)。置いた数と照らさずに残した数と内訳の秒は stderr で名乗る。"
   (prepare-path paths)
-  (setv #(trusted carried carry-problems carry-s link-s trust-s mark-s) (carry items inherits changed store)
+  (setv #(trusted carried carry-problems carry-s link-s trust-s mark-s carry-rows from-table read-count)
+          (carry items inherits changed store progress)
         check-start (time.monotonic)
-        kept (tuple (gfor #(i t) (zip items trusted) (or t (current-pyc (get i 0) (get i 1)))))
+        checks (tuple (gfor #(i t) (zip items trusted) (if t #(True None) (current-pyc (get i 0) (get i 1)))))
+        kept (tuple (gfor c checks (get c 0)))
         check-s (- (time.monotonic) check-start)
         work (tuple (gfor #(i k) (zip items kept) :if (not k) i))
         trusted-count (sum trusted)
@@ -476,7 +598,8 @@
   (when inherits
     (print (.format "写し元の木から引き継いだ .pyc: carried={} trusted={} checked={} carry_s={:.2f} (link={:.2f} trust={:.2f} mark={:.2f})"
                     carried trusted-count checked-count carry-s link-s trust-s mark-s)
-           :file sys.stderr :flush True))
+           :file sys.stderr :flush True)
+    (print (.format "引き継ぎの表: table_trusted={} read_judged={}" from-table read-count) :file sys.stderr :flush True))
   (mark-progress progress)
   (setv fetch-start (time.monotonic)
         first-results (if (is share None) #() (pass-results work (fetch-jobs jobs) paths (partial bake-one store share True) progress))
@@ -492,12 +615,24 @@
   (print (.format "焼きの内訳: init_s={:.2f} carry_s={:.2f} (link={:.2f} trust={:.2f} mark={:.2f}) check_s={:.2f} pool_s={:.2f} (fetch={:.2f} bake={:.2f}) work={}"
                   init-s carry-s link-s trust-s mark-s check-s pool-s fetch-s bake-s (len work))
          :file sys.stderr :flush True)
+  ;; 引き継ぎの表(頭の註 CARRY-TABLE): 照らさずに残した物は carry の行、照らして残した物は照らしの行、用意した物は子の行。
+  (setv table-rows {})
+  (for [#(#(tree rel _) row) (zip items carry-rows)]
+    (when (is-not row None)
+      (setv (get (.setdefault table-rows tree {}) rel) row)))
+  (for [#(#(tree rel _) check) (zip items checks)]
+    (when (is-not (get check 1) None)
+      (setv (get (.setdefault table-rows tree {}) rel) (get check 1))))
+  (for [#(#(tree rel _) result) (zip work results)]
+    (when (and (in (get result 0) #("stored" "fetched" "rebuilt")) (is-not (get result 2) None))
+      (setv (get (.setdefault table-rows tree {}) rel) (get result 2))))
+  (setv table-problem (write-carry-tables table-rows))
   ;; 保存先を使えなかった理由は、1 回り目で焼かずに返した物の理由(取り寄せの断り)も残す。焼けなかった理由は焼けなかった物の列に載る。
   #((tuple (gfor #(item result) (zip work results) :if (= (get result 0) "failed") #((get item 0) (get item 1) (get result 1))))
     (tuple (gfor #(item result) (zip work results) :if (= (get result 0) "stored") #((get item 0) (get item 1))))
     (tuple (gfor #(i k) (zip items kept) :if k #((get i 0) (get i 1))))
     (tuple (sorted (| (sfor r (+ first-results results) :if (and (!= (get r 0) "failed") (get r 1)) (get r 1))
-                      (set carry-problems))))
+                      (set carry-problems) (if table-problem #{table-problem} (set)))))
     (tuple (gfor #(item result) (zip work results) :if (= (get result 0) "fetched") #((get item 0) (get item 1))))))
 
 
