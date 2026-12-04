@@ -782,22 +782,103 @@ def test_a_provider_first_loaded_by_the_type_check_expansion_is_not_reused_by_a_
     monkeypatch.syspath_prepend(str(tmp_path))
     name = "typecheckpkg.provider"
     try:
-    # The compile stage in the form where the type-check target's require loads for the first time (get_code inside placing the module — writes to .pyc and the store occur).
-    # The type-check expansion's code is not executable, so it is not exec'd (even in doeff-hy-check, the require's exec fails with NameError).
+        # The compile stage in the form where the type-check target's require loads for the first time (get_code inside placing the module — writes to .pyc and the store occur).
+        # A load by the import system is the normal expansion even inside static_view, so what goes into the store is the executable code.
         spec = importlib.util.find_spec(name)
         assert spec is not None and isinstance(spec.loader, importlib.machinery.SourceFileLoader)
         sys.modules[name] = importlib.util.module_from_spec(spec)
         with static_view():
             spec.loader.get_code(name)
-        assert not _stored_entries(store, name, source, source.read_bytes()), (
-            "the type-check expansion's code went into the shared store"
-        )
         del sys.modules[name]
         provider = importlib.import_module(name)  # a normal import with the same .pyc location and the shared store
         with pytest.raises(AssertionError, match="pre-condition"):
             run(provider.checked("not-an-int"))
     finally:
         for loaded in (name, "typecheckpkg"):
+            sys.modules.pop(loaded, None)
+
+
+_LEAK_HELPER = (
+    "(require doeff-hy.macros [defk])\n"
+    "(setv VALUE 7)\n"
+    "(defk checked [x]\n"
+    '  {:pre [(: x int)] :post [(: % int)] :tags {:context "probe" :role "judgment"}}\n'
+    '  "A function with a type contract (the :pre isinstance exists only in the normal expansion)."\n'
+    "  x)\n"
+)
+
+
+def _leak_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, package_name: str) -> None:
+    """A fresh package (no .pyc, an empty shared store) whose macro imports a Hy helper module while it expands — the shape of a
+    defsystem that reaches doeff_hy/_wire.hy through its form helpers."""
+    from doeff_hy_bytecode_guard import _code_store as code_store
+
+    monkeypatch.setenv(code_store.STORE_ENV, str(tmp_path / "store"))
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    monkeypatch.setattr(sys, "pycache_prefix", str(tmp_path / "pyc"))
+    package = tmp_path / package_name
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "helper.hy").write_text(_LEAK_HELPER)
+    (package / "macros.hy").write_text(
+        f"(defmacro seven [] (import {package_name}.helper) (hy.models.Integer {package_name}.helper.VALUE))\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+
+def test_a_helper_a_macro_imports_during_the_type_check_expansion_is_the_normal_expansion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The marker of the type-checking expansion used to leak into the modules a macro imports while it expands: on a tree with no
+    bytecode of the helper (cold .pyc and DOEFF_HY_CODE_STORE) the helper compiled without the ``_doeff_do`` import and its body failed with
+    ``NameError: name '_doeff_do' is not defined`` (a daily type check of defsystem files, 2026-12; a warm tree of the same commits passed).
+    A load by the import system is always the normal expansion: the target expands, and the helper keeps its :pre check."""
+    import hy
+    from doeff import run
+    from doeff_hy._static_view import static_view
+    from hy.compiler import hy_compile
+
+    name = "leakpkg_macro"
+    _leak_package(tmp_path, monkeypatch, name)
+    text = f"(require {name}.macros [seven])\n(setv x (seven))\n"
+    try:
+        with static_view():
+            hy_compile(hy.read_many(text, filename="target.hy"), types.ModuleType("target"), filename="target.hy", source=text)
+        helper = importlib.import_module(f"{name}.helper")
+        with pytest.raises(AssertionError, match="pre-condition"):
+            run(helper.checked("not-an-int"))
+        for loaded in (f"{name}.helper", f"{name}.macros"):
+            sys.modules.pop(loaded, None)
+        again = importlib.import_module(f"{name}.helper")  # a normal import that reads the .pyc and the store the first load wrote
+        with pytest.raises(AssertionError, match="pre-condition"):
+            run(again.checked("not-an-int"))
+    finally:
+        for loaded in (f"{name}.helper", f"{name}.macros", name):
+            sys.modules.pop(loaded, None)
+
+
+def test_the_type_check_marker_is_back_after_an_import_inside_it_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An import that fails inside the type-checking expansion puts the marker back, so the next file of the same check still expands for
+    type checking, and nothing outside it sees the marker."""
+    import hy  # noqa: F401 — load the entry point that compiles Hy source
+    from doeff_hy._static_view import static_view
+    from doeff_hy_bytecode_guard._expansion import TYPE_CHECK_EXPANSION
+
+    name = "leakpkg_broken"
+    _leak_package(tmp_path, monkeypatch, name)
+    (tmp_path / name / "broken.hy").write_text("(setv y (undefined-name))\n")
+    try:
+        with static_view():
+            with pytest.raises(NameError):
+                importlib.import_module(f"{name}.broken")
+            assert TYPE_CHECK_EXPANSION.get() is True
+            assert importlib.import_module(f"{name}.helper").VALUE == 7
+            assert TYPE_CHECK_EXPANSION.get() is True
+        assert TYPE_CHECK_EXPANSION.get() is False
+    finally:
+        for loaded in (f"{name}.helper", f"{name}.broken", name):
             sys.modules.pop(loaded, None)
 
 
