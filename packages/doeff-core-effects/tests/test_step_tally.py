@@ -180,6 +180,28 @@ def test_window_sums_steps_per_spawn_site() -> None:
     assert len({row.site for row in tally.sites}) == len(tally.sites), tally.sites
 
 
+def test_a_named_spawn_is_summed_under_its_name() -> None:
+    """``Spawn(…, site=name)`` sums the task's steps under ``name``, not the yield site's frame —
+    two kinds of work spawned from one helper are counted apart."""
+
+    @do
+    def spawn_named(name: str):
+        task = yield Spawn(_busy(), site=name)
+        yield Wait(task)
+
+    @do
+    def body():
+        yield OpenStepTally("named")
+        yield spawn_named("first_kind")
+        yield spawn_named("second_kind")
+        return (yield CloseStepTally("named"))
+
+    tally = _tallied(body())
+    sites = {row.site for row in tally.sites}
+    assert {"first_kind", "second_kind"} <= sites, tally.sites
+    assert not any(site and "spawn_named" in site for site in sites), tally.sites
+
+
 @do
 def _busy_window():
     yield OpenStepTally("busy")
