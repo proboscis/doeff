@@ -44,10 +44,10 @@
 
 
 (defk started-once [spec]
-  {:pre [(: spec JobSpec)] :post [(: % object)] :tags {:context "doeff-cluster-test" :role "program"}}
-  "spec の job を 1 本起こす Program(寿命の検で、外へ届く StartProcess を読むため)。"
-  (<- started (StartJob spec 1 PACKAGE))
-  started)
+  {:pre [(: spec JobSpec)] :post [(: % None)] :tags {:context "doeff-cluster-test" :role "program"}}
+  "spec の job を 1 本起こす Program(寿命の検で、外へ届く StartProcess を読むため — 答えは handler lifetime-reached の終わりが返す)。"
+  (<- (StartJob spec 1 PACKAGE))
+  None)
 
 
 (defk lifetime-of [settings spec]
