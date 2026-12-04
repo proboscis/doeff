@@ -2,7 +2,6 @@
     "include": [
         "doeff",
         "packages/doeff-adr/src",
-        "packages/doeff-cluster/src",
         "packages/doeff-docker/src",
         "packages/doeff-domain/src",
         "packages/doeff-effect-analyzer/src",
@@ -22,7 +21,6 @@
         "packages/doeff-notify/src",
         "packages/doeff-openai/src",
         "packages/doeff-openrouter/src",
-        "packages/doeff-records/src",
         "packages/doeff-secret/src",
         "packages/doeff-seedream/src",
         "packages/doeff-stream/src",
@@ -34,7 +32,6 @@
         "packages/doeff-adr/tests"
     ],
     "ignore": [
-        "packages/doeff-cluster/src",
         "packages/doeff-events/src",
         "packages/doeff-flow/src",
         "packages/doeff-gemini/src",
@@ -54,7 +51,6 @@
         "packages/doeff-jev/src",
         "packages/doeff-openai/src",
         "packages/doeff-openrouter/src",
-        "packages/doeff-records/src",
         "packages/doeff-validation/src"
     ],
     "extraPaths": [

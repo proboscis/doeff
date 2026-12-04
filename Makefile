@@ -123,10 +123,7 @@ lint-semgrep-docs:
 lint-doeff:
 	@echo "Running doeff-linter..."
 	@if command -v doeff-linter >/dev/null 2>&1; then \
-		root=0; doeff-linter --no-log doeff/ packages/ || root=$$?; \
-		echo "Running doeff-linter in packages/doeff-cluster (with the package's settings and architecture.hy)..."; \
-		cluster=0; sh $(dir $(abspath $(lastword $(MAKEFILE_LIST))))scripts/lint-doeff-cluster.sh || cluster=$$?; \
-		[ "$$root" -eq 0 ] && [ "$$cluster" -eq 0 ]; \
+		doeff-linter --no-log doeff/ packages/; \
 	else \
 		echo "doeff-linter is not installed, so nothing was checked. This is not treated as success." >&2; \
 		echo "Install: make sync puts .venv/bin/doeff-linter in place — run it with \"uv run make lint-doeff\" (uv run puts .venv/bin first on PATH)" >&2; \
@@ -192,17 +189,16 @@ test-changed:
 #   test-rust). Stopping at a failure leaves the later packages unrun and invisible in the daily run (ADR-DOE-ENFORCE-001 R8,
 #   tests/test_daily_test_population.py).
 # - PACKAGE_PYTEST_DURATIONS: at the end of each package session, print every test that took 10 seconds or more, longest first, with no
-#   count limit (keeps per-test seconds in the daily log). In the 2026-10-09 20:00 daily run doeff-cluster grew from 814 to 1,740 seconds
+#   count limit (keeps per-test seconds in the daily log). In the 2026-10-09 20:00 daily run one package grew from 814 to 1,740 seconds
 #   and the packages stage timed out, but neither the log nor the ledger had per-test seconds, so the slow tests could not be found.
 PACKAGE_UV_RUN ?= uv run
 #   2026-10-11: removed the 20-test limit (--durations=0) — with more than 20 tests over 30 seconds in a package, the rest did not reach the log.
 #   The root stage's pytest command (in the daily gate's declaration (kept outside this repository)) has the same two options.
 PACKAGE_PYTEST_DURATIONS ?= --durations=0 --durations-min=10
 # Test roots outside a package's tests/ (each root runs in its own session, like each package's tests/).
-# - packages/doeff-cluster/src/doeff_cluster/_sim: deftests under the simulated environment (tests that run each service's entry
-#   assembly with a set of simulated handlers — doeff-linter's DOEFF136 requires these tests to be under this dir; the fixtures are in the
-#   package root's conftest.py (source does not import pytest — a place outside src that is an ancestor of the test dir)).
-PACKAGE_EXTRA_TEST_ROOTS = packages/doeff-cluster/src/doeff_cluster/_sim
+# - None today. Add a root when a package keeps tests outside its tests/ (for example deftests under a simulated environment that
+#   doeff-linter's DOEFF136 requires to live next to the source).
+PACKAGE_EXTRA_TEST_ROOTS =
 # This variable is the single definition of the population roots. The placement test (tests/test_daily_test_population.py) and the
 # session boundaries of the pre-registration entry (read_session_roots in scripts/run_changed_tests.py) read it through the target below
 # (do not write a second list on the test side — if you do, adding a root leaves one of them stale).
@@ -213,7 +209,7 @@ print-package-extra-test-roots:
 #   its declaration (kept outside this repository). Package sessions are independent and only share the repo root's cache. Heavy packages (PACKAGE_HEAVY_FIRST) start
 #   first, to avoid the whole run being decided by one long session left at the end.
 PACKAGE_JOBS ?= 1
-PACKAGE_HEAVY_FIRST = doeff-cluster doeff-adr doeff-hy-pytest doeff-hy
+PACKAGE_HEAVY_FIRST = doeff-adr doeff-hy-pytest doeff-hy
 test-packages:
 	@echo "Running tests in subpackages..."
 	@if [ "$(PACKAGE_JOBS)" -gt 1 ]; then \

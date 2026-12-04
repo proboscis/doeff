@@ -3064,24 +3064,30 @@ fn a_repo_catalog_adds_handlers_of_packages_outside_doeff() {
 /// environ answerers decide real I/O by name — os-environ-reader, which reads this process's os.environ, is env in the inventory,
 /// and listing it outside the list gives DOEFF131. environ-table-reader, which answers only from a given table of values, is not in the inventory, and listing it in the same place does not hit
 /// (so as not to falsely detect the shape where a simulated host answers from a table of values). Previously a single name environ-reader read os.environ only when its argument was the default, and could not be put in the inventory.
+/// The pair lives in a package outside doeff, so the os.environ reader comes from the repo's catalog (world_catalogs) — a row read from there decides by name the same way.
 #[test]
 fn os_environ_reader_is_a_world_handler_and_the_table_reader_is_not() {
+    let catalog = r#"{"handlers": [{"handler": "pkg_host.host_contract:os-environ-reader", "touches": ["env"], "why": "reads this process's os.environ"}]}"#;
     let files = [
         ("app/foundation/host.hy", tags("shared", "foundation") + "(defk with-host [body] body)\n"),
         (
             "app/billing/entry/main.hy",
             tags("billing", "entry")
-                + "(import doeff_cluster._foundation.host_contract [environ-table-reader os-environ-reader])\n\
+                + "(import pkg_host.host_contract [environ-table-reader os-environ-reader])\n\
                    (defk run [body] (with-handlers [(os-environ-reader)] body))\n\
                    (defk run-on-table [body] (with-handlers [(environ-table-reader {\"NAME\" \"value\"})] body))\n",
         ),
+        ("catalogs/host.json", catalog.to_string()),
     ];
     let dir = world_repo_with(&files, "", "[\"DOEFF131\"]");
+    let pyproject = dir.path().join("pyproject.toml");
+    let base = std::fs::read_to_string(&pyproject).unwrap();
+    std::fs::write(&pyproject, format!("{}world_catalogs = [\"catalogs/host.json\"]\n", base)).unwrap();
     let (_, report) = editor(dir.path());
     assert_eq!(report["errors"], serde_json::json!([]), "{}", report["errors"]);
     assert_eq!(
         keys(&report, "DOEFF131"),
-        vec!["app/billing/entry/main.hy::DOEFF131::run::world::doeff_cluster._foundation.host_contract:os-environ-reader"],
+        vec!["app/billing/entry/main.hy::DOEFF131::run::world::pkg_host.host_contract:os-environ-reader"],
         "{}",
         report
     );

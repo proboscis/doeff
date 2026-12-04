@@ -74,8 +74,6 @@ dmypy.json
 .doeff-lint.jsonl
 .doeff-flow/
 *.jsonl
-# Logs of an old-version coordinator store (a fixture read by the upgrade preview test test_deployed_state_upgrade.hy — not generated logs)
-!packages/doeff-cluster/tests/fixtures/coordinator_state_*/wal/wal.jsonl
 *.db
 *.db-journal
 *.db-shm
@@ -129,6 +127,7 @@ ORCH_PROMPT.md
 
 # Type declarations (.pyi) of Hy modules: the build hook makes them from the .hy at every install (tools/doeff_hy_stub_hook.py), so they are not
 # committed. Hand-written .pyi that remain are tracked, which an ignore pattern does not change.
+# doeff-cluster and doeff-records moved to another repo (2026-12); the next 2 lines keep their leftover generated stubs in old checkouts out of git status.
 /packages/doeff-cluster/src/**/*.pyi
 /packages/doeff-records/src/**/*.pyi
 /packages/doeff-core-effects/doeff_core_effects/**/*.pyi

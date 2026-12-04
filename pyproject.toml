@@ -80,7 +80,9 @@ members = ["packages/*"]
 # 2026-08-07: dotfiles agentcli "Workspace member doeff-agentd is missing a
 # pyproject.toml"). Excluding it here fixes all such checkouts at once.
 # doeff-design-gate and doeff-complexity are Rust binary crates with no Python package (the repo-charter gate builds them with cargo), so they are not workspace members either.
-exclude = ["packages/doeff-agentd", "packages/doeff-design-gate", "packages/doeff-complexity"]
+# doeff-cluster and doeff-records moved to a separate repo (2026-12): checkouts that had them keep untracked leftovers (generated .pyi, caches)
+# in their old dirs, which the glob would pick up as members with no pyproject.toml — the same failure as doeff-agentd above.
+exclude = ["packages/doeff-agentd", "packages/doeff-design-gate", "packages/doeff-complexity", "packages/doeff-cluster", "packages/doeff-records"]
 
 [tool.uv.sources]
 doeff-indexer = { workspace = true }
@@ -106,9 +108,7 @@ doeff-adr = { workspace = true }
 doeff-domain = { workspace = true }
 doeff-system-one = { workspace = true }
 doeff-jev = { workspace = true }
-doeff-cluster = { workspace = true }
 doeff-validation = { workspace = true }
-doeff-records = { workspace = true }
 # Hy comes from PyPI (pinned to 1.3.1 by uv.lock) and is not forked (ADR-DOE-HY-008). The 3 features the fork had
 # live on the doeff side: the test index (doeff-adr item_cache), the check that refuses stale bytecode after a macro change
 # (doeff_hy_bytecode_guard), and the lookup of a require's caller (doeff_hy._light_stack).
@@ -200,7 +200,7 @@ exclude = ["fixtures"]
 # ADRs (docs/adr) and the doeff-core-effects probe checks are outside these paths (0 hits even across all Hy — measured 2026-10-23). Zero hits in production
 # code are checked by packages/doeff-linter/tests/stale_outcome_branch.rs (cargo test).
 [tool.doeff-linter.definitions]
-paths = ["packages/doeff-records/src/doeff_records", "packages/doeff-core-effects/doeff_core_effects", "packages/doeff-hy/src/doeff_hy"]
+paths = ["packages/doeff-core-effects/doeff_core_effects", "packages/doeff-hy/src/doeff_hy"]
 
 # Hy programs (defk, defp) do not sleep on the wall clock (DOEFF210, ADR-DOE-TIME-001 R1, R2); the population = where the main Hy
 # programs live. The same rule for Python is the semgrep rule doeff-no-sleep-in-programs (.semgrep.yaml), and the scope matches it:
@@ -230,7 +230,6 @@ names = ["test_*.hy", "*_test.hy"]
 exclude = [
     "packages/doeff-linter/tests/fixtures",
     "tests/semgrep/fixtures",
-    "packages/doeff-cluster/tests/fixtures/sleeper.hy",
 ]
 
 # Design-record dirs (evidence at a point in time — models, measurement scripts, copies of checks; a test-named file here is not a test). Defined only here;
@@ -550,20 +549,6 @@ tests = [
     "packages/doeff-domain/tests/test_domain_dogfood.py",  # 2.8 s
     "docs/adr/defadr_doeff_domain_001_vocabulary_cohesion.hy::test_adr_doe_domain_001_dogfood_core_effects_green",  # 2.2 s
     "tests/test_public_api_known_violations.py::test_public_api_outside_effects_and_handlers_is_in_the_known_table[doeff-domain]",  # 2.4 s — the public names other than effects and handlers match the known table
-]
-
-[[tool.doeff.contract-tests]]
-prefix = "packages/doeff-cluster/"
-tests = [
-    "packages/doeff-cluster/tests/test_service_model_stubs.py",  # 1.5 s — the 3 service-model declaration modules and their .pyi
-    "tests/test_public_api_known_violations.py::test_public_api_outside_effects_and_handlers_is_in_the_known_table[doeff-cluster]",  # 9.2 s — the public names other than effects and handlers match the known table
-]
-
-[[tool.doeff.contract-tests]]
-prefix = "packages/doeff-records/"
-tests = [
-    "packages/doeff-records/tests/test_static_stubs.py",  # 12.2 s — doeff_records .pyi vs implementation, pyright strict
-    "tests/test_public_api_known_violations.py::test_public_api_outside_effects_and_handlers_is_in_the_known_table[doeff-records]",  # 3.5 s — the public names other than effects and handlers match the known table
 ]
 
 [[tool.doeff.contract-tests]]
@@ -918,7 +903,7 @@ dev = [
     "doeff-time",
     "pytest-xdist>=3.8.0",
     "pytest-timeout>=2.3.1",
-    # Runs the real PostgreSQL checks (the same psycopg as doeff-core-effects' postgres extra and doeff-records' pg extra) in the daily run and local dev
+    # Runs the real PostgreSQL checks (the same psycopg as doeff-core-effects' postgres extra) in the daily run and local dev
     # environments too — even if a check starts its own throwaway PostgreSQL, without psycopg it skips or fails to import.
     "psycopg>=3.1",
     # Runs the real Redis checks (the same client as doeff-events' redis extra) in the daily run and local dev environments too — without the client,
@@ -926,10 +911,6 @@ dev = [
     "redis>=5.0",
     # Runs the OS file-watching checks (the same library as doeff-events' files extra — #3977) in the daily run and local dev environments too.
     "watchfiles>=1.0",
-    # Evaluates the CEL of doeff-cluster's ValidatingAdmissionPolicy declarations without an API server
-    # (the declaration checks of the system on top run in this environment — its ValidatingAdmissionPolicy test). Held below 0.4: from 0.4 it needs
-    # google-re2, which has no wheel for the free-threaded 3.14t of .python-version and does not build without abseil.
-    "cel-python>=0.3.0,<0.4",
     "hy>=1.2.0",
     "doeff-hy",
     # pydantic, read by the test comparing the in-house defwire decoder with pydantic (packages/doeff-hy/tests/test_wire_parity.py).
@@ -938,9 +919,7 @@ dev = [
     "doeff-domain[dogfood]",
     "doeff-system-one",
     "doeff-jev",
-    "doeff-cluster",
     "doeff-validation",
-    "doeff-records",
     "doeff-stream",
     "doeff-docker",
     "doeff-secret",
