@@ -12,7 +12,8 @@ cache で依存を取り込むと、wheel の無い package(free-threaded の 3.
            続けて DOEFF_UV_CACHE_GC_DAYS が在れば gc(--idle-days = その値・--venvs = DOEFF_UV_CACHE_GC_VENVS を `:` で分けた dir・
            --links = DOEFF_UV_CACHE_GC_LINK_ROOTS を `:` で分けた dir・--every-seconds = DOEFF_UV_CACHE_GC_EVERY_SECONDS(既定 72000)・
            --size-budget-gib = DOEFF_UV_CACHE_GC_SIZE_BUDGET_GIB(無ければ予算なし)・--floor-days = DOEFF_UV_CACHE_GC_FLOOR_DAYS(既定 1)・
-           --linked-limit-gib = DOEFF_UV_CACHE_GC_LINKED_LIMIT_GIB(無ければ venv の持ち分を数えるだけ))、
+           --linked-limit-gib = DOEFF_UV_CACHE_GC_LINKED_LIMIT_GIB(無ければ venv の持ち分を数えるだけ)・
+           --nemo-daemon = DOEFF_UV_CACHE_GC_NEMO_DAEMON(無ければ daemon の一覧を読まない))、
            続けて DOEFF_UV_CACHE_SEED_REFRESH_PROJECTS が在り、環境変数 NODE_NAME が DOEFF_UV_CACHE_SEED_REFRESH_NODE と同じ node でだけ
            refresh(--url = DOEFF_UV_CACHE_SEED_URL・--project = その値を `:` で分けた dir・--every-seconds =
            DOEFF_UV_CACHE_SEED_REFRESH_EVERY_SECONDS(既定 72000)— 置き場の写しを置き直す node を 1 つに限り、同じ時に起きる worker が
@@ -77,6 +78,18 @@ cache で依存を取り込むと、wheel の無い package(free-threaded の 3.
            消す物は先に同じ dir の中の別の名へ rename し(uv からは即座に見えなくなる)、その後で中身を消す。前と後の数(項目の数・file の
            数・disk の byte・file system の空き)を答えに載せる。--every-seconds を渡すと、前の gc の印(.doeff-uv-gc.json)がその秒より
            新しい時は何もしない。同じ cache の gc と seed は錠(.doeff-uv-gc.lock・.doeff-uv-seed.lock)で 1 つに限る。
+           閉じた作業木: --venvs の下の作業木の dir は nemo の作業場(FUSE の mount)で在りうる。daemon が閉じた作業場は mount のまま
+           残り、daemon は根の属性と根の名の一覧だけを開かずに答え、根の下の読み(中の dir の一覧・.venv/pyvenv.cfg の引き)を受けると
+           作業場を開き直す。続けて閉じた作業場を開き直す process には EBUSY を返す(2026-11-12 から 19 日、gc がこれで毎回落ちた)。
+           gc は --nemo-daemon の socket に一覧を聞き、開いた作業場(と mount でない dir)の中だけを読む。閉じた・開きかけ・閉じかけの
+           作業場と、一覧に無い mount の口(置き場と device の違う dir)と、読みが落ちた dir の中は読まない(venv も消さない)。
+           その中の venv の指す項目は、開いている間に読んだ記録(cache の .doeff-uv-areas.json — 作業木ごとの、venv の symlink と
+           .pth の指す項目)で守る。記録は gc の回と、常駐の upkeep の回の間(DOEFF_UV_CACHE_GC_RECORD_EVERY_SECONDS ごと・既定 1800
+           — daemon が触られない作業場を閉じる 2 時間より短い)に、前の記録の後に触られた開いた作業場だけを読み直して置く(読みも
+           触りの刻を進めるので、触られない作業場は読まない)。記録が無いか、記録の後に触られた閉じた作業場は、最後に触った刻が
+           --idle-days より前なら中の venv は期限を過ぎた venv(開いていれば venv ごと消す物)として守らず、より後(と刻を知らない
+           もの)なら指す項目を知る道が無いので、展開済みの wheel と git の checkout を 1 つも消さない(答えの areas の unresolved に
+           数と名)。
 
 資格と置き場(publish・refresh と、file の path でない seed): --secret <namespace>/<name> を渡すと、その k8s の Secret の鍵
 access-key-id・secret-access-key と endpoint(在れば)を Pod の ServiceAccount の token(標準の path)で API server から読む。渡さなければ
@@ -106,6 +119,7 @@ import importlib.util
 import json
 import os
 import shutil
+import socket
 import ssl
 import stat
 import subprocess
@@ -128,6 +142,17 @@ GC_LOCK = ".doeff-uv-gc.lock"
 # seed の展開の一時の dir と gc の消しの一時の名の頭(cache の直下 — 同じ file system の rename で入れ・退ける)。
 SEED_STAGE = ".doeff-uv-seed-"
 GC_TRASH = ".doeff-uv-gc-"
+# 開いた作業木の venv が指す cache の項目の記録(作業木の dir ごと — 頭の註の「閉じた作業木」)。名は GC_TRASH の頭で始めない
+# (gc の回の始めに GC_TRASH の頭の物を消す)。
+AREAS_MARK = ".doeff-uv-areas.json"
+# 作業木を最後に触った刻(daemon の一覧の touched_ms)が記録の刻からこの秒の内なら、記録の後に誰も触っていない(記録を読む読み
+# そのものが触りの刻を進める — その揺れの幅)。
+AREA_STALE_SECONDS = 120.0
+# 常駐の upkeep が、回と回の間に開いた作業木の参照を記録し直す間隔の既定(秒)。daemon は触られない作業木を 2 時間で閉じるので、
+# 最後の触りの後に閉じるまでの間に 1 度は読む長さ。
+AREA_RECORD_SECONDS = 1800.0
+# daemon の一覧を待つ上限の秒。
+AREA_LIST_TIMEOUT = 10.0
 REFRESH_LOCK = ".doeff-uv-refresh.lock"
 # 常駐の upkeep(keep)の今の持ち手の印(後から起きた持ち手が書き替え、前の持ち手は読んで退く)。
 KEEP_CLAIM = ".doeff-uv-keep.json"
@@ -950,10 +975,16 @@ class Measured:
     files: list[os.stat_result]
 
 
-def measure(path: Path, archive_roots: tuple[str, ...] = ()) -> Measured:
+def _raise(error: OSError) -> None:
+    """os.walk の読みの落ちを上げるため(既定の os.walk は読めない dir を黙って飛ばす)。"""
+    raise error
+
+
+def measure(path: Path, archive_roots: tuple[str, ...] = (), *, strict: bool = False) -> Measured:
     """path の下の file を数え、hardlink を持つ file が在るか・最後の変更の刻・中の symlink と .pth の path が指す cache の項目を返す
-    (link は辿らない)。archive_roots = 項目を並べる cache の dir の path(末尾の / つき — entry_roots_of)。"""
-    walked = list(os.walk(path))
+    (link は辿らない)。archive_roots = 項目を並べる cache の dir の path(末尾の / つき — entry_roots_of)。strict = 読めない dir で
+    OSError を上げる(venv — 黙って飛ばすと指す項目を数え落とし、指される項目を消す)。"""
+    walked = list(os.walk(path, onerror=_raise if strict else None))
     dirs = list(_lstats([path, *(Path(top, name) for top, names, _ in walked for name in names)]))
     files = list(_lstats(Path(top, name) for top, _, names in walked for name in names))
     linked = [st for st in files if st.st_nlink > 1 and not stat.S_ISLNK(st.st_mode)]
@@ -1056,23 +1087,316 @@ def used_under(paths: list[str], root: Path) -> bool:
     return False
 
 
-def find_venvs(root: Path, depth: int) -> Iterator[Path]:
-    """root の下の深さ depth までの .venv(pyvenv.cfg を持つ dir)。.venv の中と link の先へは降りない。"""
+@dataclass(frozen=True)
+class Area:
+    """venv の置き場の下の、中を読まない(読めない)作業木の dir。state = closed(daemon が閉じた作業木 — 根の属性のほかの読みが
+    作業木を開き直す)・opening(開きかけ)・closing(閉じかけ)・unknown(置き場と device の違う dir で、daemon の一覧に無い — mount の口)・
+    unreadable(読みが EBUSY などで落ちた)。touched = 最後に触った刻(daemon の一覧の touched_ms — 知らなければ None)。"""
+
+    path: str
+    state: str
+    touched: float | None = None
+
+
+@dataclass(frozen=True)
+class Areas:
+    """daemon の一覧(作業木の dir → 状態)。walkable = 中を読んでよい開いた作業木の dir と、最後に触った刻。held = 中を読まない作業木の
+    dir(Area)。unread = 一覧を読めなかった訳(空なら読めたか、daemon を渡されていない)。"""
+
+    walkable: dict[str, float | None] = field(default_factory=dict)
+    held: dict[str, Area] = field(default_factory=dict)
+    unread: str = ""
+
+
+def _area_key(path: str) -> str:
+    """作業木の dir を、親の dir の実の path と名で綴る(dir そのものは引かない — 閉じた作業木の中の読みにならない)。"""
+    path = path.rstrip("/")
+    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+
+
+def read_areas(daemon: Path | None, timeout: float = AREA_LIST_TIMEOUT) -> Areas:
+    """作業木の daemon(nemo workspaced)の socket に一覧(`{"op":"list"}` の 1 行 — `nemo mounts` と同じ頼み)を聞き、どの作業木の中を
+    読んでよいかを返すため。daemon を渡されなければ空の一覧(mount の口は device の違いで外す — find_venvs)。読めなければ訳を載せる。"""
+    if daemon is None:
+        return Areas()
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            conn.connect(str(daemon))
+            conn.sendall(b'{"op":"list"}\n')
+            reply = b""
+            while not reply.endswith(b"\n"):
+                chunk = conn.recv(1 << 20)
+                if not chunk:
+                    break
+                reply += chunk
+        listed = json.loads(reply)
+    except (OSError, ValueError) as error:
+        return Areas(unread=f"{daemon}: {type(error).__name__}: {error}")
+    if not isinstance(listed, dict) or listed.get("ok") is not True:
+        return Areas(unread=f"{daemon}: 一覧を断った: {str(listed)[:200]}")
+    return areas_of(listed)
+
+
+def areas_of(listed: dict[str, object]) -> Areas:
+    """daemon の一覧の答え(works・closed・closing・moving・work_areas)を Areas にする。開いた(works の up が true で、closing・moving
+    に無い)作業木だけを walkable にする。"""
+
+    def rows(key: str) -> list[dict[str, object]]:
+        value = listed.get(key)
+        return [r for r in value if isinstance(r, dict)] if isinstance(value, list) else []
+
+    def names(key: str) -> set[str]:
+        value = listed.get(key)
+        return {n for n in value if isinstance(n, str)} if isinstance(value, list) else set()
+
+    def touched(row: dict[str, object]) -> float | None:
+        value = row.get("touched_ms")
+        return value / 1000.0 if isinstance(value, int | float) else None
+
+    moving = names("closing") | names("moving")
+    places = [p for p in listed.get("work_areas") or [] if isinstance(p, str)]
+    works = [(_area_key(r["dir"]), r) for r in rows("works") if isinstance(r.get("dir"), str)]
+    walkable = {
+        k: touched(r) for k, r in works if r.get("up") is True and r.get("name") not in moving
+    }
+    held = {
+        # 閉じかけ(名だけ — dir は作業木の置き場の下の名)・開きかけ・閉じた作業木。後の行が前の行を替える。
+        **{
+            key: Area(key, "closing")
+            for place in places
+            for name in sorted(moving)
+            for key in [_area_key(os.path.join(place, name))]
+        },
+        **{
+            k: Area(k, "closing" if r.get("name") in moving else "opening", touched(r))
+            for k, r in works
+            if k not in walkable
+        },
+        **{
+            _area_key(r["dir"]): Area(_area_key(r["dir"]), "closed", touched(r))
+            for r in rows("closed")
+            if isinstance(r.get("dir"), str)
+        },
+    }
+    return Areas(walkable, {k: v for k, v in held.items() if k not in walkable})
+
+
+def _held_area(entry: os.DirEntry[str], device: int, areas: Areas) -> Area | None:
+    """dir entry の中を読まない訳(Area)か、読んでよければ None。daemon の一覧の作業木は開いた物だけを読み、一覧に無い dir は親と
+    device が同じ物だけを読む(mount の口 — 一覧を読めない時と、一覧の後に足された作業木の網)。根の lstat は閉じた作業木でも daemon が
+    開かずに答える(根の属性)。"""
+    key = _area_key(entry.path)
+    if key in areas.walkable:
+        return None
+    if key in areas.held:
+        return areas.held[key]
+    try:
+        on_device = entry.stat(follow_symlinks=False).st_dev == device
+    except OSError as error:
+        return Area(key, "unreadable") if not isinstance(error, FileNotFoundError) else None
+    return None if on_device else Area(key, "unknown")
+
+
+def walk_venvs(root: Path, depth: int, areas: Areas | None = None) -> Iterator[Path | Area]:
+    """root の下の深さ depth までの .venv(pyvenv.cfg を持つ dir — Path)と、中へ降りなかった dir(Area)を渡す。.venv の中と link の先へは
+    降りない。閉じた作業木と mount の口の中へも降りない(_held_area — 読むと閉じた作業木が開き直す)。読みが落ちた dir(EBUSY・ENOTCONN
+    など)も Area で渡して続ける(無い・dir でない・権限の無い dir は前のとおり飛ばす)。"""
     if depth <= 0:
         return
+    areas = areas if areas is not None else Areas()
     try:
+        device = os.lstat(root).st_dev
         entries = sorted(os.scandir(root), key=lambda e: e.name)
     except (FileNotFoundError, NotADirectoryError, PermissionError):
         return
+    except OSError as error:
+        say(f"gc: {root} を読めない — {error}(中の venv の指す項目を守る)")
+        yield Area(_area_key(str(root)), "unreadable")
+        return
     for entry in entries:
         if not entry.is_dir(follow_symlinks=False) or entry.name.startswith(GC_TRASH):
+            continue
+        if (area := _held_area(entry, device, areas)) is not None:
+            yield area
             continue
         path = Path(entry.path)
         if entry.name == ".venv":
             if (path / "pyvenv.cfg").exists():
                 yield path
         else:
-            yield from find_venvs(path, depth - 1)
+            yield from walk_venvs(path, depth - 1, areas)
+
+
+def find_venvs(root: Path, depth: int, areas: Areas | None = None) -> Iterator[Path]:
+    """root の下の深さ depth までの .venv(walk_venvs の venv だけ — 中へ降りなかった dir は捨てる)。"""
+    return (found for found in walk_venvs(root, depth, areas) if isinstance(found, Path))
+
+
+def walkable_children(root: Path, areas: Areas) -> list[Path]:
+    """root の直下の dir のうち、中を読んでよい物(gc の消しの残りを探す — 閉じた作業木と mount の口は外す)。"""
+    try:
+        device = os.lstat(root).st_dev
+        entries = sorted(os.scandir(root), key=lambda e: e.name)
+    except OSError:
+        return []
+    return [
+        Path(e.path)
+        for e in entries
+        if e.is_dir(follow_symlinks=False) and _held_area(e, device, areas) is None
+    ]
+
+
+@dataclass(frozen=True)
+class AreaRecord:
+    """開いた作業木を読んだ時の記録: 読み終えた刻(recorded)・中の venv が symlink か .pth で指した cache の項目(links)・venv ごとの最後に
+    使った刻(stamps — 変わっていなければ測り直さない)。作業木が閉じた後は、この記録が中の venv の指す項目を守る(頭の註の「閉じた作業木」)。"""
+
+    recorded: float
+    links: frozenset[str]
+    stamps: dict[str, float]
+
+
+def load_records(cache: Path) -> dict[str, AreaRecord]:
+    """cache の作業木の記録(AREAS_MARK)を読むため。無い・壊れた file は空(記録の無い閉じた作業木は守りの未確定に数える)。"""
+    try:
+        rows = json.loads((cache / AREAS_MARK).read_text())["areas"]
+        return {
+            key: AreaRecord(float(row["recorded"]), frozenset(row["links"]), dict(row["stamps"]))
+            for key, row in rows.items()
+        }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        if not isinstance(error, FileNotFoundError):
+            say(f"gc: 作業木の記録 {cache / AREAS_MARK} を読めない — {error}(記録なしで続ける)")
+        return {}
+
+
+def save_records(cache: Path, records: dict[str, AreaRecord]) -> None:
+    """作業木の記録を、書きかけを読ませない形(別の名に書いて rename)で cache に置くため。"""
+    rows = {
+        key: {"recorded": r.recorded, "links": sorted(r.links), "stamps": r.stamps}
+        for key, r in sorted(records.items())
+    }
+    partial = cache / (AREAS_MARK + ".partial")
+    partial.write_text(json.dumps({"areas": rows}, ensure_ascii=False, sort_keys=True) + "\n")
+    partial.replace(cache / AREAS_MARK)
+
+
+def _area_depth(root: Path, key: str) -> int | None:
+    """作業木の dir(key)が venv の置き場 root の何段下か(下に無ければ None)。"""
+    prefix = str(root).rstrip("/") + "/"
+    return key[len(prefix) :].count("/") + 1 if key.startswith(prefix) else None
+
+
+def _record_area(
+    key: str, depth: int, areas: Areas, archive_roots: tuple[str, ...], record: AreaRecord | None
+) -> AreaRecord | None:
+    """開いた作業木 key を読み、中の venv の指す項目を記録にするため(読めなければ None — 前の記録を残す)。venv の最後に使った刻が
+    前の記録と同じなら測り直さない(venv の中を歩かない)。"""
+    found = list(walk_venvs(Path(key), depth, areas))
+    if any(isinstance(item, Area) for item in found):
+        return None
+    venvs = [item for item in found if isinstance(item, Path)]
+    stamps = {str(venv): venv_last_used(venv) for venv in venvs}
+    if record is not None and record.stamps == stamps:
+        return AreaRecord(time.time(), record.links, stamps)
+    links = frozenset(
+        entry for venv in venvs for entry in measure(venv, archive_roots, strict=True).links
+    )
+    return AreaRecord(time.time(), links, stamps)
+
+
+def record_areas(
+    cache: Path, venv_roots: list[Path], depth: int, areas: Areas
+) -> dict[str, AreaRecord]:
+    """venv の置き場の下の開いた作業木のうち、前の記録の後に誰かが触った物(と記録の無い物)を読み直し、記録を置き直して返すため。
+    記録を読む読みも作業木の触りの刻を進めるので、触られていない作業木は読まない(daemon が触られない作業木を閉じるのを延ばさない)。
+    消えた作業木の記録は外す。daemon の一覧を読めなかった時は何も書かない(開いた作業木を知らない)。"""
+    records = load_records(cache)
+    if areas.unread:
+        return records
+    archive_roots = entry_roots_of(cache)
+
+    def reread(key: str, touched: float | None, depth_left: int) -> AreaRecord | None:
+        record = records.get(key)
+        if record is not None and touched is not None and touched <= record.recorded + AREA_STALE_SECONDS:
+            return record
+        try:
+            return _record_area(key, depth_left, areas, archive_roots, record) or record
+        except OSError as error:
+            say(f"gc: 作業木 {key} を読み終えられない — {error}(前の記録を残す)")
+            return record
+
+    def below(key: str) -> int:
+        """作業木 key が venv の置き場の何段下か(どの置き場の下にも無ければ 0)。"""
+        depths = [_area_depth(root, key) for root in venv_roots]
+        return min((d for d in depths if d), default=0)
+
+    fresh = {
+        key: reread(key, touched, depth - depth_below)
+        for key, touched in sorted(areas.walkable.items())
+        for depth_below in [below(key)]
+        if depth_below and depth > depth_below
+    }
+    kept = {
+        key: record
+        for key, record in records.items()
+        if key not in fresh and (key in areas.held or key in areas.walkable or os.path.lexists(key))
+    }
+    merged = {**kept, **{key: record for key, record in fresh.items() if record is not None}}
+    save_records(cache, merged)
+    return merged
+
+
+@dataclass(frozen=True)
+class AreaGuard:
+    """area_guard の答え: 消さない cache の項目(entries)と、gc の答えの areas に載せる数え(answer)。"""
+
+    entries: frozenset[str]
+    answer: dict[str, object]
+
+
+def area_guard(
+    held: Iterable[Area],
+    records: dict[str, AreaRecord],
+    cutoff: float,
+    linked_units: Iterable[Unit],
+) -> AreaGuard:
+    """中を読まなかった作業木(held)の venv が指しうる cache の項目(消さない)と、その数えの答えを返すため。
+    - 記録の在る作業木は、記録の指す項目を守る(記録の後に触られていれば未確定にも数える)。
+    - 記録が無いか古く、最後に触った刻が cutoff より前の作業木は、中の venv が期限を過ぎた venv(開いていれば gc が venv ごと消す物)
+      なので守らない。
+    - 記録が無いか古く、cutoff の後に触った作業木(と触りの刻を知らない作業木)は、指す項目を知る道が無いので、linked_units(展開済みの
+      wheel と git の checkout)の全部を守る — 答えの unresolved に名を出す。常駐の upkeep が開いている間に記録するので、記録の無い
+      閉じた作業木は、記録を始めた後の期限(cutoff)の内にだけ在る。"""
+    areas = {area.path: area for area in held}
+
+    def fresh(area: Area) -> bool:
+        record = records.get(area.path)
+        return record is not None and (
+            area.touched is None or area.touched <= record.recorded + AREA_STALE_SECONDS
+        )
+
+    stale = [a for a in areas.values() if not fresh(a)]
+    idle = [a for a in stale if a.touched is not None and a.touched < cutoff]
+    unresolved = sorted(a.path for a in stale if a.touched is None or a.touched >= cutoff)
+    recorded = frozenset(
+        entry for key in areas if key in records for entry in records[key].links
+    )
+    everything = frozenset(str(u.path) for u in linked_units) if unresolved else frozenset()
+    answer = {
+        "held": len(areas),
+        "states": {
+            state: sum(1 for a in areas.values() if a.state == state)
+            for state in sorted({a.state for a in areas.values()})
+        },
+        "recorded": len(areas) - len(stale),
+        "idle": len(idle),
+        "unresolved": len(unresolved),
+        "unresolved-areas": unresolved[:20],
+        "guarded-entries": len(recorded | everything),
+    }
+    return AreaGuard(recorded | everything, answer)
 
 
 def children(cache: Path, prefix: str) -> Iterable[Path]:
@@ -1092,6 +1416,8 @@ class Survey:
     checkouts: list[Unit] = field(default_factory=list)
     sdists: list[Unit] = field(default_factory=list)
     holders: list[Unit] = field(default_factory=list)
+    # venv の置き場の下で中を読まなかった dir(閉じた作業木・mount の口・読めなかった dir — walk_venvs)。
+    held: list[Area] = field(default_factory=list)
 
     def groups(self) -> tuple[tuple[str, list[Unit]], ...]:
         return (
@@ -1103,8 +1429,10 @@ class Survey:
             ("sdists", self.sdists),
         )
 
-    def tallies(self, cutoff: float, used: list[str] | None) -> dict[str, object]:
-        kept = self.kept_links(cutoff, used)
+    def tallies(
+        self, cutoff: float, used: list[str] | None, guarded: frozenset[str] = frozenset()
+    ) -> dict[str, object]:
+        kept = self.kept_links(cutoff, used) | guarded
         return {
             kind: {
                 "all": Tally.total(u.tally for u in units).as_dict(),
@@ -1126,8 +1454,30 @@ def _unit(
     kind: str,
     last_used: float | None = None,
     archive_roots: tuple[str, ...] = (),
+    *,
+    strict: bool = False,
 ) -> Unit:
-    return _unit_of(path, kind, measure(path, archive_roots), last_used)
+    """path を測って消すかを判じる単位にするため(strict は measure の — venv の読みの落ちを上げる)。"""
+    return _unit_of(path, kind, measure(path, archive_roots, strict=strict), last_used)
+
+
+def _venv_units(
+    roots: Iterable[Path], depth: int, kind: str, archive_roots: tuple[str, ...], areas: Areas
+) -> Iterator[Unit | Area]:
+    """venv の置き場の下の venv を測った単位と、中を読まなかった dir(Area)を渡すため。測りが落ちた venv(読みの途中で作業木が
+    閉じた — EBUSY・ENOTCONN など)は、その venv を持つ dir を読めなかった Area にする(venv を消さず、指す項目は守りの未確定に数える)。"""
+    for root in roots:
+        for found in walk_venvs(root, depth, areas):
+            if isinstance(found, Area):
+                yield found
+                continue
+            try:
+                yield _unit(found, kind, venv_last_used(found), archive_roots, strict=True)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                say(f"gc: venv {found} を測り終えられない — {error}(消さずに、指す項目を守る)")
+                yield Area(_area_key(str(found.parent)), "unreadable")
 
 
 def _unit_of(path: Path, kind: str, measured: Measured, last_used: float | None = None) -> Unit:
@@ -1193,10 +1543,18 @@ def entry_roots_of(cache: Path) -> tuple[str, ...]:
 
 
 def survey(
-    cache: Path, venv_roots: list[Path], depth: int, link_roots: list[Path] | None = None
+    cache: Path,
+    venv_roots: list[Path],
+    depth: int,
+    link_roots: list[Path] | None = None,
+    areas: Areas | None = None,
 ) -> Survey:
+    """cache の消す単位と、venv の置き場の venv を 1 度読むため(areas = 中を読んでよい作業木 — 閉じた作業木の中は読まない)。"""
     temporaries = [*sorted(cache.glob(TMP_PREFIX + "*")), *children(cache, BUILDS_PREFIX)]
     archive_roots = entry_roots_of(cache)
+    areas = areas if areas is not None else Areas()
+    venvs = list(_venv_units(venv_roots, depth, "venv", archive_roots, areas))
+    holders = list(_venv_units(link_roots or [], depth, "holder", archive_roots, areas))
     return Survey(
         archives=[_unit(entry, "archive") for entry in children(cache, ARCHIVE_PREFIX)],
         environments=[
@@ -1204,20 +1562,13 @@ def survey(
             for entry in children(cache, ENVIRONMENTS_PREFIX)
         ],
         temporaries=[_unit(entry, "temporary") for entry in temporaries],
-        venvs=[
-            _unit(venv, "venv", venv_last_used(venv), archive_roots)
-            for root in venv_roots
-            for venv in find_venvs(root, depth)
-        ],
+        venvs=[unit for unit in venvs if isinstance(unit, Unit)],
         checkouts=[
             _unit(entry, "checkout") for repo in checkout_repos(cache) for entry in _real_dirs(repo)
         ],
         sdists=[_unit(path, "sdist") for path in sdist_paths(cache)],
-        holders=[
-            _unit(venv, "holder", venv_last_used(venv), archive_roots)
-            for root in link_roots or []
-            for venv in find_venvs(root, depth)
-        ],
+        holders=[unit for unit in holders if isinstance(unit, Unit)],
+        held=[area for area in [*venvs, *holders] if isinstance(area, Area)],
     )
 
 
@@ -1444,8 +1795,10 @@ def gc(
     size_budget: int | None = None,
     floor_days: float = 1.0,
     linked_limit: int | None = None,
+    daemon: Path | None = None,
 ) -> dict[str, object]:
-    """古い cache の項目と使われない venv を、数えてから消すため(頭の註の gc)。link_roots = 消さずに、中の venv の symlink が指す
+    """古い cache の項目と使われない venv を、数えてから消すため(頭の註の gc)。daemon = 作業木の daemon の socket(閉じた作業木の中を
+    読まずに、開いた作業木の記録で中の venv の指す項目を守る — 頭の註の「閉じた作業木」)。link_roots = 消さずに、中の venv の symlink が指す
     展開済みの wheel の項目だけを守る置き場(UV_LINK_MODE=symlink の venv を持つ dir — --venvs の外の置き場)。size_budget = cache だけが
     持つ byte の上限(None なら期限だけで消す)・floor_days = 予算で消す項目の、最後に使ってからの最短の日数・linked_limit = venv の
     持ち分の置き場(残る venv が symlink か .pth で指す項目)の上限(None なら数えるだけで、その byte は size_budget の和に入る)。"""
@@ -1466,19 +1819,31 @@ def gc(
             say("gc: 同じ cache の別の gc が走っている — 消さない")
             return {"verb": verb, "ran": False, "reason": "locked"}
         used = process_paths(proc)
+        areas = read_areas(daemon)
+        if areas.unread:
+            say(f"gc: 作業木の一覧を読めない — {areas.unread}(mount の口の中を読まずに、中の venv の指す項目を守る)")
         if used is not None:
             for leftover in [
                 *cache.glob(GC_TRASH + "*"),
-                *(p for root in venv_roots for p in root.glob(f"*/{GC_TRASH}*")),
+                *(
+                    p
+                    for root in venv_roots
+                    for child in walkable_children(root, areas)
+                    for p in child.glob(GC_TRASH + "*")
+                ),
             ]:
                 shutil.rmtree(leftover, ignore_errors=True)
         cutoff = time.time() - idle_days * 86400
         free_before = disk_free(cache)
-        before = survey(cache, venv_roots, depth, link_roots)
+        records = record_areas(cache, venv_roots, depth, areas) if not dry_run else load_records(cache)
+        before = survey(cache, venv_roots, depth, link_roots, areas)
+        guarding = area_guard(before.held, records, cutoff, [*before.archives, *before.checkouts])
+        guarded, guard = guarding.entries, guarding.answer
+        say(f"gc: 中を読まない作業木 — {json.dumps(guard, ensure_ascii=False, sort_keys=True)}")
         if used is None:
             retained = sum(len(units) for _, units in before.groups())
             say(f"gc: kept={retained} reason=incomplete-proc")
-        counted = before.tallies(cutoff, used)
+        counted = before.tallies(cutoff, used, guarded)
         result: dict[str, object] = {
             "verb": verb,
             "ran": True,
@@ -1487,6 +1852,7 @@ def gc(
             "venv-roots": [str(r) for r in venv_roots],
             "link-roots": [str(r) for r in link_roots or []],
             "proc-readable": used is not None,
+            "areas": guard,
             "before": counted,
             "free-before": free_before,
         }
@@ -1516,7 +1882,7 @@ def gc(
         first |= {unit.path for unit in dropped}
         result["links"] = links
         say(f"gc: venv の持ち分 — {json.dumps(links, ensure_ascii=False, sort_keys=True)}")
-        kept = frozenset(
+        kept = guarded | frozenset(
             entry
             for unit in [*before.venvs, *before.environments, *before.holders]
             if unit.path not in first
@@ -1536,6 +1902,11 @@ def gc(
             unit for unit in archives if is_doomed(unit, cutoff, used, kept) and remove(unit)
         ]
         removed = {**{kind: len(units) for kind, units in gone.items()}, "archives": len(expired)}
+        # 期限で消した単位の byte(測った時の disk の byte — hardlink の数 2 以上の file を含む単位は消しても戻らない分を含む)。
+        removed_bytes = {
+            **{kind: sum(u.tally.bytes for u in units) for kind, units in gone.items()},
+            "archives": sum(u.tally.bytes for u in expired),
+        }
         if ledger is not None and size_budget is not None:
             expired_paths = {unit.path for unit in expired}
             survivors = [
@@ -1567,11 +1938,12 @@ def gc(
             trimmed["floor-days"] = floor_days
             result["size-budget"] = trimmed
             say(f"gc: 予算 — {json.dumps(trimmed, ensure_ascii=False, sort_keys=True)}")
-        after = survey(cache, venv_roots, depth, link_roots)
+        after = survey(cache, venv_roots, depth, link_roots, areas)
         result.update(
             {
                 "removed": removed,
-                "after": after.tallies(cutoff, used),
+                "removed-bytes": removed_bytes,
+                "after": after.tallies(cutoff, used, guarded),
                 "free-after": disk_free(cache),
                 "seconds": round(time.monotonic() - started, 1),
             }
@@ -1611,6 +1983,10 @@ class UpkeepSettings:
     gc_floor_days: float = 1.0
     # venv の持ち分の置き場(残る venv が symlink で指す項目)の上限(None なら数えるだけ)。
     gc_linked_limit: int | None = None
+    # 作業木の daemon の socket(None なら一覧を読まず、mount の口の中を読まない — 頭の註の「閉じた作業木」)と、回と回の間に開いた
+    # 作業木を記録し直す間隔(秒)。
+    gc_area_daemon: Path | None = None
+    gc_record_seconds: float = AREA_RECORD_SECONDS
 
     @property
     def refreshes(self) -> bool:
@@ -1653,6 +2029,10 @@ class UpkeepSettings:
             gc_size_budget=int(float(size_budget) * (1 << 30)) if size_budget else None,
             gc_floor_days=float(env.get("DOEFF_UV_CACHE_GC_FLOOR_DAYS", "1")),
             gc_linked_limit=int(float(linked_limit) * (1 << 30)) if linked_limit else None,
+            gc_area_daemon=Path(daemon) if (daemon := env.get("DOEFF_UV_CACHE_GC_NEMO_DAEMON", "").strip()) else None,
+            gc_record_seconds=float(
+                env.get("DOEFF_UV_CACHE_GC_RECORD_EVERY_SECONDS", str(AREA_RECORD_SECONDS))
+            ),
         )
 
 
@@ -1693,6 +2073,7 @@ def upkeep(cache: Path, settings: UpkeepSettings, part: int = PART) -> dict[str,
                 size_budget=settings.gc_size_budget,
                 floor_days=settings.gc_floor_days,
                 linked_limit=settings.gc_linked_limit,
+                daemon=settings.gc_area_daemon,
             )
         except OSError as error:
             say(f"gc: 片付けられない — {error}")
@@ -1774,12 +2155,30 @@ def round_wake(result: dict[str, object], wake: float) -> float:
     return max(1.0, min([wake, *dues]))
 
 
+def record_between(cache: Path, settings: UpkeepSettings) -> dict[str, object]:
+    """常駐の upkeep の回と回の間に、開いた作業木の venv の指す項目を記録し直すため(gc が閉じた作業木の中を読まずに守る — 頭の註の
+    「閉じた作業木」)。gc が走っていれば飛ばす。daemon を渡されていない・gc をしない upkeep では何もしない。"""
+    if settings.gc_days is None or settings.gc_area_daemon is None:
+        return {"recorded": False, "reason": "unset"}
+    with held(cache / GC_LOCK, wait=False) as got:
+        if not got:
+            return {"recorded": False, "reason": "locked"}
+        areas = read_areas(settings.gc_area_daemon)
+        if areas.unread:
+            say(f"keep: 作業木の一覧を読めない — {areas.unread}")
+            return {"recorded": False, "reason": "unread"}
+        roots = [r.resolve() for r in settings.gc_venvs if r.is_dir()]
+        records = record_areas(cache, roots, 3, areas)
+        return {"recorded": True, "areas": len(records)}
+
+
 def keep(
     cache: Path,
     settings: UpkeepSettings,
     run: Callable[[Path, UpkeepSettings], dict[str, object]] = upkeep,
     sleep: Callable[[float], None] = time.sleep,
     emit: Callable[[dict[str, object]], None] = answer,
+    record: Callable[[Path, UpkeepSettings], dict[str, object]] = record_between,
 ) -> dict[str, object]:
     """upkeep を、起動の時の 1 回だけでなく決まった間隔(settings.wake_seconds)で回し続けるため — gc の予算は回の時にしか守られず、
     起動と版の入れ替えの時だけの回では、回の間に cache が予算の外で育った(2026-11-09 の node-a — 予算 6 GiB に対し回の前 18.25 GB)。
@@ -1799,10 +2198,18 @@ def keep(
         rounds += 1
         nap = round_wake(result, wake)
         slept = 0.0
+        since_record = 0.0
         while slept < nap:
             step = min(KEEP_POLL_SECONDS, nap - slept)
             sleep(step)
             slept += step
+            since_record += step
+            if since_record >= settings.gc_record_seconds and slept < nap:
+                since_record = 0.0
+                try:
+                    record(cache, settings)
+                except OSError as error:
+                    say(f"keep: 作業木を記録し直せない — {error}")
             holder = keeper_token(cache)
             if holder is None:
                 # 印が消えた(cache を手で空けた)— 退かずに持ち手を名乗り直す(名乗る者が居なくなると、次の起動まで回が止まる)。
@@ -1926,6 +2333,11 @@ def main(argv: list[str] | None = None) -> int:
                 help="--venvs と --links の dir から .venv を探す深さ",
             )
             p.add_argument(
+                "--nemo-daemon",
+                type=Path,
+                help="作業木の daemon(nemo workspaced)の socket — 閉じた作業木の中を読まない",
+            )
+            p.add_argument(
                 "--idle-days",
                 type=float,
                 default=7.0,
@@ -1988,6 +2400,7 @@ def main(argv: list[str] | None = None) -> int:
                         if getattr(args, "linked_limit_gib", None) is not None
                         else None
                     ),
+                    daemon=args.nemo_daemon,
                 )
             )
     return 0

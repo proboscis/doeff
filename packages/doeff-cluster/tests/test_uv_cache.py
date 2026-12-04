@@ -34,6 +34,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -1465,3 +1466,261 @@ def test_gc_preserves_archive_on_incomplete_proc(
     uv_cache.gc(cache, [], 7.0, 3, dry_run=False, every_seconds=None, proc=proc)
     assert archive.is_dir()
     assert "kept=1 reason=incomplete-proc" in capsys.readouterr().err
+
+
+# ── 閉じた作業木(nemo の作業場)— 中を読まず、開いている間の記録で守る ──────────────────────────
+
+
+class _AreaDaemon:
+    """作業木の daemon の代役: unix socket で `{"op":"list"}` の 1 行に、今の一覧(listed)の JSON 1 行を答える。"""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.mut_listed: dict[str, object] = {"ok": True, "works": [], "closed": []}
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(str(path))
+        self.server.listen(4)
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        """頼みの 1 行を読んで、今の一覧を答える(閉じられるまで)。"""
+        while True:
+            try:
+                conn, _ = self.server.accept()
+            except OSError:
+                return
+            with conn:
+                request = conn.makefile("rb").readline()
+                assert json.loads(request) == {"op": "list"}
+                conn.sendall(json.dumps(self.mut_listed).encode() + b"\n")
+
+    def show(self, *, open_: dict[Path, float] = {}, closed: dict[Path, float | None] = {}) -> None:
+        """一覧を、開いた作業木と閉じた作業木(dir → 最後に触った刻)にする。"""
+        self.mut_listed = {
+            "ok": True,
+            "work_areas": sorted({str(p.parent) for p in [*open_, *closed]}),
+            "works": [
+                {"name": p.name, "dir": str(p), "up": True, "touched_ms": int(t * 1000)}
+                for p, t in open_.items()
+            ],
+            "closed": [
+                {"name": p.name, "dir": str(p), "touched_ms": None if t is None else int(t * 1000)}
+                for p, t in closed.items()
+            ],
+            "closing": [],
+            "moving": [],
+        }
+
+
+@pytest.fixture
+def area_daemon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_AreaDaemon]:
+    # unix socket の path は 108 byte まで — 検の dir を作業 dir にして短い相対の path で置く。process の読みは空にする(検の台の
+    # process の全部を読めない台 — root でない spot — でも消しを判じる)。
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(uv_cache, "process_paths", lambda _proc=None: [])
+    daemon = _AreaDaemon(Path("d.sock"))
+    try:
+        yield daemon
+    finally:
+        daemon.server.close()
+
+
+@dataclass(frozen=True)
+class _Reads:
+    """閉じた作業木の根の下への読みの数え手: 見張る根(shut)と、見た読み(seen — 「関数の名 path」)。"""
+
+    shut: list[Path]
+    seen: list[str]
+
+
+@pytest.fixture
+def inner_reads(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Reads]:
+    """閉じた作業木(並べた dir)の根の下への読み(本物の daemon が作業木を開き直す要求 — 根の属性のほかの全部)を数える。"""
+    shut: list[Path] = []
+    seen: list[str] = []
+
+    def watched(name: str):
+        real = getattr(os, name)
+
+        def call(path, *args, **kwargs):
+            text = os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else ""
+            absolute = os.path.join(os.getcwd(), text) if text and not os.path.isabs(text) else text
+            if any(absolute.startswith(str(root) + "/") for root in shut):
+                seen.append(f"{name} {absolute}")
+            return real(path, *args, **kwargs)
+
+        return call
+
+    for name in ("scandir", "listdir", "stat", "lstat", "readlink", "open"):
+        monkeypatch.setattr(os, name, watched(name))
+    yield _Reads(shut, seen)
+
+
+@dataclass(frozen=True)
+class _AreasPlace:
+    """閉じた作業木の検の置き場: cache・作業木の置き場・展開済みの wheel の項目(名 → dir)。"""
+
+    cache: Path
+    worktrees: Path
+    entries: dict[str, Path]
+
+
+def _areas_place(tmp_path: Path) -> _AreasPlace:
+    """作業木の置き場(開いた作業木 open-wt・後で閉じる作業木 shut-wt)と、cache の展開済みの wheel の項目(どれも 30 日前の物): 開いた
+    作業木の venv が指す OPENREF・閉じる作業木の venv が指す SHUTREF・誰も指さない FREE。"""
+    cache, worktrees = tmp_path / "cache", tmp_path / "worktrees"
+    entries = {
+        name: _write(cache / "archive-v0" / name / "m.py", f"{name}\n" * 512).parent
+        for name in ("OPENREF", "SHUTREF", "FREE")
+    }
+    _symlinked_venv(worktrees / "open-wt" / ".venv", entries["OPENREF"])
+    _symlinked_venv(worktrees / "shut-wt" / ".venv", entries["SHUTREF"])
+    _write(worktrees / "shut-wt" / ".agents" / "note.md", "inside\n")
+    for entry in entries.values():
+        _age(entry)
+    return _AreasPlace(cache, worktrees, entries)
+
+
+def test_gc_never_reads_into_a_closed_area_and_keeps_what_its_recorded_venv_points_at(
+    tmp_path: Path, area_daemon: _AreaDaemon, inner_reads: _Reads
+) -> None:
+    """閉じた作業木の中を 1 度も読まず(開き直しが 0 回 — 2026-11-12 から 19 日、gc が閉じた作業木の .agents を読んで EBUSY で落ち続けた)、
+    開いている間に記録した venv の symlink の指す項目を守り、誰も指さない古い項目は消す(数と byte が 0 より大きい)。直す前は赤 =
+    gc が閉じた作業木の .agents と .venv の中を読む(daemon を渡す口も無い)。"""
+    place = _areas_place(tmp_path)
+    cache, worktrees, entries = place.cache, place.worktrees, place.entries
+    open_wt, shut_wt = (worktrees / "open-wt").resolve(), (worktrees / "shut-wt").resolve()
+    daemon = (tmp_path / "d.sock").resolve()
+    # 1: 両方とも開いている間に記録する(常駐の upkeep の回の間の記録)。
+    area_daemon.show(open_={open_wt: time.time(), shut_wt: time.time()})
+    areas = uv_cache.read_areas(daemon)
+    records = uv_cache.record_areas(cache, [worktrees.resolve()], 3, areas)
+    assert records[str(shut_wt)].links == {str(entries["SHUTREF"])}
+    # 2: shut-wt を閉じる(最後の触りは記録の前)。
+    shut, seen = inner_reads.shut, inner_reads.seen
+    shut.append(shut_wt)
+    area_daemon.show(open_={open_wt: time.time()}, closed={shut_wt: time.time() - 60})
+
+    result = uv_cache.gc(
+        cache, [worktrees.resolve()], 7.0, 3, dry_run=False, every_seconds=None, daemon=daemon
+    )
+
+    assert seen == []
+    assert sorted(p.name for p in (cache / "archive-v0").iterdir()) == ["OPENREF", "SHUTREF"]
+    assert result["removed"]["archives"] == 1
+    assert result["removed-bytes"]["archives"] > 0
+    assert result["areas"]["held"] == 1
+    assert result["areas"]["recorded"] == 1
+    assert result["areas"]["unresolved"] == 0
+
+
+def test_gc_keeps_every_linked_entry_while_a_recent_closed_area_was_never_recorded(
+    tmp_path: Path, area_daemon: _AreaDaemon, inner_reads: _Reads
+) -> None:
+    """記録の無い閉じた作業木の、期限の内に触った物は、中の venv が指す項目を知る道が無い — 展開済みの wheel を 1 つも消さず、答えの
+    areas に名を出す(中は読まない)。期限の外に触った物(中の venv は期限を過ぎた venv)は守らず、誰も指さない古い項目を消す。"""
+    place = _areas_place(tmp_path)
+    cache, worktrees = place.cache, place.worktrees
+    open_wt, shut_wt = (worktrees / "open-wt").resolve(), (worktrees / "shut-wt").resolve()
+    daemon = (tmp_path / "d.sock").resolve()
+    shut, seen = inner_reads.shut, inner_reads.seen
+    shut.append(shut_wt)
+    area_daemon.show(open_={open_wt: time.time()}, closed={shut_wt: time.time() - 3600})
+
+    recent = uv_cache.gc(
+        cache, [worktrees.resolve()], 7.0, 3, dry_run=False, every_seconds=None, daemon=daemon
+    )
+
+    assert seen == []
+    assert sorted(p.name for p in (cache / "archive-v0").iterdir()) == ["FREE", "OPENREF", "SHUTREF"]
+    assert recent["areas"]["unresolved-areas"] == [str(shut_wt)]
+    area_daemon.show(open_={open_wt: time.time()}, closed={shut_wt: OLD})
+
+    idle = uv_cache.gc(
+        cache, [worktrees.resolve()], 7.0, 3, dry_run=False, every_seconds=None, daemon=daemon
+    )
+
+    assert seen == []
+    assert sorted(p.name for p in (cache / "archive-v0").iterdir()) == ["OPENREF"]
+    assert idle["areas"]["idle"] == 1
+    assert idle["areas"]["unresolved"] == 0
+
+
+def test_record_areas_rereads_only_areas_touched_after_their_record(
+    tmp_path: Path, area_daemon: _AreaDaemon, inner_reads: _Reads
+) -> None:
+    """記録を読む読みも作業木の触りの刻を進めるので、記録の後に誰も触っていない開いた作業木は読まない(daemon が閉じるのを延ばさない)。
+    記録の後に触られた作業木は読み直し、消えた作業木の記録は外す。"""
+    place = _areas_place(tmp_path)
+    cache, worktrees, entries = place.cache, place.worktrees, place.entries
+    open_wt, shut_wt = (worktrees / "open-wt").resolve(), (worktrees / "shut-wt").resolve()
+    daemon = (tmp_path / "d.sock").resolve()
+    area_daemon.show(open_={open_wt: time.time(), shut_wt: time.time()})
+    first = uv_cache.record_areas(cache, [worktrees.resolve()], 3, uv_cache.read_areas(daemon))
+    watch, seen = inner_reads.shut, inner_reads.seen
+    watch.extend([open_wt, shut_wt])
+    area_daemon.show(open_={open_wt: first[str(open_wt)].recorded, shut_wt: time.time() + 600})
+
+    second = uv_cache.record_areas(cache, [worktrees.resolve()], 3, uv_cache.read_areas(daemon))
+
+    assert seen and all(str(shut_wt) in line for line in seen)
+    assert second[str(open_wt)] == first[str(open_wt)]
+    assert second[str(shut_wt)].recorded > first[str(shut_wt)].recorded
+    assert second[str(shut_wt)].links == {str(entries["SHUTREF"])}
+    watch.clear()
+    shutil.rmtree(shut_wt)
+    area_daemon.show(open_={open_wt: first[str(open_wt)].recorded})
+    third = uv_cache.record_areas(cache, [worktrees.resolve()], 3, uv_cache.read_areas(daemon))
+    assert sorted(third) == [str(open_wt)]
+
+
+def test_areas_of_walks_only_up_work_areas() -> None:
+    """一覧の開いた行(up が true で閉じかけでない)だけを中を読んでよい作業木にする。開きかけ・閉じかけ・閉じた行は中を読まない。"""
+    areas = uv_cache.areas_of(
+        {
+            "ok": True,
+            "work_areas": ["/w"],
+            "works": [
+                {"name": "a", "dir": "/w/a", "up": True, "touched_ms": 1000},
+                {"name": "b", "dir": "/w/b", "up": False, "touched_ms": 2000},
+                {"name": "c", "dir": "/w/c", "up": True, "touched_ms": 3000},
+            ],
+            "closed": [{"name": "d", "dir": "/w/d", "touched_ms": None}],
+            "closing": ["c", "e"],
+            "moving": [],
+        }
+    )
+    assert areas.walkable == {"/w/a": 1.0}
+    assert {k: (a.state, a.touched) for k, a in areas.held.items()} == {
+        "/w/b": ("opening", 2.0),
+        "/w/c": ("closing", 3.0),
+        "/w/d": ("closed", None),
+        "/w/e": ("closing", None),
+    }
+
+
+def test_gc_carries_on_when_an_open_area_refuses_its_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """読みの途中で作業木が閉じて EBUSY を返しても、gc は落ちずに続け、その dir の venv を消さず、指しうる項目を守る(補助の層 — 主は
+    閉じた作業木の中を読まない事)。"""
+    import errno
+
+    place = _areas_place(tmp_path)
+    cache, worktrees = place.cache, place.worktrees
+    busy_dir = str((worktrees / "shut-wt").resolve())
+    real = os.scandir
+
+    def refusing(path=".", *args, **kwargs):
+        if os.fsdecode(path).rstrip("/") == busy_dir:
+            raise OSError(errno.EBUSY, "Device or resource busy", busy_dir)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", refusing)
+
+    result = uv_cache.gc(cache, [worktrees.resolve()], 7.0, 3, dry_run=False, every_seconds=None)
+
+    assert result["ran"] is True
+    assert result["areas"]["states"] == {"unreadable": 1}
+    assert sorted(p.name for p in (cache / "archive-v0").iterdir()) == ["FREE", "OPENREF", "SHUTREF"]
