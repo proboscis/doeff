@@ -8,12 +8,16 @@
 ;;;
 ;;; Rollback: revert the commit that added this ADR (one ADR file, and the worker's bytecode preparation goes back to carrying over from the previous root). The store's
 ;;; contents may be deleted (they are simply rebuilt when missing).
+;;;
+;;; The worker side (doeff-cluster's preparation and baking tools, its boot script and cleanup) left this repo for doeff-agent-tools (2026-12).
+;;; The decision text below still records R3-R8 as decided; the laws that read the worker's files (the-prepare-tool-takes-no-list-of-changed-paths,
+;;; only-the-bytecode-tool-places-pyc, the-worker-defaults-the-store-under-its-state, the-bake-tool-imports-no-doeff-name) went with that copy
+;;; (doeff-agent-tools carried-from-doeff/docs/adr/defadr_doeff_build_002_one_bytecode_store.hy). This file keeps the law on doeff's own tree (R1).
 
 (require doeff-adr.macros [defadr rule law])
 (import doeff-adr.macros [fact interpretation counterexample])
 (require doeff-hy.macros [deftest defk val var <-])
 (import doeff [run])
-(import hy)
 (import re)
 (import pathlib [Path])
 
@@ -24,32 +28,9 @@
 ;; The store's entry point (the single definition of the layout, key, use marks and handling of broken entries).
 (val ENTRY "packages/doeff-hy/src/doeff_hy_bytecode_guard/_code_store.py")
 
-;; The worker's bytecode preparation tools (where the entry point is read by path as a file of the worker's version) and the boot script (where the store default is set).
-(val PREPARE-TOOL "packages/doeff-cluster/src/doeff_cluster/_worker/entry/code_prepare.hy")
-(val POOL-TOOL "packages/doeff-cluster/src/doeff_cluster/_foundation/bytecode_pool.hy")
-(val BOOT-SCRIPT "packages/doeff-cluster/deploy/boot.sh")
-(val UPKEEP "packages/doeff-cluster/src/doeff_cluster/_worker/core/env_upkeep.hy")
-
 ;; Marker of spelling a store entry (the kind-suffix strings .code and .imports — this spelling outside the entry point is a second store). doeff-hy-check's
 ;; expansion cache (doeff_hy/_static_cache — type-check expansions, .json and .txt) is not a bytecode store, so it does not match.
 (val ENTRY-SUFFIX (re.compile r"[\"']\.(?:code|imports)[\"']"))
-;; Marker of a tool argument that hands the tools a list of changed paths from outside (the old carry-over form — --changed). Since R3c the carry-over
-;; decides what is unchanged by file identity inside the baking tool, so no such list exists.
-(val CARRY-ARGUMENT (re.compile r"\"--changed\""))
-
-;; Marker of knowledge of where .pyc files live (the __pycache__ dir name, the .pyc suffix, functions computing a .pyc path from a source). Inside doeff-cluster only the
-;; baking tool's modules and the simulated world may spell it (R3b — if the tree-placing translation or a preparation program places .pyc, that is a second carry-over from the previous root).
-(val PLACEMENT-TOKEN (re.compile r"[\"']__pycache__[\"']|[\"']\.pyc[\"']|\bpyc[-_]path\b|\bcache[-_]from[-_]source\b"))
-(val CLUSTER-SRC "packages/doeff-cluster/src/doeff_cluster")
-(val BYTECODE-TOOL-FILES #{"packages/doeff-cluster/src/doeff_cluster/_foundation/bytecode_pool.hy"
-                           "packages/doeff-cluster/src/doeff_cluster/_worker/entry/code_prepare.hy"
-                           "packages/doeff-cluster/src/doeff_cluster/_worker/core/code_prepare.hy"
-                           "packages/doeff-cluster/src/doeff_cluster/_worker/core/code_plan.hy"
-                           "packages/doeff-cluster/src/doeff_cluster/_worker/core/bake_plan.hy"
-                           "packages/doeff-cluster/src/doeff_cluster/_worker/intent/code_model.hy"
-                           "packages/doeff-cluster/src/doeff_cluster/_sim/env_world.hy"
-                           ;; R3d: the startup hook a root's venv runs keeps the standard library and the venv's packages on their __pycache__.
-                           "packages/doeff-cluster/src/doeff_cluster/_foundation/pycache_scope.py"})
 ;; Dirs the scan does not descend into (worktrees, venvs, build outputs), and where checks and docs live.
 (val SCAN-SKIP-PARTS #{".git" ".venv" ".worktrees" "node_modules" "target" "__pycache__" "tests" "conformance"})
 (val SCAN-SKIP-PREFIXES #("docs/" ".github/"))
@@ -73,50 +54,6 @@
      (if (in ENTRY found) [] [f"{ENTRY}: the entry point does not hold the store layout (the entry point is gone)"])))
 
 
-(defk carries-from-a-previous-tree [text]
-  {:pre [(: text str)] :post [(: % bool)] :tags {:context "doeff-build-adr" :role "judgment"}}
-  "Whether the source of a bytecode preparation tool has an argument that takes a list of changed paths from outside (--changed — R3c); comment lines starting with ; are not counted."
-  (val code (.join "\n" (gfor line (.splitlines text) :if (not (.startswith (.lstrip line) ";")) line)))
-  (bool (.search CARRY-ARGUMENT code)))
-
-
-(defk spells-bytecode-placement [text]
-  {:pre [(: text str)] :post [(: % bool)] :tags {:context "doeff-build-adr" :role "judgment"}}
-  "Whether the source spells knowledge of where .pyc files live (PLACEMENT-TOKEN); comment lines starting with ; or # are not counted — the R3b judgment."
-  (val code (.join "\n" (gfor line (.splitlines text) :if (not (.startswith (.lstrip line) #(";" "#"))) line)))
-  (bool (.search PLACEMENT-TOKEN code)))
-
-
-(defk placement-violations [found]
-  {:pre [(: found frozenset)] :post [(: % list)] :tags {:context "doeff-build-adr" :role "judgment"}}
-  "From the set found of files inside doeff-cluster spelling where .pyc files live, list those that are not the baking tool's modules or the simulated world (BYTECODE-TOOL-FILES)."
-  (lfor rel (sorted found) :if (not-in rel BYTECODE-TOOL-FILES)
-        f"{rel}: spells where .pyc lives (__pycache__, .pyc, pyc-path) — only the baking tool places .pyc in a root (via code_store's link-pyc). This becomes a second path carrying .pyc over from the previous root"))
-
-(defk module-name-of [part]
-  {:pre [(: part hy.models.Object)] :post [(: % (| str None))] :tags {:context "doeff-build-adr" :role "judgment"}}
-  "If one part of an import or require form is a module name, return its spelling (a.b.c) — Hy reads a dotted name a.b as the form (. a b),
-   so looking only at Symbols misses dotted names. Parts that are not names (a list of imported names [x y] and so on) give None."
-  (cond (isinstance part hy.models.Symbol) (str part)
-        (and (isinstance part hy.models.Expression) (> (len part) 1) (= (str (get part 0)) ".")
-             (all (gfor p (cut part 1 None) (isinstance p hy.models.Symbol))))
-        (.join "." (gfor p (cut part 1 None) (str p)))
-        True None))
-
-
-(defk root-doeff-names [text]
-  {:pre [(: text str)] :post [(: % list)] :tags {:context "doeff-build-adr" :role "judgment"}}
-  "List the module names starting with doeff among those the top-level import and require forms of a Hy source pull in — the R7 judgment (the baking tool runs on the root's
-   venv python, so a doeff name it pulls in is the root version's doeff)."
-  (var names [])
-  (for [form (hy.read-many text)
-        :if (and (isinstance form hy.models.Expression) form (in (str (get form 0)) #("import" "require")))
-        part (cut form 1 None)]
-    (<- name (module-name-of part))
-    (when (and (is-not name None) (.startswith (hy.mangle name) "doeff"))
-      (:= names (+ names [name]))))
-  names)
-
 ;; ---------------------------------------------------------------------------
 ;; Foundation (reads files)
 
@@ -137,27 +74,11 @@
   (frozenset found))
 
 
-(defk placement-files [repo-root]
-  {:pre [(: repo-root Path)] :post [(: % frozenset)] :tags {:context "doeff-build-adr" :role "foundation"}}
-  "Collect the relative paths of doeff-cluster source files (Python and Hy under CLUSTER-SRC) that spell knowledge of where .pyc files live."
-  (var found #{})
-  (for [p (sorted (.rglob (/ repo-root CLUSTER-SRC) "*"))
-        :if (and (in p.suffix #(".py" ".hy")) (not (.is-symlink p)) (.is-file p) (not-in "__pycache__" p.parts))]
-    (<- hit bool (spells-bytecode-placement (.read-text p :encoding "utf-8" :errors "replace")))
-    (when hit
-      (:= found (| found #{(.as-posix (.relative-to p repo-root))}))))
-  (frozenset found))
-
-
 (defadr ADR-DOE-BUILD-002
   :title "There is one store to look up and add bytecode: doeff-hy's code_store. The key is only the source content and what changes how it is read, independent of the version, and macro origins are checked through the record on the hit code. The worker's bytecode preparation writes from the store and bakes only what changed in content; on top of the store it carries over the unchanged files from the root the tree was copied from (R3c)"
   :status "accepted"
   :scope ["packages/doeff-hy/src/doeff_hy_bytecode_guard/_code_store.py"
           "packages/doeff-hy/src/doeff_hy_bytecode_guard/_loader_hooks.py"
-          "packages/doeff-cluster/src/doeff_cluster/_worker/entry/code_prepare.hy"
-          "packages/doeff-cluster/src/doeff_cluster/_foundation/bytecode_pool.hy"
-          "packages/doeff-cluster/src/doeff_cluster/_worker/core/bake_plan.hy"
-          "packages/doeff-cluster/deploy/boot.sh"
           "docs/adr/defadr_doeff_build_002_one_bytecode_store.hy"]
   :problem
     [(fact
@@ -206,84 +127,21 @@
        :statement "for_all file f in doeff (excluding tests and docs): spells_store_layout(f) => f == ENTRY; and spells_store_layout(ENTRY)"
        :counterexamples
          [(counterexample "The import hook (loader_hooks) spells os.path.join(store, key[:2], key[2:] + \".code\") itself (the form before this change — the preparation tool could not look up the same store)")
-          (counterexample "A worker tool puts a .pyc cache in its own dir (a third store)")])
-     (law the-prepare-tool-takes-no-list-of-changed-paths
-       :statement "not carries_from_a_previous_tree(PREPARE-TOOL) and not carries_from_a_previous_tree(POOL-TOOL)"
-       :counterexamples
-         [(counterexample "--changed <list of diffs> among the tools' arguments (the pre-#3858 form: a list handed in by the caller decided what was unchanged, a second account of the tree beside the tree itself — R3c decides by file identity inside the baking tool)")])
-     (law only-the-bytecode-tool-places-pyc
-       :statement "for_all file f in packages/doeff-cluster/src: spells_bytecode_placement(f) => f in BYTECODE-TOOL-FILES"
-       :counterexamples
-         [(counterexample "Adding (val PYCACHE-DIR \"__pycache__\") to the tree-placing translation (env_translation) and an effect answer that places the source tree's .pyc into the new root with LinkFile (blind test B — it passed the R3 check and the tree-shape check, the store's use marks did not advance, and the cleanup deleted .pyc in use)")])
-     (law the-worker-defaults-the-store-under-its-state
-       :statement "boot.sh exports DOEFF_HY_CODE_STORE defaulting to $WORK_DIR/state/doeff-hy-code-store, and the prepare tool reads the store entry from the worker's own doeff-hy"
-       :counterexamples
-         [(counterexample "The boot script sets no default and the worker tool writes to the cache in the user's HOME (a dir that disappears in a Pod)")])
-     (law the-bake-tool-imports-no-doeff-name
-       :statement "root_doeff_names(POOL-TOOL) == []"
-       :counterexamples
-         [(counterexample "The baking tool pulls the check in with (import doeff_hy_bytecode_guard [bytecode-is-current]) (the 2026-11-01 form — preparation always failed on a root of a doeff that had moved the entry's names inside)")
-          (counterexample "The baking tool writes definitions with (require doeff-hy.macros [defk val]) (the macros become the root version's doeff-hy's)")])]
+          (counterexample "A worker tool puts a .pyc cache in its own dir (a third store)")])]
   :enforcement
     [(deftest test-adr-doe-build-002-one-bytecode-store-entry
        (val repo-root (. (Path __file__) parent parent parent))
        (val found (run (store-layout-files repo-root)))
        (val violations (run (layout-violations found)))
        (assert (= violations []) (+ "a second bytecode store (ADR-DOE-BUILD-002 R1): " (str violations))))
-     (deftest test-adr-doe-build-002-the-prepare-tool-takes-no-list-of-changed-paths
-       (val repo-root (. (Path __file__) parent parent parent))
-       (for [rel #(PREPARE-TOOL POOL-TOOL)]
-         (assert (not (run (carries-from-a-previous-tree (.read-text (/ repo-root rel) :encoding "utf-8"))))
-                 (+ rel ": an argument taking a list of changed paths from outside remains (ADR-DOE-BUILD-002 R3c)"))))
-     (deftest test-adr-doe-build-002-only-the-bytecode-tool-places-pyc
-       (val repo-root (. (Path __file__) parent parent parent))
-       (val found (run (placement-files repo-root)))
-       (val violations (run (placement-violations found)))
-       (assert (= violations []) (+ "a second path placing .pyc in a root (ADR-DOE-BUILD-002 R3b): " (str violations)))
-       (assert (in "packages/doeff-cluster/src/doeff_cluster/_foundation/bytecode_pool.hy" found) "the baking tool's spelling was not found — the scan range is broken"))
-     (deftest test-adr-doe-build-002-the-worker-defaults-the-store-under-its-state
-       (val repo-root (. (Path __file__) parent parent parent))
-       (val boot (.read-text (/ repo-root BOOT-SCRIPT) :encoding "utf-8"))
-       (assert (in "export DOEFF_HY_CODE_STORE=\"${DOEFF_HY_CODE_STORE:-$WORK_DIR/state/doeff-hy-code-store}\"" boot)
-               "the boot script does not default the store under the worker's state (ADR-DOE-BUILD-002 R4)")
-       (val tool (.read-text (/ repo-root PREPARE-TOOL) :encoding "utf-8"))
-       (assert (in "\"doeff-hy\" \"src\" \"doeff_hy_bytecode_guard\" \"_code_store.py\"" tool)
-               "the preparation tool does not read the store entry point of the worker version's doeff-hy (ADR-DOE-BUILD-002 R1)")
-       (val upkeep (.read-text (/ repo-root UPKEEP) :encoding "utf-8"))
-       (assert (in "(val CODE-STORE-UNUSED-SECONDS WHEEL-UNUSED-SECONDS)" upkeep)
-               "the store's cleanup days are not the same as native wheels' (ADR-DOE-BUILD-002 R5)"))
-     (deftest test-adr-doe-build-002-the-bake-tool-imports-no-doeff-name
-       (val repo-root (. (Path __file__) parent parent parent))
-       (<- names list (root-doeff-names (.read-text (/ repo-root POOL-TOOL) :encoding "utf-8")))
-       (assert (= names []) (+ POOL-TOOL ": imports names of the root version's doeff (ADR-DOE-BUILD-002 R7): " (str names)))
-       ;; Counterexample: the 2026-11-01 form (looking up guard by module name) and requiring doeff-hy's macros are red. Names inside comments are not counted.
-       (<- old list (root-doeff-names (+ "(require doeff-hy.macros [defk val])\n(import os)\n(import doeff_hy_bytecode_guard [bytecode-is-current])\n"
-                                         "(import doeff_core_effects._python_bytecode [pyc-path])\n")))
-       (assert (= old ["doeff-hy.macros" "doeff_hy_bytecode_guard" "doeff_core_effects._python_bytecode"]) (str old))
-       (<- clean list (root-doeff-names ";; (import doeff [run])\n(import importlib.machinery)\n(import hy)\n"))
-       (assert (= clean []) (str clean)))
      (deftest test-adr-doe-build-002-judgments-reject-the-counterexamples
        ;; Counterexample: spelling an entry outside the entry point (the .code and .imports suffixes in Python and Hy) is red as a second store. Spellings on comment lines are not counted.
-       ;; Arguments carrying over from the previous version's tree are red.
        (assert (run (spells-store-layout "entry = os.path.join(store, key[:2], key[2:] + '.code')\n")))
        (assert (run (spells-store-layout "(val path (posixpath.join store (cut key 0 2) (+ (cut key 2 None) \".imports\")))\n")))
        (assert (not (run (spells-store-layout "# the \".code\" entry is spelled by code_store\n"))))
        (assert (not (run (spells-store-layout "return cache_dir / key[:2] / f\"{key}.json\"\n"))))
-       (val second "packages/doeff-cluster/src/doeff_cluster/_worker/core/pyc_cache.hy")
+       (val second "packages/doeff-example/src/doeff_example/pyc_cache.hy")
        (assert (= (len (run (layout-violations (frozenset #{ENTRY second})))) 1))
        (assert (= (run (layout-violations (frozenset #{ENTRY}))) []))
-       (assert (= (len (run (layout-violations (frozenset #{second})))) 2))
-       (assert (run (carries-from-a-previous-tree "(.add-argument parser \"--changed\" :action \"append\")\n")))
-       (assert (not (run (carries-from-a-previous-tree ";; formerly carried over with \"--changed\"\n"))))
-       (assert (not (run (carries-from-a-previous-tree "(.add-argument parser \"--inherit\" :action \"append\")\n"))))
-       ;; Counterexample (R3b, blind test B): a line where the tree-placing translation spells where .pyc lives is red. Comment lines and the word __pycache__ inside prose (without quotes) are not counted.
-       (assert (run (spells-bytecode-placement "(val PYCACHE-DIR \"__pycache__\")\n")))
-       (assert (run (spells-bytecode-placement "(when (.endswith e.name \".pyc\") (<- (LinkFile a b)))\n")))
-       (assert (run (spells-bytecode-placement "(import doeff_core_effects._python_bytecode [pyc-path])\n")))
-       (assert (run (spells-bytecode-placement "cache = importlib.util.cache_from_source(path)\n")))
-       (assert (not (run (spells-bytecode-placement ";; untracked things (.venv, __pycache__) are not copied\n"))))
-       (assert (not (run (spells-bytecode-placement "\"untracked things (.venv, __pycache__, baked marks) are not copied\"\n"))))
-       (val tree "packages/doeff-cluster/src/doeff_cluster/_worker/protocol/env_translation.hy")
-       (assert (= (len (run (placement-violations (frozenset #{tree "packages/doeff-cluster/src/doeff_cluster/_foundation/bytecode_pool.hy"})))) 1))
-       (assert (= (run (placement-violations (frozenset #{"packages/doeff-cluster/src/doeff_cluster/_worker/core/code_plan.hy"}))) [])))]
+       (assert (= (len (run (layout-violations (frozenset #{second})))) 2)))]
   :plans [])

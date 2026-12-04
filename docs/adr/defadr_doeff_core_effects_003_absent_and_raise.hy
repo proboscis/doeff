@@ -369,7 +369,6 @@
           "packages/doeff-hy/src/doeff_hy/_clause_endings.hy"
           "packages/doeff-hy/src/doeff_hy/_binding_forms.py"
           "packages/doeff-effect-analyzer"
-          "packages/doeff-records"
           "packages/doeff-traverse"
           "packages/doeff-linter"]
   :problem

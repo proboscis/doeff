@@ -196,7 +196,7 @@ def test_the_scan_covers_the_entry_files_of_this_repo() -> None:
     assert [name for name in FIXED_ENTRY_FILES if name not in scanned] == []
     for name in (".github/ISSUE_TEMPLATE/bug_report.yml", ".github/ISSUE_TEMPLATE/question.yml"):
         assert name in scanned
-    for name in ("packages/doeff-vm/README.md", "packages/doeff-hy/README.md", "packages/doeff-cluster/README.md"):
+    for name in ("packages/doeff-vm/README.md", "packages/doeff-hy/README.md", "packages/doeff-time/README.md"):
         assert name in scanned
     assert any(name.startswith("examples/") for name in scanned)
 

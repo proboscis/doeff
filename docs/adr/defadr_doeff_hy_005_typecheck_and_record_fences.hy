@@ -63,11 +63,8 @@
   #{"packages/doeff-hy/src/doeff_hy/macros.hy"
     "packages/doeff-hy/src/doeff_hy/handle.hy"
     "packages/doeff-hy/src/doeff_hy/record.hy"
-    ;; Move by the R5 ruling (the by-group option):
-    ;; doeff-hy keeps the macros for writing effects, handlers, and tests plus the foundation; defsystem, which declares a system
-    ;; (formerly doeff_hy/macros.hy), goes to doeff-cluster — its owning package.
-    ;; Rollback = delete this line and move the macro back into doeff-hy (fix the users' require at the same pin).
-    "packages/doeff-cluster/src/doeff_cluster/_shared/entry/macros.hy"
+    ;; defsystem (moved out of doeff-hy by the R5 ruling to its owning package doeff-cluster) left this repo with
+    ;; doeff-cluster (2026-12), so its line left the roster too.
     "packages/doeff-adr/src/doeff_adr/macros.hy"
     "packages/doeff-domain/src/doeff_domain/macros.hy"
     ;; Addition by the R5 ruling: the event-waiting
