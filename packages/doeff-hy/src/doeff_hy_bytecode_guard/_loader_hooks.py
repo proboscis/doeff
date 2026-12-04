@@ -17,7 +17,7 @@ from types import CodeType, ModuleType
 
 # Marker for expansion done for type checking (a light module that reads only contextvars -- fine to load at startup. If first loaded in the middle of a compile, that .pyc
 # would be written inside a configuration that writes bytecode).
-from doeff_hy_bytecode_guard._expansion import TYPE_CHECK_EXPANSION
+from doeff_hy_bytecode_guard._expansion import TYPE_CHECK_EXPANSION, end_import_expansion, import_expansion
 
 # Memory kept for the duration of one outermost load (a light module that reads only contextvars and _thread -- fine to load at startup).
 from doeff_hy_bytecode_guard._import_scope import IMPORT_SCOPE, ImportScope, current_scope
@@ -365,6 +365,16 @@ def _scoped_exec_module(previous: ExecModule):
 
     def exec_module(self: importlib.machinery.SourceFileLoader, module: ModuleType) -> None:
         _note_executed(self.path)
+        # The body runs as a module, so every compile its imports and Hy calls make is the normal expansion -- also when a macro of the
+        # type-checking expansion caused this load (_expansion.import_expansion).
+        expansion = import_expansion()
+        try:
+            return _scoped(self, module)
+        finally:
+            end_import_expansion(expansion)
+
+    def _scoped(self: importlib.machinery.SourceFileLoader, module: ModuleType) -> None:
+        """Run the body inside the outermost load's memory (a nested load uses the outer one)."""
         if current_scope() is not None:
             return previous(self, module)
         scope = ImportScope()
@@ -417,9 +427,13 @@ def _checking_get_code(previous: GetCode):
         if not is_hy_source(path):
             return previous(self, fullname)
         _remember_dataclass_code()  # after a Hy import, dataclasses is already loaded
+        # A module the import system places runs, so its code is the normal expansion even when a macro of the type-checking expansion
+        # imports it while it expands (_expansion.import_expansion) -- the target file of doeff-hy-check is compiled by hy_compile, not here.
+        expansion = import_expansion()
         try:
             code = _hy_code(self, fullname, path)
         finally:
+            end_import_expansion(expansion)
             _last_sources().pop(path, None)  # the remembered source is used only during this read
             _read_pycs().pop(importlib.util.cache_from_source(path), None)  # likewise the .pyc read for the header
         record = _remember_record(path, code)
