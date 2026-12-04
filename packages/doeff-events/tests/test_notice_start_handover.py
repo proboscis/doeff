@@ -45,12 +45,21 @@ def _starting_routes() -> "tuple[NoticeRoute[object], ...]":
     """The law routes, each telling a gap on the note channel when its sender starts (two routes share the channel:
     one gap and one word per channel, not per route)."""
     return tuple(
-        NoticeRoute(r.event_type, r.wire_name, r.channel, r.encode, r.decode, MarkGap(start_channels=(CHANNEL,)))
+        NoticeRoute(
+            r.event_type,
+            r.wire_name,
+            r.channel,
+            r.encode,
+            r.decode,
+            MarkGap(start_channels=(CHANNEL,), hand_over=True),
+        )
         for r in law_routes(PREFIX)
     )
 
 
-def _sender(broker: MemoryBroker, body: "Program[object]", *, handover_seconds: float = 120.0) -> "Program[object]":
+def _sender(
+    broker: MemoryBroker, body: "Program[object]", *, handover_seconds: float = 120.0
+) -> "Program[object]":
     """One process of the sender: its own bus, the shared broker, the wrapper with start channels around ``body``."""
     events = patient_notice_events(SENDER, _starting_routes(), PATIENCE_SECONDS)
     handler = memory_notice_handler(broker, handover_seconds=handover_seconds)
@@ -60,12 +69,16 @@ def _sender(broker: MemoryBroker, body: "Program[object]", *, handover_seconds: 
 def _reader(broker: MemoryBroker, body: "Program[object]") -> "Program[object]":
     """A reader of the note channel, as a process of its own."""
     events = patient_notice_events("law-reader", law_routes(PREFIX), PATIENCE_SECONDS)
-    queue = subscribed_event_handler(EventBus(), "law-reader", (SourceStarted, SourceMissed, LawNote))
+    queue = subscribed_event_handler(
+        EventBus(), "law-reader", (SourceStarted, SourceMissed, LawNote)
+    )
     return queue(memory_notice_handler(broker)(events(body)))
 
 
 @do
-def _first_heard_after_restart(broker: MemoryBroker, restarted: "Program[object]") -> "EffectGenerator[object]":
+def _first_heard_after_restart(
+    broker: MemoryBroker, restarted: "Program[object]"
+) -> "EffectGenerator[object]":
     """Start a reader, then the restarted sender (which publishes the end note): answer the first thing the reader
     hears — ``SourceMissed`` when the sender told a start gap, the end note when it did not."""
     ready = yield CreatePromise()
@@ -152,7 +165,12 @@ def test_a_word_older_than_the_handover_seconds_is_forgotten() -> None:
         yield Delay(11.0)
         return (yield TakeHandover(CHANNEL, SENDER))
 
-    assert run_on_virtual_clock(memory_notice_handler(broker, handover_seconds=10.0)(leaves_then_waits())) is False
+    assert (
+        run_on_virtual_clock(
+            memory_notice_handler(broker, handover_seconds=10.0)(leaves_then_waits())
+        )
+        is False
+    )
 
 
 def test_a_word_within_the_handover_seconds_is_taken() -> None:
@@ -164,9 +182,53 @@ def test_a_word_within_the_handover_seconds_is_taken() -> None:
         yield Delay(9.0)
         return (yield TakeHandover(CHANNEL, SENDER))
 
-    assert run_on_virtual_clock(memory_notice_handler(broker, handover_seconds=10.0)(leaves_then_waits())) is True
+    assert (
+        run_on_virtual_clock(
+            memory_notice_handler(broker, handover_seconds=10.0)(leaves_then_waits())
+        )
+        is True
+    )
 
 
 def test_the_handover_seconds_must_be_positive() -> None:
     with pytest.raises(ValueError, match="handover_seconds"):
         memory_notice_handler(MemoryBroker(), handover_seconds=0)
+
+
+def test_a_route_that_does_not_hand_over_tells_the_gap_after_a_clean_end_and_asks_the_broker_nothing_new() -> (
+    None
+):
+    # Without MarkGap.hand_over the start gap is told on every start, and neither LeaveHandover nor TakeHandover is
+    # asked — a test's own answerer of Announce that knows neither keeps working.
+    broker = MemoryBroker()
+    plain = tuple(
+        NoticeRoute(
+            r.event_type,
+            r.wire_name,
+            r.channel,
+            r.encode,
+            r.decode,
+            MarkGap(start_channels=(CHANNEL,)),
+        )
+        for r in law_routes(PREFIX)
+    )
+    asked: list[object] = []
+
+    @do
+    def refuses_handover(effect: LeaveHandover | TakeHandover, k) -> "EffectGenerator[object]":
+        asked.append(effect)
+        raise AssertionError(f"a route that does not hand over asked {effect!r}")
+        yield
+
+    from doeff import handler as program_handler
+
+    def plain_sender(body: "Program[object]") -> "Program[object]":
+        events = patient_notice_events(SENDER, plain, PATIENCE_SECONDS)
+        return subscribed_event_handler(EventBus(), SENDER)(
+            memory_notice_handler(broker)(program_handler(refuses_handover)(events(body)))
+        )
+
+    run_on_virtual_clock(plain_sender(Pure(None)))
+    heard = run_on_virtual_clock(_first_heard_after_restart(broker, plain_sender(_ends_note())))
+    assert heard == SourceMissed("law-reader", CHANNEL)
+    assert asked == []
