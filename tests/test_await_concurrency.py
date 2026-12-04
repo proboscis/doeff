@@ -1,13 +1,12 @@
 """Test: are Await effects actually concurrent under Spawn+Gather?
 
-If N tasks each sleep 1s and concurrency is unlimited, wall-clock time
-should be ~1s (parallel), not ~Ns (serial).
+並行かどうかは実時間でなく、同時に sleep 中の task 数の最大で判じる
+(直列なら最大が 1 になる。実時間は machine の負荷で伸びるため使わない)。
 """
 
 from __future__ import annotations
 
 import asyncio
-import time
 
 import pytest
 
@@ -28,65 +27,72 @@ from tests._run_helpers import run_with_defaults
 pytestmark = pytest.mark.realtime
 
 
-async def _async_sleep(duration: float) -> str:
-    await asyncio.sleep(duration)
+class _SleepTracker:
+    """今 sleep 中の task 数と、その最大を数える(test ごとに新しく作る)。"""
+
+    def __init__(self) -> None:
+        self.mut_current = 0
+        self.mut_max_concurrent = 0
+
+    def enter(self) -> None:
+        self.mut_current += 1
+        self.mut_max_concurrent = max(self.mut_max_concurrent, self.mut_current)
+
+    def exit(self) -> None:
+        self.mut_current -= 1
+
+
+async def _async_sleep(duration: float, tracker: _SleepTracker | None = None) -> str:
+    if tracker is not None:
+        tracker.enter()
+    try:
+        await asyncio.sleep(duration)
+    finally:
+        if tracker is not None:
+            tracker.exit()
     return "done"
 
 
 @do
-def _sleep_task(i: int, duration: float):
-    result = yield Await(_async_sleep(duration))
+def _sleep_task(i: int, duration: float, tracker: _SleepTracker | None = None):
+    result = yield Await(_async_sleep(duration, tracker))
     return f"{i}:{result}"
 
 
 @do
-def _spawn_gather_n(n: int, duration: float):
+def _spawn_gather_n(n: int, duration: float, tracker: _SleepTracker | None = None):
     tasks = []
     for i in range(n):
-        t = yield Spawn(_sleep_task(i, duration))
+        t = yield Spawn(_sleep_task(i, duration, tracker))
         tasks.append(t)
     return list((yield Gather(*tasks)))
 
 
 def test_10_tasks_are_concurrent():
-    """10 tasks sleeping 0.5s each. If parallel: ~0.5s. If serial: ~5s."""
+    """10 tasks sleeping 0.5s each. 並行なら同時に sleep 中の最大が 10、直列なら 1。"""
     n = 10
-    sleep_duration = 0.5
+    tracker = _SleepTracker()
 
-    start = time.monotonic()
-    r = run_with_defaults(_spawn_gather_n(n, sleep_duration))
-    elapsed = time.monotonic() - start
+    r = run_with_defaults(_spawn_gather_n(n, 0.5, tracker))
 
     assert r.is_ok(), f"Failed: {r.error}"
     assert len(r.value) == n
-
-    # If truly concurrent, should finish in ~sleep_duration + overhead
-    # If serial, would take ~n * sleep_duration = 5s
-    max_expected = sleep_duration * 3  # generous: 1.5s
-    print(f"\n  {n} tasks x {sleep_duration}s sleep: elapsed={elapsed:.2f}s (max_expected={max_expected:.1f}s)")
-    assert elapsed < max_expected, (
-        f"Tasks appear serial! elapsed={elapsed:.2f}s, expected <{max_expected:.1f}s "
-        f"(serial would be ~{n * sleep_duration:.1f}s)"
+    assert tracker.mut_max_concurrent == n, (
+        f"Tasks appear serial! max concurrent sleepers={tracker.mut_max_concurrent}, expected {n}"
     )
 
 
 def test_50_tasks_are_concurrent():
-    """50 tasks sleeping 0.5s. If parallel: ~0.5s. If serial: ~25s."""
+    """50 tasks sleeping 0.5s. 並行なら同時に sleep 中の最大が 50、直列なら 1。"""
     n = 50
-    sleep_duration = 0.5
+    tracker = _SleepTracker()
 
-    start = time.monotonic()
-    r = run_with_defaults(_spawn_gather_n(n, sleep_duration))
-    elapsed = time.monotonic() - start
+    r = run_with_defaults(_spawn_gather_n(n, 0.5, tracker))
 
     assert r.is_ok(), f"Failed: {r.error}"
     assert len(r.value) == n
-
-    max_expected = sleep_duration * 5  # generous: 2.5s
-    print(f"\n  {n} tasks x {sleep_duration}s sleep: elapsed={elapsed:.2f}s (max_expected={max_expected:.1f}s)")
-    assert elapsed < max_expected, (
-        f"Tasks appear serial! elapsed={elapsed:.2f}s, expected <{max_expected:.1f}s "
-        f"(serial would be ~{n * sleep_duration:.1f}s)"
+    assert tracker.mut_max_concurrent == n, (
+        f"Tasks appear serial! max concurrent sleepers={tracker.mut_max_concurrent}, expected {n}"
     )
 
 
@@ -113,41 +119,38 @@ def _spawn_gather_cached_n(n: int, duration: float):
 # --- With semaphore (like throttled_gather) ---
 
 @do
-def _throttled_sleep_task(i: int, duration: float, semaphore):
+def _throttled_sleep_task(i: int, duration: float, semaphore, tracker: _SleepTracker | None = None):
     yield AcquireSemaphore(semaphore)
-    result = yield Await(_async_sleep(duration))
+    result = yield Await(_async_sleep(duration, tracker))
     yield ReleaseSemaphore(semaphore)
     return f"{i}:{result}"
 
 
 @do
-def _spawn_gather_throttled(n: int, duration: float, concurrency: int):
+def _spawn_gather_throttled(n: int, duration: float, concurrency: int, tracker: _SleepTracker | None = None):
     sem = yield CreateSemaphore(concurrency)
     tasks = []
     for i in range(n):
-        t = yield Spawn(_throttled_sleep_task(i, duration, sem))
+        t = yield Spawn(_throttled_sleep_task(i, duration, sem, tracker))
         tasks.append(t)
     return list((yield Gather(*tasks)))
 
 
 def test_20_tasks_with_semaphore_concurrency_10():
-    """20 tasks, sem=10, sleep 0.5s. Should be ~1s (2 batches), not ~10s."""
+    """20 tasks, sem=10, sleep 0.5s. 同時に sleep 中の最大がちょうど 10(越えず、届く)。"""
     n = 20
     concurrency = 10
-    sleep_duration = 0.5
+    tracker = _SleepTracker()
 
-    start = time.monotonic()
-    r = run_with_defaults(_spawn_gather_throttled(n, sleep_duration, concurrency))
-    elapsed = time.monotonic() - start
+    r = run_with_defaults(_spawn_gather_throttled(n, 0.5, concurrency, tracker))
 
     assert r.is_ok(), f"Failed: {r.error}"
     assert len(r.value) == n
-
-    # 2 batches of 10 x 0.5s = ~1s
-    max_expected = sleep_duration * (n / concurrency) * 2  # generous: 2s
-    print(f"\n  {n} tasks sem={concurrency} x {sleep_duration}s: elapsed={elapsed:.2f}s (max_expected={max_expected:.1f}s)")
-    assert elapsed < max_expected, (
-        f"Throttled tasks not concurrent within batch! elapsed={elapsed:.2f}s"
+    assert tracker.mut_max_concurrent <= concurrency, (
+        f"Semaphore exceeded! max concurrent sleepers={tracker.mut_max_concurrent} > {concurrency}"
+    )
+    assert tracker.mut_max_concurrent == concurrency, (
+        f"Throttled tasks not concurrent within batch! max concurrent sleepers={tracker.mut_max_concurrent}, expected {concurrency}"
     )
 
 
