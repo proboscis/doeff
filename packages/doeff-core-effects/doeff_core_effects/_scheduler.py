@@ -435,6 +435,13 @@ class Spawn(EffectBase["Task[_T]"], Generic[_T, _E]):
     Daemon-ness changes nothing else — scheduling priority, deadlock
     detection (#495), and the stall log still see daemon tasks like any
     other task.
+
+    ``site`` names the task's spawn site (the key step-tally windows sum the
+    task's steps under, and the name the stall log and task errors show). By
+    default the scheduler reads it from the innermost frame of the yield
+    site (``"<function>  <file>:<line>"``); a caller that spawns many kinds
+    of work from one helper passes the kind's name here instead, so the
+    steps of each kind are counted apart.
     """
 
     # The child task carries the spawner's handlers: its Program runs as if performed at
@@ -442,12 +449,17 @@ class Spawn(EffectBase["Task[_T]"], Generic[_T, _E]):
     __doeff_runs_carried__: ClassVar[frozenset[str]] = frozenset({"program"})
 
     def __init__(
-        self, program: "Program[_T, _E]", priority: TaskPriority | int = TaskPriority.NORMAL, daemon: bool = False
+        self,
+        program: "Program[_T, _E]",
+        priority: TaskPriority | int = TaskPriority.NORMAL,
+        daemon: bool = False,
+        site: str | None = None,
     ) -> None:
         super().__init__()
         self.program = program
         self.priority = priority
         self.daemon = daemon
+        self.site = site
 
     if TYPE_CHECKING:
         # Static model only (runtime: EffectBase.__iter__ yields just the Spawn). The spawned
@@ -3201,10 +3213,11 @@ def _scheduled_python(body_program: "Program[_T, Any]") -> "Program[_T, Any]":  
             # spawned task keeps both — with nesting order preserved.
             inner_boundaries = yield get_inner_boundaries(k)
 
-            # Capture spawn site from continuation's traceback
+            # The spawn site: the name the spawner gave (Spawn.site), else the
+            # innermost frame of the continuation's traceback
             from doeff.program import GetTraceback
-            spawn_frames = yield GetTraceback(k)
-            spawn_site = None
+            spawn_site = getattr(effect, "site", None)
+            spawn_frames = None if spawn_site is not None else (yield GetTraceback(k))
             if spawn_frames:
                 f = spawn_frames[0]  # innermost = yield Spawn(...) site
                 if isinstance(f, (list, tuple)) and len(f) >= 3:

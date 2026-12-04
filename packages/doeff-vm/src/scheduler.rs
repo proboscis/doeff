@@ -3392,9 +3392,16 @@ impl Locked<'_> {
                 }
                 boundaries.pop();
             }
-            let spawn_site = cont
-                .first_source_location()
-                .map(|loc| format!("{}  {}:{}", loc.func_name, loc.source_file, loc.source_line));
+            // The spawn site: the name the spawner gave (`Spawn.site`), else the
+            // innermost frame of the yield site.
+            let named: Option<String> = match effect.getattr(pyo3::intern!(py, "site")) {
+                Ok(site) => site.extract()?,
+                Err(_) => None,
+            };
+            let spawn_site = named.or_else(|| {
+                cont.first_source_location()
+                    .map(|loc| format!("{}  {}:{}", loc.func_name, loc.source_file, loc.source_line))
+            });
             (boundaries, spawn_site)
         };
         let program = effect.getattr(pyo3::intern!(py, "program"))?.unbind();
