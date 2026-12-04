@@ -25,7 +25,7 @@ use rayon::prelude::*;
 use super::bare_calls::{defk_names_in, defk_names_over, DefkNames};
 use super::blob_spell::{self, Seen};
 use super::facts_cache::Reach;
-use super::names::module_of;
+use super::affected_tests::module_name;
 use super::param_calls::{asked_callees, candidates_in, Candidate, PassedProgram, ProgramParamsLookup};
 use super::rule::ProjectRule;
 use super::smells::Scope;
@@ -106,7 +106,7 @@ impl<'a> SpelledCallers<'a> {
         if !enabled.contains(&ProjectRule::DefkCalledBare) {
             return callers;
         }
-        let module = module_of(rel);
+        let module = module_name(root, rel);
         let bindings = facts::hy_bindings(source, &module);
         let callees = asked_callees(source, Scope { module: &module, bindings: &bindings }, &DefkNames::default());
         if callees.is_empty() {
@@ -165,7 +165,7 @@ impl ProgramParamsLookup for SpelledCallers<'_> {
                 let per_file: Vec<Vec<Candidate>> = matched
                     .par_iter()
                     .map(|(rel, source)| {
-                        let module = module_of(rel);
+                        let module = module_name(self.root, rel);
                         let bindings = facts::hy_bindings(source, &module);
                         candidates_in(source, rel, Scope { module: &module, bindings: &bindings }, &wants)
                     })
@@ -187,7 +187,7 @@ impl ProgramParamsLookup for SpelledCallers<'_> {
             if settled.iter().any(|facts| !facts.is_empty()) && !proved_defk {
                 let with_defk: Vec<(&str, &PathBuf)> = scans.iter().filter(|(_, _, scan)| scan.mentions_defk).map(|(rel, path, _)| (rel.as_str(), path)).collect();
                 let defines = crate::timing::timed("program-params.has-defk", || {
-                    with_defk.par_iter().any(|(rel, path)| std::fs::read_to_string(path).is_ok_and(|source| !defk_names_in(&source, &module_of(rel)).is_empty()))
+                    with_defk.par_iter().any(|(rel, path)| std::fs::read_to_string(path).is_ok_and(|source| !defk_names_in(&source, &module_name(self.root, rel)).is_empty()))
                 });
                 if !defines {
                     settled.iter_mut().for_each(Vec::clear);
@@ -230,14 +230,14 @@ mod tests {
             .collect();
         let mut defks = DefkNames::default();
         for (rel, source) in files.iter().filter(|(_, source)| source.contains("(defk")) {
-            defks.extend(defk_names_in(source, &module_of(rel)));
+            defks.extend(defk_names_in(source, &module_name(root, rel)));
         }
         let mut params = ProgramParams::default();
         if defks.is_empty() {
             return params;
         }
         for (rel, source) in &files {
-            let module = module_of(rel);
+            let module = module_name(root, rel);
             let bindings = facts::hy_bindings(source, &module);
             let mut one = ProgramParams::default();
             one.collect(source, rel, Scope { module: &module, bindings: &bindings }, &defks);

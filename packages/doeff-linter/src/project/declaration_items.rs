@@ -245,7 +245,7 @@ fn config_slots(config: &Config, out: &mut Slots) {
             }
             "environment_names" => item(Decl::EnvironmentNames),
             "raw_side_effects" => item(Decl::RawSideEffects),
-            "definitions" => item(Decl::Definitions),
+            "definitions" | "bare_calls" => item(Decl::Definitions),
             "smells" => item(Decl::Smells),
             "translation_effects" => item(Decl::TranslationEffects),
             "program_sleep" => item(Decl::ProgramSleep),
@@ -604,7 +604,7 @@ mod tests {
         let Value::Object(table) = serde_json::to_value(Config::default()).unwrap() else { panic!("config is a table") };
         let population = ["exclude", "layers", "tags", "roles", "services", "registry", "architecture", "root", "include", "world_catalogs"];
         let named = [
-            "enable", "disable", "git", "log_file", "commit_hook", "semantic", "rules", "laws", "environment_names", "raw_side_effects", "definitions", "smells",
+            "enable", "disable", "git", "log_file", "commit_hook", "semantic", "rules", "laws", "environment_names", "raw_side_effects", "definitions", "bare_calls", "smells",
             "translation_effects", "program_sleep", "test_sleep",
         ];
         for key in table.keys() {

@@ -150,6 +150,28 @@ impl<'a> Reader<'a> {
         Reader { src, bytes: src.as_bytes(), pos: start.min(end), end, issues: Vec::new() }
     }
 
+    /// The replacement fields `{…}` of an f-string whose body is `[body_start, body_end)` of `src` — the byte range inside each `{` and its matching `}` (`{{` is a literal `{`
+    /// and is not a field). Read a field with `Reader::new(src, start, end)`: its first form is the expression whose value the string formats (`!r` and `:spec` follow it).
+    pub fn format_fields(src: &'a str, body_start: usize, body_end: usize) -> Vec<(usize, usize)> {
+        let reader = Reader::new(src, body_start, body_end);
+        let mut fields = Vec::new();
+        let mut pos = reader.pos;
+        while pos < reader.end {
+            match reader.bytes[pos] {
+                b'\\' => pos += 2,
+                b'{' if reader.bytes.get(pos + 1) == Some(&b'{') => pos += 2,
+                b'{' => {
+                    let after = reader.replacement_end(pos + 1);
+                    let close = if after > pos + 1 && reader.bytes.get(after - 1) == Some(&b'}') { after - 1 } else { after };
+                    fields.push((pos + 1, close));
+                    pos = after;
+                }
+                _ => pos += 1,
+            }
+        }
+        fields
+    }
+
     /// Returns the byte `offset` ahead of the current position (None outside the range).
     fn peek(&self, offset: usize) -> Option<u8> {
         let at = self.pos + offset;
