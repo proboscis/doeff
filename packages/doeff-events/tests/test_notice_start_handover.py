@@ -1,7 +1,8 @@
 """The start gap of a sender is told only when its previous process may have ended holding a gap: a wrapped body that
 ends normally with no mark leaves word of the clean end (``LeaveHandover``), and the next start of the same source
-takes it (``TakeHandover``) instead of telling the gap. A body that fails, or ends holding a mark, leaves nothing; a
-word older than the broker's ``handover_seconds`` is forgotten. All on the in-memory broker and a virtual clock.
+takes it (``TakeHandover``) instead of telling the gap. A body that fails, or ends holding a mark, leaves nothing.
+All on the in-memory broker and a virtual clock (the Redis handler's forgetting of old words is kept by the broker law
+``law_clean_ends_are_taken_once_each`` and the key's expiry).
 
 No ``from __future__ import annotations`` here: the VM reads a handler's effect types from the annotation of its
 first parameter.
@@ -28,7 +29,6 @@ from doeff_events import (
     subscribed_event_handler,
 )
 from doeff_events._notice_laws import LawNote, law_routes
-from doeff_time import Delay
 from events_test_support import patient_notice_events
 from notice_law_support import PATIENCE_SECONDS, PREFIX, run_on_virtual_clock
 
@@ -57,28 +57,22 @@ def _starting_routes() -> "tuple[NoticeRoute[object], ...]":
     )
 
 
-def _sender(
-    broker: MemoryBroker, body: "Program[object]", *, handover_seconds: float = 120.0
-) -> "Program[object]":
+def _sender(broker: MemoryBroker, body: "Program[object]") -> "Program[object]":
     """One process of the sender: its own bus, the shared broker, the wrapper with start channels around ``body``."""
     events = patient_notice_events(SENDER, _starting_routes(), PATIENCE_SECONDS)
-    handler = memory_notice_handler(broker, handover_seconds=handover_seconds)
+    handler = memory_notice_handler(broker)
     return subscribed_event_handler(EventBus(), SENDER)(handler(events(body)))
 
 
 def _reader(broker: MemoryBroker, body: "Program[object]") -> "Program[object]":
     """A reader of the note channel, as a process of its own."""
     events = patient_notice_events("law-reader", law_routes(PREFIX), PATIENCE_SECONDS)
-    queue = subscribed_event_handler(
-        EventBus(), "law-reader", (SourceStarted, SourceMissed, LawNote)
-    )
+    queue = subscribed_event_handler(EventBus(), "law-reader", (SourceStarted, SourceMissed, LawNote))
     return queue(memory_notice_handler(broker)(events(body)))
 
 
 @do
-def _first_heard_after_restart(
-    broker: MemoryBroker, restarted: "Program[object]"
-) -> "EffectGenerator[object]":
+def _first_heard_after_restart(broker: MemoryBroker, restarted: "Program[object]") -> "EffectGenerator[object]":
     """Start a reader, then the restarted sender (which publishes the end note): answer the first thing the reader
     hears — ``SourceMissed`` when the sender told a start gap, the end note when it did not."""
     ready = yield CreatePromise()
@@ -156,48 +150,7 @@ def test_a_body_that_ends_holding_a_mark_leaves_no_word() -> None:
     assert heard == SourceMissed("law-reader", CHANNEL)
 
 
-def test_a_word_older_than_the_handover_seconds_is_forgotten() -> None:
-    broker = MemoryBroker()
-
-    @do
-    def leaves_then_waits() -> "EffectGenerator[object]":
-        yield LeaveHandover(CHANNEL, SENDER)
-        yield Delay(11.0)
-        return (yield TakeHandover(CHANNEL, SENDER))
-
-    assert (
-        run_on_virtual_clock(
-            memory_notice_handler(broker, handover_seconds=10.0)(leaves_then_waits())
-        )
-        is False
-    )
-
-
-def test_a_word_within_the_handover_seconds_is_taken() -> None:
-    broker = MemoryBroker()
-
-    @do
-    def leaves_then_waits() -> "EffectGenerator[object]":
-        yield LeaveHandover(CHANNEL, SENDER)
-        yield Delay(9.0)
-        return (yield TakeHandover(CHANNEL, SENDER))
-
-    assert (
-        run_on_virtual_clock(
-            memory_notice_handler(broker, handover_seconds=10.0)(leaves_then_waits())
-        )
-        is True
-    )
-
-
-def test_the_handover_seconds_must_be_positive() -> None:
-    with pytest.raises(ValueError, match="handover_seconds"):
-        memory_notice_handler(MemoryBroker(), handover_seconds=0)
-
-
-def test_a_route_that_does_not_hand_over_tells_the_gap_after_a_clean_end_and_asks_the_broker_nothing_new() -> (
-    None
-):
+def test_a_route_that_does_not_hand_over_tells_the_gap_after_a_clean_end_and_asks_the_broker_nothing_new() -> None:
     # Without MarkGap.hand_over the start gap is told on every start, and neither LeaveHandover nor TakeHandover is
     # asked — a test's own answerer of Announce that knows neither keeps working.
     broker = MemoryBroker()

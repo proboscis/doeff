@@ -30,11 +30,12 @@ What the wrapper does:
   wrapper turns into ``SourceMissed`` so its program catches up once from its records. A gap is told when the
   broker is back (one task waits for ``AwaitBrokerBack``), before the next ``Publish`` that gets through, and on
   the channels of ``MarkGap.start_channels`` when the sender starts (its previous process may have ended with a
-  mark) — but on a start channel handed over (``MarkGap.hand_over``) where the previous process left word of a clean end: a body that ends normally
-  with no mark leaves one word per start channel with the broker (``LeaveHandover``), and a start that takes one
-  (``TakeHandover``) tells no gap there. A process that winds its body down when asked to stop (a deploy's
-  restart) so no longer makes every reader catch up; a process that fell, was cancelled, or ended holding a mark
-  leaves nothing, and its next start tells the gap as before. While another task is telling the gaps, a ``Publish`` waits until it is done, so nothing arrives before
+  mark) — but on a start channel handed over (``MarkGap.hand_over``) where the previous process left word of a
+  clean end: a body that ends normally with no mark leaves one word per such start channel with the broker
+  (``LeaveHandover``), and a start that takes one (``TakeHandover``) tells no gap there. A process that winds its
+  body down when asked to stop (a deploy's restart) so no longer makes every reader catch up; a process that fell,
+  was cancelled, or ended holding a mark leaves nothing, and its next start tells the gap as before. While another
+  task is telling the gaps, a ``Publish`` waits until it is done, so nothing arrives before
   the gap it follows. The marks belong to one wrapped body and are bounded by the number of channels. When the
   next ``Publish`` told every gap, the task waiting for the return is stopped. When nothing can answer
   ``AwaitBrokerBack``, that task fails, the marks stay for the next ``Publish``, and the failure is raised when
@@ -212,14 +213,7 @@ class _Gaps:
     served), the task waiting for the broker's return (``None`` = none), and the error of a waiting task that failed
     (raised when the body ends)."""
 
-    __slots__ = (
-        "_mut_busy",
-        "_mut_channels",
-        "_mut_failure",
-        "_mut_kept",
-        "_mut_queued",
-        "_mut_waiter",
-    )
+    __slots__ = ("_mut_busy", "_mut_channels", "_mut_failure", "_mut_kept", "_mut_queued", "_mut_waiter")
 
     def __init__(self) -> None:
         """Start with no gap and the exit free."""
@@ -305,9 +299,7 @@ class _Plan:
 
     def subscribing(self) -> SubscribeChannels:
         """The subscription of this wrapper's reads (its kept channels read as the reader ``source``)."""
-        return SubscribeChannels(
-            self.channels, kept=self.kept, reader=self.source if self.kept else None
-        )
+        return SubscribeChannels(self.channels, kept=self.kept, reader=self.source if self.kept else None)
 
     def start_channels(self) -> tuple[_StartChannel, ...]:
         """The start channels of the ``MarkGap`` routes (first-seen order, no repeats — routes that share a channel
@@ -338,11 +330,7 @@ class _Plan:
         if notice.is_gap and notice.channel in self.channels:
             return SourceMissed(source=self.source, channel=notice.channel)
         route = next(
-            (
-                known
-                for known in self.routes
-                if known.wire_name == notice.name and notice.channel in known.reads
-            ),
+            (known for known in self.routes if known.wire_name == notice.name and notice.channel in known.reads),
             None,
         )
         if route is None:
@@ -358,24 +346,18 @@ def _checked_plan(source: str, routes: tuple[NoticeRoute[object], ...]) -> _Plan
         raise ValueError("notice_events_handler: source must be a non-empty string")
     for route in routes:
         if not isinstance(route, NoticeRoute):
-            raise TypeError(
-                f"notice_events_handler: routes must be NoticeRoute values, got {route!r}"
-            )
+            raise TypeError(f"notice_events_handler: routes must be NoticeRoute values, got {route!r}")
         if not isinstance(route.when_unsent, MarkGap | Drop):
             raise TypeError(
                 f"notice_events_handler: the route {route.wire_name!r} must say what is done with an event the broker "
                 f"could not take (when_unsent = MarkGap(...) or Drop()), got {route.when_unsent!r}"
             )
         if route.wire_name == _GAP_NOTICE:
-            raise ValueError(
-                f"notice_events_handler: the wire name {_GAP_NOTICE!r} is the gap notice's own"
-            )
+            raise ValueError(f"notice_events_handler: the wire name {_GAP_NOTICE!r} is the gap notice's own")
     types = tuple(route.event_type for route in routes)
     names = tuple(route.wire_name for route in routes)
     if len(set(types)) != len(types) or len(set(names)) != len(names):
-        raise ValueError(
-            f"notice_events_handler({source!r}): an event type or a wire name is routed twice"
-        )
+        raise ValueError(f"notice_events_handler({source!r}): an event type or a wire name is routed twice")
     channels = tuple(dict.fromkeys(name for route in routes for name in route.reads))
     kept = tuple(dict.fromkeys(name for route in routes if route.kept for name in route.reads))
     plain = frozenset(name for route in routes if not route.kept for name in route.reads)
@@ -444,9 +426,7 @@ class _Spawned(Generic[_T]):
 
 
 @do
-def _begun_when_claimed(
-    claim: Promise[bool], program: "Program[_T]"
-) -> "EffectGenerator[_T | None]":
+def _begun_when_claimed(claim: Promise[bool], program: "Program[_T]") -> "EffectGenerator[_T | None]":
     """The body of a task made by ``_spawned``: do nothing until the spawner claims it, then run ``program``. A
     spawner that was cancelled before it held this task's handle releases the claim instead (``False``)."""
     if (yield Wait(claim.future)):
@@ -501,9 +481,7 @@ def _came_back_within(seconds: float) -> "EffectGenerator[bool]":
 
 
 @do
-def _subscribed_after_outage(
-    plan: _Plan, first: BrokerUnreachable
-) -> "EffectGenerator[ChannelSubscription]":
+def _subscribed_after_outage(plan: _Plan, first: BrokerUnreachable) -> "EffectGenerator[ChannelSubscription]":
     """Get past a broker outage without falling: ask the composition's patience (``ReadBrokerPatience`` — once per
     outage, at its start), publish ``SourceStalled``, wait for the broker's return up to the patience (counted from the
     first failure), and subscribe again. Each new attempt follows an answer of
@@ -549,9 +527,7 @@ def _first_subscription(plan: _Plan) -> "EffectGenerator[ChannelSubscription]":
 
 
 @do
-def _read_notices(
-    plan: _Plan, subscription: ChannelSubscription, reading: _Reading
-) -> "EffectGenerator[None]":
+def _read_notices(plan: _Plan, subscription: ChannelSubscription, reading: _Reading) -> "EffectGenerator[None]":
     """The source task: wait for the next notice and publish its event on the bus. When the connection is lost,
     give the dead subscription up, get past the outage, and tell ``SourceResumed`` — after the new subscription
     is confirmed. ``reading`` follows the subscription it holds. It ends only by ``Cancel`` (the wait has no time
@@ -696,9 +672,7 @@ def _gaps_told_on_return(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
 
 
 @do
-def _marked(
-    plan: _Plan, gaps: _Gaps, channel: str, kept: bool, detail: str
-) -> "EffectGenerator[NoticeGapMarked]":
+def _marked(plan: _Plan, gaps: _Gaps, channel: str, kept: bool, detail: str) -> "EffectGenerator[NoticeGapMarked]":
     """Mark ``channel`` (``kept`` = a kept channel) and make sure one task waits for the broker's return."""
     gaps.mark(channel, kept)
     if gaps._mut_waiter is None:
@@ -709,17 +683,13 @@ def _marked(
 
 
 @do
-def _sent_in_exit(
-    plan: _Plan, gaps: _Gaps, route: NoticeRoute[object], event: object
-) -> "EffectGenerator[PublishAnswer]":
+def _sent_in_exit(plan: _Plan, gaps: _Gaps, route: NoticeRoute[object], event: object) -> "EffectGenerator[PublishAnswer]":
     """Send one routed event while holding the exit: tell the gaps first if there are any, then the event. What
     the broker cannot take is marked (``MarkGap``) or dropped (``Drop``)."""
     channel = route.channel(event)
     match route.when_unsent:
         case Drop():
-            receivers = yield Announce(
-                channel, route.wire_name, route.encode(event), kept=route.kept
-            )
+            receivers = yield Announce(channel, route.wire_name, route.encode(event), kept=route.kept)
             if isinstance(receivers, BrokerUnreachable):
                 return NoticeDropped(detail=receivers.detail)
             return NoticeSent(receivers)
@@ -731,27 +701,21 @@ def _sent_in_exit(
                 failed = yield _stopped_tasks(gaps.running())
                 gaps._mut_waiter = None
                 gaps._mut_failure = gaps._mut_failure if gaps._mut_failure is not None else failed
-            receivers = yield Announce(
-                channel, route.wire_name, route.encode(event), kept=route.kept
-            )
+            receivers = yield Announce(channel, route.wire_name, route.encode(event), kept=route.kept)
             if isinstance(receivers, BrokerUnreachable):
                 return (yield _marked(plan, gaps, channel, route.kept, receivers.detail))
             return NoticeSent(receivers)
 
 
 @do
-def _gap_told_in_exit(
-    plan: _Plan, gaps: _Gaps, route: NoticeRoute[object], event: object
-) -> "EffectGenerator[GapAnswer]":
+def _gap_told_in_exit(plan: _Plan, gaps: _Gaps, route: NoticeRoute[object], event: object) -> "EffectGenerator[GapAnswer]":
     """Tell the gap of ``event``'s channel while holding the exit, with every older gap first (``PublishGap``): the
     channel is marked like a missed send, and the marks are told now. What the broker cannot take stays marked for
     the return or the next ``Publish`` (``MarkGap``); a ``Drop`` route keeps nothing."""
     channel = route.channel(event)
     match route.when_unsent:
         case Drop():
-            return NoticeDropped(
-                detail=f"the route {route.wire_name!r} drops what it misses: no gap is kept"
-            )
+            return NoticeDropped(detail=f"the route {route.wire_name!r} drops what it misses: no gap is kept")
         case MarkGap():
             gaps.mark(channel, route.kept)
             refused = yield _gaps_told(plan, gaps)
@@ -764,9 +728,7 @@ def _gap_told_in_exit(
 
 
 @do
-def _sent(
-    plan: _Plan, gaps: _Gaps, route: NoticeRoute[object], event: object
-) -> "EffectGenerator[PublishAnswer]":
+def _sent(plan: _Plan, gaps: _Gaps, route: NoticeRoute[object], event: object) -> "EffectGenerator[PublishAnswer]":
     """Send one routed event through the body's one exit, so sends leave in the order they came and nothing
     overtakes a gap being told (the sends of tasks the body spawned queue there too)."""
     answer: PublishAnswer = yield _through_exit(gaps, _sent_in_exit(plan, gaps, route, event))
@@ -776,9 +738,7 @@ def _sent(
 def _foreign_failure(plan: _Plan, wanted: tuple[type[object], ...], came: object) -> bool:
     """Whether ``came`` is a failure of another source on the same bus that the body did not ask for (it asks for
     failures by naming ``SourceFailed``) — such a failure is not this body's, and the wait drops it."""
-    return (
-        isinstance(came, SourceFailed) and came.source != plan.source and SourceFailed not in wanted
-    )
+    return isinstance(came, SourceFailed) and came.source != plan.source and SourceFailed not in wanted
 
 
 def _own_failure(plan: _Plan, came: object) -> SourceFailed | None:
@@ -824,18 +784,11 @@ def _body_handler(plan: _Plan, gaps: _Gaps) -> "ProgramHandler":
                 kept: tuple[object, ...] = ()
                 # Wait again while every event that came was another source's failure the body did not ask for.
                 while not kept:
-                    came_all: tuple[object, ...] = yield WaitForEventsEffect(
-                        (*wanted, SourceFailed)
-                    )
-                    failure = next(
-                        (own for came in came_all if (own := _own_failure(plan, came)) is not None),
-                        None,
-                    )
+                    came_all: tuple[object, ...] = yield WaitForEventsEffect((*wanted, SourceFailed))
+                    failure = next((own for came in came_all if (own := _own_failure(plan, came)) is not None), None)
                     if failure is not None:
                         return (yield ResumeThrow(k, failure.error))
-                    kept = tuple(
-                        came for came in came_all if not _foreign_failure(plan, wanted, came)
-                    )
+                    kept = tuple(came for came in came_all if not _foreign_failure(plan, wanted, came))
                 return (yield Resume(k, kept))
 
     return _program_handler(handler)
@@ -994,9 +947,7 @@ def broker_patience_handler(patience: BrokerPatience) -> "ProgramHandler":
     long every notice source under it waits for an unreachable broker. Placed anywhere outside the wrappers it
     answers for (the question passes through the broker handlers and the clock)."""
     if not isinstance(patience, BrokerPatience):
-        raise TypeError(
-            f"broker_patience_handler: patience must be a BrokerPatience, got {patience!r}"
-        )
+        raise TypeError(f"broker_patience_handler: patience must be a BrokerPatience, got {patience!r}")
 
     @do
     def handler(effect: ReadBrokerPatience, k: K) -> "EffectGenerator[object]":

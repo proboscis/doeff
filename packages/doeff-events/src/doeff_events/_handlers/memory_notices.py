@@ -20,13 +20,14 @@ out without an acknowledgement. A wait on a subscription that holds unacknowledg
 ``WaitWithin`` until the oldest is due, under the clock handler outside — a virtual clock in the emulated
 environment); the due notice is then handed out again.
 
-Words of clean ends (``LeaveHandover`` / ``TakeHandover``): the broker counts them per channel and source, and
-forgets them once ``handover_seconds`` of the handler's clock passed after the last one was left (like the Redis
-key's expiry). A cut does not empty them; while the broker is cut both answer ``BrokerUnreachable``.
+Words of clean ends (``LeaveHandover`` / ``TakeHandover``): the broker counts them per channel and source. They
+are never forgotten here (the Redis handler forgets them after its ``handover_seconds``): reading the clock for them
+would make every composition that sends through this broker place a clock, and an emulated world is short. A cut does
+not empty them; while the broker is cut both answer ``BrokerUnreachable``.
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import TYPE_CHECKING, Final, final
 
 from doeff_core_effects import CompletePromise, CreatePromise, Promise, Wait
@@ -35,7 +36,6 @@ from doeff_time import GetTime, WaitWithin
 from doeff import K, Pass, Pure, Resume, do
 from doeff import handler as _program_handler
 from doeff_events._effects.notices import (
-    HANDOVER_SECONDS,
     KEPT_REDELIVERY_SECONDS,
     AckAnnouncement,
     Announce,
@@ -135,14 +135,6 @@ def _same_notice(one: Announcement, other: Announcement) -> bool:
     return one.channel == other.channel and one.receipt == other.receipt
 
 
-@dataclass(frozen=True)
-class _Handover:
-    """The words of clean ends a channel holds for one source: how many, and when they are forgotten."""
-
-    count: int
-    until: datetime
-
-
 @final
 class MemoryBroker:
     """The state of an in-memory notice broker. Programs never see it; ``memory_notice_handler`` is its only
@@ -160,23 +152,20 @@ class MemoryBroker:
         # The log of each kept channel, oldest first (a notice's receipt is its place in the log, from "1").
         self._mut_logs: dict[str, tuple[Announcement, ...]] = {}
         # The words of clean ends per (channel, source) — ``LeaveHandover`` adds one, ``TakeHandover`` takes one.
-        self._mut_handovers: dict[tuple[str, str], _Handover] = {}
+        self._mut_handovers: dict[tuple[str, str], int] = {}
 
-    def leave_handover(self, effect: LeaveHandover, now: datetime, keep_seconds: float) -> None:
-        """Add one word of a clean end for ``effect``'s channel and source, kept ``keep_seconds`` from ``now``."""
+    def leave_handover(self, effect: LeaveHandover) -> None:
+        """Add one word of a clean end for ``effect``'s channel and source."""
         key = (effect.channel, effect.source)
-        held = self._mut_handovers.get(key)
-        count = held.count if held is not None and held.until > now else 0
-        self._mut_handovers = {**self._mut_handovers, key: _Handover(count + 1, now + timedelta(seconds=keep_seconds))}
+        self._mut_handovers = {**self._mut_handovers, key: self._mut_handovers.get(key, 0) + 1}
 
-    def take_handover(self, effect: TakeHandover, now: datetime) -> bool:
-        """Take one word of a clean end for ``effect``'s channel and source: ``True`` when one was held and not
-        forgotten yet."""
+    def take_handover(self, effect: TakeHandover) -> bool:
+        """Take one word of a clean end for ``effect``'s channel and source: ``True`` when one was held."""
         key = (effect.channel, effect.source)
-        held = self._mut_handovers.get(key)
-        if held is None or held.count <= 0 or held.until <= now:
+        held = self._mut_handovers.get(key, 0)
+        if held <= 0:
             return False
-        self._mut_handovers = {**self._mut_handovers, key: _Handover(held.count - 1, held.until)}
+        self._mut_handovers = {**self._mut_handovers, key: held - 1}
         return True
 
     @property
@@ -357,23 +346,17 @@ def _next_kept(
             return heard
 
 
-def memory_notice_handler(
-    broker: MemoryBroker,
-    redeliver_seconds: float = KEPT_REDELIVERY_SECONDS,
-    handover_seconds: float = HANDOVER_SECONDS,
-) -> "ProgramHandler":
+def memory_notice_handler(broker: MemoryBroker, redeliver_seconds: float = KEPT_REDELIVERY_SECONDS) -> "ProgramHandler":
     """Build the handler that answers the lower-layer notice effects from ``broker``.
 
     Handlers built from the same broker exchange notices, as processes connected to one Redis do.
     ``redeliver_seconds`` = how long a kept channel's notice handed to its reader waits for the acknowledgement
     before it is handed out again. The readers of kept channels belong to this handler (one process): each open
     subscription holds a reader state of its own, and a closed one leaves it to the next subscription of the same
-    reader name (``handlers/_kept_readers.py``). ``handover_seconds`` = how long the broker keeps the words of
-    clean ends after the last one was left (``LeaveHandover``).
+    reader name (``handlers/_kept_readers.py``).
     """
-    for name, seconds in (("redeliver_seconds", redeliver_seconds), ("handover_seconds", handover_seconds)):
-        if isinstance(seconds, bool) or not isinstance(seconds, int | float) or seconds <= 0:
-            raise ValueError(f"memory_notice_handler: {name} must be a number > 0, got {seconds!r}")
+    if isinstance(redeliver_seconds, bool) or not isinstance(redeliver_seconds, int | float) or redeliver_seconds <= 0:
+        raise ValueError(f"memory_notice_handler: redeliver_seconds must be a number > 0, got {redeliver_seconds!r}")
     readers: KeptReaders[_KeptReader] = KeptReaders(_KeptReader)
 
     @do
@@ -417,16 +400,14 @@ def memory_notice_handler(
                 acking = readers.of(acked)
                 if acking is not None:
                     acking.acknowledged(notice)
-            case (
-                Announce() | SubscribeChannels() | NextAnnouncement() | LeaveHandover() | TakeHandover()
-            ) if broker.down is not None:
+            case Announce() | SubscribeChannels() | NextAnnouncement() | LeaveHandover() | TakeHandover() if (
+                broker.down is not None
+            ):
                 answer = broker.down
             case LeaveHandover():
-                left_at: datetime = yield GetTime()
-                broker.leave_handover(effect, left_at, handover_seconds)
+                broker.leave_handover(effect)
             case TakeHandover():
-                taken_at: datetime = yield GetTime()
-                answer = broker.take_handover(effect, taken_at)
+                answer = broker.take_handover(effect)
             case Announce():
                 announced = broker.announce(effect)
                 answer, wakes = announced.receivers, announced.wakes
