@@ -996,7 +996,7 @@ def runner() -> Iterator[ModuleType]:
         yield module
 
 
-SIM = "packages/doeff-cluster/src/doeff_cluster/_sim"
+SIM = "packages/demo/src/demo/_sim"
 
 
 def test_each_test_goes_to_the_session_the_daily_run_uses(runner: ModuleType) -> None:
@@ -1005,13 +1005,13 @@ def test_each_test_goes_to_the_session_the_daily_run_uses(runner: ModuleType) ->
     roots = runner.SessionRoots(extra=(SIM,))
     assert runner.session_of(f"{SIM}/test_local.hy", roots) == SIM
     assert runner.session_of(f"{SIM}/deep/test_x.hy::test_y", roots) == SIM
-    assert runner.session_of("packages/doeff-records/tests/test_laws.hy", roots) == (
-        "packages/doeff-records/tests"
+    assert runner.session_of("packages/doeff-events/tests/test_laws.hy", roots) == (
+        "packages/doeff-events/tests"
     )
-    assert runner.session_of("packages/doeff-records/tests/sub/test_a.py::test_b", roots) == (
-        "packages/doeff-records/tests"
+    assert runner.session_of("packages/doeff-events/tests/sub/test_a.py::test_b", roots) == (
+        "packages/doeff-events/tests"
     )
-    assert runner.session_of("packages/doeff-records/src/doeff_records/test_x.py", roots) == "."
+    assert runner.session_of("packages/doeff-events/src/doeff_events/test_x.py", roots) == "."
     assert runner.session_of("tests/test_daily_test_population.py", roots) == "."
     assert runner.session_of("docs/adr/defadr_doeff_domain_001.hy::test_x", roots) == "."
     # Another dir that merely starts with a root's name is not that root.
@@ -1029,28 +1029,28 @@ def test_batches_keep_the_contract_set_first_and_merge_neighbours(runner: Module
     selection = runner.Selection(
         targets=(
             target("tests/test_daily_test_population.py", origin.CONTRACT),
-            target("packages/doeff-records/tests/test_static_stubs.py", origin.CONTRACT),
-            target("packages/doeff-records/tests/test_changed.py", origin.CHANGED),
-            target("packages/doeff-cluster/tests/test_near.py", origin.REVERSE),
+            target("packages/doeff-events/tests/test_static_stubs.py", origin.CONTRACT),
+            target("packages/doeff-events/tests/test_changed.py", origin.CHANGED),
+            target("packages/doeff-time/tests/test_near.py", origin.REVERSE),
             target("tests/test_far.py", origin.REVERSE),
-            target("packages/doeff-cluster/tests/test_far.py", origin.REVERSE),
+            target("packages/doeff-time/tests/test_far.py", origin.REVERSE),
         )
     )
     batches = runner.batches_of(selection, runner.SessionRoots(extra=()))
     assert [(b.session, [t.arg for t in b.targets]) for b in batches] == [
         (".", ["tests/test_daily_test_population.py"]),
         (
-            "packages/doeff-records/tests",
+            "packages/doeff-events/tests",
             [
-                "packages/doeff-records/tests/test_static_stubs.py",
-                "packages/doeff-records/tests/test_changed.py",
+                "packages/doeff-events/tests/test_static_stubs.py",
+                "packages/doeff-events/tests/test_changed.py",
             ],
         ),
         (
-            "packages/doeff-cluster/tests",
+            "packages/doeff-time/tests",
             [
-                "packages/doeff-cluster/tests/test_near.py",
-                "packages/doeff-cluster/tests/test_far.py",
+                "packages/doeff-time/tests/test_near.py",
+                "packages/doeff-time/tests/test_far.py",
             ],
         ),
         (".", ["tests/test_far.py"]),
@@ -1063,7 +1063,13 @@ def test_batches_keep_the_contract_set_first_and_merge_neighbours(runner: Module
 def test_the_session_roots_are_read_from_the_makefile(runner: ModuleType) -> None:
     """The real tree: session roots can be read from PACKAGE_EXTRA_TEST_ROOTS of the Makefile (the source of definition of the daily population), and all are dirs in the tree."""
     roots = runner.read_session_roots(REPO_ROOT)
-    assert roots.extra, "there are 0 roots outside tests/ -- the Makefile reading is broken"
+    declared = next(
+        line.split("=", 1)[1].split()
+        for line in (REPO_ROOT / "Makefile").read_text(encoding="utf-8").splitlines()
+        if line.startswith("PACKAGE_EXTRA_TEST_ROOTS =")
+    )
+    # The tree has no root outside tests/ today (the last one left with doeff-cluster), so compare with the Makefile's line itself.
+    assert list(roots.extra) == declared, f"the reading differs from the Makefile's line {declared}: {roots}"
     assert all((REPO_ROOT / root).is_dir() for root in roots.extra), roots
 
 

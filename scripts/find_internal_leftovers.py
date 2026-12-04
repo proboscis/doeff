@@ -402,14 +402,6 @@ KEEP: tuple[Keep, ...] = (
     Keep("docs/03-basic-effects.md", "4", "private address", "an example address in a guide"),
     Keep("tools/docs-video/", "4", "private address", "an example address in a guide video"),
     Keep("tools/docs-video/", "6", "draft or log name", "the README names these logs as data"),
-    Keep("packages/doeff-cluster/tests/test_supplied_held.hy", "4", "token shape", "test fake"),
-    Keep("packages/doeff-cluster/tests/test_supplied_values.hy", "4", "token shape", "test fake"),
-    Keep(
-        "packages/doeff-cluster/tests/test_uv_cache.py",
-        "4",
-        "token shape",
-        "AWS's published SigV4 example key (a test vector)",
-    ),
     Keep(
         "packages/doeff-hy/src/doeff_hy_bytecode_guard/_macro_use.py",
         "1",
@@ -421,24 +413,6 @@ KEEP: tuple[Keep, ...] = (
         "1",
         "quote after a speaker (no time)",
         "code: Python's operator module",
-    ),
-    Keep(
-        "packages/doeff-records/src/doeff_records/_laws.hy",
-        "1",
-        "quote after a speaker (no time)",
-        "code: the operator-paths field of a records table",
-    ),
-    Keep(
-        "packages/doeff-records/src/doeff_records/_values.hy",
-        "1",
-        "quote after a speaker (no time)",
-        "code: the operator-paths field of a records table",
-    ),
-    Keep(
-        "packages/doeff-records/tests/test_admission.hy",
-        "1",
-        "quote after a speaker (no time)",
-        "code: the operators field of a records schema",
     ),
 )
 

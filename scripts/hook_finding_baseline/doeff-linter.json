@@ -24,7 +24,6 @@
       "packages/doeff-openai/src/doeff_openai/_structured_llm.py": 1,
       "packages/doeff-openrouter/src/doeff_openrouter/_client.py": 2,
       "packages/doeff-openrouter/src/doeff_openrouter/_structured_llm.py": 1,
-      "packages/doeff-records/tests/test_static_stubs.py": 1,
       "packages/doeff-seedream/src/doeff_seedream/_structured_llm.py": 1,
       "packages/doeff-traverse/tests/test_traverse_effect_type_filter.py": 1
     },
@@ -178,5 +177,5 @@
       "packages/doeff-time/src/doeff_time/_internals/__init__.py": 1
     }
   },
-  "version": "doeff-linter build inputs 2b138042e93c4f3536f639334ad5fba45702d55a"
+  "version": "doeff-linter build inputs 1bc3a3df69f0af6e0be62490114237eaad2ac669"
 }

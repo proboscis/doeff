@@ -9,8 +9,7 @@ repos:
       # inside the hook). If the store does not have it, it passes while naming it "cannot measure" — verbose, so that line shows even on success.
       # The 3 semgrep items call the uv.lock version from uv's tool store (scripts/semgrep_locked.py, #2906) — semgrep from PATH or the
       # worktree's .venv drifted in version by machine and worktree state, and in a worktree without .venv uv created an empty .venv.
-      # Items that run with uv declare the hook's python with `--python 3.12` (standard-library-only scripts — the
-      # scripts/lint-doeff-cluster.sh stage, which reads doeff, keeps the tree environment's python). semgrep_locked.py passes the running
+      # Items that run with uv declare the hook's python with `--python 3.12` (standard-library-only scripts). semgrep_locked.py passes the running
       # python version to uv tool run. Without the declaration uv picks the tree's .python-version (3.14t), and semgrep's dependency
       # ruamel-yaml-clib fails to build (Pod, 2026-10-10).
       # All 4 semgrep items have the alias semgrep-rules — the plain commit hook (scripts/git-hooks/pre-commit, installed by
@@ -80,17 +79,6 @@ repos:
         language: system
         always_run: true
         pass_filenames: false
-
-      # packages/doeff-cluster has its own settings ([tool.doeff-linter] in pyproject.toml) and service and invariant declarations
-      # (architecture.hy). The root doeff-linter above does not read them, so this enters the package dir to apply them (Hy files are passed too).
-      # The script always adds architecture.hy, so a commit that removes :invariants is stopped by DOEFF163. The test dir (tests/) is passed
-      # too — the package settings' include puts it in the linter's walk, and the rules on how definitions are written (currently critical, 0 hits) judge it.
-      - id: doeff-linter-doeff-cluster
-        name: doeff-linter (with the settings and declarations of packages/doeff-cluster)
-        entry: sh scripts/lint-doeff-cluster.sh
-        language: system
-        files: '^packages/doeff-cluster/(architecture\.hy|pyproject\.toml|(src|tests)/.*\.(hy|py))$'
-        pass_filenames: true
 
       # Do not put dated quotations of the owner's chat words into the public repo. Write decisions and reasons in the record's own
       # words, and give the source as a short dated decision mark or a reference to the internal tracker. CI (.github/workflows/no-chat-quotes.yml)

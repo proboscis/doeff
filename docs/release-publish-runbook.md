@@ -75,8 +75,6 @@ of the tables above, and the build and metadata checks in the same change.
 
 | Package | Kind | Reason it is not published |
 | --- | --- | --- |
-| `doeff-cluster` | Cluster execution package (coordinator, worker, lease, rollout) | Created 2026-09-25 (eae6a774). No public install path yet |
-| `doeff-records` | Record storage effect package (versioned rows, change and append logs) | Created 2026-09-26 (12f92505). No public install path yet |
 | `doeff-stream` | Runtime package for merging and folding input sources (runs step effects as tasks and feeds their completion back as input) | Created 2026-11-02. No public install path yet |
 | `doeff-docker` | Experimental execution adapter | No public install path yet |
 | `doeff-validation` | Package bundling independent checks | Created 2026-09-26 (96b5de54). No public install path yet |
