@@ -90,7 +90,7 @@ fn top_level(source: &str, lines: &Lines, form: &Form) -> Option<Def> {
     let rest = &items[at + 1..];
     let docstring = match kind {
         EntityKind::Function => function_doc(source, rest),
-        EntityKind::Type => rest.first().and_then(|f| string_of(source, f)),
+        EntityKind::Type => type_doc(source, rest),
         _ => None,
     };
     let body = (kind == EntityKind::Function).then(|| function_body(source, lines, rest, returns));
@@ -114,6 +114,12 @@ fn string_of(source: &str, form: &Form) -> Option<String> {
         Node::Str { body, .. } => source.get(body.start..body.end).map(str::to_string),
         _ => None,
     }
+}
+
+/// The docstring of a type: the first string after the name, past the bases `[…]` of a `defclass` (`defrecord` has no bases).
+fn type_doc(source: &str, rest: &[&Form]) -> Option<String> {
+    let bases = usize::from(rest.first().is_some_and(|f| matches!(f.node, Node::Seq { delim: Delim::Bracket, .. })));
+    rest.get(bases).and_then(|f| string_of(source, f))
 }
 
 /// The docstring of a function: the string after its parameters and its `{…}` contract, when more forms follow it.

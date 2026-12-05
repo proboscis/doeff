@@ -217,3 +217,32 @@ fn a_lowered_or_kept_count_is_not_new_and_a_raised_or_new_one_is() {
     assert!(!new_kinds("split.rs", Some(&since), &split).contains(&"split-type".to_string()), "k_type* 4 -> 3 is new");
     assert!(new_kinds("split.rs", Some(&split), &since).contains(&"split-type".to_string()), "k_type* 3 -> 4 is not new");
 }
+
+/// The docstring of a Hy `defclass` follows its bases `[…]`: a class with bases and a docstring has a spec, the same class without the
+/// docstring does not (the type reader once took the bases for the first form and reported the spec as missing).
+#[test]
+fn a_defclass_docstring_after_its_bases_is_its_spec() {
+    let with_doc = "(defclass TaskCut [Exception]\n  \"Stops the steps after the body at the cut.\")\n";
+    let without_doc = "(defclass TaskCut [Exception]\n  (setv reason None))\n";
+    let type_spec_missing = |after: &str| new_entity_kinds("cut.hy", after).contains(&("type:TaskCut".to_string(), "missing-spec".to_string()));
+    assert!(!type_spec_missing(with_doc), "a docstring after the bases is the spec: {:?}", new_entity_kinds("cut.hy", with_doc));
+    assert!(type_spec_missing(without_doc), "no docstring is still a missing spec: {:?}", new_entity_kinds("cut.hy", without_doc));
+}
+
+/// The (entity, kind) pairs of the `new_findings` of a new file `rel` with the text `after`.
+fn new_entity_kinds(rel: &str, after: &str) -> Vec<(String, String)> {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    std::fs::write(root.join("keep.txt"), "").unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "base"]);
+    std::fs::write(root.join(rel), after).unwrap();
+    let outcome = measure(root, &["--base", "main", "--paths", rel]);
+    let entry = &outcome["modules"][0];
+    assert!(entry["error"].is_null(), "{}", entry["error"]);
+    let field = |f: &Value, key: &str| f[key].as_str().unwrap().to_string();
+    entry["new_findings"].as_array().unwrap().iter().map(|f| (field(f, "entity"), field(f, "kind"))).collect()
+}
