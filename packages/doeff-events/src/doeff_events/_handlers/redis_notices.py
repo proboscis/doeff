@@ -101,6 +101,7 @@ How it talks to Redis:
 import asyncio
 import json
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -463,7 +464,10 @@ async def _handover_left(client: "Redis", effect: LeaveHandover, keep_seconds: f
     async with client.pipeline(transaction=True) as pipe:
         pipe.incr(key)
         pipe.expire(key, max(1, round(keep_seconds)))
-        await pipe.execute()
+        answers = await pipe.execute()
+    # One line per clean end and channel (a process ends once): with the start's miss warning it tells whether a
+    # start that found none followed an end that left none, or one whose word was left under another key or taken.
+    _logger.warning("left a clean end under %s (pid %d): %r words held now", key, os.getpid(), answers[0])
 
 
 async def _handover_taken(client: "Redis", effect: TakeHandover) -> bool:
