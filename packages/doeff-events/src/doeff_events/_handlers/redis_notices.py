@@ -91,7 +91,8 @@ How it talks to Redis:
   subscriber's own wait had ended (a zero ``Delay`` is one ``Await`` too): an entry added during the reaction
   reached the bus one or two waits later (agora's turn-dispatcher, 2026-11-17: 4.0 to 5.7 s after its ``XADD``,
   with reactions of 1.4 to 3 s). Now the source puts everything that came before the wait on the bus within it.
-- Words of clean ends are a counter under the key ``doeff-events:handover:<source>:<channel>``: ``LeaveHandover`` is
+- Words of clean ends are a counter under the key ``doeff-events:handover:<source>:<channel>`` (``@<holder>`` added
+  when the wrapper names a ``hand_over_holder``): ``LeaveHandover`` is
   ``INCR`` and ``EXPIRE`` of ``handover_seconds`` in one ``MULTI``, ``TakeHandover`` one script that decrements the
   counter only when it is above zero (``1`` = taken). Both go through the sending client, held to
   ``timeout_seconds`` like ``Announce``.
@@ -442,14 +443,15 @@ async def _announce(client: "Redis", effect: Announce) -> int:
     return receivers
 
 
-def _handover_key(channel: str, source: str) -> str:
-    """The key of the words of clean ends of ``source`` on ``channel``."""
-    return f"{HANDOVER_KEY_PREFIX}{source}:{channel}"
+def _handover_key(channel: str, source: str, holder: str = "") -> str:
+    """The key of the words of clean ends of ``source`` on ``channel`` (left by ``holder`` — ``@<holder>`` after the
+    channel; no suffix for "", the key of before holders were named)."""
+    return f"{HANDOVER_KEY_PREFIX}{source}:{channel}" + (f"@{holder}" if holder else "")
 
 
 async def _handover_left(client: "Redis", effect: LeaveHandover, keep_seconds: float) -> None:
     """``INCR`` the words of clean ends and keep them ``keep_seconds`` from now (``EXPIRE``), in one ``MULTI``."""
-    key = _handover_key(effect.channel, effect.source)
+    key = _handover_key(effect.channel, effect.source, effect.holder)
     async with client.pipeline(transaction=True) as pipe:
         pipe.incr(key)
         pipe.expire(key, max(1, round(keep_seconds)))
@@ -458,7 +460,7 @@ async def _handover_left(client: "Redis", effect: LeaveHandover, keep_seconds: f
 
 async def _handover_taken(client: "Redis", effect: TakeHandover) -> bool:
     """Take one word of a clean end when the counter holds one (``_TAKE_HANDOVER_SCRIPT``): ``True`` when taken."""
-    taken: object = await client.eval(_TAKE_HANDOVER_SCRIPT, 1, _handover_key(effect.channel, effect.source))
+    taken: object = await client.eval(_TAKE_HANDOVER_SCRIPT, 1, _handover_key(effect.channel, effect.source, effect.holder))
     if isinstance(taken, bool) or taken not in (0, 1):
         raise BrokerAnswerMalformed(f"the take of a word of a clean end must answer 0 or 1, got {taken!r}")
     return taken == 1

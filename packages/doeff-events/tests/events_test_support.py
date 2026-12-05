@@ -28,11 +28,11 @@ if TYPE_CHECKING:
 
 
 def patient_notice_events(
-    source: str, routes: "tuple[NoticeRoute[object], ...]", patience_seconds: float
+    source: str, routes: "tuple[NoticeRoute[object], ...]", patience_seconds: float, hand_over_holder: str = ""
 ) -> "Callable[[Program[object]], Program[object]]":
     """``notice_events_handler(source, routes)`` with the composition's answer to its ``ReadBrokerPatience``
     (``patience_seconds``) placed right outside it — what a test's composition places once for its wrappers."""
-    events = notice_events_handler(source, routes)
+    events = notice_events_handler(source, routes, hand_over_holder=hand_over_holder)
     patience = broker_patience_handler(BrokerPatience(patience_seconds))
 
     def wrapped(body: "Program[object]") -> "Program[object]":

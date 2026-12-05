@@ -152,16 +152,16 @@ class MemoryBroker:
         # The log of each kept channel, oldest first (a notice's receipt is its place in the log, from "1").
         self._mut_logs: dict[str, tuple[Announcement, ...]] = {}
         # The words of clean ends per (channel, source) — ``LeaveHandover`` adds one, ``TakeHandover`` takes one.
-        self._mut_handovers: dict[tuple[str, str], int] = {}
+        self._mut_handovers: dict[tuple[str, str, str], int] = {}
 
     def leave_handover(self, effect: LeaveHandover) -> None:
-        """Add one word of a clean end for ``effect``'s channel and source."""
-        key = (effect.channel, effect.source)
+        """Add one word of a clean end for ``effect``'s channel, source and holder."""
+        key = (effect.channel, effect.source, effect.holder)
         self._mut_handovers = {**self._mut_handovers, key: self._mut_handovers.get(key, 0) + 1}
 
     def take_handover(self, effect: TakeHandover) -> bool:
-        """Take one word of a clean end for ``effect``'s channel and source: ``True`` when one was held."""
-        key = (effect.channel, effect.source)
+        """Take one word of a clean end for ``effect``'s channel, source and holder: ``True`` when one was held."""
+        key = (effect.channel, effect.source, effect.holder)
         held = self._mut_handovers.get(key, 0)
         if held <= 0:
             return False

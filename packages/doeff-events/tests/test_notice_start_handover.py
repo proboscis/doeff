@@ -27,6 +27,7 @@ from doeff_events import (
     WaitForEvent,
     cut_broker,
     memory_notice_handler,
+    notice_events_handler,
     subscribed_event_handler,
 )
 from doeff_events._notice_laws import LawNote, law_routes
@@ -279,3 +280,54 @@ def test_a_body_shorter_than_the_wait_tells_the_gap_at_its_end(caplog: pytest.Lo
 def test_a_wait_without_hand_over_is_refused() -> None:
     with pytest.raises(ValueError, match="hand_over"):
         MarkGap(start_channels=(CHANNEL,), hand_over_wait=5.0)
+
+
+def _held_sender(broker: MemoryBroker, body: "Program[object]", holder: str) -> "Program[object]":
+    """One process of the sender that names ``holder`` for its words of clean ends (another job sending as the same
+    source)."""
+    events = patient_notice_events(SENDER, _starting_routes(), PATIENCE_SECONDS, hand_over_holder=holder)
+    handler = memory_notice_handler(broker)
+    return subscribed_event_handler(EventBus(), SENDER)(handler(events(body)))
+
+
+def test_a_clean_end_of_one_holder_is_not_taken_by_another_holder_of_the_same_source() -> None:
+    # Two jobs send as one source: job a ended cleanly, job b starts. b does not take a's word (it tells its gap),
+    # and a's next start still finds the word a left.
+    broker = MemoryBroker()
+    run_on_virtual_clock(_held_sender(broker, Pure(None), "job-a"))
+    heard = run_on_virtual_clock(_first_heard_after_restart(broker, _held_sender(broker, _ends_note(), "job-b")))
+    assert isinstance(heard, SourceMissed)
+    heard_again = run_on_virtual_clock(_first_heard_after_restart(broker, _held_sender(broker, _ends_note(), "job-a")))
+    assert heard_again == LawNote("end")
+
+
+@do
+def _takes_by_holder() -> "EffectGenerator[tuple[object, object, object]]":
+    return (
+        (yield TakeHandover(CHANNEL, SENDER)),
+        (yield TakeHandover(CHANNEL, SENDER, "job-b")),
+        (yield TakeHandover(CHANNEL, SENDER, "job-a")),
+    )
+
+
+def test_words_are_counted_per_holder() -> None:
+    # A word left under a holder is not the word of no holder, nor of another holder.
+    broker = MemoryBroker()
+    run_on_virtual_clock(_held_sender(broker, Pure(None), "job-a"))
+    taken = run_on_virtual_clock(memory_notice_handler(broker)(_takes_by_holder()))
+    assert taken == (False, False, True)
+
+
+def test_a_holder_that_is_not_text_is_refused() -> None:
+    with pytest.raises(TypeError, match="hand_over_holder"):
+        notice_events_handler(SENDER, _starting_routes(), hand_over_holder=None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="LeaveHandover.holder"):
+        LeaveHandover(CHANNEL, SENDER, 3)  # type: ignore[arg-type]
+
+
+def test_the_redis_key_of_a_holder_keeps_the_key_of_no_holder() -> None:
+    # Words left before holders were named stay readable: "" keeps the old key, a holder adds "@<holder>".
+    from doeff_events._handlers.redis_notices import _handover_key
+
+    assert _handover_key("turn", "writer") == "doeff-events:handover:writer:turn"
+    assert _handover_key("turn", "writer", "job-a") == "doeff-events:handover:writer:turn@job-a"

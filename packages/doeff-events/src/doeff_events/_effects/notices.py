@@ -50,6 +50,12 @@ def _named(value: str, what: str) -> None:
         raise ValueError(f"{what} must be a non-empty string, got {value!r}")
 
 
+def _holder(value: str, what: str) -> None:
+    """Refuse a holder that is not text ('' = no holder)."""
+    if not isinstance(value, str):
+        raise TypeError(f"{what} must be a string, got {value!r}")
+
+
 @dataclass(frozen=True)
 class BrokerUnreachable:
     """The answer of a broker operation while the broker cannot be reached: ``detail`` is the broker's (or the
@@ -224,10 +230,14 @@ class LeaveHandover(EffectBase["None | BrokerUnreachable"]):
 
     channel: str
     source: str
+    # Who among the processes sending as ``source`` left it (``notice_events_handler``'s ``hand_over_holder``): words are
+    # counted per ``(channel, source, holder)``, so only a start naming the same holder takes them. "" = no holder.
+    holder: str = ""
 
     def __post_init__(self) -> None:
         _named(self.channel, "LeaveHandover.channel")
         _named(self.source, "LeaveHandover.source")
+        _holder(self.holder, "LeaveHandover.holder")
 
 
 @dataclass(frozen=True)
@@ -237,16 +247,19 @@ class TakeHandover(EffectBase["bool | BrokerUnreachable"]):
 
     Asked by ``notice_events_handler`` when a wrapped body starts, once per start channel handed over: a start
     channel whose word is taken tells no start gap — the process before it ended with nothing unsent there. The
-    words are counted, not named: processes that share the source take each other's words, and as many starts skip
+    words are counted, not named: processes that share the source and the holder take each other's words, and as many starts skip
     the gap as clean ends left words, so every start beyond them tells its gap. ``BrokerUnreachable`` is answered
     as ``False`` would be."""
 
     channel: str
     source: str
+    # The holder whose words are taken (``LeaveHandover.holder``) — "" = the words left with no holder.
+    holder: str = ""
 
     def __post_init__(self) -> None:
         _named(self.channel, "TakeHandover.channel")
         _named(self.source, "TakeHandover.source")
+        _holder(self.holder, "TakeHandover.holder")
 
 
 # How long the broker keeps the words of clean ends (``LeaveHandover``) after the last one was left — the default of

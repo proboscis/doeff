@@ -321,6 +321,9 @@ class _Plan:
     channels: tuple[str, ...]
     kept: tuple[str, ...]
     answered: tuple[type[object], ...]
+    # The name the words of clean ends are kept under besides the source (``notice_events_handler``'s
+    # ``hand_over_holder`` — "" = the source's alone).
+    holder: str = ""
 
     def subscribing(self) -> SubscribeChannels:
         """The subscription of this wrapper's reads (its kept channels read as the reader ``source``)."""
@@ -368,10 +371,12 @@ class _Plan:
         return route.decode(notice.body)
 
 
-def _checked_plan(source: str, routes: tuple[NoticeRoute[object], ...]) -> _Plan:
+def _checked_plan(source: str, routes: tuple[NoticeRoute[object], ...], hand_over_holder: str = "") -> _Plan:
     """Check the factory's arguments once, when the handler is built, and name what is wrong."""
     if not isinstance(source, str) or not source:
         raise ValueError("notice_events_handler: source must be a non-empty string")
+    if not isinstance(hand_over_holder, str):
+        raise TypeError(f"notice_events_handler({source!r}): hand_over_holder must be a string, got {hand_over_holder!r}")
     for route in routes:
         if not isinstance(route, NoticeRoute):
             raise TypeError(f"notice_events_handler: routes must be NoticeRoute values, got {route!r}")
@@ -403,6 +408,7 @@ def _checked_plan(source: str, routes: tuple[NoticeRoute[object], ...]) -> _Plan
     answered = (*(publish_effect_type(route.event_type) for route in routes), *gap, *waits)
     return _Plan(
         source=source,
+        holder=hand_over_holder,
         routes=routes,
         channels=channels,
         kept=kept,
@@ -840,7 +846,7 @@ def _started_gaps_told(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
     handed: tuple[str, ...] = ()
     awaited: tuple[_StartChannel, ...] = ()
     for start in plan.start_channels():
-        taken = (yield TakeHandover(start.channel, plan.source)) if start.hand_over else False
+        taken = (yield TakeHandover(start.channel, plan.source, plan.holder)) if start.hand_over else False
         if taken is True:
             handed = (*handed, start.channel)
         elif taken is False and start.hand_over and start.wait > 0:
@@ -915,7 +921,7 @@ def _handover_awaited(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
         left = min(start.wait for start in gaps._mut_awaited) - waited
         yield WaitWithin(never.future, min(HANDOVER_POLL_SECONDS, left))
         for start in gaps._mut_awaited:
-            taken = yield TakeHandover(start.channel, plan.source)
+            taken = yield TakeHandover(start.channel, plan.source, plan.holder)
             if taken is True:
                 _logger.info(
                     "source %r: the previous process ended with nothing unsent on %s after this one started: "
@@ -1009,7 +1015,7 @@ def _awaited_settled(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
     holding. What the broker refuses stays marked (so the end leaves no word there)."""
     awaited, gaps._mut_awaited = gaps._mut_awaited, ()
     for start in awaited:
-        taken = yield TakeHandover(start.channel, plan.source)
+        taken = yield TakeHandover(start.channel, plan.source, plan.holder)
         if taken is not True:
             _missed_warning(plan, start.channel, taken)
             gaps.mark(start.channel, start.kept)
@@ -1038,7 +1044,7 @@ def _handover_left(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
         for start in plan.start_channels():
             if not start.hand_over:
                 continue
-            left = yield LeaveHandover(start.channel, plan.source)
+            left = yield LeaveHandover(start.channel, plan.source, plan.holder)
             if isinstance(left, BrokerUnreachable):
                 break
 
@@ -1050,12 +1056,19 @@ class _BodyWrapper(partial["Program"]):
     _doeff_is_handler_fn = True
 
 
-def notice_events_handler(source: str, routes: tuple[NoticeRoute[object], ...]) -> "ProgramHandler":
+def notice_events_handler(
+    source: str, routes: tuple[NoticeRoute[object], ...], *, hand_over_holder: str = ""
+) -> "ProgramHandler":
     """Build the wrapper that carries a body's events through the notice broker.
 
     ``source`` = this process's name for its source: the ``source`` of the ``SourceStarted`` / ``SourceStalled`` /
     ``SourceResumed`` / ``SourceFailed`` it publishes.
     ``routes`` = one ``NoticeRoute`` per event type that travels through the broker.
+    ``hand_over_holder`` = the name the words of clean ends of routes that hand their start channels over
+    (``MarkGap.hand_over``) are left and taken under, besides ``source`` (``LeaveHandover.holder``): processes that
+    share a source but stop and start apart (separate jobs that send as one writer) each name themselves, so one
+    does not take the word the other left. "" (the default) = the words are the source's alone, shared by every
+    process sending as it.
 
     How long the source waits for an unreachable broker is the composition's answer: its source asks
     ``ReadBrokerPatience`` when the broker goes away, and the composition answers it with ``broker_patience_handler``
@@ -1064,7 +1077,7 @@ def notice_events_handler(source: str, routes: tuple[NoticeRoute[object], ...]) 
     The arguments are checked here; the subscription begins at the head of the wrapped body, before the body's
     first effect.
     """
-    return _BodyWrapper(_run, _checked_plan(source, routes))
+    return _BodyWrapper(_run, _checked_plan(source, routes, hand_over_holder))
 
 
 def broker_patience_handler(patience: BrokerPatience) -> "ProgramHandler":
