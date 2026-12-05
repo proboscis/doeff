@@ -11,6 +11,7 @@ nowhere to live — as long as no tool .pyi is tracked again and every package w
 """
 
 import subprocess
+import types
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -112,12 +113,11 @@ def _started(command: list[str], **_: object) -> subprocess.CompletedProcess[byt
     raise _StartedError(command)
 
 
-def _hook_command(monkeypatch: pytest.MonkeyPatch, package: Path) -> tuple[str, ...] | None:
-    """The command the hook's initialize starts for package (None when it starts none). subprocess.run is replaced and never runs; hatchling,
-    which the hook subclasses, is only in the build environment, so a stand-in module takes its place."""
+def _load_hook(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
+    """The hook module, loaded from its file; hatchling, which the hook subclasses, is only in the build environment, so a stand-in module takes
+    its place."""
     import importlib.util
     import sys
-    import types
 
     interface = types.ModuleType("hatchling.builders.hooks.plugin.interface")
     interface.BuildHookInterface = object  # type: ignore[attr-defined]
@@ -127,6 +127,13 @@ def _hook_command(monkeypatch: pytest.MonkeyPatch, package: Path) -> tuple[str, 
     assert spec.loader is not None
     hook = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(hook)
+    return hook
+
+
+def _hook_command(monkeypatch: pytest.MonkeyPatch, package: Path) -> tuple[str, ...] | None:
+    """The command the hook's initialize starts for package (None when it starts none). subprocess.run is replaced and never runs; hatchling,
+    which the hook subclasses, is only in the build environment, so a stand-in module takes its place."""
+    hook = _load_hook(monkeypatch)
     monkeypatch.setattr(hook, "subprocess", types.SimpleNamespace(run=_started))
     made = _stub_packages()[package]
     probe = types.SimpleNamespace(root=str(package), config={"stub-root": made.stub_root, "stub-dirs": list(made.stub_dirs)})
@@ -147,3 +154,37 @@ def test_the_hook_starts_no_expansion_when_turned_off(monkeypatch: pytest.Monkey
     assert command[2:4] == ("doeff_hy._static_stub", "--build")
     monkeypatch.setenv(STUBS_ENV, "off")
     assert _hook_command(monkeypatch, package) is None
+
+
+def test_the_hook_holds_the_session_lock_while_it_expands(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # The builds of one uv sync run side by side; each expansion starts up to four children, so the hook expands under a lock shared by the
+    # session (a cold sync of the four hooked packages held 1.4 GiB at once, 0.56 GiB with one expansion at a time).
+    # While the hook's command runs, a second taker of the same lock file is refused; once it returns, the lock is free again.
+    import fcntl
+    import tempfile
+
+    monkeypatch.delenv(STUBS_ENV, raising=False)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    seen = types.SimpleNamespace(refused=None)
+
+    def held(command: list[str], **_: object) -> subprocess.CompletedProcess[bytes]:
+        locks = list(tmp_path.glob("doeff-hy-stub-build-*.lock"))
+        assert len(locks) == 1
+        with locks[0].open("a") as other:
+            try:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                seen.refused = False
+            except BlockingIOError:
+                seen.refused = True
+        return subprocess.CompletedProcess(command, 0)
+
+    package = sorted(_stub_packages())[0]
+    hook = _load_hook(monkeypatch)
+    monkeypatch.setattr(hook, "subprocess", types.SimpleNamespace(run=held, CompletedProcess=subprocess.CompletedProcess))
+    made = _stub_packages()[package]
+    probe = types.SimpleNamespace(root=str(package), config={"stub-root": made.stub_root, "stub-dirs": list(made.stub_dirs)})
+    hook.HyStubHook.initialize(probe, "editable", {})
+    assert seen.refused is True
+    (lock,) = tmp_path.glob("doeff-hy-stub-build-*.lock")
+    with lock.open("a") as after:
+        fcntl.flock(after, fcntl.LOCK_EX | fcntl.LOCK_NB)
