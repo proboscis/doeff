@@ -264,14 +264,16 @@ def test_a_start_whose_wait_runs_out_tells_the_gap_and_names_itself(caplog: pyte
     assert len(misses) == 1 and repr(SENDER) in misses[0], misses
 
 
-def test_a_body_that_ends_while_its_start_still_waits_leaves_no_word(caplog: pytest.LogCaptureFixture) -> None:
-    # Nothing was told and nothing taken: the next start must tell the gap, so this end leaves no word.
+def test_a_body_shorter_than_the_wait_tells_the_gap_at_its_end(caplog: pytest.LogCaptureFixture) -> None:
+    # No word came before the body ended: the end takes once more, tells the gap (with its one warning), and having
+    # told it, leaves its own word of a clean end.
     broker = MemoryBroker()
     with caplog.at_level("WARNING", logger="doeff_events._handlers.notice_events"):
         run_on_virtual_clock(_waiting_sender(broker, _slept(1.0), 30.0))
+    misses = [r.getMessage() for r in caplog.records if "no clean end was left" in r.getMessage()]
+    assert len(misses) == 1, misses
     taken = run_on_virtual_clock(memory_notice_handler(broker)(_takes_twice()))
-    assert taken == (False, False)
-    assert any("still awaited" in r.getMessage() for r in caplog.records), [r.getMessage() for r in caplog.records]
+    assert taken == (True, False)
 
 
 def test_a_wait_without_hand_over_is_refused() -> None:

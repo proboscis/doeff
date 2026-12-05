@@ -897,7 +897,7 @@ def _handover_awaited(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
     """The task beside the body that waits for the word of a clean end on the start channels that found none
     (``MarkGap.hand_over_wait``): ask ``TakeHandover`` again every ``HANDOVER_POLL_SECONDS``; a channel whose word is
     taken tells no gap, and one whose wait ran out is marked and its gap told. Stopped with the body: what it still
-    waits for then is left unmarked and untold, and the end leaves no word there (``_handover_left``)."""
+    waits for then is settled by the end (``_awaited_settled``)."""
     since: datetime = yield GetTime()
     never: Promise[None] = yield CreatePromise()
     while gaps._mut_awaited:
@@ -997,8 +997,24 @@ def _run(plan: _Plan, body: "Program[_T]") -> "EffectGenerator[_T]":
     if failed is not None:
         # A task fell while the body did not wait: the failure is not dropped.
         raise failed
+    yield _awaited_settled(plan, gaps)
     yield _handover_left(plan, gaps)
     return answer
+
+
+@do
+def _awaited_settled(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
+    """At a normal end, settle the start channels still waiting for the word of a clean end: take it once more, and
+    tell the gap where none came — a body shorter than the wait still tells what its previous process may have ended
+    holding. What the broker refuses stays marked (so the end leaves no word there)."""
+    awaited, gaps._mut_awaited = gaps._mut_awaited, ()
+    for start in awaited:
+        taken = yield TakeHandover(start.channel, plan.source)
+        if taken is not True:
+            _missed_warning(plan, start.channel, taken)
+            gaps.mark(start.channel, start.kept)
+    if gaps._mut_channels:
+        yield _through_exit(gaps, _gaps_told(plan, gaps))
 
 
 @do
