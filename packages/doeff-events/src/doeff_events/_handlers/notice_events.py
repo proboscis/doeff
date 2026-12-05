@@ -991,6 +991,7 @@ def _run(plan: _Plan, body: "Program[_T]") -> "EffectGenerator[_T]":
             answer = yield wrapped
     except Exception as error:
         reading._mut_ended = True
+        _told_no_handover(plan, error)
         yield _stopped_tasks((*body_tasks, *source, *gaps.running()))
         yield _subscription_closed(reading)
         if isinstance(error, TaskCancelledError) and reading._mut_source_error is not None:
@@ -1046,7 +1047,29 @@ def _handover_left(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
                 continue
             left = yield LeaveHandover(start.channel, plan.source, plan.holder)
             if isinstance(left, BrokerUnreachable):
+                _logger.warning(
+                    "source %r (pid %d): the broker did not take the clean end on %s (%s): the next start there tells a gap",
+                    plan.source,
+                    os.getpid(),
+                    start.channel,
+                    left,
+                )
                 break
+
+
+def _told_no_handover(plan: _Plan, error: BaseException) -> None:
+    """Log that a source ending by ``error`` (a cancel from outside included) leaves no clean end on the start
+    channels it hands over, so the next start there waits for a word and then tells a gap — the line that tells such
+    a gap apart from one whose clean end was left and lost."""
+    handing = tuple(start.channel for start in plan.start_channels() if start.hand_over)
+    if handing:
+        _logger.warning(
+            "source %r (pid %d): ends by %s: no clean end is left on %s",
+            plan.source,
+            os.getpid(),
+            type(error).__name__,
+            ", ".join(handing),
+        )
 
 
 # Bare Program (Program[Any, Any]): a partial cannot carry the body's result type to its call; the factory's ProgramHandler does.

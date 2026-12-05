@@ -134,6 +134,23 @@ def test_a_start_after_a_failed_body_tells_the_gap() -> None:
     assert heard == SourceMissed("law-reader", CHANNEL)
 
 
+def test_a_body_that_fails_says_in_one_warning_that_it_leaves_no_clean_end(caplog: pytest.LogCaptureFixture) -> None:
+    # A source that ends by an exception (a cancel from outside included) names itself and the error's type in one
+    # line, so a gap told at the next start can be told apart from a clean end that was left and lost.
+    broker = MemoryBroker()
+
+    @do
+    def falls() -> "EffectGenerator[None]":
+        yield Pure(None)
+        raise RuntimeError("the process fell")
+
+    with caplog.at_level("WARNING", logger="doeff_events._handlers.notice_events"), pytest.raises(RuntimeError):
+        run_on_virtual_clock(_sender(broker, falls()))
+    ends = [r.getMessage() for r in caplog.records if "no clean end is left" in r.getMessage()]
+    assert len(ends) == 1, ends
+    assert repr(SENDER) in ends[0] and "RuntimeError" in ends[0] and CHANNEL in ends[0], ends
+
+
 def test_a_body_that_ends_holding_a_mark_leaves_no_word() -> None:
     # The broker refused a send and was not back before the body ended: the gap is not told, so nothing is left.
     broker = MemoryBroker()
