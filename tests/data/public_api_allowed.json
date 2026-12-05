@@ -270,6 +270,13 @@
   {
    "package": "doeff-core-effects",
    "module": "doeff_core_effects",
+   "name": "WarmTaken",
+   "group": "Allowed — effect answer type",
+   "basis": "ADR-DOE-API-001 R2"
+  },
+  {
+   "package": "doeff-core-effects",
+   "module": "doeff_core_effects",
    "name": "cache",
    "group": "Allowed — program decorator",
    "basis": "ADR-DOE-API-001 R38"
@@ -3422,6 +3429,13 @@
    "module": "doeff_events",
    "name": "NoticeSent",
    "group": "Allowed — effect answer type",
+   "basis": "ADR-DOE-API-001 R2"
+  },
+  {
+   "package": "doeff-events",
+   "module": "doeff_events",
+   "name": "NoticeSourceStopped",
+   "group": "Allowed — exception type",
    "basis": "ADR-DOE-API-001 R2"
   },
   {
