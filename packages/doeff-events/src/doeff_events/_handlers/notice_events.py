@@ -92,7 +92,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
-from typing import TYPE_CHECKING, Generic, TypeVar, Union, final
+from typing import TYPE_CHECKING, Final, Generic, TypeVar, Union, final
 
 from doeff_core_effects import (
     Cancel,
@@ -167,10 +167,21 @@ class MarkGap:
     channels (``LeaveHandover``) and the next start that takes it (``TakeHandover``) tells no gap there — the broker
     handler under the wrapper must answer both (the memory and Redis handlers do). Off by default, so a broker that
     does not know them (a test's own answerer of ``Announce``) keeps working; a channel is handed over only when
-    every route that names it as a start channel says so."""
+    every route that names it as a start channel says so. ``hand_over_wait`` = how many seconds a start that finds
+    no word waits for one before it tells the gap: a process that starts before its previous one has ended (a host
+    that drains its work beside its successor) finds the word only when the previous one ends. The body runs while
+    the start waits; a body that ends before the word came leaves no word itself. The longest wait of the routes
+    that name a channel holds there."""
 
     start_channels: tuple[str, ...] = ()
     hand_over: bool = False
+    hand_over_wait: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.hand_over_wait < 0:
+            raise ValueError(f"MarkGap.hand_over_wait must not be negative: {self.hand_over_wait!r}")
+        if self.hand_over_wait > 0 and not self.hand_over:
+            raise ValueError("MarkGap.hand_over_wait waits for a word of a clean end: it needs hand_over=True")
 
 
 @dataclass(frozen=True)
@@ -211,10 +222,20 @@ class NoticeRoute(Generic[_E]):
 class _Gaps:
     """What one wrapped body keeps for its sends: the channels with a gap not told yet (first-marked order), the
     one exit every send of the body goes through (whether it is taken, and who queues for it — first come, first
-    served), the task waiting for the broker's return (``None`` = none), and the error of a waiting task that failed
-    (raised when the body ends)."""
+    served), the task waiting for the broker's return (``None`` = none), the error of a waiting task that failed
+    (raised when the body ends), and the start channels still waiting for the word of a clean end
+    (``MarkGap.hand_over_wait`` — not marked yet, not handed over either) with the task that waits for them."""
 
-    __slots__ = ("_mut_busy", "_mut_channels", "_mut_failure", "_mut_kept", "_mut_queued", "_mut_waiter")
+    __slots__ = (
+        "_mut_awaited",
+        "_mut_awaiter",
+        "_mut_busy",
+        "_mut_channels",
+        "_mut_failure",
+        "_mut_kept",
+        "_mut_queued",
+        "_mut_waiter",
+    )
 
     def __init__(self) -> None:
         """Start with no gap and the exit free."""
@@ -225,6 +246,8 @@ class _Gaps:
         self._mut_queued: tuple[Promise[None], ...] = ()
         self._mut_waiter: Task[object] | None = None
         self._mut_failure: Exception | None = None
+        self._mut_awaited: tuple[_StartChannel, ...] = ()
+        self._mut_awaiter: Task[object] | None = None
 
     def mark(self, channel: str, kept: bool) -> None:
         """Mark ``channel`` as having a gap (once — the marks are bounded by the channels); ``kept`` = it is a kept
@@ -235,8 +258,8 @@ class _Gaps:
             self._mut_kept = self._mut_kept | {channel}
 
     def running(self) -> "tuple[Task[object], ...]":
-        """The waiting task, if one runs (the tasks to stop)."""
-        return () if self._mut_waiter is None else (self._mut_waiter,)
+        """The waiting tasks that run (the tasks to stop)."""
+        return tuple(task for task in (self._mut_waiter, self._mut_awaiter) if task is not None)
 
 
 @final
@@ -277,11 +300,12 @@ class NoticeSourceStopped(RuntimeError):
 class _StartChannel:
     """A channel a sender tells a gap on when it starts (``MarkGap.start_channels``); ``kept`` = a route that names it
     is a kept route, so its gap notice goes to the channel's log too; ``hand_over`` = every route that names it hands
-    it over (``MarkGap.hand_over``)."""
+    it over (``MarkGap.hand_over``); ``wait`` = the longest ``MarkGap.hand_over_wait`` of those routes."""
 
     channel: str
     kept: bool
     hand_over: bool
+    wait: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -311,12 +335,15 @@ class _Plan:
                 for channel in route.when_unsent.start_channels:
                     seen = found.get(channel)
                     found[channel] = (
-                        _StartChannel(channel, route.kept, route.when_unsent.hand_over)
+                        _StartChannel(
+                            channel, route.kept, route.when_unsent.hand_over, route.when_unsent.hand_over_wait
+                        )
                         if seen is None
                         else _StartChannel(
                             channel,
                             seen.kept or route.kept,
                             seen.hand_over and route.when_unsent.hand_over,
+                            max(seen.wait, route.when_unsent.hand_over_wait),
                         )
                     )
         return tuple(found.values())
@@ -811,21 +838,17 @@ def _started_gaps_told(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
     one whose word of a clean end is taken (``TakeHandover`` — the previous process ended with nothing unsent there);
     what the broker cannot take stays marked for the return or the next ``Publish``."""
     handed: tuple[str, ...] = ()
+    awaited: tuple[_StartChannel, ...] = ()
     for start in plan.start_channels():
         taken = (yield TakeHandover(start.channel, plan.source)) if start.hand_over else False
         if taken is True:
             handed = (*handed, start.channel)
+        elif taken is False and start.hand_over and start.wait > 0:
+            # The previous process may still be ending beside this one: its word is waited for (the body runs).
+            awaited = (*awaited, start)
         else:
             if start.hand_over:
-                # A miss on a hand-over channel makes every reader there read again: the one line names the process,
-                # so the start that found no clean end (and so the end that left none) can be found in the logs.
-                _logger.warning(
-                    "source %r (pid %d): no clean end was left on %s (%s): a start gap is told there",
-                    plan.source,
-                    os.getpid(),
-                    start.channel,
-                    "the broker is unreachable" if isinstance(taken, BrokerUnreachable) else "none to take",
-                )
+                _missed_warning(plan, start.channel, taken)
             gaps.mark(start.channel, start.kept)
     if handed:
         _logger.info(
@@ -834,11 +857,74 @@ def _started_gaps_told(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
             ", ".join(handed),
         )
     if gaps._mut_channels:
-        refused = yield _through_exit(gaps, _gaps_told(plan, gaps))
-        if refused is not None:
-            spawned = yield _spawned(_gaps_told_on_return(plan, gaps))
-            gaps._mut_waiter = spawned.task
-            yield _claimed(spawned)
+        yield _marked_gaps_told(plan, gaps)
+    if awaited:
+        gaps._mut_awaited = awaited
+        spawned = yield _spawned(_handover_awaited(plan, gaps))
+        gaps._mut_awaiter = spawned.task
+        yield _claimed(spawned)
+
+
+def _missed_warning(plan: _Plan, channel: str, taken: "bool | BrokerUnreachable") -> None:
+    """A miss on a hand-over channel makes every reader there read again: the one line names the process, so the
+    start that found no clean end (and so the end that left none) can be found in the logs."""
+    _logger.warning(
+        "source %r (pid %d): no clean end was left on %s (%s): a start gap is told there",
+        plan.source,
+        os.getpid(),
+        channel,
+        "the broker is unreachable" if isinstance(taken, BrokerUnreachable) else "none to take",
+    )
+
+
+@do
+def _marked_gaps_told(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
+    """Tell the marked gaps through the exit; what the broker refuses stays marked, and a task waits for its return
+    (unless one waits already — it tells every mark)."""
+    refused = yield _through_exit(gaps, _gaps_told(plan, gaps))
+    if refused is not None and gaps._mut_waiter is None:
+        spawned = yield _spawned(_gaps_told_on_return(plan, gaps))
+        gaps._mut_waiter = spawned.task
+        yield _claimed(spawned)
+
+
+# How often a start that waits for the word of a clean end asks the broker again (seconds).
+HANDOVER_POLL_SECONDS: Final = 2.0
+
+
+@do
+def _handover_awaited(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
+    """The task beside the body that waits for the word of a clean end on the start channels that found none
+    (``MarkGap.hand_over_wait``): ask ``TakeHandover`` again every ``HANDOVER_POLL_SECONDS``; a channel whose word is
+    taken tells no gap, and one whose wait ran out is marked and its gap told. Stopped with the body: what it still
+    waits for then is left unmarked and untold, and the end leaves no word there (``_handover_left``)."""
+    since: datetime = yield GetTime()
+    never: Promise[None] = yield CreatePromise()
+    while gaps._mut_awaited:
+        now: datetime = yield GetTime()
+        waited = (now - since).total_seconds()
+        due = tuple(start for start in gaps._mut_awaited if start.wait <= waited)
+        for start in due:
+            _missed_warning(plan, start.channel, False)
+            gaps.mark(start.channel, start.kept)
+        gaps._mut_awaited = tuple(start for start in gaps._mut_awaited if start not in due)
+        if due:
+            yield _marked_gaps_told(plan, gaps)
+        if not gaps._mut_awaited:
+            break
+        left = min(start.wait for start in gaps._mut_awaited) - waited
+        yield WaitWithin(never.future, min(HANDOVER_POLL_SECONDS, left))
+        for start in gaps._mut_awaited:
+            taken = yield TakeHandover(start.channel, plan.source)
+            if taken is True:
+                _logger.info(
+                    "source %r: the previous process ended with nothing unsent on %s after this one started: "
+                    "no start gap told there",
+                    plan.source,
+                    start.channel,
+                )
+                gaps._mut_awaited = tuple(other for other in gaps._mut_awaited if other != start)
+    gaps._mut_awaiter = None
 
 
 @final
@@ -920,14 +1006,16 @@ def _handover_left(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
     """At a normal end with no gap left marked, leave word of the clean end on every start channel
     (``LeaveHandover``), so the next start there tells no gap. A channel still marked has a gap not told: nothing is
     left anywhere, and the next start tells it. What the broker cannot take is not left either (the same)."""
-    if gaps._mut_channels:
+    unsure = (*gaps._mut_channels, *(start.channel for start in gaps._mut_awaited))
+    if unsure:
         handing = tuple(start.channel for start in plan.start_channels() if start.hand_over)
         if handing:
             _logger.warning(
-                "source %r (pid %d): ends with a gap still marked on %s: no clean end is left on %s",
+                "source %r (pid %d): ends with a gap still marked or a clean end still awaited on %s: "
+                "no clean end is left on %s",
                 plan.source,
                 os.getpid(),
-                ", ".join(sorted(gaps._mut_channels)),
+                ", ".join(sorted(unsure)),
                 ", ".join(handing),
             )
     else:

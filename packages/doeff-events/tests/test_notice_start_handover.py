@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from doeff_core_effects import CompletePromise, CreatePromise, Spawn, Wait
+from doeff_time import WaitWithin
 from doeff_events import (
     EventBus,
     LeaveHandover,
@@ -205,3 +206,74 @@ def test_a_start_that_takes_a_clean_end_warns_nothing(caplog: pytest.LogCaptureF
     with caplog.at_level("WARNING", logger="doeff_events._handlers.notice_events"):
         run_on_virtual_clock(_sender(broker, Pure(None)))
     assert [r.getMessage() for r in caplog.records[before:]] == []
+
+
+def _waiting_routes(wait: float) -> "tuple[NoticeRoute[object], ...]":
+    """The starting routes, each waiting ``wait`` seconds for the word of a clean end before telling the gap."""
+    return tuple(
+        NoticeRoute(
+            r.event_type,
+            r.wire_name,
+            r.channel,
+            r.encode,
+            r.decode,
+            MarkGap(start_channels=(CHANNEL,), hand_over=True, hand_over_wait=wait),
+        )
+        for r in law_routes(PREFIX)
+    )
+
+
+def _waiting_sender(broker: MemoryBroker, body: "Program[object]", wait: float) -> "Program[object]":
+    """One process of the sender whose start waits ``wait`` seconds for the word of its previous process."""
+    events = patient_notice_events(SENDER, _waiting_routes(wait), PATIENCE_SECONDS)
+    return subscribed_event_handler(EventBus(), SENDER)(memory_notice_handler(broker)(events(body)))
+
+
+@do
+def _slept(seconds: float) -> "EffectGenerator[None]":
+    never = yield CreatePromise()
+    yield WaitWithin(never.future, seconds)
+
+
+@do
+def _previous_ends_beside(after: float, then: float) -> "EffectGenerator[None]":
+    # The body of the new process: the previous one ends cleanly ``after`` seconds into it (its word is left), and
+    # the new one publishes its end note ``then`` seconds later.
+    yield _slept(after)
+    yield LeaveHandover(CHANNEL, SENDER)
+    yield _slept(then)
+    yield Publish(LawNote("end"))
+
+
+def test_a_start_that_waits_takes_the_word_left_by_a_previous_process_still_ending() -> None:
+    # A host that drains beside its successor ends a few seconds after the successor started: the successor waits
+    # for its word and tells no gap.
+    broker = MemoryBroker()
+    restarted = _waiting_sender(broker, _previous_ends_beside(5.0, 5.0), 30.0)
+    heard = run_on_virtual_clock(_first_heard_after_restart(broker, restarted))
+    assert heard == LawNote("end")
+
+
+def test_a_start_whose_wait_runs_out_tells_the_gap_and_names_itself(caplog: pytest.LogCaptureFixture) -> None:
+    broker = MemoryBroker()
+    restarted = _waiting_sender(broker, _previous_ends_beside(40.0, 1.0), 30.0)
+    with caplog.at_level("WARNING", logger="doeff_events._handlers.notice_events"):
+        heard = run_on_virtual_clock(_first_heard_after_restart(broker, restarted))
+    assert heard == SourceMissed("law-reader", CHANNEL)
+    misses = [r.getMessage() for r in caplog.records if "no clean end was left" in r.getMessage()]
+    assert len(misses) == 1 and repr(SENDER) in misses[0], misses
+
+
+def test_a_body_that_ends_while_its_start_still_waits_leaves_no_word(caplog: pytest.LogCaptureFixture) -> None:
+    # Nothing was told and nothing taken: the next start must tell the gap, so this end leaves no word.
+    broker = MemoryBroker()
+    with caplog.at_level("WARNING", logger="doeff_events._handlers.notice_events"):
+        run_on_virtual_clock(_waiting_sender(broker, _slept(1.0), 30.0))
+    taken = run_on_virtual_clock(memory_notice_handler(broker)(_takes_twice()))
+    assert taken == (False, False)
+    assert any("still awaited" in r.getMessage() for r in caplog.records), [r.getMessage() for r in caplog.records]
+
+
+def test_a_wait_without_hand_over_is_refused() -> None:
+    with pytest.raises(ValueError, match="hand_over"):
+        MarkGap(start_channels=(CHANNEL,), hand_over_wait=5.0)
