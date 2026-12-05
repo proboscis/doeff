@@ -27,12 +27,14 @@ the few kept because this tool cannot make their shape are listed in packages/do
 import argparse
 import ast
 import builtins
+import fcntl
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import reduce
 from pathlib import Path
@@ -907,6 +909,33 @@ def unknown_in_users(workdir: Path, package: str, used: tuple[UsedModule, ...]) 
     return tuple(e for e in errors if "hy-compile" in e or _UNKNOWN.search(e))
 
 
+def _proc_stat(pid: int) -> str | None:
+    """The /proc stat line of pid (None when there is no such process or no /proc)."""
+    stat = Path(f"/proc/{pid}/stat")
+    return stat.read_text(encoding="utf-8", errors="replace") if stat.is_file() else None
+
+
+def installer_pid(pid: int, read_stat: Callable[[int], str | None] = _proc_stat) -> int | None:
+    """The pid of the nearest ancestor of pid (itself included) whose command name is uv; None when there is none or no /proc."""
+    stat = read_stat(pid) if pid > 1 else None
+    if stat is None:
+        return None
+    name = stat[stat.index("(") + 1 : stat.rindex(")")]
+    parent = int(stat[stat.rindex(")") + 2 :].split()[1])
+    return pid if name == "uv" else installer_pid(parent, read_stat)
+
+
+def build_lock(lock_dir: Path, pid: int, read_stat: Callable[[int], str | None] = _proc_stat) -> Path:
+    """The lock file that the --build runs under one uv process share (outside uv, a file of pid's own that no other run takes).
+
+    uv builds the packages of one sync side by side, and each --build starts up to EXPANDER_LIMIT expansion children: a cold sync that rebuilt
+    the four hooked packages (doeff-hy, doeff-core-effects and two of doeff-agent-tools, whose hook is a copy that also runs this module) held
+    about 33 processes and 1.4 GiB at once, 0.56 GiB with one expansion at a time. The builds of one sync share neither a temporary dir nor
+    anything but their uv ancestor, and builds of two syncs must not wait on each other, so the lock is named by that ancestor."""
+    owner = installer_pid(pid, read_stat)
+    return lock_dir / (f"stub-build-uv-{owner}.lock" if owner is not None else f"stub-build-pid-{pid}.lock")
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point: write .pyi (--write), build every .pyi of package dirs (--build), print to stdout (default)."""
     parser = argparse.ArgumentParser(
@@ -923,8 +952,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root = _absolute(args.root)
     if args.build:
+        lock_dir = default_cache_dir()
+        lock_dir.mkdir(parents=True, exist_ok=True)
         try:
-            built = build_stubs(root, [p if p.is_absolute() else Path.cwd() / p for p in args.paths])
+            with build_lock(lock_dir, os.getpid()).open("a") as lock:
+                # The builds of one sync expand one package at a time; the kernel drops the lock if this run is killed.
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                built = build_stubs(root, [p if p.is_absolute() else Path.cwd() / p for p in args.paths])
         except StubUnmade as error:
             print(f"doeff-hy-stub: could not generate: {error}", file=sys.stderr)
             return 2

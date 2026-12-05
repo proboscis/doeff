@@ -14,18 +14,11 @@ Each package that uses it links its hatch_build.py here (the same shape as tools
 [tool.hatch.build.hooks.custom], the import root (stub-root) and the dirs whose .hy get a .pyi (stub-dirs). An sdist carries the .pyi it made
 (tool.hatch.build artifacts), so a build from an extracted sdist — no sibling packages — finds the tool missing and keeps those.
 A worker that prepares roots only to run programs turns the hook off (STUBS_ENV): those roots are never type-checked.
-
-uv builds the packages of one sync side by side (UV_CONCURRENT_BUILDS), and each expansion starts up to four children, so a cold sync that rebuilt the
-four hooked packages held about 33 processes and 1.4 GiB at once — over a 2 GiB memory limit on one command together with whatever else it
-runs. The hook therefore takes a lock (expansion_lock) around the expansion: the builds of one command expand one package at a time (0.56 GiB
-measured), while builds of other commands — other sessions — keep their own lock and do not wait on it.
 """
 
-import fcntl
 import os
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
@@ -41,12 +34,6 @@ SOURCE_PATHS = (
     "packages/doeff-core-effects",
     "packages/doeff-hy-pytest/src",
 )
-
-
-def expansion_lock() -> Path:
-    """The lock file the expansions of one command share: one per session (the uv sync and every build it starts are in its session) under the
-    command's temporary dir, so concurrent builds of one sync queue on it and other commands do not."""
-    return Path(tempfile.gettempdir()) / f"doeff-hy-stub-build-{os.getsid(0)}.lock"
 
 
 class HyStubHook(BuildHookInterface):
@@ -80,10 +67,7 @@ class HyStubHook(BuildHookInterface):
             str(root),
             *dirs,
         ]
-        with expansion_lock().open("a") as lock:
-            # Held until the expansion ends; the kernel drops it if the build is killed.
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            done = subprocess.run(command, cwd=package, env=environment, check=False)
+        done = subprocess.run(command, cwd=package, env=environment, check=False)
         if done.returncode != 0:
             raise RuntimeError(
                 f"doeff_hy._static_stub --build failed for {package.name} (exit {done.returncode}); the .hy above did not expand"
