@@ -103,7 +103,7 @@ import json
 import logging
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
 from typing import TYPE_CHECKING, Final, Generic, TypeAlias, TypeVar, final, get_args
@@ -441,6 +441,14 @@ async def _announce(client: "Redis", effect: Announce) -> int:
     if isinstance(receivers, bool) or not isinstance(receivers, int):
         raise BrokerAnswerMalformed(f"PUBLISH must answer the number of receivers, got {receivers!r}")
     return receivers
+
+
+_Handover = TypeVar("_Handover", LeaveHandover, TakeHandover)
+
+
+def _held(effect: _Handover, holder: str) -> _Handover:
+    """``effect`` under ``holder`` when it names no holder of its own (the handler's ``handover_holder``)."""
+    return replace(effect, holder=holder) if holder and not effect.holder else effect
 
 
 def _handover_key(channel: str, source: str, holder: str = "") -> str:
@@ -888,12 +896,14 @@ def _broker_handler(
     silence_seconds: float,
     redeliver_seconds: float,
     handover_seconds: float,
+    handover_holder: str = "",
 ) -> "ProgramHandler":
     """The handler that answers the lower-layer effects: ``Announce`` from ``sending``, subscriptions from
     ``receiving`` made and closed within ``timeout_seconds`` and whose connections count as lost after
     ``silence_seconds`` without an answer (see the module's notes on the two clients and on a half-open
     connection), kept channels' notices handed out again after ``redeliver_seconds`` without an
-    acknowledgement, and the words of clean ends kept ``handover_seconds``."""
+    acknowledgement, and the words of clean ends kept ``handover_seconds``,
+    under ``handover_holder`` when an effect names no holder of its own."""
     listening: tuple[_Listening, ...] = ()
     readers: KeptReaders[_KeptReader] = KeptReaders(_KeptReader)
 
@@ -910,9 +920,10 @@ def _broker_handler(
             case ProbeBroker():
                 answer = yield Await(_attempt(partial(_reached, sending)))
             case LeaveHandover():
-                answer = yield Await(_attempt(partial(_handover_left, sending, effect, handover_seconds)))
+                leaving = _held(effect, handover_holder)
+                answer = yield Await(_attempt(partial(_handover_left, sending, leaving, handover_seconds)))
             case TakeHandover():
-                answer = yield Await(_attempt(partial(_handover_taken, sending, effect)))
+                answer = yield Await(_attempt(partial(_handover_taken, sending, _held(effect, handover_holder))))
             case SubscribeChannels():
                 made = yield _subscribed(receiving, effect, readers, timeout_seconds)
                 if isinstance(made, _Failed):
@@ -964,6 +975,7 @@ def _run(
     silence_seconds: float,
     redeliver_seconds: float,
     handover_seconds: float,
+    handover_holder: str,
     body: "Program[_T]",
 ) -> "EffectGenerator[_T]":
     """Make the clients, run the body under the handler, and close the clients when the body ends."""
@@ -973,7 +985,7 @@ def _run(
     # of a discarded process is an error (the same reason as doeff-records' sources).
     try:
         answer = yield _broker_handler(
-            sending, receiving, timeout_seconds, silence_seconds, redeliver_seconds, handover_seconds
+            sending, receiving, timeout_seconds, silence_seconds, redeliver_seconds, handover_seconds, handover_holder
         )(body)
     except Exception:
         yield Await(_OnAwait(partial(_close, sending, receiving)))
@@ -995,6 +1007,7 @@ def redis_notice_handler(
     silence_seconds: float = SUBSCRIPTION_SILENCE_SECONDS,
     redeliver_seconds: float = KEPT_REDELIVERY_SECONDS,
     handover_seconds: float = HANDOVER_SECONDS,
+    handover_holder: str = "",
 ) -> "ProgramHandler":
     """Build the handler that answers the lower-layer notice effects from the Redis server at ``url``
     (for example ``redis://agora-events:6379/0``). ``timeout_seconds`` = how long a connection may take to be made,
@@ -1007,9 +1020,14 @@ def redis_notice_handler(
     the target of agora's read replica keeper. ``redeliver_seconds`` = how long a kept channel's notice handed to
     its reader waits for the acknowledgement before it is handed out again (default ``KEPT_REDELIVERY_SECONDS``).
     ``handover_seconds`` = how long the server keeps the words of clean ends after the last one was left
-    (``LeaveHandover`` — default ``HANDOVER_SECONDS``)."""
+    (``LeaveHandover`` — default ``HANDOVER_SECONDS``). ``handover_holder`` = the holder the words of clean ends
+    of this process are left and taken under when the effect names none (``LeaveHandover.holder`` — "" = none): the
+    composition of a process names what it is (its job), so processes that send as one source but stop and start
+    apart do not take each other's words, without every wrapper naming it."""
     if not isinstance(url, str) or not url:
         raise ValueError("redis_notice_handler: url must be a non-empty string")
+    if not isinstance(handover_holder, str):
+        raise TypeError(f"redis_notice_handler: handover_holder must be a string, got {handover_holder!r}")
     for name, seconds in (
         ("timeout_seconds", timeout_seconds),
         ("silence_seconds", silence_seconds),
@@ -1019,7 +1037,13 @@ def redis_notice_handler(
         if isinstance(seconds, bool) or not isinstance(seconds, int | float) or seconds <= 0:
             raise ValueError(f"redis_notice_handler: {name} must be a number > 0, got {seconds!r}")
     return _BodyWrapper(
-        _run, url, float(timeout_seconds), float(silence_seconds), float(redeliver_seconds), float(handover_seconds)
+        _run,
+        url,
+        float(timeout_seconds),
+        float(silence_seconds),
+        float(redeliver_seconds),
+        float(handover_seconds),
+        handover_holder,
     )
 
 

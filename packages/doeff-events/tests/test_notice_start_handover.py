@@ -331,3 +331,20 @@ def test_the_redis_key_of_a_holder_keeps_the_key_of_no_holder() -> None:
 
     assert _handover_key("turn", "writer") == "doeff-events:handover:writer:turn"
     assert _handover_key("turn", "writer", "job-a") == "doeff-events:handover:writer:turn@job-a"
+
+
+def test_the_redis_handler_leaves_and_takes_under_its_holder_when_the_effect_names_none() -> None:
+    # The composition names its job once on the Redis handler; an effect's own holder wins over it.
+    from doeff_events._handlers.redis_notices import _held
+
+    assert _held(LeaveHandover(CHANNEL, SENDER), "job-a") == LeaveHandover(CHANNEL, SENDER, "job-a")
+    assert _held(TakeHandover(CHANNEL, SENDER), "job-a") == TakeHandover(CHANNEL, SENDER, "job-a")
+    assert _held(TakeHandover(CHANNEL, SENDER, "job-b"), "job-a") == TakeHandover(CHANNEL, SENDER, "job-b")
+    assert _held(TakeHandover(CHANNEL, SENDER), "") == TakeHandover(CHANNEL, SENDER)
+
+
+def test_a_redis_holder_that_is_not_text_is_refused() -> None:
+    from doeff_events import redis_notice_handler
+
+    with pytest.raises(TypeError, match="handover_holder"):
+        redis_notice_handler("redis://x:6379/0", 1.0, handover_holder=None)  # type: ignore[arg-type]
