@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 
 import doeff_hy  # noqa: F401  # enable the Hy import hook
+import pytest
 from doeff_hy import _wire_parity as wire_parity
 from doeff_hy._json_value import OpaqueJson
 from doeff_hy._wire_codec import codec_of
@@ -104,3 +105,45 @@ def test_nesting_deeper_than_pydantic_reads_is_invalid_json_from_text_and_from_v
     inner = OpaqueJson.from_text(_nested(200))
     assert isinstance(anything.decode([inner]), Malformed)
     assert not isinstance(anything.decode([OpaqueJson.from_text(_nested(199))]), Malformed)
+
+
+def test_wire_types_in_skips_modules_without_defwire_markers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Confirm wire_types_in avoids importing unrelated modules while still reporting broken defwire modules."""
+    pkg_name = "_tmp_wire_parity_prefilter_pkg"
+    pkg_dir = tmp_path / pkg_name
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "defined.hy").write_text(
+        "(require doeff-hy.record [defwire])\n"
+        "(import dataclasses [dataclass])\n"
+        "(defwire SampleWire {:names :camel} (#^ str sample-name))\n",
+        encoding="utf-8",
+    )
+    (pkg_dir / "unrelated_py.py").write_text(
+        'raise RuntimeError("unrelated python module should not be imported")\n',
+        encoding="utf-8",
+    )
+    (pkg_dir / "unrelated_hy.hy").write_text(
+        '(raise (RuntimeError "unrelated hy module should not be imported"))\n',
+        encoding="utf-8",
+    )
+    (pkg_dir / "broken_wire.hy").write_text(
+        "(require doeff-hy.record [defwire])\n"
+        '(raise (RuntimeError "broken defwire module"))\n',
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.invalidate_caches()
+    try:
+        found = wire_parity.wire_types_in([pkg_name])
+        assert [wire_type.__name__ for wire_type in found.types] == ["SampleWire"]
+        assert list(found.failures) == [f"{pkg_name}.broken_wire"]
+        assert f"{pkg_name}.unrelated_py" not in sys.modules
+        assert f"{pkg_name}.unrelated_hy" not in sys.modules
+    finally:
+        for mod_name in [
+            name for name in sys.modules if name == pkg_name or name.startswith(f"{pkg_name}.")
+        ]:
+            sys.modules.pop(mod_name, None)
