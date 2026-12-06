@@ -18,14 +18,20 @@ the words in ``KEEP_IN`` within the one file named for them.
 Usage::
 
     uv run --script scripts/count_japanese.py [ROOT] [--depth N] [--top N] [--table FILE]
-        [--exclude PREFIX]... [--fail-on-any]
+        [--exclude PREFIX]... [--fail-on-any] [--files PATH ...]
 
 The summary is markdown on stdout: the total, then lines and files per directory (to ``--depth``
 path parts, default 1; ``--top`` rows, default all) and per extension, in a form that pastes into a
 card. ``--table FILE`` writes ``file<TAB>line count<TAB>first line number`` for every file with a
 hit (``-`` for stdout). ``--exclude PREFIX`` (repeatable) leaves out the paths that start with PREFIX
 (packages that are leaving the repository). ``--fail-on-any`` exits 1 when the total is not 0 and
-names every file with a hit on stderr (``path:first line: N lines``). Standard library only.
+names every file with a hit on stderr (``path:first line: N lines``).
+
+``--files PATH ...`` reads only the named files (paths relative to ROOT) instead of the whole tree,
+and writes no summary. The commit hook (the ``no-japanese`` hook of ``.pre-commit-config.yaml`` and
+the plain hook ``scripts/git-hooks/pre-commit``) runs ``--fail-on-any --files`` on the staged files,
+so that the commit that writes Japanese text is stopped where it is written; the daily stage still
+reads the whole tree. Standard library only.
 """
 
 from __future__ import annotations
@@ -154,6 +160,15 @@ EXCLUDED_DIRS = frozenset({".git", ".venv", "node_modules", "target", "__pycache
 SNIFF_BYTES = 8192
 
 
+def _is_counted(rel: str, excluded: tuple[str, ...]) -> bool:
+    """Return whether a repository-relative POSIX path is included in the Japanese-line scan."""
+    return (
+        not rel.startswith((*EXCLUDED_PREFIXES, *excluded))
+        and rel not in KEEP_FILES
+        and not set(rel.split("/")[:-1]) & EXCLUDED_DIRS
+    )
+
+
 def tree_files(root: Path, excluded: tuple[str, ...] = ()) -> list[str]:
     """Return the files to look at, as POSIX paths relative to ``root`` (none under an ``excluded`` prefix)."""
     listed = subprocess.run(
@@ -164,13 +179,17 @@ def tree_files(root: Path, excluded: tuple[str, ...] = ()) -> list[str]:
         if listed.returncode == 0
         else list(walk(root))
     )
-    return sorted(
-        n
+    return sorted(n for n in names if _is_counted(n, excluded))
+
+
+def named_files(root: Path, names: list[str], excluded: tuple[str, ...] = ()) -> list[str]:
+    """Return the counted named files as POSIX paths relative to ``root``."""
+    base = root.resolve()
+    rels = (
+        (Path(n).resolve().relative_to(base) if Path(n).is_absolute() else Path(n)).as_posix()
         for n in names
-        if not n.startswith((*EXCLUDED_PREFIXES, *excluded))
-        and n not in KEEP_FILES
-        and not set(n.split("/")[:-1]) & EXCLUDED_DIRS
     )
+    return sorted({r for r in rels if _is_counted(r, excluded)})
 
 
 def walk(root: Path) -> Iterator[str]:
@@ -215,6 +234,7 @@ def table(title: str, rows: Counter[str], files: Counter[str], top: int) -> list
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the Japanese-line counter CLI."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("root", nargs="?", default=".")
     parser.add_argument("--depth", type=int, default=1)
@@ -222,39 +242,47 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--table", metavar="FILE")
     parser.add_argument("--exclude", metavar="PREFIX", action="append", default=[])
     parser.add_argument("--fail-on-any", action="store_true")
+    parser.add_argument(
+        "--files",
+        metavar="PATH",
+        nargs="+",
+        help="read only these files (relative to ROOT) and write no summary - the commit hook's form",
+    )
     args = parser.parse_args(argv)
     root = Path(args.root)
     excluded = tuple(args.exclude)
+    candidates = tree_files(root, excluded) if args.files is None else named_files(root, args.files, excluded)
 
     per_file = {}
-    for rel in tree_files(root, excluded):
+    for rel in candidates:
         hits = japanese_lines(root, rel)
         if hits:
             per_file[rel] = hits
 
     total_lines = sum(len(h) for h in per_file.values())
-    by_dir: Counter[str] = Counter()
-    dir_files: Counter[str] = Counter()
-    by_ext: Counter[str] = Counter()
-    ext_files: Counter[str] = Counter()
-    for rel, hits in per_file.items():
-        for rows, files, key in (
-            (by_dir, dir_files, group_of(rel, args.depth)),
-            (by_ext, ext_files, extension_of(rel)),
-        ):
-            rows[key] += len(hits)
-            files[key] += 1
+    if args.files is None:
+        by_dir: Counter[str] = Counter()
+        dir_files: Counter[str] = Counter()
+        by_ext: Counter[str] = Counter()
+        ext_files: Counter[str] = Counter()
+        for rel, hits in per_file.items():
+            for rows, files, key in (
+                (by_dir, dir_files, group_of(rel, args.depth)),
+                (by_ext, ext_files, extension_of(rel)),
+            ):
+                rows[key] += len(hits)
+                files[key] += 1
 
-    not_counted = ", ".join(f"`{prefix}`" for prefix in (*EXCLUDED_PREFIXES, *excluded))
-    report = [
-        "## Lines with Japanese letters",
-        "",
-        f"**Total: {total_lines:,} lines in {len(per_file):,} files** ({not_counted} not counted)",
-        "",
-        *table("Directory", by_dir, dir_files, args.top),
-        *table("Extension", by_ext, ext_files, args.top),
-    ]
-    sys.stdout.write("\n".join(report) + "\n")
+        not_counted = ", ".join(f"`{prefix}`" for prefix in (*EXCLUDED_PREFIXES, *excluded))
+        report = [
+            "## Lines with Japanese letters",
+            "",
+            f"**Total: {total_lines:,} lines in {len(per_file):,} files** ({not_counted} not counted)",
+            "",
+            *table("Directory", by_dir, dir_files, args.top),
+            *table("Extension", by_ext, ext_files, args.top),
+        ]
+        sys.stdout.write("\n".join(report) + "\n")
 
     if args.table:
         lines = [f"{rel}\t{len(h)}\t{h[0]}" for rel, h in sorted(per_file.items())]
@@ -268,6 +296,10 @@ def main(argv: list[str] | None = None) -> int:
         for rel, hits in sorted(per_file.items()):
             print(f"{rel}:{hits[0]}: {len(hits)} lines", file=sys.stderr)
         print(f"count_japanese: {total_lines} lines in {len(per_file)} files", file=sys.stderr)
+        print(
+            "Translate these lines to English, or add a KEEP_IN/KEEP_FILES entry in scripts/count_japanese.py with the reason they stay.",
+            file=sys.stderr,
+        )
         return 1
     return 0
 
