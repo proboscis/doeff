@@ -47,7 +47,10 @@ def stage(tmp_path: Path) -> Path:
     repo = tmp_path / "doeff"
     for rel in ("packages/doeff-linter", "packages/doeff-indexer"):
         (repo / rel).mkdir(parents=True)
-    (repo / "packages/doeff-linter/Cargo.toml").write_text('[package]\nname = "doeff-linter"\n', encoding="utf-8")
+    (repo / "packages/doeff-linter/Cargo.toml").write_text(
+        '[package]\nname = "doeff-linter"\n\n[dependencies]\ndoeff-indexer = { path = "../doeff-indexer" }\n',
+        encoding="utf-8",
+    )
     (repo / "packages/doeff-linter/marker").write_text("committed", encoding="utf-8")
     (repo / "packages/doeff-indexer/Cargo.toml").write_text('[package]\nname = "doeff-indexer"\n', encoding="utf-8")
     # Fire git in a minimal environment (`env -i` -- reads neither the outer GIT_* nor the user's git config).
@@ -422,3 +425,83 @@ def test_a_malformed_builder_value_is_refused_without_building_here(tmp_path: Pa
         assert proc.returncode == 1, (value, out, err)
         assert "not building on this machine" in err, value
     assert not (tmp_path / "count").exists()
+
+
+def test_cargo_toml_path_dependencies_are_extracted_transitively(tmp_path: Path) -> None:
+    # Failing case: adding a path dependency (doeff-complexity in commit 0d3180de9) broke daily lint when INPUT_DIRS was hardcoded.
+    # Both local cargo extraction and the off-machine sparse worktree must include all transitive Cargo.toml path dependencies.
+    repo = stage(tmp_path)
+    (repo / "packages/doeff-complexity").mkdir(parents=True)
+    (repo / "packages/doeff-complexity/Cargo.toml").write_text(
+        '[package]\nname = "doeff-complexity"\n\n[dependencies]\ndoeff-indexer = { path = "../doeff-indexer" }\n',
+        encoding="utf-8",
+    )
+    (repo / "packages/doeff-linter/Cargo.toml").write_text(
+        '[package]\nname = "doeff-linter"\n\n[dependencies]\ndoeff-complexity = { path = "../doeff-complexity" }\n',
+        encoding="utf-8",
+    )
+    sha = commit_all(repo, tmp_path, "add transitive path dep")
+
+    # Fake cargo checks that both direct (doeff-complexity) and transitive (doeff-indexer) path dep manifests exist.
+    checking_cargo = """#!/bin/sh
+manifest=$5
+pkg=$(dirname "$manifest")
+for dep in doeff-complexity doeff-indexer; do
+  if [ ! -f "$pkg/../$dep/Cargo.toml" ]; then
+    echo "error: failed to load manifest for dependency \\`$dep\\`" >&2
+    echo "Caused by:" >&2
+    echo "  No such file or directory (os error 2)" >&2
+    exit 101
+  fi
+done
+marker=$(cat "$pkg/marker")
+mkdir -p "$CARGO_TARGET_DIR/release"
+echo built >> "$FAKE_CARGO_COUNT"
+printf '#!/bin/sh\\necho "doeff-linter 0.2.0 (doeff %s)"\\necho "%s"\\n' "$DOEFF_LINTER_BUILD_COMMIT" "$marker" > "$CARGO_TARGET_DIR/release/doeff-linter"
+chmod +x "$CARGO_TARGET_DIR/release/doeff-linter"
+"""
+    (tmp_path / "bin" / "cargo").write_text(checking_cargo, encoding="utf-8")
+    (tmp_path / "bin" / "cargo").chmod(0o755)
+
+    proc = snapshot(repo, environ(tmp_path, ""))
+    out, err = proc.communicate(timeout=50)
+    assert proc.returncode == 0, err
+    assert out.strip() == str(tmp_path / "store" / sha / "doeff-linter")
+
+    # Also verify the off-machine sparse worktree receives all three crates.
+    away_store = tmp_path / "away-store"
+    away_env = [*away_environ(tmp_path), f"DOEFF_LINTER_SNAPSHOT_DIR={away_store}"]
+    away_proc = snapshot(repo, away_env)
+    away_out, away_err = away_proc.communicate(timeout=50)
+    assert away_proc.returncode == 0, away_err
+    assert away_out.strip() == str(away_store / sha / "doeff-linter")
+    assert (tmp_path / "builder.log").read_text(encoding="utf-8") == (
+        f"packages/doeff-linter doeff-linter-{sha} {sha} clean .git,packages doeff-complexity,doeff-indexer,doeff-linter\n"
+    )
+
+
+def test_failed_cargo_build_relays_full_stderr(tmp_path: Path) -> None:
+    # When cargo build fails, relay its full stderr so Cargo's "error:" line is not hidden behind only "No such file or directory (os error 2)".
+    repo = stage(tmp_path)
+    failing_cargo = """#!/bin/sh
+echo "error: failed to load manifest for dependency \\`doeff-complexity\\`" >&2
+echo "Caused by:" >&2
+echo "  No such file or directory (os error 2)" >&2
+exit 101
+"""
+    (tmp_path / "bin" / "cargo").write_text(failing_cargo, encoding="utf-8")
+    (tmp_path / "bin" / "cargo").chmod(0o755)
+    proc = snapshot(repo, environ(tmp_path, ""))
+    out, err = proc.communicate(timeout=50)
+    assert proc.returncode == 1, (out, err)
+    assert out == ""
+    assert "failed to load manifest for dependency" in err
+    assert "cargo build failed:" in err
+
+
+def test_real_doeff_head_input_dirs_include_all_path_dependencies() -> None:
+    # Verify against the real repository HEAD that every path dependency of packages/doeff-linter/Cargo.toml is resolved.
+    repo = Path(__file__).resolve().parents[1]
+    env = {"PATH": os.pathsep.join(os.get_exec_path())}
+    dirs = SNAPSHOT.input_dirs(repo, "HEAD", env)
+    assert dirs == ("packages/doeff-linter", "packages/doeff-complexity", "packages/doeff-indexer")

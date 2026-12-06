@@ -863,7 +863,15 @@ def _bundle_total_bytes(cache_dir: Path) -> int:
     return sum(path.stat().st_size for path in bundles.iterdir() if path.is_file())
 
 
-def _make_large_closure(root: Path, count: int = 305) -> tuple[Path, list[Path]]:
+@dataclass(frozen=True)
+class _LargeClosure:
+    """Generated package entry file and leaf .hy modules for bundle tests."""
+
+    entry: Path
+    leaves: list[Path]
+
+
+def _make_large_closure(root: Path, count: int = 305) -> _LargeClosure:
     """Build a package of ``count`` leaf .hy modules imported by one entry module (count + 1 rows in the bundle)."""
     package = root / "large_bundle_pkg"
     package.mkdir(parents=True)
@@ -880,7 +888,7 @@ def _make_large_closure(root: Path, count: int = 305) -> tuple[Path, list[Path]]
     for path in root.rglob("*"):
         if path.is_file():
             os.utime(path, ns=(1_000_000_000_000_000_000, 1_000_000_000_000_000_000))
-    return entry, leaves
+    return _LargeClosure(entry=entry, leaves=leaves)
 
 
 def test_changing_one_file_in_a_large_bundle_writes_at_most_20_percent_of_bundle_size(
@@ -891,7 +899,8 @@ def test_changing_one_file_in_a_large_bundle_writes_at_most_20_percent_of_bundle
     monkeypatch.setenv("DOEFF_HY_CODE_STORE", "off")
     root = tmp_path / "proj"
     cache = tmp_path / ".cache"
-    entry, leaves = _make_large_closure(root, count=305)
+    generated = _make_large_closure(root, count=305)
+    entry, leaves = generated.entry, generated.leaves
     monkeypatch.syspath_prepend(str(root))
     try:
         initial = static_check.project_closure(root, [root], [entry], cache, 1)
@@ -925,7 +934,8 @@ def test_twenty_consecutive_single_file_edits_write_at_most_twice_the_bundle_siz
     monkeypatch.setenv("DOEFF_HY_CODE_STORE", "off")
     root = tmp_path / "proj"
     cache = tmp_path / ".cache"
-    entry, leaves = _make_large_closure(root, count=305)
+    generated = _make_large_closure(root, count=305)
+    entry, leaves = generated.entry, generated.leaves
     monkeypatch.syspath_prepend(str(root))
     try:
         initial = static_check.project_closure(root, [root], [entry], cache, 1)
@@ -962,7 +972,8 @@ def test_editing_one_file_reexpands_only_that_file_and_warm_run_expands_zero(
     monkeypatch.setenv("DOEFF_HY_CODE_STORE", "off")
     root = tmp_path / "proj"
     cache = tmp_path / ".cache"
-    entry, leaves = _make_large_closure(root, count=20)
+    generated = _make_large_closure(root, count=20)
+    entry, leaves = generated.entry, generated.leaves
     monkeypatch.syspath_prepend(str(root))
     try:
         static_check.project_closure(root, [root], [entry], cache, 1)
@@ -1014,7 +1025,8 @@ def test_two_processes_writing_the_same_cache_dir_concurrently_produce_exact_exp
     monkeypatch.setenv("DOEFF_HY_CODE_STORE", "off")
     root = tmp_path / "proj"
     cache = tmp_path / ".cache"
-    entry, leaves = _make_large_closure(root, count=30)
+    generated = _make_large_closure(root, count=30)
+    entry, leaves = generated.entry, generated.leaves
     monkeypatch.syspath_prepend(str(root))
     try:
         # Warm initial bundle so both processes contend on the same SQLite bundle file.
@@ -1042,10 +1054,8 @@ os.utime(touch_target, ns=(1_000_000_000_000_000_050, 1_000_000_000_000_000_050)
 closure = static_check.project_closure(root, [root], [entry], cache, 1)
 print(json.dumps({str(p): proj.text for p, proj in sorted(closure.projections.items())}), flush=True)
 """
-    env = dict(os.environ)
-    env["DOEFF_HY_CODE_STORE"] = "off"
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PYTHONPATH"] = str(Path(doeff_hy.__file__).resolve().parents[1])
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setenv("PYTHONPATH", str(Path(doeff_hy.__file__).resolve().parents[1]))
 
     p1 = subprocess.Popen(
         [sys.executable, "-c", worker_script, str(root), str(cache), str(entry), str(leaves[0])],
@@ -1053,7 +1063,6 @@ print(json.dumps({str(p): proj.text for p, proj in sorted(closure.projections.it
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        env=env,
     )
     p2 = subprocess.Popen(
         [sys.executable, "-c", worker_script, str(root), str(cache), str(entry), str(leaves[1])],
@@ -1061,7 +1070,6 @@ print(json.dumps({str(p): proj.text for p, proj in sorted(closure.projections.it
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        env=env,
     )
     try:
         assert p1.stdout is not None and p2.stdout is not None
@@ -1093,9 +1101,15 @@ print(json.dumps({str(p): proj.text for p, proj in sorted(closure.projections.it
         _forget("large_bundle_pkg")
 
 
-def _prepare_bundle_failure_fixture(
-    tree: Tree, capsys: pytest.CaptureFixture[str]
-) -> tuple[Path, dict[str, tuple[str, tuple[static_cache.Span, ...], tuple[object, ...]]]]:
+@dataclass(frozen=True)
+class _BundleFailureFixture:
+    """Prepared bundle path and expected cache-less closure snapshot for failure tests."""
+
+    bundle_path: Path
+    expected: dict[str, tuple[str, tuple[static_cache.Span, ...], tuple[object, ...]]]
+
+
+def _prepare_bundle_failure_fixture(tree: Tree, capsys: pytest.CaptureFixture[str]) -> _BundleFailureFixture:
     _age(tree)
     fresh = static_check.project_closure(tree.root, [tree.root], [tree.user], None, 1)
     expected = _closure_snapshot(fresh)
@@ -1105,14 +1119,15 @@ def _prepare_bundle_failure_fixture(
     bundle_name = static_cache.bundle_key(tree.root, [str(tree.user.relative_to(tree.root))])
     bundle_path = static_cache._bundle_path(tree.cache, bundle_name)
     assert bundle_path.is_file()
-    return bundle_path, expected
+    return _BundleFailureFixture(bundle_path=bundle_path, expected=expected)
 
 
 def test_corrupt_bundle_and_corrupt_row_report_to_stderr_and_continue(
     tree: Tree, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A corrupt bundle file or a corrupt row inside SQLite must not stop checking, must match cache-less output, and must report one line to stderr."""
-    bundle_path, expected = _prepare_bundle_failure_fixture(tree, capsys)
+    fixture = _prepare_bundle_failure_fixture(tree, capsys)
+    bundle_path, expected = fixture.bundle_path, fixture.expected
 
     # 1. Corrupt bundle file (invalid SQLite bytes).
     bundle_path.write_bytes(b"not a valid sqlite bundle file!!!")
@@ -1140,7 +1155,8 @@ def test_locked_bundle_and_write_failure_report_to_stderr_and_continue(
     tree: Tree, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Lock timeout (<= 5s) and write failure must not stop checking, must match cache-less output, and must report one line to stderr."""
-    bundle_path, expected = _prepare_bundle_failure_fixture(tree, capsys)
+    fixture = _prepare_bundle_failure_fixture(tree, capsys)
+    bundle_path, expected = fixture.bundle_path, fixture.expected
 
     # 1. Lock cannot be acquired: another connection holds BEGIN EXCLUSIVE. Must time out in <= 5s.
     assert static_cache.BUNDLE_LOCK_TIMEOUT_SECONDS <= 5.0

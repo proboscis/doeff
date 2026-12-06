@@ -65,19 +65,21 @@ and a lookup never builds: it finds a placed or same-key linter, answers a missi
 import fcntl
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-# Dirs extracted into the cross-section (doeff-linter and its Cargo.toml path dependency).
-INPUT_DIRS = ("packages/doeff-linter", "packages/doeff-indexer")
-MANIFEST = "packages/doeff-linter/Cargo.toml"
+# Root crate of the linter (transitive local path dependencies are read from its Cargo.toml at sha).
+ROOT_CRATE = "packages/doeff-linter"
+MANIFEST = f"{ROOT_CRATE}/Cargo.toml"
 BIN_NAME = "doeff-linter"
 STORE_ENV = "DOEFF_LINTER_SNAPSHOT_DIR"
 BUILD_COMMIT_ENV = "DOEFF_LINTER_BUILD_COMMIT"
@@ -151,10 +153,61 @@ def resolve_commit(checkout: Path, rev: str, env: dict[str, str]) -> str | None:
     return done.stdout.strip() if done.returncode == 0 else None
 
 
+def _dependency_tables(manifest: dict[str, object]) -> list[dict[str, object]]:
+    """Return top-level and per-target dependency tables from a parsed Cargo.toml."""
+    sections = ("dependencies", "build-dependencies", "dev-dependencies")
+    top_tables = [table for section in sections if isinstance(table := manifest.get(section), dict)]
+    targets = manifest.get("target")
+    target_tables = (
+        [
+            table
+            for target_table in targets.values()
+            if isinstance(target_table, dict)
+            for section in sections
+            if isinstance(table := target_table.get(section), dict)
+        ]
+        if isinstance(targets, dict)
+        else []
+    )
+    return [*top_tables, *target_tables]
+
+
+def _manifest_path_deps(crate: str, manifest: dict[str, object]) -> list[str]:
+    """Return repo-relative paths of local path dependencies declared in one Cargo.toml."""
+    raw_paths = [
+        posixpath.normpath(posixpath.join(crate, raw))
+        for table in _dependency_tables(manifest)
+        for spec in table.values()
+        if isinstance(spec, dict) and isinstance(raw := spec.get("path"), str)
+    ]
+    return [dep for dep in raw_paths if dep != "." and not dep.startswith("..")]
+
+
+def input_dirs(checkout: Path, sha: str, env: dict[str, str]) -> tuple[str, ...]:
+    """Resolve the linter crate and its transitive Cargo.toml path dependencies at sha."""
+    visited: set[str] = {ROOT_CRATE}
+    pending: list[str] = [ROOT_CRATE]
+    while pending:
+        crate = pending.pop(0)
+        shown = _git(["-C", str(checkout), "show", f"{sha}:{crate}/Cargo.toml"], env)
+        if shown.returncode != 0:
+            continue
+        try:
+            manifest = tomllib.loads(shown.stdout)
+        except tomllib.TOMLDecodeError:
+            continue
+        for dep in _manifest_path_deps(crate, manifest):
+            if dep not in visited:
+                visited.add(dep)
+                pending.append(dep)
+    return (ROOT_CRATE, *sorted(visited - {ROOT_CRATE}))
+
+
 def extract_inputs(checkout: Path, sha: str, dest: Path, env: dict[str, str]) -> str | None:
-    """Extract the sha's cross-section (INPUT_DIRS) from doeff's git objects into dest. Returns the failure reason (None = extracted)."""
+    """Extract the sha's cross-section from doeff's git objects into dest."""
+    dirs = input_dirs(checkout, sha, env)
     proc = subprocess.Popen(
-        ["git", "-C", str(checkout), "archive", "--format=tar", sha, *INPUT_DIRS],
+        ["git", "-C", str(checkout), "archive", "--format=tar", sha, *dirs],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
     )
     assert proc.stdout is not None and proc.stderr is not None
@@ -194,6 +247,7 @@ def build_into(source: Path, sha: str, cargo_target: Path, target: Path, env: di
             env={**env, "CARGO_TARGET_DIR": str(cargo_target), BUILD_DIR_ENV: str(cargo_target), BUILD_COMMIT_ENV: sha},
         )
         if done.returncode != 0:
+            sys.stderr.write(done.stderr)
             last = (done.stderr.strip().splitlines() or [""])[-1]
             return "cargo build failed: " + last
         shutil.copy2(cargo_target / "release" / BIN_NAME, target)
@@ -226,12 +280,13 @@ def away_into(checkout: Path, sha: str, builder: list[str], target: Path, env: d
     """Have the off-machine builder build the linter's wheel at sha and copy its executable to target (a temporary name) — nothing is compiled on this machine.
     Returns the failure reason (None = placed). The builder reads a git working tree, so the sha is checked out as a sparse, detached worktree of the checkout
     holding only INPUT_DIRS (git objects only — no build), removed afterwards."""
+    dirs = input_dirs(checkout, sha, env)
     work = Path(tempfile.mkdtemp(prefix="doeff-linter-away-" + sha[:12] + "-"))
     tree = work / "tree"
     try:
         for argv in (
             ["-C", str(checkout), "worktree", "add", "--quiet", "--detach", "--no-checkout", str(tree), sha],
-            ["-C", str(tree), "sparse-checkout", "set", *INPUT_DIRS],
+            ["-C", str(tree), "sparse-checkout", "set", *dirs],
             ["-C", str(tree), "read-tree", "-mu", "HEAD"],
         ):
             done = _git(argv, env)
@@ -241,7 +296,7 @@ def away_into(checkout: Path, sha: str, builder: list[str], target: Path, env: d
         out.mkdir()
         try:
             done = subprocess.run(
-                [*builder, str(tree / INPUT_DIRS[0]), BIN_NAME + "-" + sha, str(out)],
+                [*builder, str(tree / ROOT_CRATE), BIN_NAME + "-" + sha, str(out)],
                 capture_output=True, text=True, check=False, timeout=BUILD_TIMEOUT_S, env={**env, BUILD_COMMIT_ENV: sha},
             )
         except (OSError, subprocess.TimeoutExpired) as error:
