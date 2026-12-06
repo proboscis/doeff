@@ -41,6 +41,7 @@ import shutil
 import subprocess
 import sys
 import types
+from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -808,12 +809,12 @@ _LEAK_HELPER = (
 )
 
 
-def _leak_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, package_name: str) -> None:
-    """A fresh package (no .pyc, an empty shared store) whose macro imports a Hy helper module while it expands — the shape of a
+def _leak_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, package_name: str, *, store_value: str | None = None) -> Path:
+    """A fresh package (no .pyc, an empty or disabled shared store) whose macro imports a Hy helper module while it expands — the shape of a
     defsystem that reaches doeff_hy/_wire.hy through its form helpers."""
     from doeff_hy_bytecode_guard import _code_store as code_store
 
-    monkeypatch.setenv(code_store.STORE_ENV, str(tmp_path / "store"))
+    monkeypatch.setenv(code_store.STORE_ENV, str(tmp_path / "store") if store_value is None else store_value)
     monkeypatch.setattr(sys, "dont_write_bytecode", False)
     monkeypatch.setattr(sys, "pycache_prefix", str(tmp_path / "pyc"))
     package = tmp_path / package_name
@@ -824,61 +825,302 @@ def _leak_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, package_name:
         f"(defmacro seven [] (import {package_name}.helper) (hy.models.Integer {package_name}.helper.VALUE))\n"
     )
     monkeypatch.syspath_prepend(str(tmp_path))
+    return package
+
+
+@dataclass(frozen=True)
+class _CheckRun:
+    """Exit code and parsed JSON diagnostics from one doeff-hy-check run."""
+
+    returncode: int
+    diagnostics: list[dict[str, object]]
+
+
+def _child_import_helper_with_zero_recompiles(
+    root: Path,
+    helper_module: str,
+    *,
+    pyc_prefix: Path,
+    store_value: str,
+    expected_value: int,
+) -> None:
+    """Import ``helper_module`` in a fresh child process and assert 0 Hy recompiles and executable normal-expansion code."""
+    from doeff_hy_bytecode_guard import _code_store as code_store
+
+    unset = [flag for name in _ENV_NOT_PASSED for flag in ("-u", name)]
+    script = (
+        "import importlib, hy\n"
+        # Preload installed library Hy modules before snapshotting hy_compile_count so the delta measures only the helper
+        # package under test (independent of whether an earlier pytest test already warmed the library modules).
+        "import hy.core.util, doeff_hy.macros, doeff_hy.record, doeff_hy._outcome_forms\n"
+        "from doeff import run\n"
+        "from doeff_hy_bytecode_guard import _loader_hooks as hooks\n"
+        "before = hooks.hy_compile_count()\n"
+        f"helper = importlib.import_module({helper_module!r})\n"
+        "delta = hooks.hy_compile_count() - before\n"
+        "assert delta == 0, f'expected 0 recompiles, got {delta}: {hooks._compiled_paths[before:]}'\n"
+        f"assert helper.VALUE == {expected_value!r}, helper.VALUE\n"
+        "assert run(helper.checked(7)) == 7\n"
+        "try:\n"
+        "    run(helper.checked('not-an-int'))\n"
+        "except AssertionError as exc:\n"
+        "    assert 'pre-condition' in str(exc), str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('normal-expansion :pre check did not run')\n"
+    )
+    completed = subprocess.run(
+        [
+            "env",
+            *unset,
+            f"PYTHONPATH={root}",
+            f"PYTHONPYCACHEPREFIX={pyc_prefix}",
+            f"{code_store.STORE_ENV}={store_value}",
+            sys.executable,
+            "-c",
+            script,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, f"child import failed:\nstdout={completed.stdout}\nstderr={completed.stderr}"
+
+
+def _run_static_check_json(root: Path, targets: list[Path], capsys: pytest.CaptureFixture[str]) -> _CheckRun:
+    """Run ``doeff-hy-check`` (--no-cache --json) and return exit code and parsed diagnostics."""
+    from doeff_hy._static_check import main
+
+    capsys.readouterr()
+    rc = main(["--root", str(root), "--no-cache", "--json", *(str(t) for t in targets)])
+    captured = capsys.readouterr()
+    assert captured.out.strip(), f"expected JSON output from doeff-hy-check; stderr={captured.err}"
+    return _CheckRun(rc, json.loads(captured.out))
+
+
+def _pyc_record(source: Path) -> object:
+    """Return the MacroRecord stored in ``source``'s current .pyc (None if missing or unrecorded)."""
+    pyc = Path(importlib.util.cache_from_source(str(source)))
+    if not pyc.is_file():
+        return None
+    code = marshal.loads(pyc.read_bytes()[records.PYC_HEADER_BYTES :])
+    return records.record_of(code)
 
 
 def test_a_helper_a_macro_imports_during_the_type_check_expansion_is_the_normal_expansion(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The marker of the type-checking expansion used to leak into the modules a macro imports while it expands: on a tree with no
     bytecode of the helper (cold .pyc and DOEFF_HY_CODE_STORE) the helper compiled without the ``_doeff_do`` import and its body failed with
     ``NameError: name '_doeff_do' is not defined`` (a daily type check of defsystem files, 2026-12; a warm tree of the same commits passed).
-    A load by the import system is always the normal expansion: the target expands, and the helper keeps its :pre check."""
-    import hy
+    Running doeff-hy-check from cold bytecode compiles the helper once under the normal expansion, caches it with a MacroRecord in both
+    .pyc and DOEFF_HY_CODE_STORE, and subsequent normal imports (same process and separate processes) incur 0 recompiles and run without NameError."""
     from doeff import run
-    from doeff_hy._static_view import static_view
-    from hy.compiler import hy_compile
+    from doeff_hy_bytecode_guard import _loader_hooks as hooks
+    from doeff_hy_bytecode_guard._expansion import TYPE_CHECK_EXPANSION
 
     name = "leakpkg_macro"
-    _leak_package(tmp_path, monkeypatch, name)
-    text = f"(require {name}.macros [seven])\n(setv x (seven))\n"
+    package = _leak_package(tmp_path, monkeypatch, name)
+    helper_path = package / "helper.hy"
+    target = tmp_path / "target.hy"
+    target.write_text(
+        f"(require {name}.macros [seven])\n"
+        "(require doeff-hy.macros [defk <-])\n"
+        "(defk get-seven [] {:pre [] :post [(: % int)]} (seven))\n"
+        "(defk use-seven [] {:pre [] :post [(: % int)]} (<- n int (get-seven)) n)\n"
+    )
+    store = tmp_path / "store"
+    pyc_dir = tmp_path / "pyc"
+    assert TYPE_CHECK_EXPANSION.get() is False
     try:
-        with static_view():
-            hy_compile(hy.read_many(text, filename="target.hy"), types.ModuleType("target"), filename="target.hy", source=text)
-        helper = importlib.import_module(f"{name}.helper")
-        with pytest.raises(AssertionError, match="pre-condition"):
-            run(helper.checked("not-an-int"))
+        helper_compiles_before = hooks._compiled_paths.count(str(helper_path))
+        result = _run_static_check_json(tmp_path, [target], capsys)
+        assert result.returncode == 0, result.diagnostics
+        assert result.diagnostics == []
+        assert TYPE_CHECK_EXPANSION.get() is False
+        assert hooks._compiled_paths.count(str(helper_path)) - helper_compiles_before == 1
+        assert hooks.loaded_record(str(helper_path)) is not None
+        assert _pyc_record(helper_path) is not None
+        entries = _stored_entries(store, f"{name}.helper", helper_path, helper_path.read_bytes())
+        assert len(entries) == 1
+        assert records.record_of(marshal.loads(Path(entries[0]).read_bytes())) is not None
+
+        # Same-process normal import after dropping sys.modules: 0 recompiles and normal expansion runs with :pre check.
         for loaded in (f"{name}.helper", f"{name}.macros"):
             sys.modules.pop(loaded, None)
-        again = importlib.import_module(f"{name}.helper")  # a normal import that reads the .pyc and the store the first load wrote
+        before_reload = hooks.hy_compile_count()
+        again = importlib.import_module(f"{name}.helper")
+        assert hooks.hy_compile_count() - before_reload == 0
+        assert run(again.checked(7)) == 7
         with pytest.raises(AssertionError, match="pre-condition"):
             run(again.checked("not-an-int"))
+
+        # Separate-process normal import via .pyc + shared store: 0 recompiles.
+        _child_import_helper_with_zero_recompiles(
+            tmp_path, f"{name}.helper", pyc_prefix=pyc_dir, store_value=str(store), expected_value=7
+        )
+        # Separate-process normal import with cold .pyc (shared store only): 0 recompiles.
+        _child_import_helper_with_zero_recompiles(
+            tmp_path, f"{name}.helper", pyc_prefix=tmp_path / "pyc_other", store_value=str(store), expected_value=7
+        )
     finally:
         for loaded in (f"{name}.helper", f"{name}.macros", name):
             sys.modules.pop(loaded, None)
 
 
-def test_the_type_check_marker_is_back_after_an_import_inside_it_raised(
+def test_doeff_hy_check_compiles_helper_normally_across_stale_pyc_and_absent_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An import that fails inside the type-checking expansion puts the marker back, so the next file of the same check still expands for
-    type checking, and nothing outside it sees the marker."""
+    """Across the TYPE_CHECK_EXPANSION boundaries — shared store disabled (DOEFF_HY_CODE_STORE=off), stale .pyc macro record, and
+    stale .pyc timestamp/size — doeff-hy-check compiles the macro-imported helper once under normal expansion with a MacroRecord,
+    keeps expanding the target file under TYPE_CHECK_EXPANSION=True (emits _doeff_perform, not runtime yield), and leaves subsequent
+    normal imports at 0 recompiles."""
+    from doeff import run
+    from doeff_hy._static_check import Projection, project
+    from doeff_hy_bytecode_guard import _loader_hooks as hooks
+    from doeff_hy_bytecode_guard._expansion import TYPE_CHECK_EXPANSION
+
+    name = "leakpkg_bounds"
+    package = _leak_package(tmp_path, monkeypatch, name, store_value="off")
+    inner_macros = package / "inner_macros.hy"
+    inner_macros.write_text("(defmacro helper-num [] 7)\n")
+    helper_path = package / "helper.hy"
+    helper_path.write_text(
+        f"(require {name}.inner-macros [helper-num])\n"
+        "(require doeff-hy.macros [defk])\n"
+        "(setv VALUE (helper-num))\n"
+        "(defk checked [x]\n"
+        '  {:pre [(: x int)] :post [(: % int)] :tags {:context "probe" :role "judgment"}}\n'
+        '  "A function with a type contract."\n'
+        "  x)\n"
+    )
+    target = tmp_path / "target.hy"
+    target.write_text(
+        f"(require {name}.macros [seven])\n"
+        "(require doeff-hy.macros [defk <-])\n"
+        "(defk get-num [] {:pre [] :post [(: % int)]} (seven))\n"
+        "(defk bad-bind [] {:pre [] :post [(: % str)]} (<- text str (get-num)) text)\n"
+    )
+    pyc_dir = tmp_path / "pyc"
+    loaded_names = (f"{name}.helper", f"{name}.inner_macros", f"{name}.macros", name)
+    try:
+        # 1. Shared store absent (DOEFF_HY_CODE_STORE=off), cold .pyc: helper compiles once normally, target expands under TYPE_CHECK_EXPANSION=True.
+        compiles_before = hooks._compiled_paths.count(str(helper_path))
+        projected = project(tmp_path, [tmp_path], target)
+        assert isinstance(projected, Projection), projected
+        assert "_doeff_perform(" in projected.text and "_contract_result, = (7,)" in projected.text, projected.text
+        assert hooks._compiled_paths.count(str(helper_path)) - compiles_before == 1
+        assert _pyc_record(helper_path) is not None
+        assert TYPE_CHECK_EXPANSION.get() is False
+        _child_import_helper_with_zero_recompiles(
+            tmp_path, f"{name}.helper", pyc_prefix=pyc_dir, store_value="off", expected_value=7
+        )
+
+        # 2. Stale .pyc (matching mtime/size on helper.hy, but inner_macros.hy changed so MacroRecord is stale):
+        #    _replacing_stale_pyc recompiles helper.hy once under normal expansion and refreshes .pyc.
+        inner_macros.write_text("(defmacro helper-num [] 9)\n")
+        stat = inner_macros.stat()
+        os.utime(inner_macros, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+        for loaded in loaded_names[:-1]:
+            sys.modules.pop(loaded, None)
+        compiles_before = hooks._compiled_paths.count(str(helper_path))
+        projected = project(tmp_path, [tmp_path], target)
+        assert isinstance(projected, Projection), projected
+        assert "_doeff_perform(" in projected.text and "_contract_result, = (9,)" in projected.text, projected.text
+        assert hooks._compiled_paths.count(str(helper_path)) - compiles_before == 1
+        assert _pyc_record(helper_path) is not None
+        assert importlib.import_module(f"{name}.helper").VALUE == 9
+        _child_import_helper_with_zero_recompiles(
+            tmp_path, f"{name}.helper", pyc_prefix=pyc_dir, store_value="off", expected_value=9
+        )
+
+        # 3. Stale .pyc (source timestamp/size changed on helper.hy): recompiles once normally and refreshes .pyc.
+        helper_path.write_text(helper_path.read_text(encoding="utf-8") + "; updated comment\n", encoding="utf-8")
+        hstat = helper_path.stat()
+        os.utime(helper_path, ns=(hstat.st_atime_ns, hstat.st_mtime_ns + 2_000_000_000))
+        for loaded in loaded_names[:-1]:
+            sys.modules.pop(loaded, None)
+        compiles_before = hooks._compiled_paths.count(str(helper_path))
+        projected = project(tmp_path, [tmp_path], target)
+        assert isinstance(projected, Projection), projected
+        assert "_doeff_perform(" in projected.text and "_contract_result, = (9,)" in projected.text, projected.text
+        assert hooks._compiled_paths.count(str(helper_path)) - compiles_before == 1
+        assert _pyc_record(helper_path) is not None
+        for loaded in loaded_names[:-1]:
+            sys.modules.pop(loaded, None)
+        before_reload = hooks.hy_compile_count()
+        reloaded = importlib.import_module(f"{name}.helper")
+        assert hooks.hy_compile_count() - before_reload == 0
+        assert run(reloaded.checked(9)) == 9
+    finally:
+        for loaded in loaded_names:
+            sys.modules.pop(loaded, None)
+
+
+def test_the_type_check_marker_is_back_after_an_import_inside_it_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An import that fails inside the type-checking expansion (during get_code compile or exec_module) puts TYPE_CHECK_EXPANSION back,
+    so doeff-hy-check reports the expansion error for the failing file and still type-checks subsequent files under TYPE_CHECK_EXPANSION=True
+    (not silently falling back to the normal expansion)."""
     import hy  # noqa: F401 — load the entry point that compiles Hy source
+    from doeff_hy import _static_check as static_check
     from doeff_hy._static_view import static_view
     from doeff_hy_bytecode_guard._expansion import TYPE_CHECK_EXPANSION
 
     name = "leakpkg_broken"
-    _leak_package(tmp_path, monkeypatch, name)
-    (tmp_path / name / "broken.hy").write_text("(setv y (undefined-name))\n")
+    package = _leak_package(tmp_path, monkeypatch, name)
+    (package / "broken_exec.hy").write_text("(setv y (undefined-name))\n")
+    (package / "broken_compile.hy").write_text("(defn unclosed [x]\n")
+    (package / "failing_macros.hy").write_text(
+        f"(defmacro boom-exec [] (import {name}.broken-exec) 1)\n"
+        f"(defmacro boom-compile [] (import {name}.broken-compile) 1)\n"
+    )
+    bad_exec = tmp_path / "a_bad_exec.hy"
+    bad_exec.write_text(f"(require {name}.failing-macros [boom-exec])\n(setv v (boom-exec))\n")
+    bad_compile = tmp_path / "b_bad_compile.hy"
+    bad_compile.write_text(f"(require {name}.failing-macros [boom-compile])\n(setv v (boom-compile))\n")
+    after_target = tmp_path / "c_after.hy"
+    after_target.write_text(
+        "(require doeff-hy.macros [defk <-])\n"
+        '(defk get-text [] {:pre [] :post [(: % str)]} "hello")\n'
+        "(defk wrong-bind [] {:pre [] :post [(: % int)]} (<- n int (get-text)) n)\n"
+    )
+    loaded_names = (
+        f"{name}.helper",
+        f"{name}.broken_exec",
+        f"{name}.broken_compile",
+        f"{name}.failing_macros",
+        f"{name}.macros",
+        name,
+    )
     try:
+        # Direct in-static_view check: both compile-time and exec-time import failures restore TYPE_CHECK_EXPANSION to True.
+        assert TYPE_CHECK_EXPANSION.get() is False
         with static_view():
+            with pytest.raises(Exception):
+                importlib.import_module(f"{name}.broken_compile")
+            assert TYPE_CHECK_EXPANSION.get() is True
             with pytest.raises(NameError):
-                importlib.import_module(f"{name}.broken")
+                importlib.import_module(f"{name}.broken_exec")
             assert TYPE_CHECK_EXPANSION.get() is True
             assert importlib.import_module(f"{name}.helper").VALUE == 7
             assert TYPE_CHECK_EXPANSION.get() is True
         assert TYPE_CHECK_EXPANSION.get() is False
+
+        # End-to-end doeff-hy-check in one process: failing imports report hy-compile errors, and the subsequent file
+        # still expands under TYPE_CHECK_EXPANSION=True so pyright catches reportAssignmentType on (<- n int (get-text)).
+        for loaded in loaded_names[:-1]:
+            sys.modules.pop(loaded, None)
+        monkeypatch.setattr(static_check, "expander_limit", lambda _width: 1)
+        result = _run_static_check_json(tmp_path, [bad_exec, bad_compile, after_target], capsys)
+        assert result.returncode == 1
+        assert TYPE_CHECK_EXPANSION.get() is False
+        by_path = {d["path"]: d["rule"] for d in result.diagnostics}
+        assert by_path.get("a_bad_exec.hy") == "hy-compile", result.diagnostics
+        assert by_path.get("b_bad_compile.hy") == "hy-compile", result.diagnostics
+        assert by_path.get("c_after.hy") == "reportAssignmentType", result.diagnostics
     finally:
-        for loaded in (f"{name}.helper", f"{name}.broken", name):
+        for loaded in loaded_names:
             sys.modules.pop(loaded, None)
 
 

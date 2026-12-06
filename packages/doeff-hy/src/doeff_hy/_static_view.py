@@ -3,8 +3,11 @@
 `doeff-hy-check` (doeff_hy/_static_check.py) expands Hy source with the real macros and
 feeds the resulting Python to pyright. Among the runtime expansions, only the places that carry
 no type information needed for type checking (`x = yield e` of `(<- x T e)` cannot derive x's type from e)
-are emitted in a type-aware form while this switch is on. The switch is read only at macro
-expansion time (not at runtime), so ordinary imports, the bytecode cache, and runtime semantics are unchanged.
+are emitted in a type-aware form while this switch is on. The switch is read at macro expansion time
+and is cleared by ``doeff_hy_bytecode_guard._loader_hooks`` (``import_expansion`` / ``end_import_expansion``)
+around ``get_code`` and ``exec_module`` of any module loaded through the import system, so ordinary imports
+— including Hy helper modules imported by a macro while it expands — still compile under the normal expansion,
+retain their bytecode cache records, and keep runtime semantics unchanged.
 
 Places where the shape changes under the switch (all places in macros.hy that read `_static-view?`):
 - `_bind-yield`: `(setv x (yield e))` → `_hy_gensym_bound_N: T = _doeff_perform(e)` then `x = _hy_gensym_bound_N`
