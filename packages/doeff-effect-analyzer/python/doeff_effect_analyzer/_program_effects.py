@@ -116,12 +116,16 @@ class EffectUse:
     ``forwarded`` = the place passes on the effect a handler clause received (``yield
     effect``): what leaves is the effect that arrived, not a new effect of ``effect`` (the
     class the clause was read for) — ``pass_through`` sends it on as the arriving class.
+    ``optional`` = performed only when an outer handler answers it (declared in
+    ``__doeff_optional_effects__``): triggers a specific outer handler when present, and is
+    not reported as a gap when absent.
     """
 
     effect: type
     location: Location
     via: tuple[str, ...] = ()
     forwarded: bool = False
+    optional: bool = False
 
     @property
     def name(self) -> str:
@@ -311,6 +315,8 @@ class HandlerEffects:
     in answer to an effect — a body wrapper that answers nothing (declared with
     ``__doeff_handles__ = ()`` and ``__doeff_effects__``: e.g. it reads a start position,
     starts tasks and then runs the body).  Those effects go to the handlers outside it.
+    ``optional_effects`` = effect classes declared in ``__doeff_optional_effects__``: effects
+    the handler performs only after checking that an outer handler answers them.
     """
 
     name: str
@@ -318,6 +324,7 @@ class HandlerEffects:
     unresolved: tuple[Unresolved, ...] = ()
     basis: Basis = Basis.UNREAD
     performs: "ProgramEffects | None" = None
+    optional_effects: tuple[type, ...] = ()
 
     @property
     def handled(self) -> frozenset[type]:
@@ -546,9 +553,10 @@ def pass_through(
     it are left to name.
     """
     handlers = tuple(_supplied_for(handler) for handler in handlers)
+    base = _effect_base()
     pending: dict[type, Escape] = {}
     for escape in inner.escapes:
-        pending.setdefault(escape.effect, escape)
+        pending[escape.effect] = _preferred_escape(pending.get(escape.effect), escape)
     unknown = [*inner.unknown_handlers, *(h.name for h in handlers if not h.known)]
     unresolved = list(inner.unresolved)
     for depth, handler in reversed(list(enumerate(handlers))):
@@ -558,8 +566,16 @@ def pass_through(
             unresolved = []
             continue
         emitted: dict[type, Escape] = {}
-        for effect in list(pending):
-            clause = next((c for c in handler.clauses if issubclass(effect, c.handles)), None)
+        for effect, arriving in list(pending.items()):
+            clause = next(
+                (
+                    c
+                    for c in handler.clauses
+                    if issubclass(effect, c.handles)
+                    and not (arriving.use.optional and c.handles is base)
+                ),
+                None,
+            )
             if clause is None:
                 continue
             sent_on = clause.passes_on(effect)
@@ -575,19 +591,40 @@ def pass_through(
                 replace(item, via=(handler.name, *item.via)) for item in performed.unresolved
             )
             for escape in performed.escapes:
-                sent = _forwarded_as(escape, effect)
-                emitted.setdefault(sent.effect, replace(sent, by=escape.by or handler.name))
+                sent = _forwarded_as(escape, arriving)
+                if not sent.use.forwarded:
+                    sent = _as_optional(sent, handler.optional_effects)
+                named = replace(sent, by=escape.by or handler.name)
+                emitted[named.effect] = _preferred_escape(emitted.get(named.effect), named)
         if handler.performs is not None:
             own = _left_from(handler.performs, include)
             unknown.extend(own.unknown_handlers)
             unresolved.extend(replace(item, via=(handler.name, *item.via)) for item in own.unresolved)
             for escape in own.escapes:
-                emitted.setdefault(escape.effect, replace(escape, by=escape.by or handler.name))
+                sent = _as_optional(escape, handler.optional_effects)
+                named = replace(sent, by=escape.by or handler.name)
+                emitted[named.effect] = _preferred_escape(emitted.get(named.effect), named)
         for effect, escape in emitted.items():
-            pending.setdefault(effect, escape)
+            pending[effect] = _preferred_escape(pending.get(effect), escape)
     return Residual(
         tuple(pending.values()), tuple(dict.fromkeys(unknown)), tuple(dict.fromkeys(unresolved))
     )
+
+
+def _preferred_escape(existing: Escape | None, candidate: Escape) -> Escape:
+    """Keep the first escape seen, except a required escape supersedes an optional one."""
+    if existing is None or (existing.use.optional and not candidate.use.optional):
+        return candidate
+    return existing
+
+
+def _as_optional(escape: Escape, optional: tuple[type, ...]) -> Escape:
+    """Mark ``escape`` optional when its effect is among a handler's ``optional`` classes."""
+    if escape.use.optional or not optional:
+        return escape
+    if any(issubclass(escape.effect, cls) for cls in optional):
+        return replace(escape, use=replace(escape.use, optional=True))
+    return escape
 
 
 def _seals(handler: HandlerEffects, include: Callable[[Any], bool]) -> bool:
@@ -656,22 +693,33 @@ def _holds_no_more(left: Residual, so_far: Residual) -> bool:
     """Whether ``left`` names no effect, unread handler or unfollowed place ``so_far`` does not."""
     return (
         left.effect_types <= so_far.effect_types
+        and _required_effects(left) <= _required_effects(so_far)
         and set(left.unknown_handlers) <= set(so_far.unknown_handlers)
         and set(left.unresolved) <= set(so_far.unresolved)
     )
 
 
-def _forwarded_as(escape: Escape, arrived: type) -> Escape:
-    """``escape`` as it leaves a clause that answered ``arrived``.
+def _required_effects(residual: Residual) -> frozenset[type]:
+    """The non-optional effect classes in ``residual``."""
+    return frozenset(escape.effect for escape in residual.escapes if not escape.use.optional)
+
+
+def _forwarded_as(escape: Escape, arriving: Escape) -> Escape:
+    """``escape`` as it leaves a clause that answered ``arriving``.
 
     The clause passing on the effect it received (``use.forwarded``, performed by the
     clause itself — ``by`` empty) sends on the effect that arrived: a clause keyed on a
-    parent class (``EffectBase`` narrowed by ``:when``) forwards the concrete ``arrived``,
-    answered further out as that class.  Any other escape leaves as it is.
+    parent class (``EffectBase`` narrowed by ``:when``) forwards the concrete ``arriving``
+    class and keeps its optionality, answered further out as that class.  Any other escape
+    leaves as it is.
     """
-    if not escape.use.forwarded or escape.by or not issubclass(arrived, escape.effect):
+    if not escape.use.forwarded or escape.by or not issubclass(arriving.effect, escape.effect):
         return escape
-    return Escape(arrived, replace(escape.use, effect=arrived), escape.by)
+    return Escape(
+        arriving.effect,
+        replace(escape.use, effect=arriving.effect, optional=arriving.use.optional),
+        escape.by,
+    )
 
 
 @dataclass(frozen=True)
@@ -2353,6 +2401,8 @@ class _Facts:
     # Program arguments (from the caller) this body performs — a callee that runs the
     # Program it is given is read as running it, not as carrying it.
     performed_arguments: set[_Identity] = field(default_factory=set)
+    # Effect classes declared in ``__doeff_optional_effects__`` on this function.
+    optional_effects: frozenset[type] = frozenset()
 
 
 _BODY_NODES: dict[int, tuple[ast.AST, tuple[ast.AST, ...]]] = {}
@@ -3500,6 +3550,9 @@ class _Reader:
             return known
         facts = _Facts()
         self._facts[key] = facts  # recursion sees an (empty) entry, not a loop
+        optional = _optional_effects_of(function, _location_of(function))
+        facts.optional_effects = optional.found
+        facts.unresolved.extend(optional.problems)
         located = _locate(function, bound)
         if isinstance(located, Unresolved):
             facts.unresolved.append((located.reason, located.text, located.location))
@@ -4102,14 +4155,49 @@ def _runs_built_of(function: Any) -> Mapping[str, Any]:
     carried value is a class that is not an effect and declares the field holding the Program
     in ``__doeff_runs_carried__`` (``Run``).  The declaration may sit on the function or on the
     wrapper its module publishes it as (``@do``)."""
-    declared = getattr(function, "__doeff_runs_built__", None)
+    declared = _function_mark(function, "__doeff_runs_built__")
+    return declared if isinstance(declared, Mapping) else {}
+
+
+def _function_mark(function: Any, attribute: str) -> Any:
+    """Read ``attribute`` on ``function`` or on the wrapper its module publishes it as (``@do``)."""
+    declared = getattr(function, attribute, None)
     if declared is None and isinstance(function, types.FunctionType):
         published: Any = sys.modules.get(function.__module__)
         for part in _qualname_path(function):
             published = getattr(published, part, None)
         if published is not None and _function_of(published) is function:
-            declared = getattr(published, "__doeff_runs_built__", None)
-    return declared if isinstance(declared, Mapping) else {}
+            declared = getattr(published, attribute, None)
+    return declared
+
+
+@dataclass(frozen=True)
+class _OptionalEffects:
+    """Effect classes declared in ``__doeff_optional_effects__``, and any invalid-mark problems."""
+
+    found: frozenset[type] = frozenset()
+    problems: tuple[tuple[str, str, Location], ...] = ()
+
+
+def _optional_effects_of(function: Any, location: Location) -> _OptionalEffects:
+    """Effect classes a Program function declares in ``__doeff_optional_effects__`` (performed
+    only when an outer handler answers them, e.g. guarded by ``GetOuterHandlers``), plus an
+    unresolved entry for anything named there that is not an effect class."""
+    declared = _function_mark(function, "__doeff_optional_effects__")
+    if declared is None:
+        return _OptionalEffects()
+    items = list(declared) if isinstance(declared, (tuple, list, frozenset, set)) else [declared]
+    found = frozenset(item for item in items if _is_effect_class(item))
+    problems = tuple(
+        (
+            "__doeff_optional_effects__ names something that is not an effect class",
+            repr(item),
+            location,
+        )
+        for item in items
+        if not _is_effect_class(item)
+    )
+    return _OptionalEffects(found=found, problems=problems)
 
 
 def _method_self(
@@ -4312,7 +4400,7 @@ def _walk(
     carried: list[CarriedProgram] = []
     unresolved: list[Unresolved] = []
     handled: list[HandledProgram] = []
-    seen: set[_ReadKey] = set(active)
+    seen: dict[_ReadKey, list[frozenset[type]]] = {key: [frozenset()] for key in active}
     checked: set[_ReadKey] = set()
 
     def nested(body: _Facts, text: str, path: frozenset[_ReadKey]) -> ProgramEffects:
@@ -4322,10 +4410,24 @@ def _walk(
         checked.update(inner.checked)
         return inner.report
 
-    def absorb(facts: _Facts, via: tuple[str, ...], path: frozenset[_ReadKey]) -> None:
-        """Add one body's facts, then the bodies it calls (each once)."""
+    def absorb(
+        facts: _Facts,
+        via: tuple[str, ...],
+        path: frozenset[_ReadKey],
+        optional: frozenset[type],
+    ) -> None:
+        """Add one body's facts, then the bodies it calls (each once per stricter optional set)."""
+        here_optional = optional | facts.optional_effects
         effects.extend(
-            EffectUse(effect, location, via, forwarded)
+            EffectUse(
+                effect,
+                location,
+                via,
+                forwarded,
+                optional=bool(
+                    here_optional and any(issubclass(effect, cls) for cls in here_optional)
+                ),
+            )
             for effect, location, forwarded in facts.effects
         )
         unresolved.extend(
@@ -4354,16 +4456,18 @@ def _walk(
         for call in facts.calls:
             call_key = _ReadKey(call.function, call.bound.key)
             checked.add(call_key)
-            if call_key in seen:
+            prior = seen.get(call_key)
+            if prior is not None and any(prev <= here_optional for prev in prior):
                 continue
-            seen.add(call_key)
+            seen.setdefault(call_key, []).append(here_optional)
             absorb(
                 reader.facts(call.function, call.bound),
                 (*via, qualified_name(call.function)),
                 path | {call_key},
+                here_optional,
             )
 
-    absorb(start, (), active)
+    absorb(start, (), active, frozenset())
     report = ProgramEffects(
         target=label,
         effects=tuple(effects),

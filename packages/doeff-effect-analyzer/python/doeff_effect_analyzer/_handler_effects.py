@@ -34,6 +34,12 @@ cannot be read, a factory (or handler value) may declare them:
     factory.__doeff_handles__ = (DelayEffect, GetTimeEffect)  # effects it answers
     factory.__doeff_effects__ = (Spawn,)                      # effects its clauses perform
 
+When a handler (or Program function it calls) performs an effect only after checking that
+an outer handler answers it (e.g. ``GetOuterHandlers``), it may mark those effect classes
+with ``__doeff_optional_effects__ = (FoldMeasured,)``: source clauses still win over
+``__doeff_effects__``, and matching effects trigger a specific outer handler when present
+without becoming coverage gaps when absent.
+
 Every answer says which decided it (``HandlerEffects.basis``: ``clauses`` /
 ``declared`` / ``unread``).  Both marks are needed: a handler that declares what it
 answers but not what it performs stays ``unread``.  A body wrapper that answers no
@@ -166,10 +172,11 @@ _READING: contextvars.ContextVar[Mapping[Any, Callable[[], HandlerEffects | None
 def _analyze_handler(obj: Any, label: str, *, depth: int) -> HandlerEffects:
     """Clauses read from source, else the declaration marks — with the basis kept."""
     declared = _declared(obj, label)
+    optional = _optional_effects(obj)
     function = _handler_function(obj)
     if function is None:
         read = _unread(label, Unresolved("not a handler or handler factory", repr(obj), _nowhere()))
-        return _decide(read, declared)
+        return _with_optional(_decide(read, declared), optional)
     reading = _READING.get()
     if function in reading:
         return _installed_again(
@@ -192,8 +199,37 @@ def _analyze_handler(obj: Any, label: str, *, depth: int) -> HandlerEffects:
         read = _read_function(function, label, depth=depth, installed=installed)
     finally:
         _READING.reset(token)
-    answer = _decide(read, declared)
+    answer = _with_optional(_decide(read, declared), optional)
     return answer
+
+
+def _optional_effects(obj: Any) -> "_DeclaredClasses":
+    """Effect classes a handler (or its factory) declares in ``__doeff_optional_effects__``:
+    effects performed only when an outer handler answers them."""
+    found: list[type] = []
+    problems: list[Unresolved] = []
+    for holder in _mark_holders(obj):
+        if getattr(holder, "__doeff_optional_effects__", None) is None:
+            continue
+        function = _function_of(holder)
+        location = _location_of(function) if function is not None else _nowhere()
+        read = _declared_classes(holder, "__doeff_optional_effects__", location)
+        found.extend(read.found)
+        problems.extend(read.problems)
+    return _DeclaredClasses(tuple(dict.fromkeys(found)), tuple(problems))
+
+
+def _with_optional(handler: HandlerEffects, optional: "_DeclaredClasses") -> HandlerEffects:
+    """Attach declared ``__doeff_optional_effects__`` (and any invalid-mark problems) without
+    weakening ``_decide``'s source-clauses-win invariant."""
+    if not optional.found and not optional.problems:
+        return handler
+    combined = tuple(dict.fromkeys((*handler.optional_effects, *optional.found)))
+    return dataclasses.replace(
+        handler,
+        optional_effects=combined,
+        unresolved=(*handler.unresolved, *optional.problems),
+    )
 
 
 def _installed_again(label: str, done: HandlerEffects | None, why: Unresolved) -> HandlerEffects:
@@ -1385,7 +1421,11 @@ def check_coverage(
             )
         out = pass_through(inner, env, include)
     gaps = sorted(
-        (Gap(escape.effect, escape.by or origin) for escape in out.escapes),
+        (
+            Gap(escape.effect, escape.by or origin)
+            for escape in out.escapes
+            if not escape.use.optional
+        ),
         key=lambda gap: (gap.effect.__name__, gap.origin),
     )
     return Coverage(

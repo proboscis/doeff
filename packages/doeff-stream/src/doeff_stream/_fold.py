@@ -402,3 +402,7 @@ def fold_handler(effect: Fold, k: K):
 # (``case Run(...)``) is one the ``Fold`` it was handed carries — read where the Fold was performed (``Fold``'s own
 # ``__doeff_runs_built__``), so running it here adds nothing.
 fold.__doeff_runs_built__ = {"folded": Spawn}  # type: ignore[attr-defined] — the analyzer's mark on a function (no typed slot)
+# ``FoldMeasured`` is performed only after ``caller_measures()`` (``GetOuterHandlers``) confirms an outer handler
+# answers it; ``CountQueued`` and ``GetMonotonic`` remain required bus/clock effects.
+fold.__doeff_optional_effects__ = (FoldMeasured,)  # type: ignore[attr-defined] — the analyzer's mark on a function (no typed slot)
+fold_handler.__doeff_optional_effects__ = (FoldMeasured,)  # type: ignore[attr-defined] — the analyzer's mark on a handler (no typed slot)
