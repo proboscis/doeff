@@ -7,6 +7,9 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
+import pytest
+import yaml
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "count_japanese.py"
 
@@ -87,3 +90,78 @@ def test_every_kept_file_has_a_reason_and_exists() -> None:
     for rel, reason in count_japanese.KEEP_FILES.items():
         assert reason.strip(), rel
         assert (ROOT / rel).is_file(), rel
+
+
+# ---- the commit hook's form: --files reads only the named files -------------------------------
+
+
+def test_files_stops_a_named_file_with_japanese(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "staged.py").write_text(f"x = 1\n# {KANJI} note\n", encoding="utf-8")
+
+    status = count_japanese.main([str(tmp_path), "--fail-on-any", "--files", "staged.py"])
+
+    captured = capsys.readouterr()
+    assert status == 1
+    assert "staged.py:2: 1 lines" in captured.err
+    assert "KEEP_IN/KEEP_FILES" in captured.err
+    assert captured.out == ""
+
+
+def test_files_passes_a_clean_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "staged.py").write_text("value = 1\n", encoding="utf-8")
+
+    status = count_japanese.main([str(tmp_path), "--fail-on-any", "--files", "staged.py"])
+
+    assert status == 0
+    assert capsys.readouterr() == ("", "")
+
+
+def test_files_respects_keep_in_keep_files_and_exclusions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "publications").mkdir()
+    (tmp_path / "publications" / "draft.md").write_text(f"{ARTICLE}\n", encoding="utf-8")
+    (tmp_path / "kept.json").write_text(f'{{"text": "{KANJI}"}}\n', encoding="utf-8")
+    (tmp_path / "vocab.py").write_text(f'WORD = "{KATAKANA}"\n', encoding="utf-8")
+    (tmp_path / "leaving").mkdir()
+    (tmp_path / "leaving" / "old.py").write_text(f"# {ARTICLE}\n", encoding="utf-8")
+
+    monkeypatch.setitem(count_japanese.KEEP_FILES, "kept.json", "fixture kept as a whole")
+    monkeypatch.setitem(count_japanese.KEEP_IN, "vocab.py", (KATAKANA,))
+
+    assert (
+        count_japanese.main(
+            [
+                str(tmp_path),
+                "--exclude",
+                "leaving/",
+                "--fail-on-any",
+                "--files",
+                "publications/draft.md",
+                "kept.json",
+                "vocab.py",
+                "leaving/old.py",
+            ]
+        )
+        == 0
+    )
+
+
+def test_files_does_not_read_the_rest_of_the_tree(tmp_path: Path) -> None:
+    (tmp_path / "other.py").write_text(f"# {KANJI}\n", encoding="utf-8")
+    (tmp_path / "staged.py").write_text("value = 1\n", encoding="utf-8")
+
+    assert count_japanese.main([str(tmp_path), "--fail-on-any", "--files", "staged.py"]) == 0
+
+
+def test_commit_hooks_run_count_japanese_on_the_staged_files() -> None:
+    hooks = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text())["repos"][0]["hooks"]
+    found = [hook for hook in hooks if "count_japanese.py" in hook["entry"]]
+    assert [hook["id"] for hook in found] == ["no-japanese"]
+    assert found[0]["pass_filenames"] is True
+    assert found[0]["entry"].endswith("--fail-on-any --files")
+    assert "run no-japanese" in (ROOT / "scripts" / "git-hooks" / "pre-commit").read_text()

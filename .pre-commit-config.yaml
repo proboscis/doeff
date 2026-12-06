@@ -102,6 +102,18 @@ repos:
         types: [text]
         pass_filenames: true
 
+      # The repository language is English. The same check the daily `japanese` stage runs on the whole tree
+      # (scripts/count_japanese.py --fail-on-any), applied here to the staged files only, so that the commit that writes
+      # Japanese text is stopped instead of the next daily run turning red. Translate the line, or add a KEEP_IN or
+      # KEEP_FILES entry in scripts/count_japanese.py with the reason it stays.
+      # The plain commit hook (scripts/git-hooks/pre-commit) fires this item by id.
+      - id: no-japanese
+        name: no Japanese letters in tracked text files (count_japanese)
+        entry: uv run --no-project --python 3.12 python scripts/count_japanese.py --fail-on-any --files
+        language: system
+        types: [text]
+        pass_filenames: true
+
       # ADR-DOE-ENFORCE-001 R5/R7/R9: enforcement assets and the ledger move in the same commit.
       # Home of the count = scripts/check_enforcement_ledger.py (stdlib only). The ledger is generated —
       # if this fails, rebuild it with `make enforcement-ledger`, check the removed items, and stage it.

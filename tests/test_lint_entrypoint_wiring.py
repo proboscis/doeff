@@ -169,9 +169,9 @@ def _repository(directory: Path, changed: str, source: str) -> Path:
     shutil.copyfile(ROOT / ".python-version", repository / ".python-version")
     # The Python semgrep and doeff-linter entries go through the baseline-comparison script (#2848) -- place the script and an empty baseline matching the fake tools' versions.
     (repository / "scripts" / "hook_finding_baseline").mkdir(parents=True)
-    # The entries for quotations of the owner's chat words (no-chat-quotes) and for leftovers (internal-leftovers) apply to any text file -- place those scripts too.
+    # The entries for quotations of the owner's chat words (no-chat-quotes), leftovers (internal-leftovers) and Japanese letters (no-japanese) apply to any text file -- place those scripts too.
     for script in ("hook_finding_baseline.py", "semgrep_locked.py", "doeff_linter_locked.py", "check_no_operator_quotes.py",
-                   "find_internal_leftovers.py"):
+                   "find_internal_leftovers.py", "count_japanese.py"):
         shutil.copyfile(ROOT / "scripts" / script, repository / "scripts" / script)
     # The semgrep version is decided by uv.lock (#2906) -- match the fake tools' version (the line is a version installed from an index; the reader stops at lines outside an index).
     (repository / "uv.lock").write_text(
@@ -516,6 +516,13 @@ def test_plain_hook_runs_the_linter_once_on_only_the_staged_python_file(tmp_path
     assert len(runs) == 1, hook.calls
     assert runs[0][-1] == "doeff/example.py"
     assert "doeff/" not in runs[0]
+
+
+def test_plain_hook_stops_staged_file_with_japanese(tmp_path: Path) -> None:
+    result: ProcessOutcome = _plain_hook(tmp_path, "notes/sample.md", "# \u65e5\u672c note\n")
+    output: str = result.stdout + result.stderr
+    assert result.exit_code != 0, f"the plain hook let through a stage with Japanese letters:\n{output}"
+    assert "notes/sample.md:1: 1 lines" in output, output
 
 
 def test_every_uv_hook_declares_the_hook_python() -> None:
