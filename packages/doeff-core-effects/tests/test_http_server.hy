@@ -15,12 +15,14 @@
 (import asyncio)
 (import collections.abc [Callable])
 (import dataclasses [dataclass])  ; used by the defrecord expansion
+(import gc)
 (import http.client)
 (import pathlib [Path])
 (import queue)
 (import socket)
 (import threading)
 (import time)
+(import weakref)
 (import pytest)
 (import doeff [EffectBase run with_handlers Program])
 (import doeff_core_effects [Await])
@@ -1294,3 +1296,88 @@
   (<- upstream str (late-ws-upstream 0.0))
   (<- got Dialed (dialed-through upstream #("hi") QUIET-SECONDS (fn [] None)))
   (assert (= [got.status got.echoes] [101 #("echo:hi")]) got))
+
+
+;; --- ws writer releases sent text on close without waiting for cyclic GC -----------------------------------------------------
+;; Before the fix, finish-peer cancelled peer.writer without awaiting it or clearing peer.writer, leaving a reference cycle
+;; (peer -> writer Task -> CancelledError -> traceback -> write-loop frame -> peer) whose frame local `payload` pinned the last
+;; sent str-subclass payload until cyclic GC ran (accumulating multi-megabyte buffers per closed connection under load).
+
+(val WRITER-CYCLE-ROUNDS 6)
+(val WRITER-CYCLE-PAYLOAD (* "x" 65536))
+(val TAGGED-TEXT (type "TaggedText" #(str) {}))
+
+
+(defk send-tagged-text [ticket index seen]
+  {:pre [(: ticket str) (: index int) (: seen list)] :post [(: % None)] :tags {:context "http-server-test" :role "program"}}
+  "To allocate one weak-referenceable str-subclass payload, record a weakref in seen, and enqueue WsSendText without keeping a local reference."
+  (val text (TAGGED-TEXT (+ (str index) ":" WRITER-CYCLE-PAYLOAD)))
+  (.append seen (weakref.ref text))
+  (<- (WsSendText :ticket ticket :text text))
+  None)
+
+
+(defk serve-ws-payload-release [box seen]
+  {:pre [(: box queue.Queue) (: seen list)] :post [(: % int)] :tags {:context "http-server-test" :role "program"}}
+  "To accept WRITER-CYCLE-ROUNDS sequential ws peers, send one tagged text to each, wait for each peer to close, and return how many weakrefs in seen remain alive before shutdown."
+  (<- bound HttpAddress (HttpListen :address (HttpAddress :host "127.0.0.1" :port 0)))
+  (.put box bound)
+  (for [index (range WRITER-CYCLE-ROUNDS)]
+    (<- arrived HttpRequestArrived (HttpNextRequest))
+    (<- (WsAccept :ticket arrived.ticket))
+    (<- _opened HttpEvent (HttpNextRequest))
+    (<- (send-tagged-text arrived.ticket index seen))
+    (<- _closed WsClosed (HttpNextRequest)))
+  (val alive (sum (gfor ref seen (if (is-not (ref) None) 1 0))))
+  (<- (HttpShutdown :reason "the test closed it" :drain-seconds 1.0))
+  alive)
+
+
+(deff receive-and-close-ws [box answers]  ; cannot be a defk: a callback that threading.Thread calls on another thread
+  {:pre [(: box queue.Queue) (: answers queue.Queue)] :post [(: % None)]
+   :tags {:context "http-server-test" :role "foundation"}}
+  "To connect WRITER-CYCLE-ROUNDS times by ws, read one text frame per connection, close cleanly, and put the count of received frames in answers."
+  (import aiohttp)
+  (defn :async #^ int cycle-peers [#^ HttpAddress bound]
+    "To open and close WRITER-CYCLE-ROUNDS ws connections after receiving one text frame on each."
+    (setv count 0)
+    (with [:async session (aiohttp.ClientSession)]
+      (for [_ (range WRITER-CYCLE-ROUNDS)]
+        (with [:async ws (.ws-connect session (.format "http://127.0.0.1:{}/ws" bound.port))]
+          (setv frame (await (.receive ws :timeout HOLD-SECONDS)))
+          (when (= frame.type aiohttp.WSMsgType.TEXT)
+            (setv count (+ count 1))))))
+    count)
+  (try
+    (.put answers (asyncio.run (cycle-peers (.get box :timeout HOLD-SECONDS))))
+    (except [error Exception]
+      (.put answers error)))
+  None)
+
+
+(defk ws-writer-payload-release-checked []
+  {:pre [] :post [(: % tuple)] :tags {:context "http-server-test" :role "program"}}
+  "To run serve-ws-payload-release under aiohttp-http-server with cyclic GC disabled and return #(received-count, alive-payload-count) (skipped in a venv without aiohttp)."
+  (pytest.importorskip "aiohttp" :reason "aiohttp is a dependency of the extra http-server")
+  (import doeff_core_effects [aiohttp-http-server])
+  (val box (queue.Queue))
+  (val answers (queue.Queue))
+  (val seen [])
+  (.start (threading.Thread :target receive-and-close-ws :args #(box answers) :daemon True))
+  (gc.collect)
+  (gc.disable)
+  (try
+    (<- alive int (with-handler [await-handler (state) aiohttp-http-server] (serve-ws-payload-release box seen)))
+    (val got (.get answers :timeout HOLD-SECONDS))
+    (when (isinstance got Exception)
+      (raise got))
+    #(got alive)
+    (finally
+      (gc.enable))))
+
+
+(deftest test-the-aiohttp-ws-writer-releases-sent-text-on-close-without-gc
+  ;; Failure case: before the fix, closing a ws connection left write-loop's cancelled frame in a
+  ;; cycle holding the last sent str-subclass payload, so all WRITER-CYCLE-ROUNDS weakrefs stayed alive while GC was disabled.
+  (<- got tuple (ws-writer-payload-release-checked))
+  (assert (= got #(WRITER-CYCLE-ROUNDS 0)) got))

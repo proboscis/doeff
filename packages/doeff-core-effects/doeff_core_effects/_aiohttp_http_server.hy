@@ -596,12 +596,22 @@
   (defn :async #^ None finish-peer [self #^ WsPeer peer]
     "To fold up a connection whose read loop has finished: if we enqueued a close, wait for the writer to finish flushing; otherwise discard the box, stop the writer, and line up WsClosed."
     (setv closing (and peer.closed (is peer.cut None)))
-    (when (and closing (is-not peer.writer None))
-      (await (asyncio.wait #{peer.writer} :timeout (or self.ws-send-drain DEFAULT-DRAIN-SECONDS))))
+    (setv writer peer.writer)
+    (setv peer.writer None)
+    (when (and closing (is-not writer None))
+      (await (asyncio.wait #{writer} :timeout (or self.ws-send-drain DEFAULT-DRAIN-SECONDS))))
     (self.seal peer 0)
-    (when (is-not peer.writer None)
-      (.cancel peer.writer))
     (.pop self.peers peer.ticket None)
+    ;; Await the cancelled writer and clear peer.writer so the cancelled task's traceback cannot keep a cycle with peer and write-loop's frame until cyclic GC.
+    (when (is-not writer None)
+      (when (not (.done writer))
+        (.cancel writer))
+      (try
+        (await writer)
+        (except [asyncio.CancelledError]
+          (setv current (asyncio.current-task))
+          (when (and (is-not current None) (.cancelling current))
+            (raise)))))
     ;; The status code and reason to announce are decided by the same closing-of as the scripted handler (in the order: cut, our close, the peer's close, the status code when lost).
     (setv lost peer.ws.close-code)
     (setv frame (run (closing-of peer.cut peer.sent peer.received (if (is lost None) None (int lost)))))
@@ -615,28 +625,35 @@
         (when peer.closed
           (return None))
         (.clear peer.wake)
-        (await (.wait peer.wake)))
+        (try
+          (await (.wait peer.wake))
+          (except [asyncio.CancelledError]
+            (return None))))
       (setv [kind payload queued-at] (.popleft peer.outbox))
-      (match kind
-        "text"
-          (do (setv size (len (.encode payload "utf-8")))
-              (setv peer.pending (- peer.pending size))
-              (try
-                (await (.send-str peer.ws payload))
-                (except [#(ConnectionResetError RuntimeError aiohttp.ClientError)]
-                  (self.seal peer size)
-                  (return None))
-                (except [asyncio.CancelledError]
-                  ;; The connection ended mid-write (the read loop cancelled the writer): count the one message taken out as discarded too, then let the cancellation through.
-                  (self.seal peer size)
-                  (raise)))
-              (setv self.flushed-bytes (+ self.flushed-bytes size))
-              (.append self.flush-seconds (- (time.monotonic) queued-at)))
-        "close"
-          (do (try
-                (await (.close peer.ws :code (get payload 0) :message (.encode (get payload 1) "utf-8")))
-                (except [#(ConnectionResetError RuntimeError aiohttp.ClientError)] None))
-              (return None)))))
+      ;; Clear payload in finally so an idle waiter or cancelled frame does not pin the last sent message until the next send or cyclic GC.
+      (try
+        (match kind
+          "text"
+            (do (setv size (len (.encode payload "utf-8")))
+                (setv peer.pending (- peer.pending size))
+                (try
+                  (await (.send-str peer.ws payload))
+                  (except [#(ConnectionResetError RuntimeError aiohttp.ClientError)]
+                    (self.seal peer size)
+                    (return None))
+                  (except [asyncio.CancelledError]
+                    ;; The connection ended mid-write (the read loop cancelled the writer): count the one message taken out as discarded too, then let the cancellation through.
+                    (self.seal peer size)
+                    (raise)))
+                (setv self.flushed-bytes (+ self.flushed-bytes size))
+                (.append self.flush-seconds (- (time.monotonic) queued-at)))
+          "close"
+            (do (try
+                  (await (.close peer.ws :code (get payload 0) :message (.encode (get payload 1) "utf-8")))
+                  (except [#(ConnectionResetError RuntimeError aiohttp.ClientError)] None))
+                (return None)))
+        (finally
+          (setv payload None)))))
 
   (defn #^ None seal [self #^ WsPeer peer #^ int unsent]
     "To close the connection's box and discard its contents (unsent = bytes the writer took out but could not write -- counted as discarded together with the box's contents)."
