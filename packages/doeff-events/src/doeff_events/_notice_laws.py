@@ -64,6 +64,7 @@ from doeff_events._effects.events import (
 from doeff_events._effects.notices import (
     Announce,
     Announcement,
+    HoldSending,
     LeaveHandover,
     NextAnnouncement,
     SubscribeChannels,
@@ -240,6 +241,22 @@ def law_clean_ends_are_taken_once_each(prefix: str) -> "EffectGenerator[None]":
         (yield TakeHandover(channel, f"{prefix}-another-sender")),
     )
     _require(taken == (True, True, False, False), law, taken)
+
+
+@do
+def law_a_hold_tells_another_process_apart(prefix: str) -> "EffectGenerator[None]":
+    """A hold of a sending process answers whether another process (another token) holds the same channel and
+    source: not the first hold, not its own renewal, but another token's; a hold of another holder stays apart."""
+    law = "a-hold-tells-another-process-apart"
+    channel = f"{prefix}:held"
+    source = f"{prefix}-sender"
+    held = (
+        (yield HoldSending(channel, source, "first", 30.0)),
+        (yield HoldSending(channel, source, "first", 30.0)),
+        (yield HoldSending(channel, source, "second", 30.0)),
+        (yield HoldSending(channel, source, "third", 30.0, "another-holder")),
+    )
+    _require(held == (False, False, True, False), law, held)
 
 
 @dataclass(frozen=True)
@@ -427,5 +444,9 @@ GAP_LAWS: Final = (
 )
 """The laws of a sender the broker could not take a notice from (each takes a ``GapLawHarness``)."""
 
-BROKER_LAWS: Final = (law_notice_reaches_only_current_subscribers, law_clean_ends_are_taken_once_each)
+BROKER_LAWS: Final = (
+    law_notice_reaches_only_current_subscribers,
+    law_clean_ends_are_taken_once_each,
+    law_a_hold_tells_another_process_apart,
+)
 """The lower-layer laws (each takes the prefix of the names it may use)."""
