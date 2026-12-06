@@ -14,7 +14,6 @@ import hashlib
 import importlib.util
 import io
 import json
-import os
 import sys
 import sysconfig
 import zipfile
@@ -217,7 +216,8 @@ def test_a_builder_setting_that_is_not_an_argv_list_is_refused(backend: ModuleTy
     with pytest.raises(RuntimeError, match="DOEFF_WHEEL_BUILDER"):
         backend.stored_wheel(package, None, compile_wheel)
     assert compile_wheel.calls == 0
-    assert os.environ["DOEFF_WHEEL_BUILDER"] == "agora spot run"
+    with pytest.raises(RuntimeError, match="DOEFF_WHEEL_BUILDER"):
+        backend._wheel_builder()
 
 
 def test_the_builder_is_told_this_interpreter_and_a_wheel_for_another_abi_is_refused(

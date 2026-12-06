@@ -425,17 +425,17 @@ def _bundle_row_from_db(
     stat_size: object,
     stat_mtime_ns: object,
     entry_text: object,
-) -> tuple[PlacedBundleRow | None, str]:
-    """Build one BundleRow from a SQLite row (returns (None, reason) if malformed)."""
+) -> PlacedBundleRow | CacheMiss:
+    """Build one PlacedBundleRow from a SQLite row (returns CacheMiss if malformed)."""
     if not (isinstance(relative, str) and isinstance(module, str) and isinstance(place_name, str) and isinstance(entry_text, str)):
-        return None, "column type mismatch"
+        return CacheMiss("column type mismatch")
     try:
         loaded: object = json.loads(entry_text)
     except json.JSONDecodeError as error:
-        return None, f"invalid entry JSON: {error}"
+        return CacheMiss(f"invalid entry JSON: {error}")
     cached = _entry_from_json(loaded)
     if isinstance(cached, CacheMiss):
-        return None, cached.reason
+        return cached
     if stat_size is None and stat_mtime_ns is None:
         stat: FileStat | None = None
     elif (
@@ -446,8 +446,8 @@ def _bundle_row_from_db(
     ):
         stat = FileStat(stat_size, stat_mtime_ns)
     else:
-        return None, "invalid stat columns"
-    return PlacedBundleRow(relative, BundleRow(module, place_name, stat, cached)), ""
+        return CacheMiss("invalid stat columns")
+    return PlacedBundleRow(relative, BundleRow(module, place_name, stat, cached))
 
 
 def load_bundle_state(cache_dir: Path, key: str) -> BundleLoad:
@@ -474,13 +474,13 @@ def load_bundle_state(cache_dir: Path, key: str) -> BundleLoad:
         for relative, module, place_name, stat_size, stat_mtime_ns, entry_text in connection.execute(
             "SELECT relative, module, place, stat_size, stat_mtime_ns, entry FROM rows"
         ):
-            parsed, reason = _bundle_row_from_db(relative, module, place_name, stat_size, stat_mtime_ns, entry_text)
-            if parsed is None:
+            parsed = _bundle_row_from_db(relative, module, place_name, stat_size, stat_mtime_ns, entry_text)
+            if isinstance(parsed, CacheMiss):
                 corrupt_rows += 1
                 if isinstance(relative, str):
                     corrupt_relatives.add(relative)
                 if not first_reason:
-                    first_reason = reason
+                    first_reason = parsed.reason
                 continue
             found[parsed.relative] = parsed.row
         if corrupt_rows:
