@@ -34,7 +34,10 @@ What the wrapper does:
   clean end: a body that ends normally with no mark leaves one word per such start channel with the broker
   (``LeaveHandover``), and a start that takes one (``TakeHandover``) tells no gap there. A process that winds its
   body down when asked to stop (a deploy's restart) so no longer makes every reader catch up; a process that fell,
-  was cancelled, or ended holding a mark leaves nothing, and its next start tells the gap as before. While another
+  was cancelled, or ended holding a mark leaves nothing, and its next start tells the gap as before. A start that
+  waits for the word (``MarkGap.hand_over_wait``) keeps waiting past its wait while the process before it still holds
+  (``HoldSending`` — every wrapper that waits renews its process's hold all along its body): a process draining
+  beside its successor has not ended, so there is nothing yet it ended holding. While another
   task is telling the gaps, a ``Publish`` waits until it is done, so nothing arrives before
   the gap it follows. The marks belong to one wrapped body and are bounded by the number of channels. When the
   next ``Publish`` told every gap, the task waiting for the return is stopped. When nothing can answer
@@ -88,6 +91,7 @@ The channels a wrapper reads are fixed when it is built (``_Plan.channels`` is t
 
 import logging
 import os
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -141,12 +145,14 @@ from doeff_events._effects.notices import (
     BrokerUnreachable,
     ChannelSubscription,
     CloseSubscription,
+    HoldSending,
     LeaveHandover,
     NextAnnouncement,
     ReadBrokerPatience,
     SubscribeChannels,
     TakeHandover,
 )
+from doeff_events._effects.notices import SENDING_HOLD_SECONDS, SENDING_RENEW_SECONDS
 
 if TYPE_CHECKING:
     from doeff import EffectGenerator
@@ -171,7 +177,10 @@ class MarkGap:
     no word waits for one before it tells the gap: a process that starts before its previous one has ended (a host
     that drains its work beside its successor) finds the word only when the previous one ends. The body runs while
     the start waits; a body that ends before the word came leaves no word itself. The longest wait of the routes
-    that name a channel holds there."""
+    that name a channel holds there. The wait is counted from when no other process holds the channel any more
+    (``HoldSending``): a wrapper with a wait renews its process's hold all along its body, so a previous process that
+    drains longer than the wait is waited for until it ends or its hold runs out (``SENDING_HOLD_SECONDS`` after it
+    died)."""
 
     start_channels: tuple[str, ...] = ()
     hand_over: bool = False
@@ -232,6 +241,7 @@ class _Gaps:
         "_mut_busy",
         "_mut_channels",
         "_mut_failure",
+        "_mut_holding",
         "_mut_kept",
         "_mut_queued",
         "_mut_waiter",
@@ -248,6 +258,8 @@ class _Gaps:
         self._mut_failure: Exception | None = None
         self._mut_awaited: tuple[_StartChannel, ...] = ()
         self._mut_awaiter: Task[object] | None = None
+        # The task renewing this process's hold on the start channels it waits on (``HoldSending``).
+        self._mut_holding: Task[object] | None = None
 
     def mark(self, channel: str, kept: bool) -> None:
         """Mark ``channel`` as having a gap (once — the marks are bounded by the channels); ``kept`` = it is a kept
@@ -259,7 +271,7 @@ class _Gaps:
 
     def running(self) -> "tuple[Task[object], ...]":
         """The waiting tasks that run (the tasks to stop)."""
-        return tuple(task for task in (self._mut_waiter, self._mut_awaiter) if task is not None)
+        return tuple(task for task in (self._mut_waiter, self._mut_awaiter, self._mut_holding) if task is not None)
 
 
 @final
@@ -864,6 +876,10 @@ def _started_gaps_told(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
         )
     if gaps._mut_channels:
         yield _marked_gaps_told(plan, gaps)
+    if any(start.hand_over and start.wait > 0 for start in plan.start_channels()):
+        holding = yield _spawned(_sending_held(plan))
+        gaps._mut_holding = holding.task
+        yield _claimed(holding)
     if awaited:
         gaps._mut_awaited = awaited
         spawned = yield _spawned(_handover_awaited(plan, gaps))
@@ -897,6 +913,29 @@ def _marked_gaps_told(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
 # How often a start that waits for the word of a clean end asks the broker again (seconds).
 HANDOVER_POLL_SECONDS: Final = 2.0
 
+# The part of this process's token that tells it from an earlier process that had the same pid (``HoldSending``).
+_TOKEN_TAIL: Final = uuid.uuid4().hex[:12]
+
+
+def _process_token() -> str:
+    """This process's token for its holds (``HoldSending.token``): the wrappers of one process share it, so one does
+    not wait for the hold of another in the same process."""
+    return f"{os.getpid()}-{_TOKEN_TAIL}"
+
+
+@do
+def _sending_held(plan: _Plan) -> "EffectGenerator[None]":
+    """The task beside the body that renews this process's hold on every start channel it waits on
+    (``HoldSending``) every ``SENDING_RENEW_SECONDS``, until the body ends: a successor that starts meanwhile waits
+    for this process to end instead of telling a gap. A broker that cannot be reached is asked again at the next
+    renewal."""
+    never: Promise[None] = yield CreatePromise()
+    channels = tuple(start.channel for start in plan.start_channels() if start.hand_over and start.wait > 0)
+    while True:
+        for channel in channels:
+            yield HoldSending(channel, plan.source, _process_token(), SENDING_HOLD_SECONDS, plan.holder)
+        yield WaitWithin(never.future, SENDING_RENEW_SECONDS)
+
 
 @do
 def _handover_awaited(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
@@ -906,20 +945,45 @@ def _handover_awaited(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
     waits for then is settled by the end (``_awaited_settled``)."""
     since: datetime = yield GetTime()
     never: Promise[None] = yield CreatePromise()
+    # The start channels whose wait ran out while the process before still held them: logged once each.
+    told_held: tuple[str, ...] = ()
     while gaps._mut_awaited:
         now: datetime = yield GetTime()
         waited = (now - since).total_seconds()
-        due = tuple(start for start in gaps._mut_awaited if start.wait <= waited)
+        due: tuple[_StartChannel, ...] = ()
+        handed: tuple[_StartChannel, ...] = ()
+        for start in gaps._mut_awaited:
+            if start.wait > waited:
+                continue
+            others = yield HoldSending(start.channel, plan.source, _process_token(), SENDING_HOLD_SECONDS, plan.holder)
+            if others is True:
+                if start.channel not in told_held:
+                    told_held = (*told_held, start.channel)
+                    _logger.info(
+                        "source %r (pid %d): the previous process still sends on %s after %.0f s: "
+                        "its clean end is waited for while it holds",
+                        plan.source,
+                        os.getpid(),
+                        start.channel,
+                        waited,
+                    )
+                continue
+            # The hold may have ended with the word left after the last take: take once more before the gap.
+            taken = yield TakeHandover(start.channel, plan.source, plan.holder)
+            if taken is True:
+                handed = (*handed, start)
+            else:
+                due = (*due, start)
         for start in due:
             _missed_warning(plan, start.channel, False)
             gaps.mark(start.channel, start.kept)
-        gaps._mut_awaited = tuple(start for start in gaps._mut_awaited if start not in due)
+        gaps._mut_awaited = tuple(start for start in gaps._mut_awaited if start not in due and start not in handed)
         if due:
             yield _marked_gaps_told(plan, gaps)
         if not gaps._mut_awaited:
             break
-        left = min(start.wait for start in gaps._mut_awaited) - waited
-        yield WaitWithin(never.future, min(HANDOVER_POLL_SECONDS, left))
+        pending = tuple(start.wait - waited for start in gaps._mut_awaited if start.wait > waited)
+        yield WaitWithin(never.future, min((HANDOVER_POLL_SECONDS, *pending)))
         for start in gaps._mut_awaited:
             taken = yield TakeHandover(start.channel, plan.source, plan.holder)
             if taken is True:
@@ -1121,7 +1185,7 @@ def broker_patience_handler(patience: BrokerPatience) -> "ProgramHandler":
 # Every effect one wrapper performs around the body: the subscription and the wait for notices (``SubscribeChannels``,
 # ``NextAnnouncement``, ``AckAnnouncement`` of a kept channel's notice, ``CloseSubscription``), sending a routed
 # event (``Announce``), taking and leaving the word of a clean end on the start channels (``TakeHandover``,
-# ``LeaveHandover``), what the source task publishes
+# ``LeaveHandover``) and holding them while it sends (``HoldSending``), what the source task publishes
 # on the bus (``PublishEffect`` — the received events and ``SourceStarted`` / ``SourceStalled`` / ``SourceResumed`` /
 # ``SourceFailed``), getting past an outage (``ReadBrokerPatience`` asked when an outage begins,
 # ``AwaitBrokerBack``, ``GetTimeEffect``, ``WaitWithinEffect``, the watcher task's ``CreatePromise`` /
@@ -1137,6 +1201,7 @@ NOTICE_EVENTS_EFFECTS = (
     Announce,
     TakeHandover,
     LeaveHandover,
+    HoldSending,
     PublishEffect,
     ReadBrokerPatience,
     AwaitBrokerBack,

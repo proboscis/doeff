@@ -14,7 +14,10 @@ import pytest
 from doeff_core_effects import CompletePromise, CreatePromise, Spawn, Wait
 from doeff_time import WaitWithin
 from doeff_events import (
+    SENDING_HOLD_SECONDS,
+    SENDING_RENEW_SECONDS,
     EventBus,
+    HoldSending,
     LeaveHandover,
     MarkGap,
     MemoryBroker,
@@ -365,3 +368,74 @@ def test_a_redis_holder_that_is_not_text_is_refused() -> None:
 
     with pytest.raises(TypeError, match="handover_holder"):
         redis_notice_handler("redis://x:6379/0", 1.0, handover_holder=None)  # type: ignore[arg-type]
+
+
+@do
+def _previous_holds_beside(renewals: int, leaves: bool, then: float) -> "EffectGenerator[None]":
+    # The body of the new process: the previous one (another process token) still sends beside it and renews its hold
+    # every ``SENDING_RENEW_SECONDS`` ``renewals`` times — longer than the new one's wait — then ends: cleanly
+    # (its word is left) when ``leaves``, else it dies and its hold runs out. The new one publishes its end note
+    # ``then`` seconds after the previous one ended.
+    for _ in range(renewals):
+        yield HoldSending(CHANNEL, SENDER, "previous-process", SENDING_HOLD_SECONDS)
+        yield _slept(SENDING_RENEW_SECONDS)
+    if leaves:
+        yield LeaveHandover(CHANNEL, SENDER)
+    yield _slept(then)
+    yield Publish(LawNote("end"))
+
+
+def test_a_start_keeps_waiting_while_the_previous_process_still_holds_past_the_wait(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A host that drains beside its successor for 100 s, longer than the 30 s wait: the successor waits until the
+    # previous one leaves its word, tells no gap, and says once that it waits for a previous process still sending.
+    broker = MemoryBroker()
+    restarted = _waiting_sender(broker, _previous_holds_beside(10, True, 5.0), 30.0)
+    with caplog.at_level("INFO", logger="doeff_events._handlers.notice_events"):
+        heard = run_on_virtual_clock(_first_heard_after_restart(broker, restarted))
+    assert heard == LawNote("end")
+    held = [r.getMessage() for r in caplog.records if "still sends" in r.getMessage()]
+    assert len(held) == 1, held
+    assert repr(SENDER) in held[0], held
+    assert not [r for r in caplog.records if "no clean end was left" in r.getMessage()]
+
+
+def test_a_start_tells_the_gap_once_the_hold_of_a_previous_process_that_died_runs_out() -> None:
+    # The previous process stops renewing without leaving a word (it died): once its hold ran out, the start that
+    # waited past its wait tells the gap before the new body's end note.
+    broker = MemoryBroker()
+    restarted = _waiting_sender(
+        broker, _previous_holds_beside(10, False, SENDING_HOLD_SECONDS + 10.0), 30.0
+    )
+    heard = run_on_virtual_clock(_first_heard_after_restart(broker, restarted))
+    assert heard == SourceMissed("law-reader", CHANNEL)
+
+
+@do
+def _holds() -> "EffectGenerator[tuple[object, ...]]":
+    first = yield HoldSending(CHANNEL, SENDER, "a", 30.0)
+    again = yield HoldSending(CHANNEL, SENDER, "a", 30.0)
+    other = yield HoldSending(CHANNEL, SENDER, "b", 30.0)
+    elsewhere = yield HoldSending(CHANNEL, SENDER, "c", 30.0, "job-b")
+    yield _slept(31.0)
+    ran_out = yield HoldSending(CHANNEL, SENDER, "b", 30.0)
+    return (first, again, other, elsewhere, ran_out)
+
+
+def test_a_hold_answers_whether_another_process_holds_until_its_hold_runs_out() -> None:
+    # The same token is not another process; another token is, until its hold ran out; another holder is apart.
+    taken = run_on_virtual_clock(memory_notice_handler(MemoryBroker())(_holds()))
+    assert taken == (False, False, True, False, False)
+
+
+def test_the_redis_key_of_the_holds_follows_the_key_of_the_words() -> None:
+    from doeff_events._handlers.redis_notices import _sending_key
+
+    assert _sending_key("turn", "writer") == "doeff-events:sending:writer:turn"
+    assert _sending_key("turn", "writer", "job-a") == "doeff-events:sending:writer:turn@job-a"
+
+
+def test_a_hold_that_is_not_positive_is_refused() -> None:
+    with pytest.raises(ValueError, match=r"HoldSending\.seconds"):
+        HoldSending(CHANNEL, SENDER, "a", 0.0)

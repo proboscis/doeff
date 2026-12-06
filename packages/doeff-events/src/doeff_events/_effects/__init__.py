@@ -2,6 +2,8 @@
 
 from doeff_events._effects.files import CloseFileWatch, FilesChanged, FileWatch, NextFileChanges, WatchFiles, WatchRefused
 from doeff_events._effects.notices import (
+    SENDING_HOLD_SECONDS,
+    SENDING_RENEW_SECONDS,
     AckAnnouncement,
     Announce,
     Announcement,
@@ -10,6 +12,7 @@ from doeff_events._effects.notices import (
     BrokerUnreachable,
     ChannelSubscription,
     CloseSubscription,
+    HoldSending,
     LeaveHandover,
     NextAnnouncement,
     ProbeBroker,
@@ -60,6 +63,8 @@ __all__ = [
     "NextFileChanges",
     "WatchFiles",
     "WatchRefused",
+    "SENDING_HOLD_SECONDS",
+    "SENDING_RENEW_SECONDS",
     "AckAnnouncement",
     "Announce",
     "Announcement",
@@ -77,6 +82,7 @@ __all__ = [
     "CountQueuedEffect",
     "DisarmTimer",
     "DisarmTimerEffect",
+    "HoldSending",
     "LeaveHandover",
     "NextAnnouncement",
     "ProbeBroker",

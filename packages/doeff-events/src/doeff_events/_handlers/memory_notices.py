@@ -24,10 +24,15 @@ Words of clean ends (``LeaveHandover`` / ``TakeHandover``): the broker counts th
 are never forgotten here (the Redis handler forgets them after its ``handover_seconds``): reading the clock for them
 would make every composition that sends through this broker place a clock, and an emulated world is short. A cut does
 not empty them; while the broker is cut both answer ``BrokerUnreachable``.
+
+Holds of sending processes (``HoldSending``): the one effect here that reads the clock (``GetTime``), only a
+composition whose starts wait for a word of a clean end (``MarkGap.hand_over_wait``) asks it, and such a composition
+places a clock for the wait already. A hold runs out by that clock; while the broker is cut it answers
+``BrokerUnreachable``.
 """
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final, final
 
 from doeff_core_effects import CompletePromise, CreatePromise, Promise, Wait
@@ -44,6 +49,7 @@ from doeff_events._effects.notices import (
     BrokerUnreachable,
     ChannelSubscription,
     CloseSubscription,
+    HoldSending,
     LeaveHandover,
     NextAnnouncement,
     ProbeBroker,
@@ -140,7 +146,15 @@ class MemoryBroker:
     """The state of an in-memory notice broker. Programs never see it; ``memory_notice_handler`` is its only
     user, and ``cut_broker`` / ``restore_broker`` / ``hold_broker`` / ``release_broker`` are the test controls."""
 
-    __slots__ = ("_mut_back_waiters", "_mut_down", "_mut_handovers", "_mut_held", "_mut_listeners", "_mut_logs")
+    __slots__ = (
+        "_mut_back_waiters",
+        "_mut_down",
+        "_mut_handovers",
+        "_mut_held",
+        "_mut_listeners",
+        "_mut_logs",
+        "_mut_sending",
+    )
 
     def __init__(self) -> None:
         """Start a reachable broker with no subscriber."""
@@ -153,6 +167,18 @@ class MemoryBroker:
         self._mut_logs: dict[str, tuple[Announcement, ...]] = {}
         # The words of clean ends per (channel, source) — ``LeaveHandover`` adds one, ``TakeHandover`` takes one.
         self._mut_handovers: dict[tuple[str, str, str], int] = {}
+        # The holds of sending processes per (channel, source, holder): token → when the hold runs out (``HoldSending``).
+        self._mut_sending: dict[tuple[str, str, str], dict[str, datetime]] = {}
+
+    def hold_sending(self, effect: HoldSending, now: datetime) -> bool:
+        """Renew ``effect``'s hold until ``now`` + its seconds, forget the holds that ran out, and answer whether
+        another token still holds the same channel, source and holder."""
+        key = (effect.channel, effect.source, effect.holder)
+        live = {token: until for token, until in self._mut_sending.get(key, {}).items() if until > now}
+        others = any(token != effect.token for token in live)
+        live[effect.token] = now + timedelta(seconds=effect.seconds)
+        self._mut_sending = {**self._mut_sending, key: live}
+        return others
 
     def leave_handover(self, effect: LeaveHandover) -> None:
         """Add one word of a clean end for ``effect``'s channel, source and holder."""
@@ -369,7 +395,8 @@ def memory_notice_handler(broker: MemoryBroker, redeliver_seconds: float = KEPT_
         | AwaitBrokerBack
         | ProbeBroker
         | LeaveHandover
-        | TakeHandover,
+        | TakeHandover
+        | HoldSending,
         k: K,
     ) -> "EffectGenerator[object]":
         """Answer one broker operation; while the broker is cut, answer ``BrokerUnreachable`` to all but the wait
@@ -400,7 +427,7 @@ def memory_notice_handler(broker: MemoryBroker, redeliver_seconds: float = KEPT_
                 acking = readers.of(acked)
                 if acking is not None:
                     acking.acknowledged(notice)
-            case Announce() | SubscribeChannels() | NextAnnouncement() | LeaveHandover() | TakeHandover() if (
+            case Announce() | SubscribeChannels() | NextAnnouncement() | LeaveHandover() | TakeHandover() | HoldSending() if (
                 broker.down is not None
             ):
                 answer = broker.down
@@ -408,6 +435,9 @@ def memory_notice_handler(broker: MemoryBroker, redeliver_seconds: float = KEPT_
                 broker.leave_handover(effect)
             case TakeHandover():
                 answer = broker.take_handover(effect)
+            case HoldSending():
+                now: datetime = yield GetTime()
+                answer = broker.hold_sending(effect, now)
             case Announce():
                 announced = broker.announce(effect)
                 answer, wakes = announced.receivers, announced.wakes

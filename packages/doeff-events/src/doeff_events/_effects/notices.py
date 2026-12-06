@@ -262,6 +262,42 @@ class TakeHandover(EffectBase["bool | BrokerUnreachable"]):
         _holder(self.holder, "TakeHandover.holder")
 
 
+@dataclass(frozen=True)
+class HoldSending(EffectBase["bool | BrokerUnreachable"]):
+    """Tell the broker that the process ``token`` sends as ``source`` on ``channel`` for ``seconds`` more, and ask
+    whether another process (another token under the same ``(channel, source, holder)``) still says so: ``True`` when
+    one does. A hold the process does not renew is forgotten ``seconds`` after it was told, so a process that dies
+    stops holding by itself; a process that ends cleanly leaves its word (``LeaveHandover``) before its hold runs out.
+
+    Asked by ``notice_events_handler`` while a start that found no word of a clean end waits for one
+    (``MarkGap.hand_over_wait``): the wrapper renews its own hold all along its body, and a start whose wait ran
+    out keeps waiting while the process before it still holds — a host that drains its work beside its successor
+    longer than the wait has not ended yet, so there is nothing it ended holding to tell. ``BrokerUnreachable`` is
+    answered as ``False`` would be."""
+
+    channel: str
+    source: str
+    # The process that holds — one token per process, shared by the wrappers in it that send as the same source.
+    token: str
+    seconds: float
+    # The holder of the words of clean ends (``LeaveHandover.holder``) — "" = none.
+    holder: str = ""
+
+    def __post_init__(self) -> None:
+        _named(self.channel, "HoldSending.channel")
+        _named(self.source, "HoldSending.source")
+        _named(self.token, "HoldSending.token")
+        _holder(self.holder, "HoldSending.holder")
+        if not self.seconds > 0:
+            raise ValueError(f"HoldSending.seconds must be positive: {self.seconds!r}")
+
+
+# How long one hold of a sending process lasts (``HoldSending``), and how often the process renews it: a process that
+# dies is taken for ended within the first, and a renewal can be missed once without the hold running out.
+SENDING_HOLD_SECONDS: Final = 30.0
+SENDING_RENEW_SECONDS: Final = 10.0
+
+
 # How long the broker keeps the words of clean ends (``LeaveHandover``) after the last one was left — the default of
 # the Redis handler. A process that ended cleanly for a deploy is started again within seconds (a few seconds from the
 # end to the next start, measured on a deployment that restarts about twenty processes at once); a word older than

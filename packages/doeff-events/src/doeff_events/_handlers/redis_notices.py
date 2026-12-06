@@ -96,6 +96,10 @@ How it talks to Redis:
   ``INCR`` and ``EXPIRE`` of ``handover_seconds`` in one ``MULTI``, ``TakeHandover`` one script that decrements the
   counter only when it is above zero (``1`` = taken). Both go through the sending client, held to
   ``timeout_seconds`` like ``Announce``.
+- Holds of sending processes are a hash under the key ``doeff-events:sending:<source>:<channel>`` (``@<holder>`` as
+  above): one field per process token, its value the server's time in milliseconds when the hold runs out.
+  ``HoldSending`` is one script that reads the server's clock (``TIME``), drops the fields that ran out, answers
+  whether another token's field is left (``1``), writes its own, and keeps the key as long as its longest field.
 """
 
 import asyncio
@@ -124,6 +128,7 @@ from doeff_events._effects.notices import (
     BrokerUnreachable,
     ChannelSubscription,
     CloseSubscription,
+    HoldSending,
     LeaveHandover,
     NextAnnouncement,
     ProbeBroker,
@@ -175,6 +180,24 @@ _TAKE_HANDOVER_SCRIPT: Final = (
     "if held > 0 then redis.call('DECR', KEYS[1]) return 1 end "
     "return 0"
 )
+# The key of the holds of the processes sending as one source on one channel (``HoldSending``).
+SENDING_KEY_PREFIX: Final = "doeff-events:sending:"
+# Renew one hold and answer whether another token still holds: ARGV[1] = the token, ARGV[2] = the hold in ms.
+_HOLD_SENDING_SCRIPT: Final = (
+    "local t = redis.call('TIME') "
+    "local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000) "
+    "local fields = redis.call('HGETALL', KEYS[1]) "
+    "local others = 0 "
+    "local last = now + tonumber(ARGV[2]) "
+    "for i = 1, #fields, 2 do "
+    "local until_ms = tonumber(fields[i + 1]) or 0 "
+    "if until_ms <= now then redis.call('HDEL', KEYS[1], fields[i]) "
+    "else if fields[i] ~= ARGV[1] then others = 1 end "
+    "if until_ms > last then last = until_ms end end end "
+    "redis.call('HSET', KEYS[1], ARGV[1], now + tonumber(ARGV[2])) "
+    "redis.call('PEXPIRE', KEYS[1], last - now) "
+    "return others"
+)
 
 # Every lower-layer effect the Redis handler answers: the annotation of ``_broker_handler``'s clauses (the VM skips the
 # handler for any other effect) and the declaration of the factory ``redis_notice_handler`` read this one union.
@@ -187,6 +210,7 @@ RedisNoticeAnswer: TypeAlias = (
     | ProbeBroker
     | LeaveHandover
     | TakeHandover
+    | HoldSending
 )
 REDIS_NOTICE_ANSWERS: Final[tuple[type, ...]] = get_args(RedisNoticeAnswer)
 # Every effect the Redis handler performs: each answer is one ``Await`` of a redis-py coroutine, and closing the
@@ -444,7 +468,7 @@ async def _announce(client: "Redis", effect: Announce) -> int:
     return receivers
 
 
-_Handover = TypeVar("_Handover", LeaveHandover, TakeHandover)
+_Handover = TypeVar("_Handover", LeaveHandover, TakeHandover, HoldSending)
 
 
 def _held(effect: _Handover, holder: str) -> _Handover:
@@ -476,6 +500,21 @@ async def _handover_taken(client: "Redis", effect: TakeHandover) -> bool:
     if isinstance(taken, bool) or taken not in (0, 1):
         raise BrokerAnswerMalformed(f"the take of a word of a clean end must answer 0 or 1, got {taken!r}")
     return taken == 1
+
+
+def _sending_key(channel: str, source: str, holder: str = "") -> str:
+    """The key of the holds of the processes sending as ``source`` on ``channel`` (``@<holder>`` as the words of
+    clean ends)."""
+    return f"{SENDING_KEY_PREFIX}{source}:{channel}" + (f"@{holder}" if holder else "")
+
+
+async def _sending_held(client: "Redis", effect: HoldSending) -> bool:
+    """Renew ``effect``'s hold and answer whether another token holds (``_HOLD_SENDING_SCRIPT``)."""
+    key = _sending_key(effect.channel, effect.source, effect.holder)
+    others: object = await client.eval(_HOLD_SENDING_SCRIPT, 1, key, effect.token, max(1, round(effect.seconds * 1000)))
+    if isinstance(others, bool) or others not in (0, 1):
+        raise BrokerAnswerMalformed(f"the hold of a sending process must answer 0 or 1, got {others!r}")
+    return others == 1
 
 
 async def _reached(client: "Redis") -> None:
@@ -928,6 +967,8 @@ def _broker_handler(
                 answer = yield Await(_attempt(partial(_handover_left, sending, leaving, handover_seconds)))
             case TakeHandover():
                 answer = yield Await(_attempt(partial(_handover_taken, sending, _held(effect, handover_holder))))
+            case HoldSending():
+                answer = yield Await(_attempt(partial(_sending_held, sending, _held(effect, handover_holder))))
             case SubscribeChannels():
                 made = yield _subscribed(receiving, effect, readers, timeout_seconds)
                 if isinstance(made, _Failed):
