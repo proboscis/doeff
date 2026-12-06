@@ -217,9 +217,28 @@ def _is_wire_type(candidate: object) -> bool:
     )
 
 
+#: Source substrings carried by any module that defines a defwire type (the Hy defwire macro or direct WireShape / __doeff_wire__ placement).
+#: Scanning source text before importing avoids cold-compiling unrelated Hy modules under hy-floor (hy==1.3.0) inside one test.
+_WIRE_SOURCE_MARKERS: Final[tuple[str, ...]] = (
+    "defwire",
+    "__doeff_wire__",
+    "__doeff-wire__",
+    "wire_shape",
+    "wire-shape",
+)
+
+
+def _may_define_wire_type(path: Path) -> bool:
+    """Report whether a source file mentions any defwire definition marker."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return True
+    return any(marker in text for marker in _WIRE_SOURCE_MARKERS)
+
+
 def _module_names(package_name: str) -> list[str]:
-    """List every module name under the package from the file layout (including namespace-package dirs without __init__ and Hy modules — pkgutil follows
-    neither)."""
+    """List module names under a package whose source files may define a defwire type."""
     package = importlib.import_module(package_name)
     roots = [Path(entry) for entry in getattr(package, "__path__", [])]
     return [package_name] + sorted(
@@ -231,6 +250,7 @@ def _module_names(package_name: str) -> list[str]:
             for path in root.rglob("*")
             if path.suffix in (".py", ".hy")
             and all(part.isidentifier() for part in path.relative_to(root).with_suffix("").parts)
+            and _may_define_wire_type(path)
         }
     )
 
