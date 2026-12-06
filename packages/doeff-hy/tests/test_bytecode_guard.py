@@ -1124,6 +1124,151 @@ def test_the_type_check_marker_is_back_after_an_import_inside_it_raised(
             sys.modules.pop(loaded, None)
 
 
+def test_static_view_import_of_defk_module_warms_store_and_reuses_it_on_second_static_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Importing a Hy module containing ``defk`` inside ``static_view()`` from an empty temporary ``DOEFF_HY_CODE_STORE``
+    compiles it once under normal expansion (no ``NameError: _doeff_do``) and stores recorded normal bytecode. A second
+    ``static_view()`` import with that warm store and a fresh empty ``.pyc`` directory incurs 0 recompiles and executes
+    the same normal-expansion code with its ``:pre`` contract active."""
+    import hy  # noqa: F401 — load the entry point that compiles Hy source
+    from doeff import run
+    from doeff_hy._static_view import static_view
+    from doeff_hy_bytecode_guard import _loader_hooks as hooks
+    from doeff_hy_bytecode_guard._expansion import TYPE_CHECK_EXPANSION
+
+    name = "leakpkg_static_reuse"
+    store = tmp_path / "empty_store"
+    store.mkdir()
+    package = _leak_package(tmp_path, monkeypatch, name, store_value=str(store))
+    helper_path = package / "helper.hy"
+    helper_name = f"{name}.helper"
+    loaded_names = (helper_name, f"{name}.macros", name)
+    try:
+        # 1. Cold round: empty DOEFF_HY_CODE_STORE and empty pycache_prefix.
+        assert TYPE_CHECK_EXPANSION.get() is False
+        before_cold = hooks._compiled_paths.count(str(helper_path))
+        with static_view():
+            assert TYPE_CHECK_EXPANSION.get() is True
+            first = importlib.import_module(helper_name)
+            assert TYPE_CHECK_EXPANSION.get() is True
+        assert TYPE_CHECK_EXPANSION.get() is False
+        assert hooks._compiled_paths.count(str(helper_path)) - before_cold == 1
+        assert first.VALUE == 7
+        assert run(first.checked(7)) == 7
+        with pytest.raises(AssertionError, match="pre-condition"):
+            run(first.checked("not-an-int"))
+        assert _pyc_record(helper_path) is not None
+        entries = _stored_entries(store, helper_name, helper_path, helper_path.read_bytes())
+        assert len(entries) == 1
+        assert records.record_of(marshal.loads(Path(entries[0]).read_bytes())) is not None
+
+        # 2. Warm-store round inside static_view() with a fresh empty .pyc dir: 0 recompiles.
+        sys.modules.pop(helper_name, None)
+        monkeypatch.setattr(sys, "pycache_prefix", str(tmp_path / "pyc_second"))
+        before_warm_helper = hooks._compiled_paths.count(str(helper_path))
+        before_warm_total = hooks.hy_compile_count()
+        with static_view():
+            assert TYPE_CHECK_EXPANSION.get() is True
+            second = importlib.import_module(helper_name)
+            assert TYPE_CHECK_EXPANSION.get() is True
+        assert TYPE_CHECK_EXPANSION.get() is False
+        assert hooks._compiled_paths.count(str(helper_path)) - before_warm_helper == 0
+        assert hooks.hy_compile_count() - before_warm_total == 0
+        assert second.VALUE == 7
+        assert run(second.checked(7)) == 7
+        with pytest.raises(AssertionError, match="pre-condition"):
+            run(second.checked("not-an-int"))
+    finally:
+        for loaded in loaded_names:
+            sys.modules.pop(loaded, None)
+
+
+def test_loader_and_source_to_code_fallback_branches_protect_imported_modules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify the two fallback/guard branches in ``_loader_hooks`` alongside cold-store loading:
+    1. Direct ``source_to_code_as_import`` while ``TYPE_CHECK_EXPANSION`` is True (bypassing ``get_code``) attaches no
+       ``MacroRecord`` (defense-in-depth so non-executable code never enters the store or gets trusted by normal imports),
+       while importing the same module inside ``static_view()`` clears the flag, attaches a record, executes without
+       ``NameError: _doeff_do``, and incurs 0 recompiles on reload.
+    2. When ``DOEFF_HY_CODE_STORE`` is unreadable (a regular file path, raising ``NotADirectoryError``), ``_code_store``
+       reports the read failure to stderr rather than failing silently, ``get_code`` still compiles under normal expansion
+       with a ``MacroRecord`` in ``.pyc``, and a subsequent import inside ``static_view()`` incurs 0 recompiles."""
+    import hy  # noqa: F401 — load the entry point that compiles Hy source
+    from doeff import run
+    from doeff_hy._static_view import static_view
+    from doeff_hy_bytecode_guard import _code_store as code_store, _loader_hooks as hooks
+    from doeff_hy_bytecode_guard._expansion import TYPE_CHECK_EXPANSION
+
+    name = "leakpkg_fallbacks"
+    store = tmp_path / "store"
+    store.mkdir()
+    package = _leak_package(tmp_path, monkeypatch, name, store_value=str(store))
+    direct_path = package / "direct_helper.hy"
+    direct_path.write_text(_LEAK_HELPER)
+    direct_name = f"{name}.direct_helper"
+    unreadable_path = package / "unreadable_helper.hy"
+    unreadable_path.write_text(_LEAK_HELPER)
+    unreadable_name = f"{name}.unreadable_helper"
+    loaded_names = (direct_name, unreadable_name, f"{name}.helper", f"{name}.macros", name)
+    try:
+        # 1. Direct source_to_code under TYPE_CHECK_EXPANSION=True attaches no MacroRecord.
+        loader = importlib.machinery.SourceFileLoader(direct_name, str(direct_path))
+        with static_view():
+            assert TYPE_CHECK_EXPANSION.get() is True
+            direct_code = hooks.source_to_code_as_import(loader, direct_path.read_bytes(), str(direct_path))
+        assert records.record_of(direct_code) is None
+        assert _stored_entries(store, direct_name, direct_path, direct_path.read_bytes()) == ()
+
+        # Importing that same module inside static_view() clears TYPE_CHECK_EXPANSION, records normal bytecode,
+        # executes with :pre active, and does not recompile on reload.
+        before_import = hooks._compiled_paths.count(str(direct_path))
+        with static_view():
+            imported = importlib.import_module(direct_name)
+        assert hooks._compiled_paths.count(str(direct_path)) - before_import == 1
+        assert _pyc_record(direct_path) is not None
+        assert len(_stored_entries(store, direct_name, direct_path, direct_path.read_bytes())) == 1
+        assert run(imported.checked(7)) == 7
+        with pytest.raises(AssertionError, match="pre-condition"):
+            run(imported.checked("not-an-int"))
+
+        sys.modules.pop(direct_name, None)
+        before_reload = hooks._compiled_paths.count(str(direct_path))
+        with static_view():
+            reloaded = importlib.import_module(direct_name)
+        assert hooks._compiled_paths.count(str(direct_path)) - before_reload == 0
+        assert run(reloaded.checked(7)) == 7
+
+        # 2. Unreadable DOEFF_HY_CODE_STORE (file where a directory is expected -> NotADirectoryError):
+        #    prints a diagnostic to stderr, compiles once under normal expansion into .pyc with MacroRecord,
+        #    and reuses .pyc with 0 recompiles on the next static_view() import.
+        blocked_store = tmp_path / "blocked_store"
+        blocked_store.write_text("not-a-directory")
+        monkeypatch.setenv(code_store.STORE_ENV, str(blocked_store))
+        capsys.readouterr()
+        before_unreadable = hooks._compiled_paths.count(str(unreadable_path))
+        with static_view():
+            unreadable_mod = importlib.import_module(unreadable_name)
+        err = capsys.readouterr().err
+        assert "cannot read the bytecode store's key directory" in err, err
+        assert hooks._compiled_paths.count(str(unreadable_path)) - before_unreadable == 1
+        assert _pyc_record(unreadable_path) is not None
+        assert run(unreadable_mod.checked(7)) == 7
+        with pytest.raises(AssertionError, match="pre-condition"):
+            run(unreadable_mod.checked("not-an-int"))
+
+        sys.modules.pop(unreadable_name, None)
+        before_unreadable_reload = hooks._compiled_paths.count(str(unreadable_path))
+        with static_view():
+            unreadable_reloaded = importlib.import_module(unreadable_name)
+        assert hooks._compiled_paths.count(str(unreadable_path)) - before_unreadable_reload == 0
+        assert run(unreadable_reloaded.checked(7)) == 7
+    finally:
+        for loaded in loaded_names:
+            sys.modules.pop(loaded, None)
+
+
 def test_a_file_loaded_again_by_path_under_another_name_records_the_macros_its_expansion_used(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
