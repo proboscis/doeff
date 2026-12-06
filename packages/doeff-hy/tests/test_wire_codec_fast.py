@@ -15,7 +15,8 @@ from pathlib import Path
 
 import doeff_hy  # noqa: F401  # enable the Hy import hook
 import pytest
-from doeff_hy._frozen import freeze_json
+from doeff_hy import _wire_codec as wire_codec
+from doeff_hy._frozen import FrozenMap, freeze_json
 from doeff_hy._json_value import OpaqueJson
 from doeff_hy._wire_codec import Codec, _json_text, _plain, _RefusedError, codec_of, row_codec_of
 
@@ -195,3 +196,84 @@ def test_fast_row_text_and_decode_round_trip_like_the_old_path(value: object) ->
     codec = row_codec_of(type(value))
     _same_text(codec, value)
     _same_decode(codec, json.loads(_json_text(codec.node.encode(value, True))))
+
+
+def test_fast_path_reads_frozen_nested_and_ignored_fields_without_plain(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Slotted defrecord / defwire with nested FrozenMap, tuple, omitted optional fields, ignored extra fields, and multi-arm unions
+    must decode directly on the fast path without calling _plain."""
+    plain_calls = 0
+    real_plain = wire_codec._plain
+
+    def counting_plain(value: object, room: int = wire_codec._DEPTH_LIMIT) -> object:
+        nonlocal plain_calls
+        plain_calls += 1
+        return real_plain(value, room)
+
+    monkeypatch.setattr(wire_codec, "_plain", counting_plain)
+
+    nested_row = row_codec_of(types.NestedRow)
+    full = freeze_json(
+        {
+            "id": "r-1",
+            "color": "blue",
+            "current": {"key": "k-1", "rank": 2, "note": "ok"},
+            "history": [{"key": "k-0", "rank": 1}, {"key": "k-1", "rank": 2, "note": None}],
+            "tags": ["a", "b"],
+        }
+    )
+    sparse_with_extra = freeze_json(
+        {
+            "id": "r-2",
+            "color": "red",
+            "current": {"key": "k-2", "rank": 0},
+            "extra_scalar": 42,
+            "extra_nested": {"nested_list": [1, "x", None], "nested_map": {"a": True}},
+        }
+    )
+    for raw in (full, sparse_with_extra):
+        made = nested_row.decode(raw)
+        assert isinstance(made, types.NestedRow)
+        assert plain_calls == 0, f"unexpected _plain calls: {plain_calls}"
+        assert _typed(made) == _typed(_old_decode(nested_row, raw))
+        plain_calls = 0
+
+    # defwire with nested FrozenMap / tuple, :unknown :ignore with extra fields, and multi-arm object union with FrozenMap.
+    for cls, payload in (
+        (types.LeaseAnswer, {"leaseId": "l-1", "state": "held", "holders": [{"holderId": "h-1", "expiresAt": 1.5}]}),
+        (types.Lenient, {"lane_id": "L", "extra": {"a": [1, "b"]}}),
+        (types.Arms, {"ab": {"x": 1, "y": 2}, "da": {"k": 3}}),
+        (types.Arms, {"ab": {"x": 1}}),
+        (types.Outer, {"inner": {"nVal": 1}, "byKey": {"a": {"nVal": 2}}}),
+    ):
+        codec = codec_of(cls)
+        frozen = freeze_json(payload)
+        made = codec.decode(frozen)
+        assert isinstance(made, cls)
+        assert plain_calls == 0, f"{cls.__name__} called _plain {plain_calls} times"
+        assert _typed(made) == _typed(_old_decode(codec, frozen))
+        plain_calls = 0
+
+
+def test_ignored_unknown_fields_preserve_old_path_errors_and_edge_cases() -> None:
+    """Unknown fields on :unknown :ignore / row_codec_of must still reject non-JSON values, lone surrogates, deep nesting, and non-str keys the same as _plain."""
+    nested_row = row_codec_of(types.NestedRow)
+    lenient = codec_of(types.Lenient)
+    deep: object = 1
+    for _ in range(205):
+        deep = [deep]
+    for codec, base in (
+        (nested_row, {"id": "r-1", "color": "red"}),
+        (lenient, {"lane_id": "L"}),
+    ):
+        _same_decode(codec, {**base, "extra": {1, 2}})
+        _same_decode(codec, {**base, "extra": "\ud800"})
+        _same_decode(codec, {**base, "extra": {"inner": "\ud800"}})
+        _same_decode(codec, {**base, "extra": ["ok", "\ud800"]})
+        _same_decode(codec, {**base, "extra": deep})
+        _same_decode(codec, {**base, 1: "numeric-key"})
+        _same_decode(codec, freeze_json({**base, "extra": "\ud800"}))
+        _same_decode(codec, freeze_json({**base, "extra": deep}))
+    # FrozenMap direct membership and get
+    fm = FrozenMap({"a": 1, "b": None})
+    assert "a" in fm and "b" in fm and "c" not in fm
+    assert fm.get("a") == 1 and fm.get("b", 9) is None and fm.get("c") is None and fm.get("c", 9) == 9

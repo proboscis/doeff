@@ -78,6 +78,17 @@
 
 ;; Outside the vocabulary - types rejected when the tree is built.
 (defrecord PlainRecord (#^ int n))
+(defrecord NestedItem
+  {:check [(>= rank 0)]}
+  (#^ str key)
+  (#^ int rank)
+  (setv #^ (| str None) note None))
+(defrecord NestedRow
+  (#^ str id)
+  (#^ Color color)
+  (setv #^ (| NestedItem None) current None
+        #^ (| (get tuple #(NestedItem ...)) None) history None
+        #^ (get tuple #(str ...)) tags #()))
 (defwire HasDatetime {:names :camel} (#^ datetime at))
 (defwire HasAnnotated {:names :camel} (#^ (get Annotated #(int "meta")) n))
 (defwire HasPlainRecord {:names :camel} (#^ PlainRecord inner))

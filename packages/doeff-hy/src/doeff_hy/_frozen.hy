@@ -43,6 +43,14 @@
   (defn #^ V __getitem__ [self #^ str key]
     (get self._entries key))
 
+  (defn #^ bool __contains__ [self #^ object key]
+    "Direct dict membership check (Mapping's default catches KeyError from __getitem__ on every miss)."
+    (in key self._entries))
+
+  (defn #^ object get [self #^ str key [default None]]
+    "Direct dict lookup (Mapping's default catches KeyError from __getitem__ on every miss)."
+    (.get self._entries key default))
+
   (defn #^ (get Iterator str) __iter__ [self]
     (iter self._entries))
 
