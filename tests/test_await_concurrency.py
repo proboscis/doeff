@@ -1,7 +1,7 @@
 """Test: are Await effects actually concurrent under Spawn+Gather?
 
-並行かどうかは実時間でなく、同時に sleep 中の task 数の最大で判じる
-(直列なら最大が 1 になる。実時間は machine の負荷で伸びるため使わない)。
+Concurrency is judged not by wall-clock time but by the maximum number of tasks sleeping at the same time
+(a serial run peaks at 1; wall-clock time is not used because it stretches with machine load).
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ pytestmark = pytest.mark.realtime
 
 
 class _SleepTracker:
-    """今 sleep 中の task 数と、その最大を数える(test ごとに新しく作る)。"""
+    """Count the tasks sleeping now and the maximum of that (created fresh for each test)."""
 
     def __init__(self) -> None:
         self.mut_current = 0
@@ -69,7 +69,7 @@ def _spawn_gather_n(n: int, duration: float, tracker: _SleepTracker | None = Non
 
 
 def test_10_tasks_are_concurrent():
-    """10 tasks sleeping 0.5s each. 並行なら同時に sleep 中の最大が 10、直列なら 1。"""
+    """10 tasks sleeping 0.5s each. If concurrent, the peak of simultaneous sleepers is 10; if serial, 1."""
     n = 10
     tracker = _SleepTracker()
 
@@ -83,7 +83,7 @@ def test_10_tasks_are_concurrent():
 
 
 def test_50_tasks_are_concurrent():
-    """50 tasks sleeping 0.5s. 並行なら同時に sleep 中の最大が 50、直列なら 1。"""
+    """50 tasks sleeping 0.5s. If concurrent, the peak of simultaneous sleepers is 50; if serial, 1."""
     n = 50
     tracker = _SleepTracker()
 
@@ -137,7 +137,7 @@ def _spawn_gather_throttled(n: int, duration: float, concurrency: int, tracker: 
 
 
 def test_20_tasks_with_semaphore_concurrency_10():
-    """20 tasks, sem=10, sleep 0.5s. 同時に sleep 中の最大がちょうど 10(越えず、届く)。"""
+    """20 tasks, sem=10, sleep 0.5s. The peak of simultaneous sleepers is exactly 10 (never above it, and it is reached)."""
     n = 20
     concurrency = 10
     tracker = _SleepTracker()

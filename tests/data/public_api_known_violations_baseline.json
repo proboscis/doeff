@@ -478,7 +478,7 @@
    ]
   },
   "doeff-agentic-cli": {
-   "(実行 file)": [
+   "(executable)": [
     "doeff-agentic"
    ]
   },
@@ -13035,7 +13035,7 @@
    ]
   },
   "doeff-linter": {
-   "(実行 file)": [
+   "(executable)": [
     "doeff-linter"
    ]
   },

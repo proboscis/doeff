@@ -114,7 +114,21 @@ KEEP_IN: dict[str, tuple[str, ...]] = {
     # Test inputs on Japanese text: UTF-16 columns of "name", "outer.world" and "no newline at the end".
     "packages/doeff-linter/src/position.rs": ("名前", "外.世界", "末尾に改行なし"),
     # Test input: the CJK retired word "seat" next to other CJK letters ("deliver to the seat") still stands alone.
+    # Japanese docstring vocabulary the responsibility check reads: joining words ("and", "also", "while", ...), comma
+    # forms that do not join ("about,", "as,", "however,", ...), vague verbs ("process", "handle", "manage", "deal
+    # with", "various", ...) and the test inputs built from them.
+    "packages/doeff-linter/src/project/entity_cohesion/responsibility.rs": (
+        "し、", "て、", "んで、", "いで、", "また", "および", "かつ", "と同時に", "ながら", "たうえで", "た上で", "さらに",
+        "とともに", "つつ", "しかし", "について、", "として、", "によって、", "において、", "に対して、", "に関して、",
+        "に際して、", "に従って、", "に沿って、", "に応じて、", "にとって、", "を通して、", "を通じて、", "にわたって、",
+        "をもって、", "ただし、", "もし、", "少し、", "処理する", "処理を行う", "扱う", "管理する", "対応する", "色々",
+        "いろいろ", "諸々", "雑多", "この周期に取り置く数を、割合と持ち越しから決めるため。続きの説明はここに書き、別の文にする。",
+        "盤を読んで、配りを決めるため。", "宣言について、名を引くため。", "要求を処理する。",
+    ),
     "packages/doeff-linter/src/project/retired.rs": ("席へ届ける", "席"),
+    # Test input: a :post annotation that is a prose string ("answer of body") with Japanese text. Kept as is because
+    # changing this file would change the linter's build-input key and force a recount of its finding baseline.
+    "packages/doeff-linter/src/project/bare_calls.rs": ("body の答え",),
     # Test inputs of a layer description ("translation", "how the other party talks", "real or simulated", "only a
     # rewording?"): the cache keys pinned beside them were computed from these words.
     "packages/doeff-linter/src/project/semantic.rs": ("翻訳", "相手の話し方", "本物か模擬か", "言い換えだけか"),
