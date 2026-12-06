@@ -25,7 +25,7 @@ Usage:
 - decode and encode_json read and write through a fast path first (the input is not copied again; a reader and writer with the fields fully unrolled are built once per type; defrecord
   types are created without going through the constructor). The answer is the same as the existing path, and anything the fast path does not accept falls back to the existing path (see the note in the section "checkers" and
   tests/test_wire_codec_fast.py).
-- This module does not import pydantic (it reads only the standard modules plus doeff_hy._json_value, doeff_hy._wire_malformed, and doeff_hy._record_runtime;
+- This module does not import pydantic (it reads only the standard modules plus doeff_hy._frozen, doeff_hy._json_value, doeff_hy._wire_malformed, and doeff_hy._record_runtime;
   ``tests/test_wire_codec.py`` and ``tests/test_wire_codec_write.py`` check the import closure).
 """
 
@@ -46,6 +46,7 @@ from collections.abc import Callable, Collection, Mapping
 from typing import Any, Final, ForwardRef, Generic, TypeAlias, TypeGuard, TypeVar, cast, final
 
 # Imported with a leading underscore: the only public names of this module are Codec, codec_of, and row_codec_of (Malformed comes from wire_malformed, OpaqueJson from json_value).
+from doeff_hy._frozen import FrozenMap as _FrozenMap
 from doeff_hy._json_value import OpaqueJson as _OpaqueJson
 from doeff_hy._record_runtime import RECORD_PARAMS as _RECORD_PARAMS
 from doeff_hy._wire_malformed import Malformed as _Malformed
@@ -239,7 +240,12 @@ class _Float(_Node):
         raise _refuse("float_type", "Input should be a valid number")
 
     def fast(self, value: object, room: int) -> object:
-        return value if type(value) is float else _Node.fast(self, value, room)
+        kind = type(value)
+        if kind is float:
+            return value
+        if kind is int:
+            return self.decode(value)
+        return _Node.fast(self, value, room)
 
     def encode(self, value: object, raw: bool) -> _Json:
         # A typed float field keeps NaN and inf as float (dump) -- they become null when written to a string. Integers and bools are converted to float (same as now).
@@ -350,6 +356,11 @@ class _Enum(_Node):
                 return member
         raise _refuse("enum", self._msg)
 
+    @property
+    def fast_members(self) -> dict[str, enum.Enum]:
+        """Fast-path spelling -> member map (spellings without lone surrogates)."""
+        return self._fast_members
+
     def fast(self, value: object, room: int) -> object:
         if type(value) is str:
             member = self._fast_members.get(value)
@@ -409,6 +420,11 @@ class _Literal(_Node):
         if type(value) is str and value in self._values:
             return value
         raise _refuse("literal_error", self._msg)
+
+    @property
+    def fast_values(self) -> frozenset[str]:
+        """Fast-path accepted spellings (spellings without lone surrogates)."""
+        return self._fast_values
 
     def fast(self, value: object, room: int) -> object:
         if type(value) is str and value in self._fast_values:
@@ -505,8 +521,7 @@ class _Array(_Node):
         return self._make
 
     def fast(self, value: object, room: int) -> object:
-        kind = type(value)
-        if (kind is list or kind is tuple) and room:
+        if room and isinstance(value, list | tuple) and (type(value) is list or type(value) is tuple):
             item = self._item.fast
             inner = room - 1
             if self._item is _STR:  # an element that is exactly an ASCII str is accepted without calling the checker (same answer as _Str.fast)
@@ -514,10 +529,10 @@ class _Array(_Node):
                     element
                     if type(element) is str and _is_ascii(element)
                     else item(element, inner)
-                    for element in cast(list[object], value)
+                    for element in value
                 ]
             else:
-                items = [item(element, inner) for element in cast(list[object], value)]
+                items = [item(element, inner) for element in value]
             return self._make(items)
         return _Node.fast(self, value, room)
 
@@ -592,12 +607,15 @@ class _FixedTuple(_Node):
         )
 
     def fast(self, value: object, room: int) -> object:
-        kind = type(value)
-        values = cast(list[object], value)
-        if (kind is list or kind is tuple) and room and len(values) == len(self._items):
+        if (
+            room
+            and isinstance(value, list | tuple)
+            and (type(value) is list or type(value) is tuple)
+            and len(value) == len(self._items)
+        ):
             inner = room - 1
             return tuple(
-                [node.fast(element, inner) for node, element in zip(self._items, values, strict=True)]
+                [node.fast(element, inner) for node, element in zip(self._items, value, strict=True)]
             )
         return _Node.fast(self, value, room)
 
@@ -656,10 +674,15 @@ class _Dict(_Node):
 
     def fast(self, value: object, room: int) -> object:
         # A key must be exactly a str (derived keys and numeric keys take the existing path -- _plain_key fixes the spelling).
-        if room and _is_mapping(value) and all(type(key) is str for key in value):
-            item = self._item.fast
-            inner = room - 1
-            return {key: item(element, inner) for key, element in value.items()}
+        if room:
+            entries = _fast_entries(value)
+            if entries is not None:
+                for key in entries:
+                    if type(key) is not str:
+                        return _Node.fast(self, value, room)
+                item = self._item.fast
+                inner = room - 1
+                return {key: item(element, inner) for key, element in entries.items()}
         return _Node.fast(self, value, room)
 
     def encode(self, value: object, raw: bool) -> _Json:
@@ -727,6 +750,16 @@ class _Anything(_Node):
 
     def decode(self, value: object) -> object:
         return value
+
+    def fast(self, value: object, room: int) -> object:
+        kind = type(value)
+        if kind is str:
+            if _is_ascii(value) or not _has_surrogate(cast(str, value)):
+                return value
+            return _Node.fast(self, value, room)
+        if kind is int or kind is float or kind is bool or value is None:
+            return value
+        return _Node.fast(self, value, room)
 
     def fits(self, value: object, strict: bool) -> bool:
         return True
@@ -817,6 +850,8 @@ class _WireNode(_Node):
         "_mut_reader",
         "_mut_reads",
         "_mut_reject",
+        "_mut_slot_setters",
+        "_mut_sparse_reader",
         "_mut_texts",
         "_mut_values_of",
         "_mut_wires",
@@ -843,7 +878,8 @@ class _WireNode(_Node):
         self._mut_wires: frozenset[str] = frozenset()
         self._mut_reject = False
         self._mut_bare = False
-        self._mut_post_init = None
+        self._mut_slot_setters: tuple[Callable[[object, object], None], ...] | None = None
+        self._mut_post_init: Callable[[object], None] | None = None
         #: Per field: (wire name, Python name, checker fast, whether it has no default, bare type, whether it accepts None, default, default factory).
         self._mut_reads: tuple[
             tuple[
@@ -862,8 +898,9 @@ class _WireNode(_Node):
         #: Per field: (head of the written field `"wire":`, checker text).
         self._mut_texts: tuple[tuple[str, Callable[[object], str]], ...] = ()
         self._mut_values_of: Callable[[object], tuple[object, ...]] | None = None
-        #: Reader and writer with the fields fully unrolled (built on first use -- _compile_reader, _compile_writer).
-        self._mut_reader: Callable[[Mapping[str, object], int], dict[str, object]] | None = None
+        #: Readers and writer with the fields fully unrolled (built on first use -- _compile_reader, _compile_sparse_reader, _compile_writer).
+        self._mut_reader: Callable[[dict[object, object], int], object] | None = None
+        self._mut_sparse_reader: Callable[[dict[object, object], int], tuple[object, int] | None] | None = None
         self._mut_writer: Callable[[object], str] | None = None
         # whole = do not omit fields equal to their default when writing (the table-row image -- a row write is a per-field diff, so an omitted field would leave the previous value).
         self._whole = whole
@@ -891,13 +928,31 @@ class _WireNode(_Node):
         )
         # Whether the fast path may create the type without going through the constructor: a type whose constructor was written by the defrecord expansion (the seal_record mark RECORD_PARAMS) and all fields are
         # constructor arguments -- that constructor places the fields in declaration order (absent fields get the default or the factory value) and only calls the :check __post_init__.
+        # Slotted defrecord / defwire types write directly through their member descriptors (__set__); dict-based ones set __dict__.
         owned = vars(self.wire_type)
-        self._mut_bare = (
+        is_record = (
             owned.get("__dataclass_params__") is _RECORD_PARAMS
             and "__new__" not in owned
             and len(fields) == len(dataclasses.fields(self.wire_type))
         )
-        self._mut_post_init: Callable[[object], None] | None = owned.get("__post_init__")
+        descriptors = tuple(getattr(self.wire_type, field.python, None) for field in fields)
+        if is_record and all(isinstance(descriptor, types.MemberDescriptorType) for descriptor in descriptors):
+            self._mut_bare = True
+            self._mut_slot_setters = tuple(
+                cast(types.MemberDescriptorType, descriptor).__set__ for descriptor in descriptors
+            )
+        elif is_record and any(
+            isinstance(vars(base).get("__dict__"), types.GetSetDescriptorType)
+            for base in self.wire_type.__mro__
+        ):
+            self._mut_bare = True
+            self._mut_slot_setters = None
+        else:
+            self._mut_bare = False
+            self._mut_slot_setters = None
+        self._mut_post_init = cast(
+            Callable[[object], None] | None, getattr(self.wire_type, "__post_init__", None)
+        )
         self._mut_writes = tuple((field.wire, field.node.encode) for field in fields)
         self._mut_texts = tuple(
             (_ENCODE_STRING(field.wire) + ":", (body or field.node).text)
@@ -948,61 +1003,130 @@ class _WireNode(_Node):
             raise _refuse("assertion_error", f"Assertion failed, {error}") from None
 
     def fast(self, value: object, room: int) -> object:
-        # The common shape (a json.loads dict that has all fields) is read without going through fast_counted (same answer as fast_counted).
-        if room and type(value) is dict and len(value) == len(self._mut_reads) and self._mut_wires.issuperset(value):
-            arguments = (self._mut_reader or self._compile_reader())(value, room - 1)
-            return self._bare_built(arguments) if self._mut_bare else self._built(arguments)
-        return self.fast_counted(value, room).value
+        # Plain dict and frozen FrozenMap are read directly from their underlying dict without copying via _plain.
+        if room:
+            kind = type(value)
+            if kind is dict:
+                raw: dict[object, object] = value  # type: ignore[assignment]
+            elif kind is _FrozenMap:
+                raw = _frozen_entries(value)
+            else:
+                return self._fast_fallback(value, room).value
+            inner = room - 1
+            wires = self._mut_wires
+            size = len(raw)
+            expected = len(self._mut_reads)
+            if size == expected and wires.issuperset(raw):
+                return (self._mut_reader or self._compile_reader())(raw, inner)
+            if size < expected and wires.issuperset(raw):
+                outcome = (self._mut_sparse_reader or self._compile_sparse_reader())(raw, inner)
+                if outcome is not None:
+                    return outcome[0]
+            elif not self._mut_reject and _valid_unknown_entries(raw, wires, inner):
+                outcome = (self._mut_sparse_reader or self._compile_sparse_reader())(raw, inner)
+                if outcome is not None:
+                    return outcome[0]
+        return self._fast_fallback(value, room).value
 
     def fast_counted(self, value: object, room: int) -> _Counted:
-        """decode_counted for the fast path. Only when all mapping keys are field wire names of this type and every field without a default is present, read without copying
-        (unknown fields, missing fields, and numeric keys take the existing path -- how errors and discarding are judged lives in that one place)."""
-        if room and _is_mapping(value) and self._mut_wires.issuperset(value):
+        """decode_counted for the fast path. Reads plain dicts and FrozenMaps without copying via _plain (including missing optional fields
+        and ignored unknown fields when not rejecting). Missing required fields, non-string keys, and invalid JSON in ignored fields fall back to the existing path."""
+        if room:
+            kind = type(value)
+            if kind is dict:
+                raw: dict[object, object] = value  # type: ignore[assignment]
+            elif kind is _FrozenMap:
+                raw = _frozen_entries(value)
+            else:
+                return self._fast_fallback(value, room)
             inner = room - 1
-            if len(value) == len(self._mut_reads):  # all fields are present (a table row writes all fields) -- read with the fully unrolled reader
-                reader = self._mut_reader or self._compile_reader()
-                arguments = reader(value, inner)
-                made = self._bare_built(arguments) if self._mut_bare else self._built(arguments)
-                return _Counted(made, len(arguments))
-            arguments = {}
-            bare = self._mut_bare
-            defaulted = 0
-            # A field value of exactly the bare type (exact -- ASCII string, int, float, bool) and the None of a field that accepts None are accepted without calling the checker
-            # (same answer as the checker's fast -- so a row does not call one function per field).
-            for wire, python, fast, required, exact, nullable, default, factory in self._mut_reads:
-                if wire in value:
-                    item = value[wire]
-                    kind = type(item)
-                    if kind is exact and (kind is not str or _is_ascii(item)):
-                        arguments[python] = item
-                    elif item is None and nullable:
-                        arguments[python] = None
-                    else:
-                        arguments[python] = fast(item, inner)
-                elif required:
-                    return self._fast_fallback(value, room)
-                elif bare:  # a type created without the constructor places defaults in declaration order, like the constructor
-                    arguments[python] = default if factory is None else factory()
-                    defaulted += 1
-            if bare:
-                return _Counted(self._bare_built(arguments), len(arguments) - defaulted)
-            return _Counted(self._built(arguments), len(arguments))
+            wires = self._mut_wires
+            size = len(raw)
+            expected = len(self._mut_reads)
+            if size == expected and wires.issuperset(raw):
+                made = (self._mut_reader or self._compile_reader())(raw, inner)
+                return _Counted(made, expected)
+            if size < expected and wires.issuperset(raw):
+                outcome = (self._mut_sparse_reader or self._compile_sparse_reader())(raw, inner)
+                if outcome is not None:
+                    return _Counted(outcome[0], outcome[1])
+            elif _valid_unknown_entries(raw, wires, inner):
+                if self._mut_reject:
+                    raise _refuse("unexpected_keyword_argument", "Unexpected keyword argument")
+                outcome = (self._mut_sparse_reader or self._compile_sparse_reader())(raw, inner)
+                if outcome is not None:
+                    return _Counted(outcome[0], outcome[1])
         return self._fast_fallback(value, room)
 
-    def _compile_reader(self) -> Callable[[Mapping[str, object], int], dict[str, object]]:
-        """Build and remember, as one fully unrolled function of this type's fields, the function that reads a mapping with all fields present (once on first use -- two threads
-        building at the same time yield the same function). The answer is the same as the field loop below (per field: a value of exactly the bare type, and None for a field that accepts None, pass as they are; others go to the
-        checker's fast). On this Python (3.14t), about 0.7 µs per field of the field loop took half the cost of one row, so, like dataclass building __init__, the source is built and exec'd
-        (field names are made literal with repr, and checkers and types are passed in the namespace)."""
+    def _reader_namespace(self, bodies: list[_Node]) -> dict[str, object]:
+        """Shared namespace bindings for the unrolled readers (_compile_reader and _compile_sparse_reader)."""
+        reads = self._mut_reads
+        namespace: dict[str, object] = {
+            "_new": object.__new__,
+            "_cls": self.wire_type,
+            "_setattr": object.__setattr__,
+            "_built": self._built,
+            "_post_init": self._mut_post_init,
+            "_refuse": _refuse,
+            **{f"f{index}": read[2] for index, read in enumerate(reads)},
+            **{f"t{index}": read[4] for index, read in enumerate(reads) if read[4] is not None},
+        }
+        for index, node in enumerate(bodies):
+            if isinstance(node, _Array):
+                namespace[f"i{index}"] = node.item.fast
+                namespace[f"m{index}"] = node.make
+            elif isinstance(node, _Enum):
+                namespace[f"e{index}"] = node.fast_members
+            elif isinstance(node, _Literal):
+                namespace[f"l{index}"] = node.fast_values
+        if self._mut_slot_setters is not None:
+            for index, setter in enumerate(self._mut_slot_setters):
+                namespace[f"s{index}"] = setter
+        return namespace
+
+    def _build_lines(self, sparse: bool) -> tuple[str, ...]:
+        """Statements that construct the typed value from v0..vN (direct slot setters for slotted defrecord/defwire, __dict__ for dict-based defrecord, or _built)."""
+        reads = self._mut_reads
+        if self._mut_bare:
+            if self._mut_slot_setters is not None:
+                lines: list[str] = ["    made = _new(_cls)"]
+                lines.extend(f"    s{index}(made, v{index})" for index in range(len(reads)))
+            else:
+                pairs = ", ".join(f"{read[1]!r}: v{index}" for index, read in enumerate(reads))
+                lines = ["    made = _new(_cls)", f"    _setattr(made, '__dict__', {{{pairs}}})"]
+            if self._mut_post_init is not None:
+                lines.extend(
+                    (
+                        "    try:",
+                        "        _post_init(made)",
+                        "    except ValueError as error:",
+                        "        raise _refuse('value_error', f'Value error, {error}') from None",
+                        "    except AssertionError as error:",
+                        "        raise _refuse('assertion_error', f'Assertion failed, {error}') from None",
+                    )
+                )
+            lines.append("    return (made, filled)" if sparse else "    return made")
+            return tuple(lines)
+        if not sparse:
+            pairs = ", ".join(f"{read[1]!r}: v{index}" for index, read in enumerate(reads))
+            return (f"    return _built({{{pairs}}})",)
+        lines = ["    arguments = {}"]
+        for index, read in enumerate(reads):
+            if read[3]:
+                lines.append(f"    arguments[{read[1]!r}] = v{index}")
+            else:
+                lines.append(f"    if v{index} is not _ABSENT:")
+                lines.append(f"        arguments[{read[1]!r}] = v{index}")
+        lines.append("    return (_built(arguments), filled)")
+        return tuple(lines)
+
+    def _compile_reader(self) -> Callable[[dict[object, object], int], object]:
+        """Build and remember, as one fully unrolled function of this type's fields, the function that reads a dict with all fields present and constructs the typed value
+        (once on first use -- two threads building at the same time yield the same function). On this Python (3.14t), about 0.7 µs per field of a field loop took half the cost
+        of one row, so, like dataclass building __init__, the source is built and exec'd (field names are made literal with repr, and checkers and types are passed in the namespace)."""
         reads = self._mut_reads
         bodies = [_nullable_body(field.node) or field.node for field in self.mut_fields]
-        arrays = {index: node for index, node in enumerate(bodies) if isinstance(node, _Array)}
-        namespace: dict[str, object] = {
-            **{f"f{index}": read[2] for index, read in enumerate(reads)},
-            **{f"t{index}": read[4] for index, read in enumerate(reads)},
-            **{f"i{index}": node.item.fast for index, node in arrays.items()},
-            **{f"m{index}": node.make for index, node in arrays.items()},
-        }
+        namespace = self._reader_namespace(bodies)
         body = [
             line
             for index, ((wire, _python, _fast, _required, exact, nullable, *_default), node) in enumerate(
@@ -1010,13 +1134,48 @@ class _WireNode(_Node):
             )
             for line in _reader_lines(index, wire, node, exact, nullable)
         ]
-        pairs = ", ".join(f"{read[1]!r}: v{index}" for index, read in enumerate(reads))
-        source = "\n".join(("def read(value, inner):", *body, f"    return {{{pairs}}}"))
+        source = "\n".join(("def read(value, inner):", *body, *self._build_lines(sparse=False)))
         reader = cast(
-            Callable[[Mapping[str, object], int], dict[str, object]],
+            Callable[[dict[object, object], int], object],
             _compiled(source, namespace, "read", self.wire_type),
         )
         self._mut_reader = reader
+        return reader
+
+    def _compile_sparse_reader(self) -> Callable[[dict[object, object], int], tuple[object, int] | None]:
+        """Build and remember an unrolled reader for dicts with missing optional fields and/or ignored unknown fields. Returns (made, filled) or None if a required field is absent."""
+        reads = self._mut_reads
+        bodies = [_nullable_body(field.node) or field.node for field in self.mut_fields]
+        namespace = self._reader_namespace(bodies)
+        namespace["_ABSENT"] = _ABSENT
+        body: list[str] = [f"    filled = {len(reads)}", "    value_get = value.get"]
+        bare = self._mut_bare
+        for index, ((wire, _python, _fast, required, exact, nullable, default, factory), node) in enumerate(
+            zip(reads, bodies, strict=True)
+        ):
+            item = f"v{index}"
+            body.append(f"    {item} = value_get({wire!r}, _ABSENT)")
+            body.append(f"    if {item} is _ABSENT:")
+            if required:
+                body.append("        return None")
+            else:
+                body.append("        filled -= 1")
+                if bare:
+                    if factory is not None:
+                        namespace[f"df{index}"] = factory
+                        body.append(f"        {item} = df{index}()")
+                    else:
+                        namespace[f"d{index}"] = default
+                        body.append(f"        {item} = d{index}")
+            body.append("    else:")
+            checked = _check_value_lines(item, index, node, exact, nullable, "        ")
+            body.extend(checked or ("        pass",))
+        source = "\n".join(("def read_sparse(value, inner):", *body, *self._build_lines(sparse=True)))
+        reader = cast(
+            Callable[[dict[object, object], int], tuple[object, int] | None],
+            _compiled(source, namespace, "read_sparse", self.wire_type),
+        )
+        self._mut_sparse_reader = reader
         return reader
 
     @property
@@ -1067,22 +1226,6 @@ class _WireNode(_Node):
         writer = cast(Callable[[object], str], _compiled(source, namespace, "write", self.wire_type))
         self._mut_writer = writer
         return writer
-
-    def _bare_built(self, arguments: dict[str, object]) -> object:
-        """Create a value of a type that has the constructor written by the defrecord expansion (_bare) without going through the constructor -- the same value as the constructor (fields placed in declaration order,
-        the :check __post_init__ called) without paying for object.__setattr__ per field (the same form pydantic built for a dataclass
-        -- 18 µs → 6 µs for one TurnRow). arguments are all fields in declaration order."""
-        made = object.__new__(self.wire_type)
-        object.__setattr__(made, "__dict__", arguments)
-        post_init = self._mut_post_init
-        if post_init is not None:
-            try:
-                post_init(made)
-            except ValueError as error:
-                raise _refuse("value_error", f"Value error, {error}") from None
-            except AssertionError as error:
-                raise _refuse("assertion_error", f"Assertion failed, {error}") from None
-        return made
 
     def _fast_fallback(self, value: object, room: int) -> _Counted:
         """Read an object that does not fit the fast-path forms by copying only that spot with _plain and reading it with decode_counted (same as _Node.fast)."""
@@ -1347,32 +1490,70 @@ class _Union(_Node):
         return not (self._nullable and len(self._arms) == 1 and not self._arms[0].titled())
 
 
-def _reader_lines(
-    index: int, wire: str, node: _Node, exact: type | None, nullable: bool
+def _check_value_lines(
+    item: str, index: int, node: _Node, exact: type | None, nullable: bool, indent: str
 ) -> tuple[str, ...]:
-    """The line (one field -- checker node; for (| T None), T) of the function that _WireNode._compile_reader builds (fetch the value, check whether it is accepted as it is, and if not,
-    call the checker f<index>). Values accepted as they are match the field loop: exactly the bare type t<index> (str only when ASCII), and the None of a field that
-    accepts None. For a list array field, the element reading of _Array.fast is opened up here (element checker i<index>, container builder m<index>)."""
-    item = f"v{index}"
-    exact_test = (
-        "False"
-        if exact is None
-        else f"type({item}) is t{index}" + (f" and {item}.isascii()" if exact is str else "")
-    )
-    test = f"{item} is None or {exact_test}" if nullable else exact_test
-    head = (f"    {item} = value[{wire!r}]", f"    if {test}:", "        pass")
+    """Statements that validate/convert the already-fetched field value item (checker node; for (| T None), T)."""
+    body_indent = indent + "    "
+    if exact is not None:
+        exact_test = f"type({item}) is t{index}" + (f" and {item}.isascii()" if exact is str else "")
+        test = f"{item} is None or {exact_test}" if nullable else exact_test
+        return (f"{indent}if not ({test}):", f"{body_indent}{item} = f{index}({item}, inner)")
+    if isinstance(node, _Enum):
+        if nullable:
+            return (
+                f"{indent}if {item} is None:",
+                f"{body_indent}pass",
+                f"{indent}elif type({item}) is str:",
+                f"{body_indent}_m = e{index}.get({item})",
+                f"{body_indent}{item} = _m if _m is not None else f{index}({item}, inner)",
+                f"{indent}else:",
+                f"{body_indent}{item} = f{index}({item}, inner)",
+            )
+        return (
+            f"{indent}if type({item}) is str:",
+            f"{body_indent}_m = e{index}.get({item})",
+            f"{body_indent}{item} = _m if _m is not None else f{index}({item}, inner)",
+            f"{indent}else:",
+            f"{body_indent}{item} = f{index}({item}, inner)",
+        )
+    if isinstance(node, _Literal):
+        lit_test = f"type({item}) is str and {item} in l{index}"
+        test = f"{item} is None or ({lit_test})" if nullable else lit_test
+        return (f"{indent}if not ({test}):", f"{body_indent}{item} = f{index}({item}, inner)")
     if isinstance(node, _Array):
         each = (
             f"e if type(e) is str and e.isascii() else i{index}(e, inner - 1)"
             if node.item is _STR
             else f"i{index}(e, inner - 1)"
         )
-        head = (
-            *head,
-            f"    elif type({item}) is list and inner:",
-            f"        {item} = m{index}([{each} for e in {item}])",
+        array_test = f"(type({item}) is tuple or type({item}) is list) and inner"
+        if nullable:
+            return (
+                f"{indent}if {item} is None:",
+                f"{body_indent}pass",
+                f"{indent}elif {array_test}:",
+                f"{body_indent}{item} = m{index}([{each} for e in {item}])",
+                f"{indent}else:",
+                f"{body_indent}{item} = f{index}({item}, inner)",
+            )
+        return (
+            f"{indent}if {array_test}:",
+            f"{body_indent}{item} = m{index}([{each} for e in {item}])",
+            f"{indent}else:",
+            f"{body_indent}{item} = f{index}({item}, inner)",
         )
-    return (*head, "    else:", f"        {item} = f{index}({item}, inner)")
+    if nullable:
+        return (f"{indent}if {item} is not None:", f"{body_indent}{item} = f{index}({item}, inner)")
+    return (f"{indent}{item} = f{index}({item}, inner)",)
+
+
+def _reader_lines(
+    index: int, wire: str, node: _Node, exact: type | None, nullable: bool
+) -> tuple[str, ...]:
+    """The lines (one field -- checker node; for (| T None), T) of the function that _WireNode._compile_reader builds."""
+    item = f"v{index}"
+    return (f"    {item} = value[{wire!r}]", *_check_value_lines(item, index, node, exact, nullable, "    "))
 
 
 def _compiled(
@@ -1432,6 +1613,82 @@ def _nullable_body(node: _Node) -> _Node | None:
 
 
 _NO_ARM: Final = object()
+_ABSENT: Final = object()
+#: Direct C slot reader for FrozenMap._entries (read-only access to the underlying dict without FrozenMap.__getitem__ or ABC checks).
+_frozen_entries: Final[Callable[[object], dict[object, object]]] = cast(
+    Callable[[object], dict[object, object]], getattr(_FrozenMap, "_entries").__get__
+)
+
+
+def _fast_entries(value: object) -> dict[object, object] | None:
+    """Return the underlying read-only dict for an exact dict or FrozenMap, or None for other types (which take the fallback path)."""
+    kind = type(value)
+    if kind is dict:
+        return cast(dict[object, object], value)
+    if kind is _FrozenMap:
+        return _frozen_entries(value)
+    return None
+
+
+def _is_fast_json(value: object, room: int) -> bool:
+    """Whether value is a valid plain or frozen JSON value (dict, FrozenMap, list, tuple, scalars) within room nesting levels and without lone surrogates.
+    Checked in place with zero allocations so ignored unknown fields do not need to be copied by _plain."""
+    type_of = type
+    kind = type_of(value)
+    if kind is str:
+        return _is_ascii(value) or not _has_surrogate(value)  # type: ignore[arg-type]
+    if kind is int or kind is float or kind is bool or value is None:
+        return True
+    if not room:
+        return False
+    inner = room - 1
+    if kind is _FrozenMap or kind is dict:
+        entries: dict[object, object] = _frozen_entries(value) if kind is _FrozenMap else value  # type: ignore[assignment]
+        for key, item in entries.items():
+            if type_of(key) is not str:
+                return False
+            item_kind = type_of(item)
+            if item_kind is str:
+                if not _is_ascii(item) and _has_surrogate(item):  # type: ignore[arg-type]
+                    return False
+            elif item_kind is int or item_kind is float or item_kind is bool or item is None:
+                continue
+            elif not _is_fast_json(item, inner):
+                return False
+        return True
+    if kind is tuple or kind is list:
+        for item in value:  # type: ignore[attr-defined]
+            item_kind = type_of(item)
+            if item_kind is str:
+                if not _is_ascii(item) and _has_surrogate(item):  # type: ignore[arg-type]
+                    return False
+            elif item_kind is int or item_kind is float or item_kind is bool or item is None:
+                continue
+            elif not _is_fast_json(item, inner):
+                return False
+        return True
+    return False
+
+
+def _valid_unknown_entries(entries: dict[object, object], wires: frozenset[str], inner: int) -> bool:
+    """Verify in place that every key not in wires is an exact str whose value is valid fast JSON within inner nesting levels."""
+    type_of = type
+    for key, item in entries.items():
+        if key in wires:
+            continue
+        if type_of(key) is not str:
+            return False
+        item_kind = type_of(item)
+        if item_kind is str:
+            if not _is_ascii(item) and _has_surrogate(item):  # type: ignore[arg-type]
+                return False
+        elif item_kind is int or item_kind is float or item_kind is bool or item is None:
+            continue
+        elif not _is_fast_json(item, inner):
+            return False
+    return True
+
+
 _KIND_OF: Final[dict[type, str]] = {
     str: "str",
     int: "int",
@@ -1440,8 +1697,8 @@ _KIND_OF: Final[dict[type, str]] = {
     list: "array",
     dict: "object",
 }
-#: JSON kinds the fast-path union reads (a frozen array tuple is also an array -- other types such as a frozen mapping are copied with _plain and decoded).
-_FAST_KIND_OF: Final[dict[type, str]] = {**_KIND_OF, tuple: "array"}
+#: JSON kinds the fast-path union reads (frozen array tuple and frozen mapping FrozenMap are read directly without copying through _plain).
+_FAST_KIND_OF: Final[dict[type, str]] = {**_KIND_OF, tuple: "array", _FrozenMap: "object"}
 
 
 # --- Build the type tree --------------------------------------------------------------------------------------------------------
