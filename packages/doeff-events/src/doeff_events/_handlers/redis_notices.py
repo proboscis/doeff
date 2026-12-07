@@ -100,6 +100,10 @@ How it talks to Redis:
   above): one field per process token, its value the server's time in milliseconds when the hold runs out.
   ``HoldSending`` is one script that reads the server's clock (``TIME``), drops the fields that ran out, answers
   whether another token's field is left (``1``), writes its own, and keeps the key as long as its longest field.
+  When each token started (``HoldSending.started_ms``) is a second hash under the same key with ``:since`` added
+  (kept apart so that a process of an older version, which reads every field of the first hash as a number, still
+  reads it): a field left counts only when its token started no later than the asking one (0 = unknown, counted both
+  ways), and the script drops the start of every token whose hold ran out.
 """
 
 import asyncio
@@ -182,20 +186,26 @@ _TAKE_HANDOVER_SCRIPT: Final = (
 )
 # The key of the holds of the processes sending as one source on one channel (``HoldSending``).
 SENDING_KEY_PREFIX: Final = "doeff-events:sending:"
-# Renew one hold and answer whether another token still holds: ARGV[1] = the token, ARGV[2] = the hold in ms.
+# Renew one hold and answer whether another token that started no later still holds: KEYS[1] = the holds,
+# KEYS[2] = their starts, ARGV[1] = the token, ARGV[2] = the hold in ms, ARGV[3] = the token's start in ms (0 = unknown).
 _HOLD_SENDING_SCRIPT: Final = (
     "local t = redis.call('TIME') "
     "local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000) "
+    "local own = tonumber(ARGV[3]) or 0 "
     "local fields = redis.call('HGETALL', KEYS[1]) "
     "local others = 0 "
     "local last = now + tonumber(ARGV[2]) "
     "for i = 1, #fields, 2 do "
     "local until_ms = tonumber(fields[i + 1]) or 0 "
-    "if until_ms <= now then redis.call('HDEL', KEYS[1], fields[i]) "
-    "else if fields[i] ~= ARGV[1] then others = 1 end "
+    "if until_ms <= now then redis.call('HDEL', KEYS[1], fields[i]) redis.call('HDEL', KEYS[2], fields[i]) "
+    "else if fields[i] ~= ARGV[1] then "
+    "local started = tonumber(redis.call('HGET', KEYS[2], fields[i]) or '0') or 0 "
+    "if started == 0 or own == 0 or started <= own then others = 1 end end "
     "if until_ms > last then last = until_ms end end end "
     "redis.call('HSET', KEYS[1], ARGV[1], now + tonumber(ARGV[2])) "
+    "redis.call('HSET', KEYS[2], ARGV[1], own) "
     "redis.call('PEXPIRE', KEYS[1], last - now) "
+    "redis.call('PEXPIRE', KEYS[2], last - now) "
     "return others"
 )
 
@@ -509,9 +519,18 @@ def _sending_key(channel: str, source: str, holder: str = "") -> str:
 
 
 async def _sending_held(client: "Redis", effect: HoldSending) -> bool:
-    """Renew ``effect``'s hold and answer whether another token holds (``_HOLD_SENDING_SCRIPT``)."""
+    """Renew ``effect``'s hold and answer whether another token that started no later holds
+    (``_HOLD_SENDING_SCRIPT``)."""
     key = _sending_key(effect.channel, effect.source, effect.holder)
-    others: object = await client.eval(_HOLD_SENDING_SCRIPT, 1, key, effect.token, max(1, round(effect.seconds * 1000)))
+    others: object = await client.eval(
+        _HOLD_SENDING_SCRIPT,
+        2,
+        key,
+        f"{key}:since",
+        effect.token,
+        max(1, round(effect.seconds * 1000)),
+        effect.started_ms,
+    )
     if isinstance(others, bool) or others not in (0, 1):
         raise BrokerAnswerMalformed(f"the hold of a sending process must answer 0 or 1, got {others!r}")
     return others == 1

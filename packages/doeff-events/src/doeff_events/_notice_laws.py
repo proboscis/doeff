@@ -259,6 +259,25 @@ def law_a_hold_tells_another_process_apart(prefix: str) -> "EffectGenerator[None
     _require(held == (False, False, True, False), law, held)
 
 
+@do
+def law_a_hold_counts_only_processes_started_before(prefix: str) -> "EffectGenerator[None]":
+    """A hold that names when its process started (``started_ms``) counts only the other processes that started no
+    later: the newest of three sees the two before it, the middle one sees only the oldest, the oldest none — so the
+    starts take the words of clean ends in their order. A hold with no start (0) counts and is counted both ways."""
+    law = "a-hold-counts-only-processes-started-before"
+    channel = f"{prefix}:ordered"
+    source = f"{prefix}-sender"
+    held = (
+        (yield HoldSending(channel, source, "newest", 30.0, "", 3000)),
+        (yield HoldSending(channel, source, "middle", 30.0, "", 2000)),
+        (yield HoldSending(channel, source, "oldest", 30.0, "", 1000)),
+        (yield HoldSending(channel, source, "middle", 30.0, "", 2000)),
+        (yield HoldSending(channel, source, "newest", 30.0, "", 3000)),
+        (yield HoldSending(channel, source, "unknown", 30.0)),
+    )
+    _require(held == (False, False, False, True, True, True), law, held)
+
+
 @dataclass(frozen=True)
 class GapLawHarness:
     """How a gap law reaches the system under test: the broker is taken from the sending side only, and the
@@ -448,5 +467,6 @@ BROKER_LAWS: Final = (
     law_notice_reaches_only_current_subscribers,
     law_clean_ends_are_taken_once_each,
     law_a_hold_tells_another_process_apart,
+    law_a_hold_counts_only_processes_started_before,
 )
 """The lower-layer laws (each takes the prefix of the names it may use)."""

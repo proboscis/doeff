@@ -136,6 +136,12 @@ class _KeptReader:
         self._mut_handed = tuple(held for held in self._mut_handed if not _same_notice(held.notice, notice))
 
 
+def _started_no_later(other_ms: int, own_ms: int) -> bool:
+    """Whether a hold that started at ``other_ms`` counts against one that started at ``own_ms``
+    (``HoldSending.started_ms``): it started no later, or either start is unknown (0)."""
+    return other_ms == 0 or own_ms == 0 or other_ms <= own_ms
+
+
 def _same_notice(one: Announcement, other: Announcement) -> bool:
     """Whether two notices are the same notice of a kept channel's log (its channel and its receipt)."""
     return one.channel == other.channel and one.receipt == other.receipt
@@ -154,6 +160,7 @@ class MemoryBroker:
         "_mut_listeners",
         "_mut_logs",
         "_mut_sending",
+        "_mut_sending_since",
     )
 
     def __init__(self) -> None:
@@ -169,15 +176,23 @@ class MemoryBroker:
         self._mut_handovers: dict[tuple[str, str, str], int] = {}
         # The holds of sending processes per (channel, source, holder): token → when the hold runs out (``HoldSending``).
         self._mut_sending: dict[tuple[str, str, str], dict[str, datetime]] = {}
+        # When each holding token started (``HoldSending.started_ms``) per (channel, source, holder).
+        self._mut_sending_since: dict[tuple[str, str, str], dict[str, int]] = {}
 
     def hold_sending(self, effect: HoldSending, now: datetime) -> bool:
         """Renew ``effect``'s hold until ``now`` + its seconds, forget the holds that ran out, and answer whether
-        another token still holds the same channel, source and holder."""
+        another token that started no later (``HoldSending.started_ms`` — 0 = unknown, counted both ways) still holds
+        the same channel, source and holder."""
         key = (effect.channel, effect.source, effect.holder)
         live = {token: until for token, until in self._mut_sending.get(key, {}).items() if until > now}
-        others = any(token != effect.token for token in live)
+        since = {token: started for token, started in self._mut_sending_since.get(key, {}).items() if token in live}
+        others = any(
+            token != effect.token and _started_no_later(since.get(token, 0), effect.started_ms) for token in live
+        )
         live[effect.token] = now + timedelta(seconds=effect.seconds)
+        since[effect.token] = effect.started_ms
         self._mut_sending = {**self._mut_sending, key: live}
+        self._mut_sending_since = {**self._mut_sending_since, key: since}
         return others
 
     def leave_handover(self, effect: LeaveHandover) -> None:

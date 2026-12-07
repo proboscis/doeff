@@ -244,6 +244,7 @@ class _Gaps:
         "_mut_holding",
         "_mut_kept",
         "_mut_queued",
+        "_mut_started_ms",
         "_mut_waiter",
     )
 
@@ -260,6 +261,8 @@ class _Gaps:
         self._mut_awaiter: Task[object] | None = None
         # The task renewing this process's hold on the start channels it waits on (``HoldSending``).
         self._mut_holding: Task[object] | None = None
+        # When the body started (ms since the epoch — ``HoldSending.started_ms``; 0 = not started yet).
+        self._mut_started_ms = 0
 
     def mark(self, channel: str, kept: bool) -> None:
         """Mark ``channel`` as having a gap (once — the marks are bounded by the channels); ``kept`` = it is a kept
@@ -857,7 +860,17 @@ def _started_gaps_told(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
     what the broker cannot take stays marked for the return or the next ``Publish``."""
     handed: tuple[str, ...] = ()
     awaited: tuple[_StartChannel, ...] = ()
+    if any(start.hand_over and start.wait > 0 for start in plan.start_channels()):
+        # Only a start that waits asks the clock (the clock handler is needed then anyway — ``_handover_awaited``).
+        started: datetime = yield GetTime()
+        gaps._mut_started_ms = max(1, round(started.timestamp() * 1000))
     for start in plan.start_channels():
+        waits = start.hand_over and start.wait > 0
+        # A process that started before this one and still sends waits for the word first (taken in start order).
+        before = (yield _held(plan, start.channel, gaps)) if waits else False
+        if before is True:
+            awaited = (*awaited, start)
+            continue
         taken = (yield TakeHandover(start.channel, plan.source, plan.holder)) if start.hand_over else False
         if taken is True:
             handed = (*handed, start.channel)
@@ -877,7 +890,7 @@ def _started_gaps_told(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
     if gaps._mut_channels:
         yield _marked_gaps_told(plan, gaps)
     if any(start.hand_over and start.wait > 0 for start in plan.start_channels()):
-        holding = yield _spawned(_sending_held(plan))
+        holding = yield _spawned(_sending_held(plan, gaps))
         gaps._mut_holding = holding.task
         yield _claimed(holding)
     if awaited:
@@ -924,7 +937,17 @@ def _process_token() -> str:
 
 
 @do
-def _sending_held(plan: _Plan) -> "EffectGenerator[None]":
+def _held(plan: _Plan, channel: str, gaps: _Gaps) -> "EffectGenerator[bool | BrokerUnreachable]":
+    """Renew this process's hold on ``channel`` and answer whether a process that started no later than this one
+    still holds it (``HoldSending``)."""
+    others = yield HoldSending(
+        channel, plan.source, _process_token(), SENDING_HOLD_SECONDS, plan.holder, gaps._mut_started_ms
+    )
+    return others
+
+
+@do
+def _sending_held(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
     """The task beside the body that renews this process's hold on every start channel it waits on
     (``HoldSending``) every ``SENDING_RENEW_SECONDS``, until the body ends: a successor that starts meanwhile waits
     for this process to end instead of telling a gap. A broker that cannot be reached is asked again at the next
@@ -933,7 +956,7 @@ def _sending_held(plan: _Plan) -> "EffectGenerator[None]":
     channels = tuple(start.channel for start in plan.start_channels() if start.hand_over and start.wait > 0)
     while True:
         for channel in channels:
-            yield HoldSending(channel, plan.source, _process_token(), SENDING_HOLD_SECONDS, plan.holder)
+            yield _held(plan, channel, gaps)
         yield WaitWithin(never.future, SENDING_RENEW_SECONDS)
 
 
@@ -955,7 +978,7 @@ def _handover_awaited(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
         for start in gaps._mut_awaited:
             if start.wait > waited:
                 continue
-            others = yield HoldSending(start.channel, plan.source, _process_token(), SENDING_HOLD_SECONDS, plan.holder)
+            others = yield _held(plan, start.channel, gaps)
             if others is True:
                 if start.channel not in told_held:
                     told_held = (*told_held, start.channel)
@@ -985,6 +1008,10 @@ def _handover_awaited(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
         pending = tuple(start.wait - waited for start in gaps._mut_awaited if start.wait > waited)
         yield WaitWithin(never.future, min((HANDOVER_POLL_SECONDS, *pending)))
         for start in gaps._mut_awaited:
+            # The word is left for a process that started before this one while it still sends (start order).
+            before = yield _held(plan, start.channel, gaps)
+            if before is True:
+                continue
             taken = yield TakeHandover(start.channel, plan.source, plan.holder)
             if taken is True:
                 _logger.info(

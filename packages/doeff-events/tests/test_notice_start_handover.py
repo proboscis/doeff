@@ -413,6 +413,40 @@ def test_a_start_tells_the_gap_once_the_hold_of_a_previous_process_that_died_run
 
 
 @do
+def _two_before_hold_beside() -> "EffectGenerator[None]":
+    # The body of the newest of three processes: the oldest (started at 1 ms) and the middle one (2 ms — it waits
+    # for the oldest's word) still send beside it. The oldest ends cleanly after 20 s and the middle one takes its
+    # word (the body fails if it finds none); the middle one ends cleanly 60 s later; the newest publishes
+    # its end note 5 s after that.
+    for step in range(9):
+        if step < 2:
+            yield HoldSending(CHANNEL, SENDER, "oldest-process", SENDING_HOLD_SECONDS, "", 1)
+        yield HoldSending(CHANNEL, SENDER, "middle-process", SENDING_HOLD_SECONDS, "", 2)
+        if step == 2:
+            yield LeaveHandover(CHANNEL, SENDER)  # the oldest ended cleanly
+        if step == 5:
+            # The oldest's hold ran out: the middle one sees no process before it and takes the word.
+            middle_took = yield TakeHandover(CHANNEL, SENDER)
+            if middle_took is not True:
+                raise AssertionError(f"the middle process found no word of the oldest: {middle_took!r}")
+        yield _slept(SENDING_RENEW_SECONDS)
+    yield LeaveHandover(CHANNEL, SENDER)  # the middle one ended cleanly
+    yield _slept(5.0)
+    yield Publish(LawNote("end"))
+
+
+def test_three_processes_beside_each_other_take_the_words_in_the_order_they_started() -> None:
+    # Production (2026-12-06 22:12–22:36): three hosts of one machine ran beside each other — one draining, one
+    # waiting for its word, one started 8 minutes later. The newest took the word the oldest left, and the one in
+    # the middle, finding none, told a start gap at its end. Now the newest waits for every process that started
+    # before it: the middle one takes the oldest's word, the newest the middle one's, and no gap is told.
+    broker = MemoryBroker()
+    restarted = _waiting_sender(broker, _two_before_hold_beside(), 30.0)
+    heard = run_on_virtual_clock(_first_heard_after_restart(broker, restarted))
+    assert heard == LawNote("end")
+
+
+@do
 def _holds() -> "EffectGenerator[tuple[object, ...]]":
     first = yield HoldSending(CHANNEL, SENDER, "a", 30.0)
     again = yield HoldSending(CHANNEL, SENDER, "a", 30.0)

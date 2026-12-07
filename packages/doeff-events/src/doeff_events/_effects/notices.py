@@ -265,8 +265,11 @@ class TakeHandover(EffectBase["bool | BrokerUnreachable"]):
 @dataclass(frozen=True)
 class HoldSending(EffectBase["bool | BrokerUnreachable"]):
     """Tell the broker that the process ``token`` sends as ``source`` on ``channel`` for ``seconds`` more, and ask
-    whether another process (another token under the same ``(channel, source, holder)``) still says so: ``True`` when
-    one does. A hold the process does not renew is forgotten ``seconds`` after it was told, so a process that dies
+    whether another process (another token under the same ``(channel, source, holder)``) that started no later than
+    this one (``started_ms``) still says so: ``True`` when one does. A process that started after this one is not
+    counted — so with three processes beside each other (one draining, one waiting for its clean end, one started
+    after both), each start waits only for the processes before it and takes the words of clean ends in the order of
+    the starts: the newest one cannot take the word the one before it waits for. A hold the process does not renew is forgotten ``seconds`` after it was told, so a process that dies
     stops holding by itself; a process that ends cleanly leaves its word (``LeaveHandover``) before its hold runs out.
 
     Asked by ``notice_events_handler`` while a start that found no word of a clean end waits for one
@@ -282,6 +285,9 @@ class HoldSending(EffectBase["bool | BrokerUnreachable"]):
     seconds: float
     # The holder of the words of clean ends (``LeaveHandover.holder``) — "" = none.
     holder: str = ""
+    # When the holding process started sending (ms since the epoch): holds of processes that started later are not
+    # counted. 0 = unknown — counted against every hold, and every hold is counted against it.
+    started_ms: int = 0
 
     def __post_init__(self) -> None:
         _named(self.channel, "HoldSending.channel")
@@ -290,6 +296,8 @@ class HoldSending(EffectBase["bool | BrokerUnreachable"]):
         _holder(self.holder, "HoldSending.holder")
         if not self.seconds > 0:
             raise ValueError(f"HoldSending.seconds must be positive: {self.seconds!r}")
+        if isinstance(self.started_ms, bool) or not isinstance(self.started_ms, int) or self.started_ms < 0:
+            raise ValueError(f"HoldSending.started_ms must be a non-negative int: {self.started_ms!r}")
 
 
 # How long one hold of a sending process lasts (``HoldSending``), and how often the process renews it: a process that
