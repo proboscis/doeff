@@ -8,26 +8,31 @@ fn measured(source: &str) -> ModuleCohesion {
     analyze("sample.rs", source).expect("a Rust source")
 }
 
-/// The reported shape of a false island: a module constant that the function reads through `format!` alone.
-const CONSTANT_CAPTURED_ONLY: &str = r#"//! Greets a person.
+/// The reported shape of a false island: two functions that meet only in a module constant they read through `format!`.
+const SEPARATOR_SHARED_BY_CAPTURE: &str = r#"//! Joins two names.
 
-const GREETING: &str = "hello";
+const SEPARATOR: &str = ", ";
 
-/// Builds the greeting line of the person.
-pub fn greet(name: &str) -> String {
-    format!("{GREETING} {name}")
+/// Builds the left cell of the row.
+pub fn left(name: &str) -> String {
+    format!("{name}{SEPARATOR}")
+}
+
+/// Builds the right cell of the row.
+pub fn right(title: &str) -> String {
+    format!("{title}{SEPARATOR}")
 }
 "#;
 
 #[test]
-fn a_constant_read_only_through_a_format_capture_is_not_an_island() {
-    assert_eq!(measured(CONSTANT_CAPTURED_ONLY).counts.module_islands, 0);
+fn a_constant_shared_only_through_format_captures_joins_the_functions_that_read_it() {
+    assert_eq!(measured(SEPARATOR_SHARED_BY_CAPTURE).counts.module_islands, 0);
 }
 
 #[test]
-fn a_constant_that_is_only_in_a_plain_string_is_still_an_island() {
-    let plain = CONSTANT_CAPTURED_ONLY.replace(r#"format!("{GREETING} {name}")"#, r#"format!("{{GREETING}} {name}")"#);
-    assert_eq!(measured(&plain).counts.module_islands, 1);
+fn an_escaped_brace_does_not_join_the_functions_through_a_constant() {
+    let escaped = SEPARATOR_SHARED_BY_CAPTURE.replace("{title}{SEPARATOR}", "{title}{{SEPARATOR}}");
+    assert_eq!(measured(&escaped).counts.module_islands, 1);
 }
 
 /// The two outputs of the function — the effect on `out` and the returned call — share `p` only when the capture in `argument` counts as a read of it.
