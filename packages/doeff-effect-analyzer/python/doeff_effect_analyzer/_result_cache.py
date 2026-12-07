@@ -389,6 +389,9 @@ class _Loaded:
     by_name: Mapping[str, object]
     by_file: Mapping[str, str]
     children: Mapping[str, Mapping[str, str]]
+    # The modules of each function met in this gathering (a function bound in many modules, or held
+    # by a module and by the class it defines, is walked once).
+    function_modules: dict[types.FunctionType, frozenset[str]] = dataclasses.field(default_factory=dict)
 
     def submodules(self, package: str, names: frozenset[str]) -> frozenset[str]:
         """The loaded submodules of ``package`` whose last name is one of ``names``."""
@@ -749,28 +752,38 @@ def _function_modules(function: types.FunctionType, loaded: _Loaded) -> frozense
     """The modules of a function and of the functions it wraps (``__wrapped__`` — a defk keeps its
     body there) or closes over: each one's ``__module__`` and the module of the file its code was
     compiled from."""
-    return frozenset(
+    known = loaded.function_modules.get(function)
+    if known is not None:
+        return known
+    found_here = frozenset(
         found
         for each in _functions_within(function)
         for found in (each.__module__, loaded.by_file.get(each.__code__.co_filename))
         if isinstance(found, str)
     )
+    loaded.function_modules[function] = found_here
+    return found_here
 
 
 def _functions_within(function: types.FunctionType) -> tuple[types.FunctionType, ...]:
     """A function and the functions it holds — in its ``__dict__`` (what a decorator wrapped) and in
     its closure cells — and theirs, each once."""
     reached: tuple[types.FunctionType, ...] = ()
+    seen: frozenset[int] = frozenset()
     frontier: tuple[types.FunctionType, ...] = (function,)
     while frontier:
         reached = (*reached, *frontier)
+        seen = seen | frozenset(id(each) for each in frontier)
+        # Keyed by identity (a function's equality is its identity, but a set by id is not fooled by
+        # an object standing in for one); the first of each kept, in the order found.
         frontier = tuple(
-            held
-            for each in frontier
-            for held in _held_functions(each)
-            if not any(held is seen for seen in reached)
+            {
+                id(held): held
+                for each in frontier
+                for held in _held_functions(each)
+                if id(held) not in seen
+            }.values()
         )
-        frontier = tuple(held for index, held in enumerate(frontier) if not any(held is earlier for earlier in frontier[:index]))
     return reached
 
 
@@ -813,16 +826,20 @@ class _OwnCode:
 def _own_code(owner: str, package: str, namespace: Mapping[str, object]) -> _OwnCode:
     """The names and imports of the code the module ``owner`` (in ``package``) defines — to find the
     modules that code imports when called and the submodules it reaches through a package."""
+    # Each code object once (a function a class holds and the module binds too, a closure shared
+    # by two wrappers), by identity.
     codes = tuple(
-        code
-        for value in namespace.values()
-        for function in _defined_functions(value, owner)
-        for within in _functions_within(function)
-        for code in _codes_within(within.__code__)
+        {
+            id(code): code
+            for value in namespace.values()
+            for function in _defined_functions(value, owner)
+            for within in _functions_within(function)
+            for code in _codes_within(within.__code__)
+        }.values()
     )
     return _OwnCode(
         names=frozenset(name for code in codes for name in code.co_names),
-        imported=frozenset(found for code in codes for found in _code_imports(code, package)),
+        imported=_codes_imports(codes, package),
     )
 
 
@@ -869,13 +886,16 @@ _IMPORT_NAME_SHIFT = 2 if sys.version_info >= (3, 15) else 0
 _EXTENDED_ARG = dis.EXTENDED_ARG
 
 
-def _code_imports(code: types.CodeType, package: str) -> frozenset[str]:
-    """The modules one code object imports and the dotted module names it holds as strings. An
-    import names its module by its argument (an index into ``co_names``), read from the code's bytes
-    without decoding every instruction; a relative one (its depth is not read) may name the module
-    under ``package`` or under any package above it."""
-    dotted = frozenset(const for const in code.co_consts if isinstance(const, str) and _is_dotted_name(const))
-    names = frozenset(code.co_names[index] for index in _import_arguments(code.co_code))
+def _codes_imports(codes: tuple[types.CodeType, ...], package: str) -> frozenset[str]:
+    """The modules the code objects of one module import and the dotted module names they hold as
+    strings. An import names its module by its argument (an index into ``co_names``), read from the
+    code's bytes without decoding every instruction; a relative one (its depth is not read) may name
+    the module under ``package`` or under any package above it (the packages above are worked out
+    once for the module, not for each code object)."""
+    dotted = frozenset(
+        const for code in codes for const in code.co_consts if isinstance(const, str) and _is_dotted_name(const)
+    )
+    names = frozenset(code.co_names[index] for code in codes for index in _import_arguments(code.co_code))
     ancestors = tuple(package.rsplit(".", depth)[0] for depth in range(package.count(".") + 1)) if package else ()
     relative = frozenset(f"{ancestor}.{name}" for ancestor in ancestors for name in names)
     return dotted | names | relative
