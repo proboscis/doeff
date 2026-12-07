@@ -147,8 +147,33 @@ class _Received:
     cls: _ByName
 
 
+@dataclass(frozen=True)
+class _Struct:
+    """A frozen record by its class and the portable names of its fields (``pe._Valued``)."""
+
+    cls: _ByName
+    fields: tuple[tuple[str, "_Portable"], ...]
+
+
+@dataclass(frozen=True)
+class _Seq:
+    """A tuple by the portable names of its items (``pe._Valued``)."""
+
+    items: tuple["_Portable", ...]
+
+
+@dataclass(frozen=True)
+class _SlotOf:
+    """A class's slot descriptor (``Cls.attr`` of a class with ``__slots__``)."""
+
+    cls: _ByName
+    attr: str
+
+
 # The portable identity of a bound value (what names a read across processes).
-_Portable = _ByName | None | _InstanceOf | _FieldOf | _OneOf | _WrittenId | _Received
+_Portable = (
+    _ByName | None | _InstanceOf | _FieldOf | _OneOf | _WrittenId | _Received | pe._Literal | _Struct | _Seq | _SlotOf
+)
 
 
 @dataclass(frozen=True)
@@ -199,7 +224,7 @@ def _name(obj: object) -> _ByName | None:
             published = getattr(published, part, None)
         if published is not None and pe._function_of(published) is obj:
             return _ByName(obj.__module__, obj.__qualname__, unwrap=True)
-    raise _Unnamed(repr(obj))
+    raise _Unnamed(f"{type(obj).__module__}.{type(obj).__qualname__}")
 
 
 def _named(name: _ByName | None) -> object:
@@ -276,7 +301,29 @@ def _portable(value: object) -> _Portable:
         case pe.ReceivedEffect(cls=cls):
             return _Received(_required(_name(cls)))
         case _:
-            return _name(value)
+            return _by_value(value)
+
+
+def _by_value(value: object) -> _Portable:
+    """A value that is not one the reader made: a constant by value, a frozen record or a tuple by
+    its parts, a slot descriptor by its class, else by the name that finds it."""
+    literal = pe._literal_of(value)
+    if literal is not None:
+        return literal
+    try:
+        if type(value) is tuple:
+            return _Seq(tuple(_portable(each) for each in value))  # type: ignore[union-attr]
+        if pe.is_value_record(value):
+            return _Struct(
+                _required(_name(type(value))),
+                tuple((field.name, _portable(getattr(value, field.name))) for field in dataclasses.fields(value)),  # type: ignore[arg-type]
+            )
+    except _Unnamed:
+        pass  # a part has no name: the value itself may have one
+    if isinstance(value, types.MemberDescriptorType):
+        owner = value.__objclass__
+        return _SlotOf(_required(_name(owner)), value.__name__)
+    return _name(value)
 
 
 def _required(name: _ByName | None) -> _ByName:
@@ -327,7 +374,7 @@ def _identity_here(portable: _Portable) -> pe._Identity:
         case _Received():
             raise _Unresolvable("a clause's received effect: its identity is the object's own")
         case _:
-            return pe._Identity(pe._IdentityKind.OBJECT, id(_named(portable)))
+            return pe._identity(_value_here(portable))
 
 
 def _value_here(portable: _Portable) -> object:
@@ -341,8 +388,32 @@ def _value_here(portable: _Portable) -> object:
             return pe._Candidates(tuple(_named(each) for each in values), sequence)
         case _WrittenId() | _Received():
             raise _Unresolvable("a value made by a read outside a summary's facts")
+        case pe._Literal(value=key):
+            return pe._literal_value(key)
+        case _Seq(items=items):
+            return tuple(_value_here(each) for each in items)
+        case _Struct(cls=cls, fields=fields):
+            return _rebuilt(_named(cls), {name: _value_here(each) for name, each in fields})
+        case _SlotOf(cls=cls, attr=attr):
+            found = vars(_named(cls)).get(attr)
+            if not isinstance(found, types.MemberDescriptorType):
+                raise _Unresolvable(f"no slot {attr}")
+            return found
         case _:
             return _named(portable)
+
+
+def _rebuilt(cls: object, fields: dict[str, object]) -> object:
+    """An instance of the frozen record ``cls`` with ``fields`` (set as a frozen dataclass sets them,
+    without running ``__init__``: the record was made once already)."""
+    if not isinstance(cls, type) or not dataclasses.is_dataclass(cls):
+        raise _Unresolvable(f"{cls!r} is no longer a record")
+    if {field.name for field in dataclasses.fields(cls)} != set(fields):
+        raise _Unresolvable(f"{cls.__qualname__}'s fields changed")
+    made = object.__new__(cls)
+    for name, value in fields.items():
+        object.__setattr__(made, name, value)
+    return made
 
 
 # --------------------------------------------------------------------------- records
@@ -762,6 +833,12 @@ def _names_in(portable: _Portable) -> tuple[_ByName, ...]:
             return tuple(each for each in values if each is not None)
         case _WrittenId(bindings=bindings):
             return tuple(name for _, each in bindings for name in _names_in(each))
+        case _Struct(cls=cls, fields=fields):
+            return (cls, *(name for _, each in fields for name in _names_in(each)))
+        case _Seq(items=items):
+            return tuple(name for each in items for name in _names_in(each))
+        case _SlotOf(cls=cls):
+            return (cls,)
         case _:
             return ()
 
@@ -1049,6 +1126,8 @@ class Tally:
     unencodable: int = 0
     order: int = 0
     unwritable: int = 0
+    # Analyses set aside because a kept read no longer fit (``Stale``) and read again without the store.
+    stale: int = 0
 
 
 @dataclass
@@ -1134,12 +1213,28 @@ def last_tally() -> Tally | None:
     return _LAST[-1] if _LAST else None
 
 
+def _resolved(bound: pe._Bound) -> pe._Bound:
+    """``bound`` with each pending value read again."""
+    if not any(isinstance(b.value, pe._Pending) for b in bound.bindings):
+        return bound
+    return pe._Bound(
+        tuple(
+            pe.Binding(b.name, b.value.resolve() if isinstance(b.value, pe._Pending) else b.value)
+            for b in bound.bindings
+        )
+    )
+
+
 class Session:
     """The read-summary store of one analysis (``_program_effects.ReadStore``)."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
         self.tally = Tally()
+        # Why the analysis was set aside and read again without the store (``set_aside``).
+        self._mut_set_aside: tuple[str, ...] = ()
+        # What had no name, by kind (the reads that are read every time — reported).
+        self._mut_not_named: dict[str, int] = {}
         self._files: dict[str, _ModuleReads | None] = {}
         self._tables: dict[str, _Table | None] = {}
         self._open: list[_Frame] = []
@@ -1151,6 +1246,9 @@ class Session:
         self._contexts: dict[int, tuple[Mapping[Any, Any], frozenset[_Probe] | None]] = {}
         self._why: dict[tuple[pe._Reader, pe._ReadKey], str] = {}
         self._mut_corrupt: frozenset[str] = frozenset()
+        # The reads being read again to give a pending value (``materialize``): one reached again
+        # while it is read again has no real value to give.
+        self._mut_materializing: dict[tuple[pe._Reader, pe._ReadKey], pe._Facts] = {}
         # The reads read in full or again here and why (named only when a report is asked for).
         self._reporting = bool(env_places.read_summary_report_setting())
         self.again: list[tuple[str, str]] = []
@@ -1167,7 +1265,8 @@ class Session:
         """The facts of the read from its summary, when one fits here (else None: it is read)."""
         try:
             name = _portable_read(function, bound)
-        except _Unnamed:
+        except _Unnamed as error:
+            self._why_not_named(error)
             self._miss(reader, key, "unnamed")
             return None
         found = self._module_reads(function.__module__)
@@ -1203,16 +1302,18 @@ class Session:
         self._miss(reader, key, "changed:" + ",".join(changed))
         return None
 
-    def materialized(self, bound: pe._Bound) -> pe._Bound:
-        """``bound`` with each pending value read again (a callee read in full needs real values)."""
+    def materialized(self, reader: pe._Reader, key: pe._ReadKey, bound: pe._Bound) -> pe._Bound:
+        """``bound`` with each pending value read again (a callee read in full needs real values).
+        The read ``key`` counts as under way meanwhile: reading a pending value again may reach it,
+        and what reaches it sees part of its facts (``reused``)."""
         if not any(isinstance(b.value, pe._Pending) for b in bound.bindings):
             return bound
-        return pe._Bound(
-            tuple(
-                pe.Binding(b.name, b.value.resolve() if isinstance(b.value, pe._Pending) else b.value)
-                for b in bound.bindings
-            )
-        )
+        place = (reader, key)
+        self._open_keys.add(place)
+        try:
+            return _resolved(bound)
+        finally:
+            self._open_keys.discard(place)
 
     @contextlib.contextmanager
     def reading(
@@ -1293,14 +1394,29 @@ class Session:
         place = (origin.reader, origin.key)
         facts = self._real.get(place)
         if facts is None:
-            bound = self.materialized(origin.bound)
+            under_way = self._mut_materializing.get(place)
+            if under_way is not None:
+                # Reached again while it is read again: the value is there when the body read so
+                # far wrote it (a read in full sees the same part of its facts).
+                self.order_dependent()
+                try:
+                    return _follow(under_way, path)
+                except Stale as error:
+                    raise Stale(f"{_text_of(origin.function, origin.bound)} read again while it is read again") from error
             facts = pe._Facts()
+            self._mut_materializing = {**self._mut_materializing, place: facts}
             token = handler_effects._READING.set(origin.reading)
             try:
-                with origin.reader.lock:
-                    origin.reader.read_into(origin.function, bound, facts)
+                bound = _resolved(origin.bound)
+                self._open_keys.add(place)
+                try:
+                    with origin.reader.lock, origin.reader.reading_again(origin.key, facts):
+                        origin.reader.read_into(origin.function, bound, facts)
+                finally:
+                    self._open_keys.discard(place)
             finally:
                 handler_effects._READING.reset(token)
+                self._mut_materializing = {k: v for k, v in self._mut_materializing.items() if k != place}
             self._real[place] = facts
             self.tally.materialized += 1
             if self._reporting:
@@ -1332,8 +1448,9 @@ class Session:
                 shared = encoder.shared()
                 for value in (done.function, *(b.value for b in done.bound.bindings)):
                     encoder.modules.update(each.module for each in _names_in(_portable(value)))
-            except (_Unnamed, Stale):
+            except (_Unnamed, Stale) as error:
                 self.tally.unencodable += 1
+                self._why_not_named(error)
                 continue
             encoded.append(
                 (
@@ -1477,6 +1594,19 @@ class Session:
         self._contexts[id(reading)] = (reading, probes)
         return probes
 
+    def _why_not_named(self, error: Exception) -> None:
+        """Count what a read or its facts held that has no name (for the report)."""
+        if self._reporting:
+            text = str(error)
+            self._mut_not_named = {**self._mut_not_named, text: self._mut_not_named.get(text, 0) + 1}
+
+    def set_aside(self, error: Exception) -> None:
+        """Note that the analysis read with this session was set aside (``error`` a ``Stale``) and is
+        read again without it."""
+        self.tally.stale += 1
+        self._mut_set_aside = (*self._mut_set_aside, str(error))
+        _LOG.info("read summaries set aside: %s", error)
+
     def _report(self) -> None:
         """Log the tally and append it (with the reads read in full and why) to the report file."""
         _LAST.append(self.tally)
@@ -1484,7 +1614,7 @@ class Session:
         target = env_places.read_summary_report_setting()
         if not target:
             return
-        line = json.dumps({"tally": dataclasses.asdict(self.tally), "again": self.again}, ensure_ascii=False)
+        line = json.dumps({"tally": dataclasses.asdict(self.tally), "set_aside": self._mut_set_aside, "not_named": self._mut_not_named, "again": self.again}, ensure_ascii=False)
         with contextlib.suppress(OSError), open(target, "a", encoding="utf-8") as out:
             out.write(line + "\n")
 

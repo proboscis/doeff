@@ -113,6 +113,18 @@ def runs(program):
 @do
 def picks(table):
     return (yield runs(table["program"]()))
+
+
+@do
+def tagged(name, sizes):
+    yield Pong()
+    return (name, sizes)
+
+
+@do
+def nest(program):
+    yield Pong()
+    return (yield nest(runs(program)))
 """
 
 JOBS_PY = """\
@@ -124,7 +136,8 @@ from {pkg}.effects import Ping
 from {pkg}.handlers import two_clauses
 from {pkg}.leaf import leaf
 from {pkg}.other import other
-from {pkg}.runner import picks, runs
+from {pkg}.runner import nest, picks, runs, tagged
+from {pkg}.specs import SPECS, Slotted
 
 TABLE = {"program": other}
 
@@ -147,9 +160,43 @@ def job():
     yield Spawn(other())
     yield other()
     yield uses_table()
+
+
+@do
+def constants():
+    yield tagged("a name", (1, 2.5))
+
+
+@do
+def records():
+    yield tagged(SPECS[1], (SPECS[0], Slotted.name))
+
+
+@do
+def looping():
+    yield nest(leaf())
+"""
+
+SPECS_PY = """\
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Spec:
+    name: str
+    size: int
+
+
+@dataclass(frozen=True, slots=True)
+class Slotted:
+    name: str
+
+
+SPECS = (Spec("a", 1), Spec("b", 2))
 """
 
 FILES = {
+    "specs.py": SPECS_PY,
     "effects.py": EFFECTS_PY,
     "far.py": FAR_PY,
     "leaf.py": LEAF_PY,
@@ -209,18 +256,18 @@ def reads(monkeypatch: pytest.MonkeyPatch) -> Iterator[Reads]:
     yield counted
 
 
-def check(pkg: str, *, result_cache: bool = True) -> Coverage:
-    """The coverage check of the package's job (carried Programs folded in where they run)."""
+def check(pkg: str, *, result_cache: bool = True, target: str = "job") -> Coverage:
+    """The coverage check of the package's ``target`` (carried Programs folded in where they run)."""
     jobs = importlib.import_module(f"{pkg}.jobs")
-    asked = CheckCoverage(jobs.job, fold=FoldCarried(declared=True))
+    asked = CheckCoverage(getattr(jobs, target), fold=FoldCarried(declared=True))
     return run(effect_analysis(result_cache=result_cache)(asked))
 
 
-def unkept(pkg: str, monkeypatch: pytest.MonkeyPatch) -> Coverage:
+def unkept(pkg: str, monkeypatch: pytest.MonkeyPatch, *, target: str = "job") -> Coverage:
     """The answer of a check that keeps nothing (``DOEFF_EFFECT_ANALYZER_RESULT_CACHE=off``)."""
     with monkeypatch.context() as off:
         off.setenv("DOEFF_EFFECT_ANALYZER_RESULT_CACHE", "off")
-        return check(pkg)
+        return check(pkg, target=target)
 
 
 def forget_answers(cache_dir: Path) -> None:
@@ -370,3 +417,50 @@ def test_a_kept_name_that_no_longer_resolves_reads_that_read_again(
     assert reads["other.other"] >= 1
     assert reads["leaf.leaf"] == 0
     assert tally().unresolvable >= 1
+
+
+def test_a_restored_program_argument_stops_a_recursion_where_the_real_one_does(
+    cache_dir: Path, pkg: str, reads: Reads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # nest(body) calls nest(runs(body)): the reader binds the Program written there once and stops at
+    # the place it was written again (``_recurs``, by place while a store is asked — a pending value
+    # names the same places). Its reads reach a read in progress, so none is kept; the check after a
+    # change reads no more of them than one that keeps nothing.
+    reads.restart()
+    expected = unkept(pkg, monkeypatch, target="looping")
+    real = reads["runner.nest"]
+    check(pkg, target="looping")
+    touch(pkg, "jobs")
+    reads.restart()
+
+    assert check(pkg, target="looping") == expected
+    assert reads["runner.nest"] <= real
+
+
+def test_a_read_bound_to_constants_is_restored(
+    cache_dir: Path, pkg: str, reads: Reads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A string, a number, a tuple of them: named by value, so another process finds the read again.
+    expected = unkept(pkg, monkeypatch, target="constants")
+    check(pkg, target="constants")
+    forget_answers(cache_dir)
+    reads.restart()
+
+    assert check(pkg, target="constants") == expected
+    assert reads["runner.tagged"] == 0
+    assert tally().unnamed == 0
+
+
+def test_a_read_bound_to_frozen_records_is_restored(
+    cache_dir: Path, pkg: str, reads: Reads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A frozen record no name finds (an element of a module's tuple), a tuple of them and a slot:
+    # named by their parts, rebuilt equal in another process.
+    expected = unkept(pkg, monkeypatch, target="records")
+    check(pkg, target="records")
+    forget_answers(cache_dir)
+    reads.restart()
+
+    assert check(pkg, target="records") == expected
+    assert reads["runner.tagged"] == 0
+    assert tally().unnamed == 0

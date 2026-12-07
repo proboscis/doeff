@@ -172,6 +172,8 @@ class ReadSession(ReadStore, Protocol):
 
     def stale(self) -> type[Exception]: ...
 
+    def set_aside(self, error: Exception) -> None: ...
+
 
 def cached_result(
     identity: tuple[str, ...] | None,
@@ -228,7 +230,8 @@ def _computed_with(session: ReadSession | None, compute: Callable[[], T]) -> "So
     try:
         with reading_with(session):
             return reading_sources(compute)
-    except session.stale():
+    except session.stale() as error:
+        session.set_aside(error)
         return reading_sources(compute)
 
 

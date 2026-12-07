@@ -68,6 +68,7 @@ import ast
 import collections
 import contextlib
 import contextvars
+import dataclasses
 import functools
 import hashlib
 import importlib
@@ -1490,6 +1491,8 @@ class _IdentityKind(Enum):
     BUILT_FIELD = "built-field"  # a field of a value taken apart where its builder is read
     INSTANCE = "instance"  # an instance of a class
     CANDIDATES = "candidates"  # values a name may hold, read from a statically known tuple
+    LITERAL = "literal"  # a constant (a string, a number, a tuple of them): by its value
+    VALUE = "value"  # a frozen record or a tuple, hashable: by its value (``_Valued``)
     OBJECT = "object"  # any other object, by id
 
 
@@ -1505,6 +1508,82 @@ class _Place:
 
 
 @dataclass(frozen=True)
+class _Literal:
+    """A constant value by what it is (``_literal_of``): the type's name and the value, a tuple's
+    elements each so. A function read with an equal constant reads the same, so equal constants
+    name one read — in this process and in another (the read-summary store names it so)."""
+
+    value: object
+
+
+# The types whose values are constants named by value (exactly these types — not a subclass).
+_LITERAL_TYPES = (str, bytes, int, float, bool, complex)
+
+
+def _literal_of(value: object) -> "_Literal | None":
+    """``value`` as a constant named by value, or None when it is not one."""
+    key = _literal_key(value)
+    return None if key is None else _Literal(key)
+
+
+def _literal_key(value: object) -> object:
+    """The hashable key of a constant (None when ``value`` is not one)."""
+    if type(value) in _LITERAL_TYPES:
+        return (type(value).__name__, value)
+    if type(value) is tuple:
+        keys = tuple(_literal_key(each) for each in value)  # type: ignore[union-attr]
+        return None if any(each is None for each in keys) else ("tuple", keys)
+    return None
+
+
+def _literal_value(key: object) -> object:
+    """The constant a key names (``_literal_key``'s inverse)."""
+    kind, value = key  # type: ignore[misc]
+    if kind == "tuple":
+        return tuple(_literal_value(each) for each in value)  # type: ignore[union-attr]
+    return value
+
+
+@dataclass(frozen=True, eq=False)
+class _Valued:
+    """A value compared by what it holds (``_valued_of``): a frozen dataclass's instance or a tuple,
+    hashable. A function read with an equal value reads the same (the reader reads its fields by
+    value), so equal values name one read — and a record restored from a summary, rebuilt equal,
+    names the read the record it stands for named."""
+
+    value: object
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, _Valued)
+            and type(self.value) is type(other.value)
+            and bool(self.value == other.value)
+        )
+
+    def __hash__(self) -> int:
+        return hash((type(self.value), self.value))
+
+
+def is_value_record(value: object) -> bool:
+    """Whether ``value`` is an instance of a frozen dataclass that compares by its fields."""
+    if isinstance(value, type) or not dataclasses.is_dataclass(value):
+        return False
+    params = type(value).__dataclass_params__  # type: ignore[attr-defined]
+    return bool(params.frozen and params.eq)
+
+
+def _valued_of(value: object) -> "_Valued | None":
+    """``value`` compared by value when it is a hashable frozen record or tuple, else None."""
+    if type(value) is not tuple and not is_value_record(value):
+        return None
+    try:
+        hash(value)
+    except TypeError:
+        return None
+    return _Valued(value)
+
+
+@dataclass(frozen=True)
 class _Identity:
     """A hashable identity for a bound value (bound objects need not be hashable).
 
@@ -1513,7 +1592,7 @@ class _Identity:
     one place is one node, so within a process the two name the same values alike."""
 
     kind: _IdentityKind
-    ident: "int | _Place"
+    ident: "int | _Place | _Literal | _Valued"
     bindings: "_BindingsKey | None" = None
 
 
@@ -1568,13 +1647,35 @@ class _Bound:
         return _BindingsKey(frozenset(_KeyEntry(b.name, _identity(b.value)) for b in self.bindings))
 
     @functools.cached_property
-    def written(self) -> frozenset[int]:
+    def written(self) -> "frozenset[int | _Place]":
         """The places (by node) the Program arguments bound here were written at, with the places
         their own scopes were bound from — the chain of callers a Program argument came through
-        (``_recurs``)."""
+        (``_recurs``). A restored read's pending value (``_Pending``) gives the same places from its
+        identity, so a body read under it stops the same recursion the real value would."""
         return frozenset().union(
-            *(b.value.written for b in self.bindings if isinstance(b.value, _PROGRAM_VALUES))
+            *(b.value.written for b in self.bindings if isinstance(b.value, _PROGRAM_VALUES)),
+            *(_identity_written(b.value.identity) for b in self.bindings if isinstance(b.value, _Pending)),
         )
+
+
+# The identity kinds of the values ``_Bound.written`` follows (``_PROGRAM_VALUES``).
+_WRITTEN_KINDS = frozenset(
+    {
+        _IdentityKind.PROGRAM,
+        _IdentityKind.PROGRAM_SEQUENCE,
+        _IdentityKind.PROGRAM_ELEMENT,
+        _IdentityKind.LOCAL_FUNCTION,
+    }
+)
+
+
+def _identity_written(identity: _Identity) -> "frozenset[int | _Place]":
+    """The places a written value's identity names: its own and those of the written values its
+    scope was bound to — what ``written`` of the value it stands for holds."""
+    if identity.kind not in _WRITTEN_KINDS:
+        return frozenset()
+    inner = identity.bindings.entries if identity.bindings is not None else frozenset()
+    return frozenset({identity.ident}).union(*(_identity_written(entry.identity) for entry in inner))
 
 
 _NO_BINDINGS = _Bound()
@@ -1600,9 +1701,9 @@ class _ProgramArg:
         return self.expr
 
     @functools.cached_property
-    def written(self) -> frozenset[int]:
+    def written(self) -> "frozenset[int | _Place]":
         """Its place and the places its scope was bound from."""
-        return self.scope.bound.written | {id(self.place)}
+        return self.scope.bound.written | {_written_at(self.place, self.scope)}
 
 
 @dataclass(frozen=True, eq=False)
@@ -1634,9 +1735,9 @@ class _ProgramSeq:
         return self.expr
 
     @functools.cached_property
-    def written(self) -> frozenset[int]:
+    def written(self) -> "frozenset[int | _Place]":
         """Its place and the places its scope was bound from."""
-        return self.scope.bound.written | {id(self.place)}
+        return self.scope.bound.written | {_written_at(self.place, self.scope)}
 
 
 @dataclass(frozen=True, eq=False)
@@ -1648,7 +1749,7 @@ class _ProgramAnyOf:
     sequence: _ProgramSeq
 
     @property
-    def written(self) -> frozenset[int]:
+    def written(self) -> "frozenset[int | _Place]":
         """The sequence's places."""
         return self.sequence.written
 
@@ -1673,9 +1774,9 @@ class _LocalFunction:
         return self.node
 
     @functools.cached_property
-    def written(self) -> frozenset[int]:
+    def written(self) -> "frozenset[int | _Place]":
         """Its place and the places its scope was bound from."""
-        return self.scope.bound.written | {id(self.place)}
+        return self.scope.bound.written | {_written_at(self.place, self.scope)}
 
 
 @dataclass(frozen=True, eq=False)
@@ -1851,6 +1952,9 @@ def _identity(value: Imported) -> _Identity:
     written = _written_identity(value)
     if written is not None:
         return written
+    literal = _literal_of(value)
+    if literal is not None:
+        return _Identity(_IdentityKind.LITERAL, literal)
     match value:
         case _Pending(identity=identity):
             return identity
@@ -1863,6 +1967,9 @@ def _identity(value: Imported) -> _Identity:
         case _Candidates(ident=ident):
             return _Identity(_IdentityKind.CANDIDATES, ident)
         case _:
+            valued = _valued_of(value)
+            if valued is not None:
+                return _Identity(_IdentityKind.VALUE, valued)
             return _Identity(_IdentityKind.OBJECT, id(value))
 
 
@@ -1928,7 +2035,7 @@ class ReadStore(typing.Protocol):
 
     def restore(self, reader: "_Reader", key: "_ReadKey", function: types.FunctionType, bound: "_Bound") -> "_Facts | None": ...
 
-    def materialized(self, bound: "_Bound") -> "_Bound": ...
+    def materialized(self, reader: "_Reader", key: "_ReadKey", bound: "_Bound") -> "_Bound": ...
 
     def reading(
         self, reader: "_Reader", key: "_ReadKey", function: types.FunctionType, bound: "_Bound", facts: "_Facts"
@@ -1951,12 +2058,25 @@ _READ_STORE: contextvars.ContextVar[ReadStore | None] = contextvars.ContextVar(
 
 @contextlib.contextmanager
 def reading_with(store: ReadStore | None) -> Iterator[None]:
-    """Read with ``store`` asked (``None``: with none)."""
+    """Read with ``store`` asked (``None``: with none).
+
+    A pending value a restored read binds is read again where it was written (``ReadStore.materialized``),
+    and the read it was written in may bind one of its own: a chain of callers read again, as deep as
+    the chain of calls it came down, each level a few more frames than a read in full takes. The
+    recursion limit is raised to ``_STORE_RECURSION_LIMIT`` while a store is asked."""
     token = _READ_STORE.set(store)
+    limit = sys.getrecursionlimit()
+    if store is not None and limit < _STORE_RECURSION_LIMIT:
+        sys.setrecursionlimit(_STORE_RECURSION_LIMIT)
     try:
         yield
     finally:
+        sys.setrecursionlimit(limit)
         _READ_STORE.reset(token)
+
+
+# The recursion limit while a read-summary store is asked (``reading_with``).
+_STORE_RECURSION_LIMIT = 20_000
 
 
 def _order_dependent() -> None:
@@ -3359,7 +3479,7 @@ def _recurs(value: "_ProgramArg | _ProgramSeq | _LocalFunction") -> bool:
     it is: the number of places is finite. (Before, a fixed depth of 4 stopped it, and the production
     job foundation's chain of wrappers — foundation, host, its inside, the pool split, the cluster
     handlers)"""
-    return id(value.place) in value.scope.bound.written
+    return _written_at(value.place, value.scope) in value.scope.bound.written
 
 
 def _program_sequence(expr: ast.expr, scope: _Scope) -> _ProgramSeq | None:
@@ -3933,15 +4053,32 @@ class _Reader:
             if restored is not None:
                 self._facts[key] = restored
                 return restored
-            bound = store.materialized(bound)
         facts = _Facts()
         self._facts[key] = facts  # recursion sees an (empty) entry, not a loop
         if store is None:
             self.read_into(function, bound, facts)
         else:
+            # After the entry: reading a pending value again (the read it was written in) may reach
+            # this read again, which sees the entry as a read in full would.
+            bound = store.materialized(self, key, bound)
             with store.reading(self, key, function, bound, facts):
                 self.read_into(function, bound, facts)
         return facts
+
+    @contextlib.contextmanager
+    def reading_again(self, key: _ReadKey, facts: _Facts) -> Iterator[None]:
+        """Read ``key`` again into ``facts`` (a store reads a restored read again for a value it
+        holds): meanwhile ``key`` holds ``facts``, the entry a read in full under way has, so a read
+        that reaches it sees what a read in full would, not the restored facts."""
+        kept = self._facts.get(key)
+        self._facts[key] = facts
+        try:
+            yield
+        finally:
+            if kept is None:
+                self._facts.pop(key, None)
+            else:
+                self._facts[key] = kept
 
     def read_into(self, function: types.FunctionType, bound: _Bound, facts: _Facts) -> None:
         """Read ``function``'s body with ``bound`` into ``facts`` (what ``facts`` keeps once per key)."""
