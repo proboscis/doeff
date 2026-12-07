@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 from doeff_effect_analyzer import _handler_effects as handler_effects
+from doeff_effect_analyzer import _derived_cache as derived_cache
 from doeff_effect_analyzer import _program_effects as pe
 
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
@@ -159,20 +160,28 @@ def test_the_facts_read_from_the_gated_nodes_are_those_read_from_every_node(monk
     assert sum(len(facts) for facts in gated) > 800
 
 
+def chunks_of(tree: ast.Module) -> list[pe._Chunk]:
+    """The chunk of every top-level definition of ``tree``, in the order they are numbered."""
+    return [pe._derive_chunk(root) for root in pe._TREE_READING.roots(tree)]
+
+
 def test_the_defs_nested_in_a_def_are_those_the_walk_of_the_chunk_finds() -> None:
-    """``_derived`` finds the defs nested in a def among the nodes its body lists, where it walked the chunk again
-    for them (``_direct_definitions``). Over the whole corpus, the index it builds is the one built over the whole
-    tree (``_definitions_by_path``): the same paths, the same defs in the same order, each at the chunk and the
-    place the index says."""
+    """A chunk finds the defs nested in a def among the nodes its body lists, where it walked the chunk again
+    for them (``_direct_definitions``). Over the whole corpus, the paths of the chunks are the index built over
+    the whole tree (``_definitions_by_path``): the same paths, the same defs in the same order, each at the
+    place the chunk says."""
     for name, tree in corpus():
-        derived = pe._derived(tree)
+        index: dict[tuple[str, ...], list[tuple[pe._Chunk, pe._Definition]]] = {}
+        for chunk in chunks_of(tree):
+            for path, entry in chunk.paths:
+                index.setdefault(path, []).append((chunk, entry))
         by_path = pe._definitions_by_path(tree)
-        assert set(derived.index.index) == set(by_path), name
-        for path, entries in derived.index.index.items():
+        assert set(index) == set(by_path), name
+        for path, entries in index.items():
             expected = by_path[path]
             assert len(entries) == len(expected), (name, path)
-            for entry, node in zip(entries, expected, strict=True):
-                found = derived.definitions[entry.chunk][entry.position]
+            for (chunk, entry), node in zip(entries, expected, strict=True):
+                found = chunk.definitions[entry.position]
                 assert found is node, (name, path)
                 assert entry.is_class == isinstance(node, ast.ClassDef)
                 if not entry.is_class:
@@ -184,10 +193,9 @@ def test_a_chunk_holds_the_facts_and_the_body_nodes_of_every_def_the_index_names
     """What an entry is for: a process that reads the chunk finds the nodes and the facts of each def the index
     names without walking it — every def and lambda of the chunk's definitions has both."""
     for name, tree in corpus():
-        derived = pe._derived(tree)
-        for number, chunk in enumerate(derived.chunks):
-            read = pickle.loads(chunk)
-            assert len(read.definitions) == len(derived.definitions[number]), (name, number)
+        for number, chunk in enumerate(chunks_of(tree)):
+            read = pickle.loads(pickle.dumps(chunk, protocol=pickle.HIGHEST_PROTOCOL))
+            assert len(read.definitions) == len(chunk.definitions) == len(read.paths), (name, number)
             named = {id(function) for function, _ in read.body_nodes}
             with_facts = {id(function) for function, _ in read.body_facts}
             wanted = {id(node) for node in read.definitions if isinstance(node, FUNCTIONS)}
@@ -202,7 +210,7 @@ def test_a_miss_reads_the_chunks_it_has_just_built(tmp_path: Path, monkeypatch: 
     monkeypatch.setenv("DOEFF_EFFECT_ANALYZER_CACHE", str(tmp_path / "trees"))
     source = "(require doeff-hy.macros [defk])\n(defn plain [x] (+ x 1))\n(defn other [y] y)\n"
     read = pe._compile_hy(source, "/src/built.hy", "built")
-    assert isinstance(read, pe._ChunkedTree)
+    assert isinstance(read, derived_cache._ChunkedTree)
     assert isinstance(read.tree, ast.Module)
 
     def refused(*_: object) -> None:
