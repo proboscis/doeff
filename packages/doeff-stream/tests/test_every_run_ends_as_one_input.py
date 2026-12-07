@@ -132,7 +132,7 @@ def test_a_runner_cancelled_before_it_started_still_gives_its_end() -> None:
     def program():
         runner = yield Spawn(starts_then_waits("r"), priority=TaskPriority.IDLE)
         yield Cancel(runner)
-        yield _watch_cancelled(origin, mark, "r", runner)
+        yield _watch_cancelled(origin, mark, "r", runner, RunEnded)
         return (yield WaitForEvents(RunEnded, Started))
 
     (ended,) = run_on_sim(on_bus(EventBus(), "host", merge(subscribe(Started)), program()))

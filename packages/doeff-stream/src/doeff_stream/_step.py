@@ -66,6 +66,12 @@ class Run:
     all the runs of a fold count as one site. A run with a name is spawned from a frame of that name instead, so each
     kind of work the step starts is counted apart. ``None`` (the default) spawns from the fold as before. An inline
     run starts no task and does not read it.
+
+    ``ends_as`` is the type of the bus event that carries the run's end: ``RunEnded`` (``None``, the default) or a
+    subclass of it the step declares. The fold reads every subclass as ``RunEnded``; the type only lets a handler of
+    the fold's wait (``WaitForEvent``) that picks the next event by its type take the ends of chosen runs ahead of
+    the rest of the queue, the way it takes any other event type first. An inline run's end makes no trip over the
+    bus and does not read it.
     """
 
     # The declaration doeff-effect-analyzer reads: ``program`` holds the Program the fold runs (``fold`` declares in
@@ -78,6 +84,7 @@ class Run:
     priority: TaskPriority | int = TaskPriority.NORMAL
     inline: bool = False
     name: str | None = None
+    ends_as: "type[RunEnded] | None" = None
 
     def __post_init__(self) -> None:
         # Checked here, not at the Spawn: the step's mistake is named where it was made, and the replay sees it too.
@@ -91,6 +98,11 @@ class Run:
             # The name becomes the spawning frame's name: an empty one would name no site.
             raise TypeError(
                 f"Run of the key {self.key!r} takes a non-empty str name or None, got {self.name!r}"
+            )
+        if self.ends_as is not None and not (isinstance(self.ends_as, type) and issubclass(self.ends_as, RunEnded)):
+            # Another type would never be taken as the run's end: the fold would wait for it forever.
+            raise TypeError(
+                f"Run of the key {self.key!r} takes a subclass of RunEnded as ends_as or None, got {self.ends_as!r}"
             )
 
 
@@ -193,6 +205,18 @@ class Cancelled:
 
 RunEnd = Answered | Raised | Cancelled
 """The inputs the runtime makes of a run's end: exactly one per ``Run``."""
+
+
+@dataclass(frozen=True)
+class RunEnded:
+    """The bus event a run publishes when it ended (its runner, or the watcher of a cancelled run): the fold
+    ``origin`` that started it, the ``mark`` of that one run, its ``key`` and ``end``. The fold takes the events of its
+    own origin and gives the step ``end`` once per mark. A ``Run`` may name a subclass (``ends_as``) for its end."""
+
+    origin: object
+    mark: object
+    key: Hashable
+    end: RunEnd
 
 
 @dataclass(frozen=True)

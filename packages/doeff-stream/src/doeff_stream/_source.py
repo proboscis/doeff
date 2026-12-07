@@ -9,24 +9,11 @@ decides the order of the stop and answers ``Finish``) and a failed signal source
 subscribes the fold's bus handler to (``subscribed_event_handler(bus, name, inputs.event_types)``).
 """
 
-from collections.abc import Hashable
 from dataclasses import dataclass
 
 from doeff_events import SourceFailed, StopArrived, TimerFired
 
-from doeff_stream._step import Answered, Cancelled, Raised, RunEnd
-
-
-@dataclass(frozen=True)
-class RunEnded:
-    """The bus event a run publishes when it ended (its runner, or the watcher of a cancelled run): the fold
-    ``origin`` that started it, the ``mark`` of that one run, its ``key`` and ``end``. The fold takes the events of its
-    own origin and gives the step ``end`` once per mark."""
-
-    origin: object
-    mark: object
-    key: Hashable
-    end: RunEnd
+from doeff_stream._step import Answered, Cancelled, Raised, RunEnded
 
 
 _RUN_ENDS: tuple[type, ...] = (Answered, Raised, Cancelled, RunEnded)

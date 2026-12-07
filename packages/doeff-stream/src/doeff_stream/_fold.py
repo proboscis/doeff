@@ -85,6 +85,7 @@ class _Running:
     runner: Task[None]
     mark: object
     priority: int
+    ends: type[RunEnded]
     watcher: Task[None] | None = None
 
     @property
@@ -111,7 +112,7 @@ class _FoldTimer:
 
 @do
 def _reported(
-    origin: object, mark: object, key: Hashable, program: "Program[object]"
+    origin: object, mark: object, key: Hashable, program: "Program[object]", ends: type[RunEnded]
 ) -> Generator[Any, Any, None]:
     """The runner: run ``program`` and publish how it ended. Every exception it raises — its own, or
     ``TaskCancelledError`` for a cancel — is caught here, so a runner that reaches its publish publishes once. (Not
@@ -122,7 +123,7 @@ def _reported(
         end: RunEnd = Raised(key, error)
     else:
         end = Answered(key, value)
-    yield Publish(RunEnded(origin, mark, key, end))
+    yield Publish(ends(origin, mark, key, end))
 
 
 def _launch(spawn: Spawn) -> Generator[Any, Any, Task[None]]:
@@ -156,7 +157,7 @@ def _inline(key: Hashable, program: "Program[object]") -> Generator[Any, Any, Ru
 
 @do
 def _watch_cancelled(
-    origin: object, mark: object, key: Hashable, runner: Task[None]
+    origin: object, mark: object, key: Hashable, runner: Task[None], ends: type[RunEnded]
 ) -> Generator[Any, Any, None]:
     """Wait for the cancelled ``runner`` and publish its end when its task ended cancelled. A runner cancelled before
     it started, or again at its publish, published nothing; one that published ended cancelled all the same, and the
@@ -165,7 +166,7 @@ def _watch_cancelled(
     try:
         yield Wait(runner)
     except Exception as error:  # the runner catches its program's errors: this is its cancel
-        yield Publish(RunEnded(origin, mark, key, Raised(key, error)))
+        yield Publish(ends(origin, mark, key, Raised(key, error)))
 
 
 def _as_step_input(ended: RunEnded, running: _Running) -> RunEnd:
@@ -355,18 +356,19 @@ def fold(folded: "Fold[S, A]") -> Generator[Any, Any, A]:
                 match effect:
                     case Run(key=key, program=program, inline=True):
                         inline_ends.append((yield _inline(key, program)))
-                    case Run(key=key, program=program, priority=priority, name=name):
+                    case Run(key=key, program=program, priority=priority, name=name, ends_as=ends_as):
                         mark = object()
-                        spawn = Spawn(_reported(origin, mark, key, program), priority=priority)
+                        ends = RunEnded if ends_as is None else ends_as
+                        spawn = Spawn(_reported(origin, mark, key, program, ends), priority=priority)
                         runner = yield (spawn if name is None else _launcher(name)(spawn))
-                        running[key] = _Running(runner, mark, priority)
+                        running[key] = _Running(runner, mark, priority, ends)
                     case CancelRun(key=key):
                         entry = running.get(key)
                         if entry is not None and not entry.cancelled:
                             yield Cancel(entry.runner)
                             # At the run's priority: a watcher below its runner would hold the end behind lower work.
                             watcher = yield Spawn(
-                                _watch_cancelled(origin, entry.mark, key, entry.runner),
+                                _watch_cancelled(origin, entry.mark, key, entry.runner, entry.ends),
                                 priority=entry.priority,
                             )
                             running[key] = replace(entry, watcher=watcher)
