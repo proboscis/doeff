@@ -4,8 +4,6 @@ from importlib import import_module
 from typing import TYPE_CHECKING
 
 from ._effects import (
-    SENDING_HOLD_SECONDS,
-    SENDING_RENEW_SECONDS,
     AckAnnouncement,
     Announce,
     Announcement,
@@ -81,8 +79,6 @@ from ._handlers import (
 )
 
 __all__ = [
-    "SENDING_HOLD_SECONDS",
-    "SENDING_RENEW_SECONDS",
     "AckAnnouncement",
     "Announce",
     "Announcement",

@@ -14,8 +14,6 @@ import pytest
 from doeff_core_effects import CompletePromise, CreatePromise, Spawn, Wait
 from doeff_time import WaitWithin
 from doeff_events import (
-    SENDING_HOLD_SECONDS,
-    SENDING_RENEW_SECONDS,
     EventBus,
     HoldSending,
     LeaveHandover,
@@ -33,6 +31,7 @@ from doeff_events import (
     notice_events_handler,
     subscribed_event_handler,
 )
+from doeff_events._effects.notices import SENDING_HOLD_SECONDS, SENDING_RENEW_SECONDS
 from doeff_events._notice_laws import LawNote, law_routes
 from events_test_support import patient_notice_events
 from notice_law_support import PATIENCE_SECONDS, PREFIX, run_on_virtual_clock
