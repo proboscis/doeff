@@ -1448,6 +1448,7 @@ class _IdentityKind(Enum):
     RECEIVED_FIELD = "received-field"  # a field of a clause's received effect
     BUILT_FIELD = "built-field"  # a field of a value taken apart where its builder is read
     INSTANCE = "instance"  # an instance of a class
+    CANDIDATES = "candidates"  # values a name may hold, read from a statically known tuple
     OBJECT = "object"  # any other object, by id
 
 
@@ -1660,6 +1661,35 @@ class _Captured:
     field: str | int
 
 
+@dataclass(frozen=True, eq=False)
+class _Candidates:
+    """The values a name may hold, found by reading a pure Program function that picks them out
+    of a tuple the module fixes (a record's tuple field — ``(next (gfor part rec.parts :if
+    (isinstance part T) part.fn) None)``): the callables the tuple's elements hold.  A choice
+    (``sequence`` False) is one of ``values``; a sequence (``tuple(…)`` of the picked elements)
+    is walked by a callee, each element being one of ``values``.  Where the reader cannot decide
+    which elements a test lets through it keeps all of them — an over-approximation, so what any
+    candidate performs is read — and a value it cannot read makes the whole answer unknown."""
+
+    values: tuple[Any, ...]
+    sequence: bool = False
+
+    def attribute(self, attr: str) -> "Imported":
+        """``attr`` of each value (a value without it cannot be the one used)."""
+        found = tuple(getattr(value, attr) for value in self.values if hasattr(value, attr))
+        return _Candidates(_distinct(found))
+
+    @functools.cached_property
+    def ident(self) -> int:
+        """Equal candidates are read once: the values' ids (the values live as long as this does)."""
+        return hash((self.sequence, tuple(id(value) for value in self.values)))
+
+
+def _distinct(values: Iterable[Any]) -> tuple[Any, ...]:
+    """``values`` without repeats of the same object, in order."""
+    return tuple({id(value): value for value in values}.values())
+
+
 _PROGRAM_VALUES =(_ProgramArg, _ProgramSeq, _ProgramAnyOf, _LocalFunction)
 
 
@@ -1772,6 +1802,8 @@ def _identity(value: Imported) -> _Identity:
             return _Identity(_IdentityKind.BUILT_FIELD, hash(value))
         case _Instance(cls=cls):
             return _Identity(_IdentityKind.INSTANCE, id(cls))
+        case _Candidates(ident=ident):
+            return _Identity(_IdentityKind.CANDIDATES, ident)
         case _:
             return _Identity(_IdentityKind.OBJECT, id(value))
 
@@ -1868,6 +1900,8 @@ class _Scope:
                 return ReceivedField(base.cls, expr.attr)
             if isinstance(base, _Instance):
                 return _instance_attribute(base, expr.attr)
+            if isinstance(base, _Candidates):
+                return base.attribute(expr.attr)
             if base is not UNBOUND and hasattr(base, expr.attr):
                 return getattr(base, expr.attr)
         if isinstance(expr, ast.Call):
@@ -1940,6 +1974,22 @@ class _Scope:
             return element if isinstance(element, (_ProgramArg, _ProgramAnyOf)) else UNBOUND
         return UNBOUND
 
+    def _picked_value(self, name: str) -> Imported:
+        """A local bound once to the answer of a pure Program function (``(<- admit (admit-of
+        answerers))``): what that function returns, read with this call's arguments
+        (``_returned_values``) — else ``UNBOUND``."""
+        value = self.local_values.get(name)
+        if value is None or _reads_itself(value, name):
+            return UNBOUND
+        wrapper = _bind_expression(value, self)
+        operand = None if wrapper is None else _opening(wrapper, self)
+        if operand is None or not isinstance(operand.operand, ast.Call) or operand.absent is not None:
+            return UNBOUND
+        call = operand.operand
+        target = self.resolve(call.func)
+        function = None if target is UNBOUND or isinstance(target, type) else _function_of(target)
+        return UNBOUND if function is None else _returned_values(function, call, self)
+
     def _chosen_program(self, name: str) -> Imported:
         """A local bound once to a conditional either branch of which builds a Program
         (``body = a() if c else b()`` — Hy's ``(val body (if c (a) (b)))``): that Program, written
@@ -1978,6 +2028,9 @@ class _Scope:
         returned = self._returned_at_once(name)
         if returned is not UNBOUND:
             return returned
+        picked = self._picked_value(name)
+        if picked is not UNBOUND:
+            return picked
         element = self._local_element(name)
         if element is not UNBOUND:
             return element
@@ -3196,6 +3249,12 @@ def _is_program_expr(expr: ast.expr, scope: _Scope) -> bool:
             if _install_form(call, scope) is not None:
                 return True
             head = scope.resolve(call.func)
+            if isinstance(head, _Candidates) and not head.sequence:
+                # A callable picked out of a tuple, called here: it builds one of the values' Programs.
+                return any(
+                    value is not None and _entry_call(value, call) is not None
+                    for value in head.values
+                )
             # A lambda / nested def called here (``(on-raise (do! …) …)`` expands to
             # ``on_raise(…)(<local def>())``) is read as ``_local_call`` reads it.
             # ``Perform(effect)`` handed on (``(timed-stage name (Perform effect))``) is read
@@ -3208,6 +3267,161 @@ def _is_program_expr(expr: ast.expr, scope: _Scope) -> bool:
             )
         case _:
             return False
+
+
+_RETURNING: contextvars.ContextVar[frozenset[Any]] = contextvars.ContextVar(
+    "_RETURNING", default=frozenset()
+)
+
+_MAX_PICK_DEPTH = 12
+
+
+def _returned_values(function: types.FunctionType, call: ast.Call, scope: _Scope) -> Imported:
+    """What a pure Program function returns for ``call``: the values its ``return``s read
+    (``_static_value``) with its parameters bound to the call's arguments.  A function that
+    performs anything (a ``yield``), is read again through its own answer, or returns something
+    the reader cannot read answers ``UNBOUND`` — never a value it did not read."""
+    returning = _RETURNING.get()
+    if function in returning:
+        return UNBOUND
+    located = _locate(function, _call_bindings(function, call, scope))
+    if isinstance(located, Unresolved):
+        return UNBOUND
+    nodes = _body_nodes(located.node)
+    if any(isinstance(node, (ast.Yield, ast.YieldFrom, ast.Await)) for node in nodes):
+        return UNBOUND
+    returned = [node.value for node in nodes if isinstance(node, ast.Return) and node.value]
+    if not returned:
+        return UNBOUND
+    token = _RETURNING.set(returning | {function})
+    try:
+        values = [_static_value(expr, located.scope, 0) for expr in returned]
+    finally:
+        _RETURNING.reset(token)
+    if any(value is UNBOUND for value in values):
+        return UNBOUND
+    if len(values) == 1:
+        return values[0]
+    merged = [v for value in values for v in (value.values if isinstance(value, _Candidates) else (value,))]
+    return _Candidates(_distinct(merged))
+
+
+def _static_value(expr: ast.expr, scope: _Scope, depth: int) -> Imported:
+    """What ``expr`` denotes when the module fixes it: an object, or ``_Candidates`` when a
+    pick out of a tuple leaves several (a ``next`` / ``tuple`` over a generator expression
+    walking a tuple; an element's attribute) — else ``UNBOUND``."""
+    if depth > _MAX_PICK_DEPTH:
+        return UNBOUND
+    match expr:
+        case ast.Constant(value=value):
+            return value
+        case ast.Name(id=name):
+            known = scope.resolve(expr)
+            if known is not UNBOUND:
+                return known
+            value = scope.local_values.get(name)
+            if value is None or _reads_itself(value, name):
+                return UNBOUND
+            return _static_value(value, scope, depth + 1)
+        case ast.Attribute(value=base, attr=attr):
+            known = scope.resolve(expr)
+            if known is not UNBOUND:
+                return known
+            held = _static_value(base, scope, depth + 1)
+            if isinstance(held, _Candidates):
+                return held.attribute(attr)
+            return UNBOUND
+        case ast.Call(func=func, args=args, keywords=[]) if args:
+            head = scope.resolve(func)
+            if head is next and len(args) in (1, 2):
+                return _next_value(args, scope, depth + 1)
+            if head in (tuple, list) and len(args) == 1:
+                items = _items_of(args[0], scope, depth + 1)
+                return UNBOUND if items is UNBOUND else _Candidates(items, sequence=True)
+            return UNBOUND
+        case _:
+            return UNBOUND
+
+
+def _next_value(args: list[ast.expr], scope: _Scope, depth: int) -> Imported:
+    """``next(generator[, default])``: one of the generator's elements, or the default."""
+    items = _items_of(args[0], scope, depth)
+    fallback = _static_value(args[1], scope, depth) if len(args) == 2 else ()
+    if items is UNBOUND or fallback is UNBOUND:
+        return UNBOUND
+    if isinstance(fallback, _Candidates):
+        fallback = fallback.values
+    elif len(args) == 2:
+        fallback = (fallback,)
+    return _Candidates(_distinct((*items, *fallback)))
+
+
+def _items_of(expr: ast.expr, scope: _Scope, depth: int) -> "tuple[Any, ...] | _Unbound":
+    """The values the elements of ``expr`` (a generator expression / list comprehension over one
+    tuple, or a tuple the reader holds) may be: an element a test the reader can decide rejects
+    is left out, one it cannot decide is kept."""
+    match expr:
+        case ast.GeneratorExp(elt=elt, generators=[generator]) | ast.ListComp(
+            elt=elt, generators=[generator]
+        ) if isinstance(generator.target, ast.Name) and not generator.is_async:
+            walked = _elements_of(generator.iter, scope, depth)
+            if walked is UNBOUND:
+                return UNBOUND
+            found: list[Any] = []
+            for element in walked:
+                inner = replace(
+                    scope,
+                    bound=scope.bound.plus(_Bound((Binding(generator.target.id, element),))),
+                )
+                if any(_decided(test, inner, depth) is False for test in generator.ifs):
+                    continue
+                value = _static_value(elt, inner, depth)
+                if value is UNBOUND:
+                    return UNBOUND
+                found.append(value)
+            return _distinct(found)
+        case _:
+            walked = _elements_of(expr, scope, depth)
+            return walked if walked is UNBOUND else _distinct(walked)
+
+
+def _elements_of(expr: ast.expr, scope: _Scope, depth: int) -> "tuple[Any, ...] | _Unbound":
+    """The elements of a tuple / list the reader holds (a module's tuple, or a sequence picked
+    earlier), else ``UNBOUND``."""
+    held = _static_value(expr, scope, depth)
+    if isinstance(held, _Candidates) and held.sequence:
+        return held.values
+    if isinstance(held, (tuple, list)):
+        return tuple(held)
+    return UNBOUND
+
+
+def _decided(test: ast.expr, scope: _Scope, depth: int) -> bool | None:
+    """Whether a filter test holds for the element it is read with: ``isinstance`` of a value
+    the reader holds is decided, and so are ``not`` / ``and`` / ``or`` of decided tests; any
+    other test (a comparison with a runtime value) is not — None."""
+    match test:
+        case ast.UnaryOp(op=ast.Not(), operand=operand):
+            verdict = _decided(operand, scope, depth)
+            return None if verdict is None else not verdict
+        case ast.BoolOp(op=op, values=values):
+            verdicts = [_decided(value, scope, depth) for value in values]
+            decisive = isinstance(op, ast.Or)
+            if decisive in verdicts:
+                return decisive
+            return None if None in verdicts else not decisive
+        case ast.Call(func=func, args=[subject, kind], keywords=[]) if scope.resolve(func) is isinstance:
+            held = _static_value(subject, scope, depth)
+            cls = scope.resolve(kind)
+            if held is UNBOUND or isinstance(held, _Candidates):
+                return None
+            if isinstance(cls, type) or (
+                isinstance(cls, tuple) and all(isinstance(c, type) for c in cls)
+            ):
+                return isinstance(held, cls)
+            return None
+        case _:
+            return None
 
 
 # --------------------------------------------------------------------------- reading
@@ -3670,7 +3884,9 @@ class _Reader:
             return
         target = scope.resolve(call.func)
         entries = scope.table_entries(call.func) if target is UNBOUND else ()
-        if isinstance(target, _LocalFunction):
+        if isinstance(target, _Candidates) and not target.sequence:
+            self._candidate_call(target, call, scope, filename, facts, location)
+        elif isinstance(target, _LocalFunction):
             self._local_call(target, call, scope, facts)
         elif entries and all(_entry_call(entry, call) is not None for entry in entries):
             # A function taken out of a table a module global holds (``for kind, fold in
@@ -3712,6 +3928,38 @@ class _Reader:
                     location,
                 )
             )
+
+    def _candidate_call(
+        self,
+        candidates: _Candidates,
+        call: ast.Call,
+        scope: _Scope,
+        filename: str,
+        facts: _Facts,
+        location: Location,
+    ) -> None:
+        """A yielded call of a callable picked out of a tuple (``_Candidates``): it runs one of
+        the values — each is read, as both branches of a conditional are; a ``None`` (what the
+        pick falls back to) performs nothing, and a value that is not a Program function is a
+        place the reader cannot follow."""
+        for value in candidates.values:
+            if value is None:
+                continue
+            called = _entry_call(value, call)
+            if called is None or _is_control_class(called.target):
+                facts.unresolved.append(
+                    (
+                        "yielded a call to a picked value that is not a Program function",
+                        ast.unparse(call.func),
+                        location,
+                    )
+                )
+            elif _is_effect_class(called.target):
+                facts.effects.append((called.target, location, False))
+            else:
+                self._program_call(
+                    called.target, called.function, called.call, scope, filename, facts, location
+                )
 
     def _local_call(
         self, local: _LocalFunction, call: ast.Call, scope: _Scope, facts: _Facts
