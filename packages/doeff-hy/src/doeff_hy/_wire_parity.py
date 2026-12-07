@@ -684,25 +684,31 @@ def inputs_for(
 # --- Comparing ---------------------------------------------------------------------------------------------------------------------
 
 
+#: Types whose value is its own content (what typed returns for them is (type, value)).
+_SCALARS: Final = frozenset({str, int, bool, type(None)})
+
+
 def typed(value: object) -> object:
     """Turn a value into a (type, content) tree — to compare while telling apart what == does not: 1 and 1.0, tuple and list, str and StrEnum."""
+    kind = type(value)
+    if kind in _SCALARS:  # most leaves of a tree: no dataclass check
+        return (kind, value)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return (
-            type(value),
+            kind,
             tuple(
-                (field.name, typed(getattr(value, field.name)))
-                for field in dataclasses.fields(value)
+                (field.name, typed(getattr(value, field.name))) for field in dataclasses.fields(value)
             ),
         )
     if isinstance(value, list | tuple):
-        return (type(value), tuple(typed(item) for item in value))
+        return (kind, tuple(typed(item) for item in value))
     if isinstance(value, dict):
-        return (type(value), tuple((key, typed(item)) for key, item in value.items()))
+        return (kind, tuple((key, typed(item)) for key, item in value.items()))
     if isinstance(value, frozenset):
-        return (type(value), tuple(sorted(value, key=repr)))
+        return (kind, tuple(sorted(value, key=repr)))
     if isinstance(value, float) and math.isnan(value):  # NaN is not equal to itself
         return (float, "nan")
-    return (type(value), value)
+    return (kind, value)
 
 
 #: Kinds whose msg is also compared (the msg of other kinds is a spelling determined by the kind). The msg of input that cannot be read as JSON differs between Python and pydantic (section 3).
@@ -1006,7 +1012,7 @@ def _compare_built(good: Sequence[tuple[type, Codec[Any]]], count: int) -> _Comp
     Every pydantic decoder is built once first (a first read builds the deferred validator), so the threads only read them."""
     for wire_type, _ in good:
         adapter_of(wire_type)
-        pydantic_parse_json(wire_type, "{}")
+    _mapped(lambda item: pydantic_parse_json(item[0], "{}"), good, count)  # the first read builds the deferred validator (types are independent)
     standalone = frozenset(wire_type for wire_type, _ in good)
     made = _mapped(lambda item: _inputs(item[0], standalone), good, count)
     catch_alls = [mixed_catch_all_unions(codec.node) > 0 for _, codec in good]
