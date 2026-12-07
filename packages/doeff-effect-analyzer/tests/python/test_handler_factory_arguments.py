@@ -7,6 +7,7 @@ unresolved, as before.
 """
 
 import pytest
+from doeff_effect_analyzer._handler_effects import analyze_handler
 from doeff_effect_analyzer._program_effects import analyze_program
 
 pytest.importorskip("hy")
@@ -70,9 +71,12 @@ def test_a_hook_the_factory_calls_is_read_as_what_the_call_passed(pkg: str) -> N
 def test_a_quiet_hook_performs_nothing(pkg: str) -> None:
     report = analyze_program(f"{pkg}.programs:with_quiet")
     assert report.unresolved == ()
-    assert report.effect_types == ()
+    assert report.effect_types == frozenset()
 
 
-def test_an_argument_the_reader_cannot_bind_stays_unresolved(pkg: str) -> None:
-    report = analyze_program(f"{pkg}.programs:with_unbound")
-    assert report.unresolved != ()
+def test_a_factory_read_without_its_call_leaves_the_hook_unresolved(pkg: str) -> None:
+    import importlib
+
+    programs = importlib.import_module(f"{pkg}.programs")
+    handler = analyze_handler(programs.runs_hook, name="runs-hook")
+    assert handler.unresolved != ()
