@@ -768,6 +768,9 @@ def _function_modules(function: types.FunctionType, loaded: _Loaded) -> frozense
 def _functions_within(function: types.FunctionType) -> tuple[types.FunctionType, ...]:
     """A function and the functions it holds — in its ``__dict__`` (what a decorator wrapped) and in
     its closure cells — and theirs, each once."""
+    if not function.__closure__ and not function.__dict__:
+        # Most functions hold nothing: answered without walking (tens of thousands a gathering).
+        return (function,)
     reached: tuple[types.FunctionType, ...] = ()
     seen: frozenset[int] = frozenset()
     frontier: tuple[types.FunctionType, ...] = (function,)
@@ -876,6 +879,8 @@ def _member_functions(member: object) -> tuple[object, ...]:
 def _codes_within(code: types.CodeType) -> tuple[types.CodeType, ...]:
     """A code object and the code nested in it (inner functions, comprehensions, class bodies)."""
     nested = tuple(const for const in code.co_consts if isinstance(const, types.CodeType))
+    if not nested:
+        return (code,)
     return (code, *(inner for each in nested for inner in _codes_within(each)))
 
 
