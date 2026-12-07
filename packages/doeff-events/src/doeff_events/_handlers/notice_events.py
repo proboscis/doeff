@@ -233,7 +233,8 @@ class _Gaps:
     one exit every send of the body goes through (whether it is taken, and who queues for it — first come, first
     served), the task waiting for the broker's return (``None`` = none), the error of a waiting task that failed
     (raised when the body ends), and the start channels still waiting for the word of a clean end
-    (``MarkGap.hand_over_wait`` — not marked yet, not handed over either) with the task that waits for them."""
+    (``MarkGap.hand_over_wait`` — not marked yet, not handed over either) with the task that waits for them, and the
+    start channels this body ends without settling because a process started before it still sends there."""
 
     __slots__ = (
         "_mut_awaited",
@@ -246,6 +247,7 @@ class _Gaps:
         "_mut_queued",
         "_mut_started_ms",
         "_mut_waiter",
+        "_mut_yielded",
     )
 
     def __init__(self) -> None:
@@ -263,6 +265,9 @@ class _Gaps:
         self._mut_holding: Task[object] | None = None
         # When the body started (ms since the epoch — ``HoldSending.started_ms``; 0 = not started yet).
         self._mut_started_ms = 0
+        # The start channels left to a process started before this one that still sends there at this body's end
+        # (``_awaited_settled``): no gap is told and no word is left there.
+        self._mut_yielded: tuple[str, ...] = ()
 
     def mark(self, channel: str, kept: bool) -> None:
         """Mark ``channel`` as having a gap (once — the marks are bounded by the channels); ``kept`` = it is a kept
@@ -1104,11 +1109,27 @@ def _run(plan: _Plan, body: "Program[_T]") -> "EffectGenerator[_T]":
 def _awaited_settled(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
     """At a normal end, settle the start channels still waiting for the word of a clean end: take it once more, and
     tell the gap where none came — a body shorter than the wait still tells what its previous process may have ended
-    holding. What the broker refuses stays marked (so the end leaves no word there)."""
+    holding. What the broker refuses stays marked (so the end leaves no word there). A channel that a process started
+    before this one still holds is not settled here: that process still sends and will leave its own word, so this
+    end tells no gap there and leaves no word of its own (``_handover_left``) — a standby that ends beside the process
+    it waited for must not tell a gap nor add a second word."""
     awaited, gaps._mut_awaited = gaps._mut_awaited, ()
     for start in awaited:
         taken = yield TakeHandover(start.channel, plan.source, plan.holder)
-        if taken is not True:
+        if taken is True:
+            continue
+        # No word yet: a process started before this one that still holds the channel leaves its own word later.
+        before = yield _held(plan, start.channel, gaps)
+        if before is True:
+            gaps._mut_yielded = (*gaps._mut_yielded, start.channel)
+            _logger.info(
+                "source %r (pid %d): ends while the previous process holds %s with no word left yet: "
+                "no gap told and no word left there (the previous process leaves its own)",
+                plan.source,
+                os.getpid(),
+                start.channel,
+            )
+        else:
             _missed_warning(plan, start.channel, taken)
             gaps.mark(start.channel, start.kept)
     if gaps._mut_channels:
@@ -1134,7 +1155,7 @@ def _handover_left(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
             )
     else:
         for start in plan.start_channels():
-            if not start.hand_over:
+            if not start.hand_over or start.channel in gaps._mut_yielded:
                 continue
             left = yield LeaveHandover(start.channel, plan.source, plan.holder)
             if isinstance(left, BrokerUnreachable):

@@ -447,6 +447,38 @@ def test_three_processes_beside_each_other_take_the_words_in_the_order_they_star
 
 
 @do
+def _ends_while_the_previous_holds() -> "EffectGenerator[None]":
+    # The body of a standby process: the previous one (another process token) still sends beside it and renews its
+    # hold for a while, and the standby ends while that hold is still in force (the previous one has left no word).
+    for _ in range(4):
+        yield HoldSending(CHANNEL, SENDER, "previous-process", SENDING_HOLD_SECONDS)
+        yield _slept(SENDING_RENEW_SECONDS)
+    yield HoldSending(CHANNEL, SENDER, "previous-process", SENDING_HOLD_SECONDS)
+
+
+@do
+def _previous_leaves() -> "EffectGenerator[None]":
+    # The previous process ends cleanly after the standby ended: its word is left.
+    yield LeaveHandover(CHANNEL, SENDER)
+
+
+def test_a_standby_that_ends_while_the_previous_process_still_sends_tells_no_gap_and_leaves_no_word(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Production (2026-12-07 06:15:38 and 06:40:33 UTC): a standby host started beside the one that still sent,
+    # waited for its word past the wait, and ended first — its end told a start gap on the channel (every reader
+    # read again) and left a second word. Now the end leaves the channel to the process that still sends: no gap,
+    # no word; the one word there afterwards is the previous process's own.
+    broker = MemoryBroker()
+    with caplog.at_level("WARNING", logger="doeff_events._handlers.notice_events"):
+        run_on_virtual_clock(_waiting_sender(broker, _ends_while_the_previous_holds(), 30.0))
+    assert not [r for r in caplog.records if "no clean end was left" in r.getMessage()]
+    run_on_virtual_clock(memory_notice_handler(broker)(_previous_leaves()))
+    taken = run_on_virtual_clock(memory_notice_handler(broker)(_takes_twice()))
+    assert taken == (True, False)
+
+
+@do
 def _holds() -> "EffectGenerator[tuple[object, ...]]":
     first = yield HoldSending(CHANNEL, SENDER, "a", 30.0)
     again = yield HoldSending(CHANNEL, SENDER, "a", 30.0)
