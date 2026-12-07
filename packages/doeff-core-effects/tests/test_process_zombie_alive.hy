@@ -43,7 +43,8 @@
   (val child (subprocess.Popen ["true"]))
   (try
     (run (wait-zombie child))
-    (assert (os.kill child.pid 0) None)
+    ;; Signal 0 still succeeds for the zombie (it would raise ProcessLookupError if the pid were gone).
+    (os.kill child.pid 0)
     (assert (is (run (os-process-alive child.pid)) False))
     (finally (.wait child))))
 
