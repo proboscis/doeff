@@ -349,6 +349,7 @@ SAME_SCHEMA = [
     "Note",
     "BothNotes",
     "Leaf",
+    "QuirkyNames",
 ]
 
 #: Defaults that differ from pydantic (type name -> field wire name -> form the writer writes) -- pydantic writes OpaqueJson as {"text": ...} and nested defwire with all fields under their

@@ -110,6 +110,12 @@
 ;; Types used for the writer and the JSON Schema check (test_wire_codec_write.py).
 ;; Fields per default-value shape (nested defwire, defenum, frozenset, NaN, OpaqueJson, object, maker) and how the title of (| T None) is attached.
 (defwire Leaf {:names :camel} (#^ str leaf-name) (setv #^ int n 0))
+
+;; Fields named properties and default: pydantic leaves the schema of a field of such a name in the order it generated it (it sorts the keys of every other dict).
+(defwire QuirkyNames {:names :camel}
+  (#^ (get tuple #(Leaf ...)) properties)
+  (#^ (get list int) default)
+  (#^ str other))
 (defwire Defaults
   {:names :camel :unknown :reject}
   (#^ (| Leaf None) maybe-leaf)

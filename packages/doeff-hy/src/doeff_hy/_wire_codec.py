@@ -2319,7 +2319,34 @@ def _field_schema(field: _WireField, defs: _Definitions) -> _Schema:
     title: _Schema = (
         {"title": field.wire.title().replace("_", " ").strip()} if field.node.titled() else {}
     )
-    return {**field.node.schema(defs), **default, **title}
+    shape = field.node.schema(defs)
+    if field.wire in _UNSORTED_FIELD_NAMES:
+        shape = _generated_order(shape)
+    return {**shape, **default, **title}
+
+
+#: Field names whose schema pydantic leaves in the order it generated it: its key sort skips the dict under the keys "properties" and "default", and a field of that name is such a dict.
+_UNSORTED_FIELD_NAMES: Final = frozenset({"properties", "default"})
+#: The order in which pydantic generates the keys of a field shape (the keys not listed keep their place after these).
+_GENERATED_KEY_ORDER: Final = (
+    "$ref",
+    "anyOf",
+    "const",
+    "enum",
+    "type",
+    "items",
+    "prefixItems",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "additionalProperties",
+)
+
+
+def _generated_order(shape: _Schema) -> _Schema:
+    """The shape with its top-level keys in the order pydantic generates them (only for a field named properties or default -- see _UNSORTED_FIELD_NAMES; the shape's inner dicts are sorted as usual)."""
+    rank = {key: index for index, key in enumerate(_GENERATED_KEY_ORDER)}
+    return dict(sorted(shape.items(), key=lambda item: rank.get(item[0], len(rank))))
 
 
 def _json_hashable(value: _Json) -> object:
