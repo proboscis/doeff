@@ -2394,7 +2394,7 @@ class Codec(Generic[_T]):
     def decode_json(self, text: str | bytes) -> _T | _Malformed:
         """Decode a JSON string (bytes too) and check it. Result = a value of the type or Malformed (including a string that cannot be read as JSON -- the path is the empty string)."""
         try:
-            return cast(_T, self._decoded(_read_json(text)))
+            return cast(_T, self._decoded(_read_json(text), plain=True))
         except _RefusedError as invalid:
             return self._malformed(invalid.problems)
 
@@ -2403,19 +2403,20 @@ class Codec(Generic[_T]):
         string and passing it to decode_json. Something that is not a JSON value is TypeError."""
         try:
             if isinstance(value, _OpaqueJson):
-                return cast(_T, self._decoded(_read_json(value.text)))
+                return cast(_T, self._decoded(_read_json(value.text), plain=True))
             return cast(_T, self._decoded(value))
         except _RefusedError as invalid:
             return self._malformed(invalid.problems)
 
-    def _decoded(self, value: object) -> object:
+    def _decoded(self, value: object, plain: bool = False) -> object:
         """Read the value first on the fast path (_Node.fast -- no copying), and only if it is not accepted re-read with the existing path (copy with _plain and decode).
         When the fast path does not accept (it rejected, there was a spot unreadable as a plain value, or a type constructor raised), the existing path decides the answer in every case --
-        collecting all errors and raising exceptions happen in that one place (the fast path stops at the first error, and its exception order may differ from the existing path)."""
+        collecting all errors and raising exceptions happen in that one place (the fast path stops at the first error, and its exception order may differ from the existing path).
+        plain = the value is what _read_json returned (already plain JSON, within the nesting limit, with no lone surrogate), so the existing path decodes it without the _plain copy."""
         try:
             return self.node.fast(value, _DEPTH_LIMIT)
         except Exception:
-            return self.node.decode(_plain(value))
+            return self.node.decode(value if plain else _plain(value))
 
     def encode(self, value: _T) -> object:
         """Write a value as a JSON value (same as the current dump: fields use wire names, tuple and frozenset are arrays, defenum is the value spelling, fields equal to their default are not written
