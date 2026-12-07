@@ -14,7 +14,7 @@ inputs and asserts the trace. ``Arm`` and ``Disarm`` stand in the effects like t
 from collections.abc import Callable, Generator, Hashable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, NamedTuple, TypeVar
 
 from doeff_events import TimerFired
 
@@ -155,14 +155,39 @@ def replay_handler(effect: ReplayFold, k: K):
     return (yield Transfer(k, trace))
 
 
+class _Link(NamedTuple, Generic[S]):
+    """One cell of the steps taken so far, newest first: building the trace is one cell per step, not a copy of all."""
+
+    stepped: Stepped[S]
+    before: "_Link[S] | None"
+
+
+def _in_input_order(newest: "_Link[S] | None") -> tuple[Stepped[S], ...]:
+    """The steps of a chain of ``_Link`` as the trace holds them: the oldest first."""
+    return tuple(reversed(tuple(_newest_first(newest))))
+
+
+def _newest_first(newest: "_Link[S] | None") -> Generator[Stepped[S], None, None]:
+    link = newest
+    while link is not None:
+        yield link.stepped
+        link = link.before
+
+
 @do
 def _replayed(effect: "ReplayFold[S]") -> Generator[Any, Any, Replay[S]]:
-    """The loop of ``replay_handler``: the step called the way ``fold`` calls it, its answers checked the same way."""
+    """The loop of ``replay_handler``: the step called the way ``fold`` calls it, its answers checked the same way.
+
+    Linear in the inputs: the keys running (what ``Replay.running`` folds over the steps) are carried from step to step,
+    and the steps are chained and become the trace's tuple once, at the end.
+    """
     step, initial, clocked = effect.step, effect.initial, effect.clocked
-    trace: Replay[S] = Replay(initial, ())
+    newest: _Link[S] | None = None
+    last: Stepped[S] | None = None
+    running: frozenset[Hashable] = frozenset()
     taken_at: datetime | None = None
     for given in effect.inputs:
-        if trace.finished is not None:
+        if last is not None and last.effects and isinstance(last.effects[-1], Finish):
             raise ValueError(f"input {given!r} after Finish: the fold has ended")
         if clocked:
             if not isinstance(given, Clocked):
@@ -175,14 +200,21 @@ def _replayed(effect: "ReplayFold[S]") -> Generator[Any, Any, Replay[S]]:
                 )
             taken_at = given.at
         event = _bare(given) if clocked else given
-        running = trace.running
+        still_running = running
         if isinstance(event, Answered | Raised | Cancelled):
             if event.key not in running:
                 raise ValueError(f"end of the run {event.key!r}, which is not running")
-            running = running - {event.key}
-        answer = step(trace.final, given)
+            still_running = running - {event.key}
+        answer = step(last.state if last is not None else initial, given)
         if is_program_answer(answer):
             answer = yield step_answer(step, answer)
-        answer = checked_next(answer, running)
-        trace = Replay(initial, (*trace.steps, Stepped(given, answer.state, answer.effects)))
-    return trace
+        answer = checked_next(answer, still_running)
+        # What ``Replay.running`` reads off the steps: the end of the input's run, then the runs the step started.
+        bare = _bare(given)
+        after_end = running - {bare.key} if isinstance(bare, Answered | Raised | Cancelled) else running
+        running = after_end | frozenset(
+            effect.key for effect in answer.effects if isinstance(effect, Run)
+        )
+        last = Stepped(given, answer.state, answer.effects)
+        newest = _Link(last, newest)
+    return Replay(initial, _in_input_order(newest))

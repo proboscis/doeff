@@ -182,3 +182,37 @@ def test_a_cancel_of_a_key_that_is_not_running_is_no_error() -> None:
 def test_a_wrong_answer_is_refused(answer: object, error: type[Exception]) -> None:
     with pytest.raises(error):
         replay(lambda _s, _e: answer, 0, ["once"])
+
+
+def _bare_calls_of_a_replay(monkeypatch: pytest.MonkeyPatch, steps: int) -> int:
+    """How many times the replay of ``steps`` inputs reads an input's bare event (once per step per walk of the steps)."""
+    from doeff_stream import _harness
+
+    calls = 0
+    bare = _harness._bare
+
+    def counted(event: object) -> object:
+        nonlocal calls
+        calls += 1
+        return bare(event)
+
+    monkeypatch.setattr(_harness, "_bare", counted)
+    replay(shop, Shop(), [Order(f"item{n}") for n in range(steps)])
+    return calls
+
+
+def test_replay_reads_each_step_a_constant_number_of_times(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The cost of a replay is linear in its inputs: no step walks the steps before it (it was quadratic)."""
+    small = _bare_calls_of_a_replay(monkeypatch, 100)
+    large = _bare_calls_of_a_replay(monkeypatch, 1000)
+    assert small <= 2 * 100
+    assert large <= 2 * 1000
+
+
+def test_replay_running_after_many_steps_is_what_the_steps_leave_running() -> None:
+    inputs = [Order(f"item{n}") for n in range(300)] + [
+        Answered(("fetch", f"item{n}"), n) for n in range(0, 300, 2)
+    ]
+    trace = replay(lambda state, event: shop(state, event) if not isinstance(event, Answered) else Next(state), Shop(), inputs)
+    assert len(trace.steps) == 450
+    assert trace.running == frozenset(("fetch", f"item{n}") for n in range(1, 300, 2))
