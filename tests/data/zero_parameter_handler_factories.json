@@ -2,6 +2,11 @@
   "_comment": "Known table of handler factories that take no arguments (ADR-DOE-API-002 R4). The ADR deftest cross-checks it against the list from tools/handler_factory_census.py. A factory missing from the table is red, and a row missing from the list is also red (the table only shrinks along with the code). verdict is one of: per-call state (may stay a factory -- each call builds new state), to fix (no config and no per-call state -- write in why the card that turns it into a plain handler), not a factory (something the reader took for a factory but is not).",
   "rows": [
     {
+      "key": "examples/effects_tour/spire.py::turns",
+      "verdict": "per-call state",
+      "why": "Each call builds a new waiting continuations tuple and dealt damage counter (a separate turn clock per fight)"
+    },
+    {
       "key": "packages/doeff-core-effects/doeff_core_effects/_cache_handlers.py::in_memory_cache_handler",
       "verdict": "per-call state",
       "why": "Each call builds a new InMemoryStorage (a separate cache per call)"
