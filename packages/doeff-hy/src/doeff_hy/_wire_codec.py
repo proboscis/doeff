@@ -850,6 +850,7 @@ class _WireNode(_Node):
         "_mut_reader",
         "_mut_reads",
         "_mut_reject",
+        "_mut_required",
         "_mut_slot_setters",
         "_mut_sparse_reader",
         "_mut_texts",
@@ -876,6 +877,8 @@ class _WireNode(_Node):
         #: The defwire docstring (WireShape.description -- the type's __doc__ is the shared descriptor built from the field names, so the wire shape holds it); None for a table row.
         self.description: str | None = None
         self._mut_wires: frozenset[str] = frozenset()
+        #: The wire names of the fields without a default -- an object that lacks one of them is refused by this type before any field is read (misses_required).
+        self._mut_required: frozenset[str] = frozenset()
         self._mut_reject = False
         self._mut_bare = False
         self._mut_slot_setters: tuple[Callable[[object, object], None], ...] | None = None
@@ -909,6 +912,7 @@ class _WireNode(_Node):
         """Install the field checkers after building finishes (a type cycle during building is watched by _BUILDING)."""
         self.mut_fields = fields
         self._mut_wires = frozenset(field.wire for field in fields)
+        self._mut_required = frozenset(field.wire for field in fields if field.required)
         self._mut_reject = reject
         # Line up, once, what the fast path and the writer fetch per field (so a row does not do one attribute lookup per field).
         # For a (| T None) field, the field loop accepts None and other values call the T checker directly (skipping one level of the union checker -- same answer).
@@ -1028,6 +1032,11 @@ class _WireNode(_Node):
                     return outcome[0]
         return self._fast_fallback(value, room).value
 
+    def misses_required(self, entries: dict[object, object]) -> bool:
+        """Whether an object (the entries of a plain dict or FrozenMap) lacks a field that has no default -- then this type refuses it for certain, whatever the other fields hold
+        (decode_counted lists the absent field as a problem)."""
+        return not entries.keys() >= self._mut_required
+
     def fast_counted(self, value: object, room: int) -> _Counted:
         """decode_counted for the fast path. Reads plain dicts and FrozenMaps without copying via _plain (including missing optional fields
         and ignored unknown fields when not rejecting). Missing required fields, non-string keys, and invalid JSON in ignored fields fall back to the existing path."""
@@ -1039,6 +1048,9 @@ class _WireNode(_Node):
                 raw = _frozen_entries(value)
             else:
                 return self._fast_fallback(value, room)
+            if not raw.keys() >= self._mut_required:
+                # A required field is absent, so this type refuses whatever else the object holds: refuse here, without copying the object with _plain and re-reading it (_fast_fallback).
+                raise _refuse("missing", "Field required")
             inner = room - 1
             wires = self._mut_wires
             size = len(raw)
@@ -1398,6 +1410,8 @@ class _Union(_Node):
         for arm in self._by_kind["object"]:
             try:
                 if isinstance(arm, _WireNode):
+                    if type(value) is dict and arm.misses_required(value):
+                        continue  # a required field is absent: decode_counted would refuse, so do not read the other fields
                     counted = arm.decode_counted(value)
                     if best is None or counted.filled > best.filled:
                         best = counted
@@ -1438,10 +1452,13 @@ class _Union(_Node):
         """Rule 3 of the fast path (arms that accept an object in declaration order -- a dict arm wins; for defwire arms, the one with more fields filled from the input. If none accepts,
         _NO_ARM).""" 
         best: _Counted | None = None
+        entries = _fast_entries(value)
         for arm in self._by_kind["object"]:
             try:
                 if not isinstance(arm, _WireNode):
                     return arm.fast(value, room)
+                if entries is not None and arm.misses_required(entries):
+                    continue  # this arm refuses for certain (a required field is absent) -- the same as fast_counted refusing, without raising
                 counted = arm.fast_counted(value, room)
             except _RefusedError:
                 continue

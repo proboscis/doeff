@@ -27,18 +27,23 @@ The pydantic decoder is built from the ``__pydantic_config__`` of the current de
 does not have one, this module sets the same config (from the names and unknown of the wire shape ``__doeff_wire__``).
 """
 
+import contextvars
 import dataclasses
 import importlib
 import inspect
 import json
 import math
+import os
 import re
 import secrets
 import sys
+import threading
 import warnings
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Final, NamedTuple, cast
+from typing import Any, Final, NamedTuple, TypeVar, cast
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
@@ -96,17 +101,29 @@ def _configured(wire_type: type) -> None:
 
 
 _ADAPTERS: Final[dict[type, TypeAdapter[Any]]] = {}
+#: How many times the adapter of each type was built (a type is built once -- the comparison reads this to show that threads never rebuild one).
+_ADAPTER_BUILDS: Final[Counter[type]] = Counter()
+_ADAPTER_LOCK: Final = threading.RLock()
 
 
 def adapter_of(wire_type: type) -> TypeAdapter[Any]:
-    """The pydantic decoder of a defwire type (built once per type and remembered)."""
+    """The pydantic decoder of a defwire type (built once per type and remembered -- also when threads ask for the same type at the same time)."""
     known = _ADAPTERS.get(wire_type)
     if known is None:
-        for nested in _wire_types_under(codec_of(wire_type).node):
-            _configured(nested)
-        known = TypeAdapter(wire_type)
-        _ADAPTERS[wire_type] = known
+        with _ADAPTER_LOCK:
+            known = _ADAPTERS.get(wire_type)
+            if known is None:
+                for nested in _wire_types_under(codec_of(wire_type).node):
+                    _configured(nested)
+                known = TypeAdapter(wire_type)
+                _ADAPTERS[wire_type] = known
+                _ADAPTER_BUILDS[wire_type] += 1
     return known
+
+
+def adapter_builds() -> Mapping[type, int]:
+    """How many times the adapter of each type has been built so far (1 for every type that was asked for -- a count above 1 means a rebuild)."""
+    return dict(_ADAPTER_BUILDS)
 
 
 def _malformed_of(wire_type: type, error: ValidationError) -> Malformed:
@@ -521,18 +538,79 @@ def _nested_mutations(node: Any, value: object, depth: int) -> Iterator[tuple[st
         yield from _mutations(node, value, depth + 1)
 
 
+class _ArmShrink:
+    """What one inputs_for call knows and counts about union arms: standalone = the defwire types that the same comparison also compares on their own (their arms are broken once per kind);
+    arms = how many arm expansions were shrunk, dropped = how many mutations that left out (they are the ones that the type's own comparison makes for the same fields)."""
+
+    __slots__ = ("mut_arms", "mut_dropped", "standalone")
+
+    def __init__(self, standalone: frozenset[type]) -> None:
+        self.standalone = standalone
+        self.mut_arms = 0
+        self.mut_dropped = 0
+
+    def record(self, every: int, kept: int) -> None:
+        """Count one shrunk arm expansion that had `every` mutations of which `kept` were made."""
+        self.mut_arms += 1
+        self.mut_dropped += every - kept
+
+
+#: The shrink of the inputs_for call that is running in this thread (None = break every union arm in full).
+_ARM_SHRINK: contextvars.ContextVar[_ArmShrink | None] = contextvars.ContextVar(
+    "wire_parity_arm_shrink", default=None
+)
+
+
+def _mutation_kind(name: str, wires: list[str]) -> str:
+    """The kind of a mutation of one object (its name without the field it broke): missing, python-name, +, unknown-field, a wrong value of one JSON kind, or the break inside the field (outside, longer, ...).
+    wires = the wire names of the object, longest first."""
+    if name == "unknown-field":
+        return name
+    for wire in wires:
+        if name.startswith(wire) and name[len(wire) : len(wire) + 1] in (":", "."):
+            rest = name[len(wire) :]
+            if rest.startswith(":="):
+                return ":=" + type(json.loads(rest[2:])).__name__
+            return rest.removeprefix(".")
+    return name
+
+
+def _arm_representatives(
+    arm: _WireNode, sample: object, depth: int, shrink: _ArmShrink
+) -> Iterator[tuple[str, object]]:
+    """The mutations of one union arm, one per kind (the first field that has the kind) -- for an arm that the comparison also breaks on its own, field by field: the union is only to be shown
+    that it still chooses (or refuses) the same way for every kind of break of every arm."""
+    wires = sorted((field.wire for field in arm.fields), key=len, reverse=True)
+    seen: set[str] = set()
+    every = 0
+    kept = 0
+    for name, mutated in _mutations(arm, sample, depth):
+        every += 1
+        kind = _mutation_kind(name, wires)
+        if mutated == sample or kind in seen:
+            continue
+        seen.add(kind)
+        kept += 1
+        yield name, mutated
+    shrink.record(every, kept)
+
+
 def _union_mutations(node: Any, value: object, depth: int) -> Iterator[tuple[str, object]]:
-    """Breakages for unions: a value per arm, and inside the nested defwire arm."""
+    """Breakages for unions: a value per arm, and inside the nested defwire arm. An arm that is also compared on its own (see inputs_for) is broken once per kind, any other arm in full."""
+    shrink = _ARM_SHRINK.get()
     for arm in node._arms:
         yield from (
             (f"arm[{arm.label}]{index}", sample)
             for index, sample in enumerate(_samples(arm, depth + 1, True)[:2])
         )
         if isinstance(arm, _WireNode) and depth < _DEPTH:
-            yield from (
-                (f"arm[{arm.label}].{name}", inner)
-                for name, inner in _mutations(arm, _object_sample(arm, depth + 1, True), depth + 1)
+            sample = _object_sample(arm, depth + 1, True)
+            inner = (
+                _arm_representatives(arm, sample, depth + 1, shrink)
+                if shrink is not None and arm.wire_type in shrink.standalone
+                else _mutations(arm, sample, depth + 1)
             )
+            yield from ((f"arm[{arm.label}].{name}", mutated) for name, mutated in inner)
 
 
 #: Builders of breakages per field type (discriminator type -> breakage). Types not listed here (plain types, accept-anything types) are broken only by a different field kind (_WRONG_KINDS).
@@ -570,16 +648,37 @@ _TEXT_CASES: Final[tuple[tuple[str, str | bytes], ...]] = (
 )
 
 
-def inputs_for(wire_type: type) -> list[tuple[str, str | bytes]]:
-    """Parity inputs for one type (name, JSON string — the same string once)."""
+class _Inputs(NamedTuple):
+    """The inputs of one type (name, JSON string) and what was shrunk in its union arms."""
+
+    cases: list[tuple[str, str | bytes]]
+    shrink: _ArmShrink
+
+
+def _inputs(wire_type: type, standalone: frozenset[type]) -> _Inputs:
+    """The inputs of one type and what was shrunk in its union arms (see inputs_for)."""
     codec = codec_of(wire_type)
     base = _accepted_base(codec, wire_type)
     full = _object_sample(cast(_WireNode, codec.node), 0, True)
-    named = [("base", base), ("full", full), *_mutations(codec.node, base, 0)]
+    shrink = _ArmShrink(standalone)
+    token = _ARM_SHRINK.set(shrink)
+    try:
+        named = [("base", base), ("full", full), *_mutations(codec.node, base, 0)]
+    finally:
+        _ARM_SHRINK.reset(token)
     by_text = {
         json.dumps(value): name for name, value in reversed(named)
     }  # the same string once, under the earlier name
-    return [(name, text) for text, name in reversed(by_text.items())] + list(_TEXT_CASES)
+    return _Inputs([(name, text) for text, name in reversed(by_text.items())] + list(_TEXT_CASES), shrink)
+
+
+def inputs_for(
+    wire_type: type, *, standalone: frozenset[type] = frozenset()
+) -> list[tuple[str, str | bytes]]:
+    """Parity inputs for one type (name, JSON string — the same string once).
+    standalone = the defwire types that the same comparison also compares on their own: a union arm of one of them is broken once per kind of break (its field-by-field breaks are
+    made for the type itself), and an arm of any other type in full. The default (empty) breaks every arm in full."""
+    return _inputs(wire_type, standalone).cases
 
 
 # --- Comparing ---------------------------------------------------------------------------------------------------------------------
@@ -654,6 +753,10 @@ class Report:
     schema_default_differences: tuple[str, ...] = ()
     catch_all_types: tuple[str, ...] = ()
     unbuildable: Mapping[str, str] = dataclasses.field(default_factory=dict)
+    #: Threads that compared (1 = one after another), union arms that were broken once per kind because the same comparison also compares them on their own, and the mutations that left out.
+    workers: int = 1
+    shrunk_arms: int = 0
+    dropped_cases: int = 0
 
 
 class _Answered(NamedTuple):
@@ -783,13 +886,52 @@ class _TypeVerdict:
     catch_all: bool
 
 
-def _compare_type(wire_type: type, codec: Codec[Any]) -> _TypeVerdict:
-    """Pass the inputs of one type through both decoders, and also compare the written output and the JSON Schema."""
-    catch_all = mixed_catch_all_unions(codec.node) > 0
-    verdicts = [
-        compare_input(wire_type, case, text, values=not catch_all)
-        for case, text in inputs_for(wire_type)
-    ]
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+
+#: Inputs of one type that one thread compares at a time (a type with thousands of inputs is split over the threads).
+_CHUNK: Final = 200
+#: The most threads the comparison uses by default.
+_MAX_WORKERS: Final = 8
+
+
+def _cpu_quota() -> int | None:
+    """The CPUs this process may use according to the cgroup v2 quota (rounded up), or None when there is no quota or it cannot be read."""
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        return None if quota == "max" else max(1, math.ceil(int(quota) / int(period)))
+    except (OSError, ValueError):
+        return None
+
+
+def default_workers() -> int:
+    """How many threads compare by default: 1 where the GIL is on (threads would not run in parallel); where it is off, the CPUs this process may use (the cgroup quota,
+    else the CPUs it is allowed to run on) up to _MAX_WORKERS. compare_types(workers=...) sets the number by hand."""
+    if getattr(sys, "_is_gil_enabled", lambda: True)():  # before 3.13 there is no free-threading and the GIL is on
+        return 1
+    allowed = len(os.sched_getaffinity(0))
+    quota = _cpu_quota()
+    return max(1, min(_MAX_WORKERS, allowed if quota is None else min(allowed, quota)))
+
+
+def _mapped(function: Callable[[_T], _R], items: Sequence[_T], workers: int) -> list[_R]:
+    """function over items in order, on `workers` threads (one after another when 1). An exception of any call is raised here -- nothing is retried or dropped."""
+    if workers == 1:
+        return [function(item) for item in items]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(function, items))
+
+
+class _SchemaVerdict(NamedTuple):
+    """The outcome of comparing the JSON Schema of both decoders: the mismatch if any, and the places where only the default differs."""
+
+    mismatches: tuple[Mismatch, ...]
+    defaults: tuple[str, ...]
+
+
+def _schema_verdict(item: tuple[type, Codec[Any]]) -> _SchemaVerdict:
+    """Compare the JSON Schema of both decoders."""
+    wire_type, codec = item
     ok_ours, ours = _call(lambda: json.loads(json.dumps(codec.schema())))
     ok_theirs, theirs = _call(lambda: json.loads(json.dumps(pydantic_json_schema(wire_type))))
     same, defaults = (
@@ -797,7 +939,7 @@ def _compare_type(wire_type: type, codec: Codec[Any]) -> _TypeVerdict:
         if ok_ours and ok_theirs
         else (False, ())
     )
-    schema_mismatch = (
+    mismatch = (
         ()
         if same
         else (
@@ -811,12 +953,18 @@ def _compare_type(wire_type: type, codec: Codec[Any]) -> _TypeVerdict:
             ),
         )
     )
+    return _SchemaVerdict(mismatch, defaults)
+
+
+def _verdict_of(
+    verdicts: Sequence[InputVerdict], schema: _SchemaVerdict, catch_all: bool
+) -> _TypeVerdict:
+    """Gather the verdicts of the inputs of one type and of its JSON Schema into the outcome of the type."""
     return _TypeVerdict(
         inputs=len(verdicts),
         accepted=sum(1 for verdict in verdicts if verdict.accepted),
-        mismatches=tuple(found for verdict in verdicts for found in verdict.mismatches)
-        + schema_mismatch,
-        schema_default_differences=defaults,
+        mismatches=tuple(found for verdict in verdicts for found in verdict.mismatches) + schema.mismatches,
+        schema_default_differences=schema.defaults,
         catch_all=catch_all,
     )
 
@@ -829,19 +977,73 @@ def _codec_or_refusal(wire_type: type) -> Codec[Any] | str:
         return str(error)
 
 
-def compare_types(wire_types: Iterable[type]) -> Report:
-    """Build inputs per type, pass them through both decoders, and also compare the written output and the JSON Schema."""
+class _Chunk(NamedTuple):
+    """A slice of the inputs of one type that one thread compares (index = the position of the type in the list being compared)."""
+
+    index: int
+    wire_type: type
+    catch_all: bool
+    cases: list[tuple[str, str | bytes]]
+
+
+def _compare_chunk(chunk: _Chunk) -> list[InputVerdict]:
+    """Pass the inputs of one chunk through both decoders (values of accepted inputs are also compared unless the type has an accept-anything arm)."""
+    return [
+        compare_input(chunk.wire_type, case, text, values=not chunk.catch_all)
+        for case, text in chunk.cases
+    ]
+
+
+class _Compared(NamedTuple):
+    """The outcome per type (in the order given), and the inputs that were made per type (what was shrunk)."""
+
+    verdicts: list[tuple[type, _TypeVerdict]]
+    made: list[_Inputs]
+
+
+def _compare_built(good: Sequence[tuple[type, Codec[Any]]], count: int) -> _Compared:
+    """Compare the types that were built, on `count` threads: the inputs per type, then the inputs in chunks, then the JSON Schema per type.
+    Every pydantic decoder is built once first (a first read builds the deferred validator), so the threads only read them."""
+    for wire_type, _ in good:
+        adapter_of(wire_type)
+        pydantic_parse_json(wire_type, "{}")
+    standalone = frozenset(wire_type for wire_type, _ in good)
+    made = _mapped(lambda item: _inputs(item[0], standalone), good, count)
+    catch_alls = [mixed_catch_all_unions(codec.node) > 0 for _, codec in good]
+    chunks = [
+        _Chunk(index, good[index][0], catch_alls[index], made_inputs.cases[start : start + _CHUNK])
+        for index, made_inputs in enumerate(made)
+        for start in range(0, len(made_inputs.cases), _CHUNK)
+    ]
+    compared = _mapped(_compare_chunk, chunks, count)
+    schemas = _mapped(_schema_verdict, good, count)
+    by_type: list[list[InputVerdict]] = [[] for _ in good]
+    for chunk, verdicts in zip(chunks, compared, strict=True):
+        by_type[chunk.index].extend(verdicts)
+    return _Compared(
+        [
+            (wire_type, _verdict_of(by_type[index], schemas[index], catch_alls[index]))
+            for index, (wire_type, _) in enumerate(good)
+        ],
+        made,
+    )
+
+
+def compare_types(wire_types: Iterable[type], *, workers: int | None = None) -> Report:
+    """Build inputs per type, pass them through both decoders, and also compare the written output and the JSON Schema.
+    The types of one call are compared on their own, so a union arm that is one of them is broken once per kind in the other types' unions (see inputs_for).
+    workers = threads that compare (default: default_workers()); the pydantic decoder of every type is built once, before the threads start."""
+    count = default_workers() if workers is None else workers
+    if count < 1:
+        raise ValueError(f"workers must be a positive integer: {count}")
     built = [(wire_type, _codec_or_refusal(wire_type)) for wire_type in wire_types]
     unbuildable = {
         f"{wire_type.__module__}.{wire_type.__qualname__}": codec
         for wire_type, codec in built
         if isinstance(codec, str)
     }
-    verdicts = [
-        (wire_type, _compare_type(wire_type, codec))
-        for wire_type, codec in built
-        if not isinstance(codec, str)
-    ]
+    good = [(wire_type, codec) for wire_type, codec in built if not isinstance(codec, str)]
+    verdicts, made = _compare_built(good, count)  # (a NamedTuple: verdicts per type, inputs per type)
     return Report(
         types=len(verdicts),
         inputs=sum(verdict.inputs for _, verdict in verdicts),
@@ -856,6 +1058,9 @@ def compare_types(wire_types: Iterable[type]) -> Report:
             if verdict.catch_all
         ),
         unbuildable=unbuildable,
+        workers=count,
+        shrunk_arms=sum(made_inputs.shrink.mut_arms for made_inputs in made),
+        dropped_cases=sum(made_inputs.shrink.mut_dropped for made_inputs in made),
     )
 
 
@@ -865,7 +1070,8 @@ def summary(report: Report) -> str:
         f"types={report.types} inputs={report.inputs} accepted={report.accepted} "
         f"mismatches={len(report.mismatches)} weaker={sum(1 for item in report.mismatches if item.weaker)} "
         f"schema-default-differences={len(report.schema_default_differences)} catch-all-types={len(report.catch_all_types)} "
-        f"unbuildable={len(report.unbuildable)}"
+        f"unbuildable={len(report.unbuildable)} workers={report.workers} "
+        f"shrunk-arms={report.shrunk_arms} dropped-cases={report.dropped_cases}"
     )
     mismatches = [
         f"- {item.wire_type} [{item.case}] {item.what}{' (weaker)' if item.weaker else ''}: input={item.text}\n"
