@@ -8,7 +8,16 @@ This package provides:
 """
 
 import importlib as _importlib
+import sys as _sys
 from typing import TYPE_CHECKING
+
+# httpx/__init__ imports its command line client (httpx._main) whenever click, rich and pygments are installed, and
+# those three are in most doeff venvs through other packages (uvicorn, semgrep, pytest). No doeff process runs the httpx
+# command line client, yet every process that imports httpx loaded 81 modules of it (about 7 MB of heap per process).
+# A None entry in sys.modules is the import system's documented way to make an import fail:
+# httpx/__init__ catches the ImportError and keeps its stub `main`. This package runs before any handler imports httpx
+# (doeff loads it first), and setdefault leaves a client that a program already imported in place.
+_sys.modules.setdefault("httpx._main", None)
 
 # doeff imports this package's effects and scheduler while it loads, and they import the VM's types
 # from doeff (doeff is the one package that imports doeff_vm). Loading doeff first binds those names
