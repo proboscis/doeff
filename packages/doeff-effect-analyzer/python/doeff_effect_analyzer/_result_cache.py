@@ -15,7 +15,17 @@ on (``_depended_modules``):
   code, an instance's class's module, the module a name is bound to, the macros a Hy module
   required), the modules its own code names (imports inside function bodies — the analysis follows
   them — and ``pkg.sub`` used through a bound ``pkg``), and the functions its functions wrap or close
-  over — and so on from every module reached.
+  over — and so on from every module reached;
+- except that the following stops at a module whose content was fixed when it was installed: a
+  module of the standard library (or built into the interpreter) counts by the Python it runs on,
+  which names the identity's directory already (``_place``), and a module of a distribution
+  installed from a wheel (not editable — PEP 610's ``direct_url.json``) counts as that
+  distribution: its name, version and the digest of its RECORD (PEP 376 — the hash of every file
+  it installed), one ``_Installed`` for the whole package, as a lock file pins a dependency. An
+  install that changes a file of it writes another RECORD. Modules of an editable install (the
+  workspace's packages) and a module file no RECORD lists (a repo's own module, a file put into
+  site-packages by hand, a distribution whose RECORD is missing or unreadable) are followed and
+  keyed module by module as before.
 
 Before, the key was every module the process had loaded (#1645). A test session loads hundreds of
 test files a closure analysis never reads, and agora-controllers' daily run spreads 951 files over
@@ -48,8 +58,12 @@ What the key does not cover: a value decided at import time
 from a file that is not a module (or from the environment); a module that rewrites other modules'
 values when imported but is not reached from them (a test's conftest patching a job's module) —
 before, such a module counted by its content only when the storing process had loaded it, never by
-whether the reading process loaded it; and plain data (a number, a string) a module built at import
-time with a module it does not keep a reference to. agora-controllers does neither at import time.
+whether the reading process loaded it; plain data (a number, a string) a module built at import
+time with a module it does not keep a reference to; a module of the workspace that, when imported,
+writes its functions or classes into the namespace of an installed or standard module (the following
+does not go on from there — a registry's entries were never covered: an instance's content is not
+followed); and a file of an installed distribution edited by hand after the install (its RECORD
+stays the same). agora-controllers does none of these at import time.
 
 ``DOEFF_EFFECT_ANALYZER_RESULT_CACHE=off`` turns this cache off (nothing read or written); the
 expanded-tree cache's ``DOEFF_EFFECT_ANALYZER_CACHE=off`` turns both off. A miss (the analysis run
@@ -58,17 +72,22 @@ test-time budget subtracts it.
 """
 
 import contextlib
+import csv
+import dataclasses
 import dis
 import functools
 import hashlib
+import importlib.metadata
 import importlib.util
 import itertools
+import json
 import os
 import pickle
 import sys
+import sysconfig
 import tempfile
 import types
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from importlib.machinery import ModuleSpec
@@ -89,8 +108,10 @@ T = TypeVar("T")
 # v3: each file is named by its content (its path and stat only spare reading it), and an identity
 #     is a directory of answers named by the contents they were computed under (#3777).
 # v4: the files are those of the modules the answer depends on, not every loaded module.
+# v5: a module of an installed (not editable) distribution counts as its distribution's RECORD, and a
+#     standard module as the Python version; the following stops at them.
 # Entries of an older shape have another key and are never read (nothing deletes them).
-_FORMAT = "v4"
+_FORMAT = "v5"
 
 # The answers one identity keeps — one per content its analysis was computed under (checkouts at
 # different commits running the same test).
@@ -127,10 +148,31 @@ class _Located:
 
 
 @dataclass(frozen=True)
+class _Installed:
+    """One distribution installed from a wheel (not editable) that the answer depends on, as it was
+    when the answer was computed: its name and version, the digest of its RECORD and how the RECORD
+    stat'ed where it was stored. ``module`` is one of its modules the answer reached and
+    ``module_path`` that module's file as the RECORD lists it (relative to the site directory): the
+    RECORD this process would use is found from where this process loads that module, so another
+    checkout (another venv) compares its own install. Not a ``_Material``: a RECORD is no module's
+    file, and is found through a module of the distribution, not by the import system."""
+
+    name: str
+    version: str
+    module: str
+    module_path: str
+    record: str
+    sha256: str
+    stat: _Stat
+
+
+@dataclass(frozen=True)
 class _Entry(Generic[T]):
-    """A stored answer and the module files it was computed under."""
+    """A stored answer, the module files it was computed under and the installed distributions it
+    depends on (each counted as one, by its RECORD)."""
 
     material: tuple[_Material, ...]
+    installed: tuple[_Installed, ...]
     value: T
 
 
@@ -170,7 +212,10 @@ def cached_result(
         current = _current_material(stored.material)
         if current is None:
             continue
-        _mark_used(path, _Entry(material=current, value=stored.value), stored)
+        installed = _current_installed(stored.installed)
+        if installed is None:
+            continue
+        _mark_used(path, _Entry(material=current, installed=installed, value=stored.value), stored)
         # The files of this identity were written by this function with this compute (the
         # identity names the analysis), so the value is a T; pickle does not carry the type parameter.
         return cast(T, stored.value)
@@ -178,10 +223,14 @@ def cached_result(
         for observer in tuple(_EXPANSION_OBSERVERS):
             observed.enter_context(observer())
         answer = reading_sources(compute)
-        entry = _Entry(
-            material=_material(_depended_modules(answer.read, (compute, *depends_on))), value=answer.value
-        )
-        _write_entry(place / _entry_name(entry.material), entry)
+        depended = _depended_modules(answer.read, (compute, *depends_on))
+        installed = _installed(depended.installed)
+        if installed is None:
+            # A RECORD read a moment ago is gone (an install running alongside): the answer is not
+            # stored, rather than stored without that distribution in its key.
+            return answer.value
+        entry = _Entry(material=_material(depended.modules), installed=installed, value=answer.value)
+        _write_entry(place / _entry_name(entry.material, entry.installed), entry)
         _drop_least_used(place)
     return answer.value
 
@@ -197,10 +246,15 @@ def _place(identity: tuple[str, ...] | None) -> Path | None:
     return trees / "results" / hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
-def _entry_name(material: tuple[_Material, ...]) -> str:
-    """The file of an answer: the digest of the module names and contents it was computed under
-    (not of their paths — another checkout with the same contents writes the same file)."""
-    text = "\n".join(f"{used.module}={used.sha256}" for used in material)
+def _entry_name(material: tuple[_Material, ...], installed: tuple[_Installed, ...]) -> str:
+    """The file of an answer: the digest of the module names and contents and of the installed
+    distributions it was computed under (not of their paths — another checkout with the same
+    contents writes the same file)."""
+    lines = (
+        *(f"{used.module}={used.sha256}" for used in material),
+        *(f"{each.name}=={each.version}={each.sha256}" for each in installed),
+    )
+    text = "\n".join(lines)
     return f"{hashlib.sha256(text.encode('utf-8')).hexdigest()}.pickle"
 
 
@@ -254,7 +308,7 @@ def _with_same_content(stored: _Material, status: _Stat) -> _Material | None:
 def _mark_used(path: Path, current: "_Entry[object]", stored: "_Entry[object]") -> None:
     """Keep a reused answer: store it again when files were read to reuse it (so this checkout reads
     none next time), else only mark it as used now (an identity drops the answers used least recently)."""
-    if current.material != stored.material:
+    if current.material != stored.material or current.installed != stored.installed:
         _write_entry(path, current)
         return
     with contextlib.suppress(OSError):
@@ -358,21 +412,258 @@ def _loaded_now() -> _Loaded:
     return _Loaded(by_name=by_name, by_file=by_file, children=children)
 
 
-def _depended_modules(read: frozenset[str], analysis: tuple[object, ...]) -> frozenset[str]:
+@dataclass(frozen=True)
+class _Depended:
+    """What an answer depends on: the modules keyed one by one by their content, and the modules of
+    installed distributions (keyed by their distribution's RECORD), each with the file the RECORD
+    lists it as. The standard modules reached are in neither (the Python version keys them)."""
+
+    modules: frozenset[str]
+    installed: Mapping[str, "_Owned"]
+
+
+def _depended_modules(read: frozenset[str], analysis: tuple[object, ...]) -> _Depended:
     """The modules an answer depends on, so that it is keyed on them only: the modules whose source
     the analysis read, the modules of the analysis itself and of its arguments (``analysis``), and
-    every module reached from them by ``_dependencies`` (the module docstring). ``__main__`` is the
-    program that started the process (another runner for the same analysis), not a module of it."""
+    every module reached from them by ``_dependencies`` (the module docstring) — not going on from a
+    standard module or a module of an installed distribution (``_installed_as``). ``__main__`` is
+    the program that started the process (another runner for the same analysis), not a module of it."""
     loaded = _loaded_now()
     used = frozenset(found for value in analysis for found in _value_modules(value, "", frozenset(), loaded))
     frontier = (read | used) & loaded.by_name.keys()
-    reached: frozenset[str] = frozenset()
+    reached: dict[str, _Owned | _Standard | None] = {}
     while frontier:
-        reached = reached | frontier
+        found_here = {name: _installed_as(name, loaded.by_name[name]) for name in frontier}
+        reached.update(found_here)
         frontier = frozenset(
-            found for name in frontier for found in _dependencies(name, loaded)
-        ) - reached
-    return reached - {"__main__"}
+            found for name, boundary in found_here.items() if boundary is None for found in _dependencies(name, loaded)
+        ) - reached.keys()
+    return _Depended(
+        modules=frozenset(name for name, boundary in reached.items() if boundary is None) - {"__main__"},
+        installed={name: boundary for name, boundary in reached.items() if isinstance(boundary, _Owned)},
+    )
+
+
+# --- Where a module's content was fixed: the workspace, an installed distribution, the standard library
+
+
+@dataclass(frozen=True)
+class _Standard:
+    """A module of the standard library or built into the interpreter (the Python version keys it)."""
+
+
+_STANDARD = _Standard()
+
+# The directories under the standard library's that are not part of it.
+_SITE_DIRECTORIES = frozenset({"site-packages", "dist-packages"})
+
+
+@dataclass(frozen=True)
+class _Distribution:
+    """An installed (not editable) distribution, by its RECORD's path relative to the site directory
+    (``<name>-<version>.dist-info/RECORD``)."""
+
+    name: str
+    version: str
+    record: str
+
+
+@dataclass(frozen=True)
+class _Owned:
+    """A module file of an installed distribution: the distribution and the file as its RECORD lists
+    it (relative to the site directory)."""
+
+    distribution: _Distribution
+    path: str
+
+
+def _installed_as(name: str, module: object) -> "_Owned | _Standard | None":
+    """Where the content of the loaded module ``name`` was fixed: an installed distribution's RECORD
+    lists its file, or it is a standard module (built in, or a file of the standard library outside
+    its site-packages); None = a module of the workspace (an editable install, a repo's module, a file
+    no RECORD lists), followed and keyed module by module. The file is looked up as loaded and, when
+    that finds nothing, by its real path (a site directory reached through a link is still the install)."""
+    if name in sys.builtin_module_names:
+        return _STANDARD
+    filename = _module_namespace(module).get("__file__")
+    if not isinstance(filename, str):
+        return None
+    plain = os.path.normpath(os.path.abspath(filename))
+    for path in _paths_of(plain):
+        owned = _owner_of(path)
+        if owned is not None:
+            return owned
+        if _is_standard(path):
+            return _STANDARD
+    return None
+
+
+def _paths_of(plain: str) -> Iterator[str]:
+    """A file's path as loaded and then its real path (when it differs) — the real path is resolved
+    only when the first finds nothing."""
+    yield plain
+    real = os.path.realpath(plain)
+    if real != plain:
+        yield real
+
+
+def _owner_of(path: str) -> "_Owned | None":
+    """The installed distribution whose RECORD lists the file ``path`` (one of the site directories
+    on ``sys.path``), or None."""
+    for entry in tuple(sys.path):
+        owned = _owners_at(os.path.abspath(entry or os.curdir)).get(path)
+        if owned is not None:
+            return owned
+    return None
+
+
+@functools.cache
+def _standard_directories() -> tuple[str, ...]:
+    """The standard library's directories (as given and resolved), each ending with a separator."""
+    found = {
+        os.path.join(each, "")
+        for key in ("stdlib", "platstdlib")
+        if (given := sysconfig.get_paths().get(key))
+        for each in (os.path.normpath(given), os.path.realpath(given))
+    }
+    return tuple(sorted(found))
+
+
+def _is_standard(path: str) -> bool:
+    """Whether ``path`` is a file of the standard library (not of the site-packages inside it)."""
+    for directory in _standard_directories():
+        if path.startswith(directory):
+            return path[len(directory) :].split(os.sep, 1)[0] not in _SITE_DIRECTORIES
+    return False
+
+
+@functools.cache
+def _owners_at(entry: str) -> Mapping[str, _Owned]:
+    """The files the installed (not editable) distributions of one ``sys.path`` entry list in their
+    RECORDs, by real path — read once a process for each entry (a miss of another identity, or of the
+    same one, reads no ``.dist-info`` again). A distribution whose RECORD is missing or unreadable
+    lists nothing: its modules are followed and keyed module by module."""
+    try:
+        distributions = tuple(importlib.metadata.distributions(path=[entry]))
+    except (OSError, ValueError):
+        return {}
+    return {path: owned for distribution in distributions for path, owned in _listed_files(distribution).items()}
+
+
+def _listed_files(distribution: importlib.metadata.Distribution) -> Mapping[str, _Owned]:
+    """The files one distribution's RECORD lists, by real path, when it was installed from a wheel
+    (empty for an editable install, or without a RECORD naming itself)."""
+    if _is_editable(distribution):
+        return {}
+    rows = _record_rows(distribution)
+    record = next((row for row in rows if row.endswith(".dist-info/RECORD")), None)
+    if record is None or record.count("/") != 1:
+        return {}
+    name, _, version = record.partition("/")[0].removesuffix(".dist-info").partition("-")
+    site = os.path.realpath(str(distribution.locate_file("")))
+    owner = _Distribution(name=name, version=version, record=record)
+    return {
+        os.path.normpath(os.path.join(site, row)): _Owned(distribution=owner, path=row)
+        for row in rows
+        if not row.startswith("../") and not row.startswith("/")
+    }
+
+
+def _record_rows(distribution: importlib.metadata.Distribution) -> tuple[str, ...]:
+    """The file paths a distribution's RECORD lists (empty when it has none or it cannot be read)."""
+    try:
+        text = distribution.read_text("RECORD")
+    except (OSError, UnicodeDecodeError):
+        return ()
+    if text is None:
+        return ()
+    try:
+        return tuple(row[0] for row in csv.reader(text.splitlines()) if row)
+    except csv.Error:
+        return ()
+
+
+def _is_editable(distribution: importlib.metadata.Distribution) -> bool:
+    """Whether a distribution was installed editable (PEP 610 / PEP 660 — its files are the
+    workspace's). A ``direct_url.json`` that cannot be read is taken as editable: its modules are
+    then followed and keyed module by module, never dropped from the key."""
+    try:
+        text = distribution.read_text("direct_url.json")
+    except (OSError, UnicodeDecodeError):
+        return True
+    if text is None:
+        return False
+    try:
+        direct = json.loads(text)
+    except ValueError:
+        return True
+    if not isinstance(direct, dict):
+        return True
+    if "dir_info" not in direct:
+        return False  # installed from an archive or a VCS checkout: built into a wheel
+    info = direct["dir_info"]
+    return not isinstance(info, dict) or info.get("editable", False) is not False
+
+
+def _installed(owned: Mapping[str, _Owned]) -> tuple[_Installed, ...] | None:
+    """The installed distributions of the modules ``owned`` (module name → its file in the RECORD),
+    one each, with their RECORD's digest — what an answer is stored with (None when a RECORD cannot
+    be found or read any more)."""
+    first: dict[_Distribution, str] = {}
+    for name in sorted(owned):
+        first.setdefault(owned[name].distribution, name)
+    found = tuple(
+        _Installed(
+            name=distribution.name,
+            version=distribution.version,
+            module=module,
+            module_path=owned[module].path,
+            record=distribution.record,
+            sha256="",
+            stat=status,
+        )
+        for distribution, module in first.items()
+        if (status := _record_stat(module, owned[module].path, distribution.record)) is not None
+    )
+    if len(found) != len(first):
+        return None
+    _read_ahead(tuple(each.stat for each in found))
+    installed = tuple(
+        dataclasses.replace(each, sha256=digest) for each in found if (digest := _digest(each.stat)) is not None
+    )
+    return tuple(sorted(installed, key=lambda each: each.record)) if len(installed) == len(found) else None
+
+
+def _record_stat(module: str, module_path: str, record: str) -> _Stat | None:
+    """The RECORD this process would use for the distribution of ``module``, as it stats now: found
+    in the site directory this process loads ``module`` from (the module's file less ``module_path``,
+    its path in the RECORD). None when the module is not found here, not at that path, or the RECORD
+    is gone."""
+    filename = _file_of(module)
+    if filename is None:
+        return None
+    tail = os.sep + os.path.normpath(module_path)
+    for path in _paths_of(os.path.normpath(os.path.abspath(filename))):
+        if path.endswith(tail):
+            return _stat_of(os.path.join(path[: -len(tail)], *record.split("/")))
+    return None
+
+
+def _current_installed(installed: tuple[_Installed, ...]) -> tuple[_Installed, ...] | None:
+    """The stored installed distributions as this process finds them, when every one's RECORD has the
+    same content (None when one differs or cannot be found). A RECORD that stats as it was stored is
+    not read."""
+    found = tuple(_record_stat(stored.module, stored.module_path, stored.record) for stored in installed)
+    statuses = tuple(status for status in found if status is not None)
+    if len(statuses) != len(installed):
+        return None
+    _read_ahead(tuple(status for stored, status in zip(installed, statuses, strict=True) if status != stored.stat))
+    current = tuple(
+        stored if status == stored.stat else dataclasses.replace(stored, stat=status)
+        for stored, status in zip(installed, statuses, strict=True)
+        if status == stored.stat or _digest(status) == stored.sha256
+    )
+    return current if len(current) == len(installed) else None
 
 
 def _dependencies(name: str, loaded: _Loaded) -> frozenset[str]:

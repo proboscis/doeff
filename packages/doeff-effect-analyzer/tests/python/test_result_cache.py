@@ -13,8 +13,10 @@ checkouts with other contents keep their answers side by side.
 import contextlib
 import functools
 import importlib
+import importlib.metadata
 import os
 import sys
+import sysconfig
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -336,7 +338,7 @@ def modules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     monkeypatch.syspath_prepend(str(directory))
     yield directory
     for name, module in tuple(sys.modules.items()):
-        if str(module.__dict__.get("__file__") or "").startswith(str(directory)):
+        if str(getattr(module, "__dict__", {}).get("__file__") or "").startswith(str(directory)):
             sys.modules.pop(name, None)
 
 
@@ -517,3 +519,257 @@ def test_a_changed_reader_macro_of_a_read_hy_module_analyzes_again(cache_dir: Pa
     readers.write_text("(defreader twice (setv x (.parse-one-form &reader)) `(* 3 ~x))\n", encoding="utf-8")
     rc.cached_result(IDENTITY, analysis)
     assert analysis.runs == 2
+
+
+# --- An installed distribution counts as one, by its RECORD; the standard library by the Python ---
+# The key named every module the following reached, the standard library's and the installed wheels'
+# included (1,446 / 1,788 modules for two closure tests of agora-controllers, 470 / 533 of them
+# standard or installed), and following them took 4.0 / 6.6 s of each miss. Their content is fixed
+# when they are installed: a wheel's module counts as its distribution's RECORD (PEP 376), the
+# standard library as the Python version (already in the identity's directory). An editable install
+# (the workspace's packages — PEP 610 / 660) and a file no RECORD lists are keyed module by module.
+
+
+@pytest.fixture
+def site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """A site directory on the import path whose modules are unloaded after the test."""
+    directory = tmp_path / "site"
+    directory.mkdir()
+    monkeypatch.syspath_prepend(str(directory))
+    yield directory
+    for name, module in tuple(sys.modules.items()):
+        if str(getattr(module, "__dict__", {}).get("__file__") or "").startswith(str(tmp_path)):
+            sys.modules.pop(name, None)
+
+
+WHEEL = "result_key_wheel"
+WHEEL_FILES = {
+    f"{WHEEL}/__init__.py": "from result_key_wheel.inner import make\n",
+    f"{WHEEL}/inner.py": "def make():\n    def handler():\n        return 1\n    return handler\n",
+}
+
+
+def install(
+    site: Path,
+    files: dict[str, str],
+    *,
+    name: str = WHEEL,
+    version: str = "1.0",
+    direct_url: str | None = None,
+    listed: tuple[str, ...] | None = None,
+    record: bool = True,
+) -> Path:
+    """Install ``files`` into ``site`` as the distribution ``name`` would be: the files, a
+    ``.dist-info`` with METADATA and (``record``) a RECORD listing ``listed`` (default: every file)
+    and itself, and ``direct_url.json`` when given. The RECORD's path."""
+    dist_info = site / f"{name}-{version}.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n", encoding="utf-8")
+    for relative, text in files.items():
+        path = site / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    rows = [f"{relative},sha256=x,{len(files[relative])}" for relative in (files if listed is None else listed)]
+    if direct_url is not None:
+        (dist_info / "direct_url.json").write_text(direct_url, encoding="utf-8")
+        rows.append(f"{dist_info.name}/direct_url.json,,")
+    rows += [f"{dist_info.name}/METADATA,,", f"{dist_info.name}/RECORD,,"]
+    if record:
+        (dist_info / "RECORD").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    return dist_info / "RECORD"
+
+
+def job_using_the_wheel(modules: Path) -> Path:
+    """A job module that holds a value the installed wheel made and a standard library function."""
+    return write(
+        modules,
+        "result_key_job",
+        f"import json\nfrom {WHEEL} import make\nHANDLER = make()\nDUMPS = json.dumps\n",
+    )
+
+
+def stored(cache_dir: Path) -> rc._Entry[object]:
+    """The one answer stored under ``cache_dir``."""
+    (path,) = cache_dir.glob("results/*/*.pickle")
+    entry = rc._read_entry(path)
+    assert entry is not None
+    return entry
+
+
+def keyed_modules(entry: rc._Entry[object]) -> frozenset[str]:
+    return frozenset(used.module for used in entry.material)
+
+
+def standard_file(path: str) -> bool:
+    """Whether ``path`` is a file of this Python's standard library (outside its site-packages)."""
+    for key in ("stdlib", "platstdlib"):
+        directory = os.path.join(os.path.realpath(sysconfig.get_paths()[key]), "")
+        real = os.path.realpath(path)
+        if real.startswith(directory) and real[len(directory) :].split(os.sep)[0] not in {"site-packages", "dist-packages"}:
+            return True
+    return False
+
+
+def test_an_installed_package_counts_as_one_distribution_and_the_standard_library_as_none(
+    cache_dir: Path, modules: Path, site: Path
+) -> None:
+    install(site, WHEEL_FILES)
+    job_using_the_wheel(modules)
+    importlib.import_module("result_key_job")
+    rc.cached_result(IDENTITY, Counting("result_key_job"))
+    entry = stored(cache_dir)
+    keyed = keyed_modules(entry)
+    assert "result_key_job" in keyed
+    assert not any(name == WHEEL or name.startswith(f"{WHEEL}.") for name in keyed)
+    assert "json" not in keyed
+    assert not [used.module for used in entry.material if standard_file(used.stat.path)]
+    (wheel,) = [each for each in entry.installed if each.name == WHEEL]
+    assert (wheel.version, wheel.record) == ("1.0", f"{WHEEL}-1.0.dist-info/RECORD")
+    # pytest is installed from a wheel too: the test module's own imports count as distributions.
+    assert not any(name == "_pytest" or name.startswith("_pytest.") for name in keyed)
+    assert "pytest" in {each.name for each in entry.installed}
+
+
+def no_record_reading(distribution: object) -> tuple[str, ...]:
+    raise AssertionError(f"read the RECORD of {distribution}")
+
+
+def test_a_rewritten_record_analyzes_again_and_an_unchanged_one_is_not_read(
+    cache_dir: Path, modules: Path, site: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reinstall writes another RECORD: the answer is computed again. While the RECORD stats as it
+    was stored, the hit reads neither it nor any ``.dist-info``."""
+    record = install(site, WHEEL_FILES)
+    job_using_the_wheel(modules)
+    importlib.import_module("result_key_job")
+    analysis = Counting("result_key_job")
+    rc.cached_result(IDENTITY, analysis)
+    with monkeypatch.context() as patched:
+        patched.setattr(rc, "_digest", no_reading)
+        patched.setattr(rc, "_record_rows", no_record_reading)
+        rc.cached_result(IDENTITY, analysis)
+    assert analysis.runs == 1
+    record.write_text(record.read_text(encoding="utf-8").replace("sha256=x", "sha256=y"), encoding="utf-8")
+    rc.cached_result(IDENTITY, analysis)
+    assert analysis.runs == 2
+    rc.cached_result(IDENTITY, analysis)
+    assert analysis.runs == 2
+
+
+def test_a_record_gone_at_a_hit_analyzes_again(cache_dir: Path, modules: Path, site: Path) -> None:
+    record = install(site, WHEEL_FILES)
+    job_using_the_wheel(modules)
+    importlib.import_module("result_key_job")
+    analysis = Counting("result_key_job")
+    rc.cached_result(IDENTITY, analysis)
+    record.unlink()
+    rc.cached_result(IDENTITY, analysis)
+    assert analysis.runs == 2
+
+
+def test_an_editable_install_is_keyed_module_by_module(cache_dir: Path, modules: Path, site: Path) -> None:
+    """An editable install (PEP 660 — the workspace's packages) is the workspace's code: its modules
+    stay in the key one by one, and one changed byte analyzes again."""
+    install(site, WHEEL_FILES, direct_url='{"url": "file:///src", "dir_info": {"editable": true}}')
+    job_using_the_wheel(modules)
+    importlib.import_module("result_key_job")
+    analysis = Counting("result_key_job")
+    rc.cached_result(IDENTITY, analysis)
+    entry = stored(cache_dir)
+    assert {WHEEL, f"{WHEEL}.inner"} <= keyed_modules(entry)
+    assert WHEEL not in {each.name for each in entry.installed}
+    inner = site / WHEEL / "inner.py"
+    inner.write_text(inner.read_text(encoding="utf-8").replace("return 1", "return 2"), encoding="utf-8")
+    rc.cached_result(IDENTITY, analysis)
+    assert analysis.runs == 2
+
+
+@pytest.mark.parametrize(
+    ("label", "options"),
+    [
+        ("without a RECORD", {"record": False}),
+        ("a file the RECORD does not list", {"listed": (f"{WHEEL}/__init__.py",)}),
+        ("a direct_url.json that cannot be read", {"direct_url": "{not json"}),
+    ],
+)
+def test_a_module_no_readable_record_lists_is_keyed_module_by_module(
+    cache_dir: Path, modules: Path, site: Path, label: str, options: dict[str, object]
+) -> None:
+    """Not knowing a module's install never drops it from the key: it is followed and keyed as a
+    module of the workspace."""
+    install(site, WHEEL_FILES, **options)  # type: ignore[arg-type]
+    job_using_the_wheel(modules)
+    importlib.import_module("result_key_job")
+    analysis = Counting("result_key_job")
+    rc.cached_result(IDENTITY, analysis)
+    assert f"{WHEEL}.inner" in keyed_modules(stored(cache_dir)), label
+    inner = site / WHEEL / "inner.py"
+    inner.write_text(inner.read_text(encoding="utf-8").replace("return 1", "return 2"), encoding="utf-8")
+    rc.cached_result(IDENTITY, analysis)
+    assert analysis.runs == 2, label
+
+
+def test_a_site_directory_reached_through_a_link_is_still_the_install(
+    cache_dir: Path, modules: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site: Path
+) -> None:
+    """A venv's ``lib64`` links to ``lib``: a wheel loaded through the link is the same install, not a
+    file no RECORD lists (it would be followed module by module, the slow way)."""
+    real = tmp_path / "site_real"
+    real.mkdir()
+    install(real, WHEEL_FILES)
+    link = tmp_path / "site_link"
+    link.symlink_to(real, target_is_directory=True)
+    monkeypatch.syspath_prepend(str(link))
+    job_using_the_wheel(modules)
+    importlib.import_module("result_key_job")
+    assert sys.modules[WHEEL].__file__.startswith(str(link))
+    analysis = Counting("result_key_job")
+    rc.cached_result(IDENTITY, analysis)
+    entry = stored(cache_dir)
+    assert not any(name.startswith(WHEEL) for name in keyed_modules(entry))
+    assert WHEEL in {each.name for each in entry.installed}
+    rc.cached_result(IDENTITY, analysis)
+    assert analysis.runs == 1
+
+
+def test_the_installs_of_a_site_directory_are_read_once_a_process(
+    cache_dir: Path, modules: Path, site: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two analyses that miss and a hit read each RECORD of a site directory once: the index of the
+    installed files is kept for the process."""
+    install(site, WHEEL_FILES)
+    job_using_the_wheel(modules)
+    importlib.import_module("result_key_job")
+    read: list[str] = []
+    reading_rows = rc._record_rows
+
+    def counting(distribution: importlib.metadata.Distribution) -> tuple[str, ...]:
+        if os.path.realpath(str(distribution.locate_file(""))) == os.path.realpath(site):
+            read.append(str(distribution))
+        return reading_rows(distribution)
+
+    monkeypatch.setattr(rc, "_record_rows", counting)
+    rc.cached_result(("test.first", *IDENTITY), Counting("result_key_job"))
+    rc.cached_result(("test.second", *IDENTITY), Counting("result_key_job"))
+    rc.cached_result(("test.second", *IDENTITY), Counting("result_key_job"))
+    assert len(read) == 1
+
+
+def test_a_site_packages_inside_the_standard_library_is_not_the_standard_library() -> None:
+    standard = sysconfig.get_paths()["stdlib"]
+    assert rc._is_standard(os.path.join(os.path.realpath(standard), "json", "__init__.py"))
+    assert not rc._is_standard(os.path.join(os.path.realpath(standard), "site-packages", "wheel", "__init__.py"))
+    assert not rc._is_standard(os.path.join(os.path.realpath(standard) + "-other", "x.py"))
+
+
+def test_an_answer_of_the_former_shape_is_not_read(cache_dir: Path, material: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The entries stored before installs were keyed by their RECORD (v4) are in another directory:
+    they are not read, and do not stop this shape from storing its own."""
+    analysis = Counting()
+    with monkeypatch.context() as former:
+        former.setattr(rc, "_FORMAT", "v4")
+        rc.cached_result(IDENTITY, analysis)
+    rc.cached_result(IDENTITY, analysis)
+    rc.cached_result(IDENTITY, analysis)
+    assert analysis.runs == 2
+    assert len(list(cache_dir.glob("results/*/*.pickle"))) == 2
