@@ -1,6 +1,7 @@
 //! The units of a Rust function body, read from design_evidence's tokens: its parameters, its statements as units, its branches, and the reads of each.
 
 use super::super::design_evidence::{Token, TokenKind};
+use super::format_captures::captured_names;
 use super::ir::{Access, Branch, CallSite, DefaultValue, FunctionBody, Lines, Param, Unit, UnitKind};
 
 /// The root a Rust program reads the process environment through (`std::env::var`).
@@ -118,6 +119,11 @@ pub(super) fn signature(toks: &Toks<'_>, from: usize, end: usize) -> (Vec<Param>
     (params, returns, toks.punct(j, '{').then_some(j))
 }
 
+/// Whether an identifier read in a body is a local name (lower-case or `_` first, not a keyword) — a constant or a type is read by the module's graph instead.
+fn reads_as_name(name: &str) -> bool {
+    name.chars().next().is_some_and(|c| c.is_lowercase() || c == '_') && !KEYWORDS.contains(&name)
+}
+
 /// The reads of a token range.
 #[derive(Debug, Default)]
 struct Reads {
@@ -176,8 +182,9 @@ fn reads(toks: &Toks<'_>, from: usize, to: usize) -> Reads {
             continue;
         }
         let macro_call = toks.punct(i + 1, '!');
-        let lower = name.chars().next().is_some_and(|c| c.is_lowercase() || c == '_');
-        if !after_dot && !after_path && !macro_call && lower && !KEYWORDS.contains(&name) && !toks.punct(i + 1, ':') {
+        // `format!("{x}")`: the string captures `x` (the macro's own arguments are read by the loop going on into them).
+        out.uses.extend(captured_names(toks, i).into_iter().filter(|captured| reads_as_name(captured)).map(Access::name));
+        if !after_dot && !after_path && !macro_call && reads_as_name(name) && !toks.punct(i + 1, ':') {
             // `x.f` (not `x.f(…)`, a method call whose receiver is x itself).
             let field = toks.punct(i + 1, '.').then(|| toks.ident(i + 2)).flatten().filter(|_| !toks.punct(i + 3, '(') && !toks.punct(i + 3, ':'));
             match field {

@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 
 use super::super::design_evidence::{tokenize_rust, TokenKind};
+use super::format_captures::captured_names;
 use super::ir::{Def, EntityKind, FunctionBody, Language, Lines, MesoFacts, ModuleIr, Visibility};
 use super::rust_body::{body_of, signature, Toks};
 
@@ -215,6 +216,8 @@ fn item(toks: &Toks<'_>, lines: &Lines, place: &ItemAt<'_>, owner: Option<&str>)
             if toks.punct(j.wrapping_sub(1), '.') {
                 members.insert(ident.to_string());
             }
+            // `format!("{LIMIT}")` reads the constant through its string.
+            names.extend(captured_names(toks, j).into_iter().map(str::to_string));
         }
     }
     let kind = match keyword {
