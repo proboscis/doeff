@@ -21,15 +21,18 @@
 ;;;
 ;;; What is checked: the cancelled task ends with TaskCancelledError; the scheduler does not hang and moves on to the next task (a RunProcess of one child);
 ;;; no child is left over ((a) never starts; for (b)(c)(d) no pid is alive after the grace).
-;;; The scenario runs in a new VM on a daemon thread separate from the test thread; if there is no answer in SCENARIO-LIMIT seconds, the test fails naming it -- even if the lock hangs,
-;;; the test ends red with that thread left behind and does not stop the test suite (it does not wait for pytest's 60-second limit).
-(require doeff-hy.macros [defk deff deftest <- val])
+;;; The scenario runs in a new VM on a daemon thread separate from the test thread; if there is no answer in scenario-limit seconds, the test fails naming it -- even if the lock hangs,
+;;; the test ends red with that thread left behind and does not stop the test suite (it does not wait for pytest's scaled per-test limit).
+(require doeff-hy.macros [defhandler defk deff deftest <- val var])
 (require doeff-hy.record [defrecord])
 (import contextlib)
 (import dataclasses [dataclass])
+(import math)
 (import os)
 (import signal)
 (import subprocess)
+(import sys)
+(import types)
 (import unittest [mock])
 (import threading)
 (import time)
@@ -51,24 +54,80 @@
 ;; (DOEFF211 of doeff-linter) is not applied to sleeps in a file that declares itself realtime.
 (val pytestmark pytest.mark.realtime)
 
-;; Upper limit (seconds) for one scenario. It normally ends within 1 second. Past it, the scheduler thread is considered hung and the test fails.
-(val SCENARIO-LIMIT 5.0)
-;; The child's time limit in (b) (RunProcess timeout, seconds), the grace (seconds) until the child is stopped and reaped after the limit, and the interval (seconds) for asking whether it is alive.
-(val CHILD-LIMIT 0.5)
-(val GONE-GRACE 1.0)
+;; Base (unscaled, scale=1.0) upper limit (seconds) for one scenario. It normally ends within 1 second. Past its scaled value, the scheduler thread is considered hung and the test fails.
+(val BASE-SCENARIO-LIMIT 5.0)
+;; Base (unscaled, scale=1.0) child's time limit in (b) (RunProcess timeout, seconds), grace (seconds) until the child is stopped and reaped after the limit, and interval (seconds) for asking whether it is alive.
+(val BASE-CHILD-LIMIT 0.5)
+(val BASE-GONE-GRACE 1.0)
 (val POLL 0.02)
-;; A child that writes its own pid to $1 and then sleeps (exec, so the sleep has the same pid). The sleep is longer than the limit plus the grace -- it remains if nobody stops it.
-(val PID-THEN-SLEEP "echo $$ > \"$1\"; exec sleep 5")
+;; Root conftest.py's per_test_deadline base (seconds) and default load-scaling cap (ADR-DOE-ENFORCE-001 R6).
+(val PER-TEST-BASE-DEADLINE 60.0)
+(val DEADLINE-SCALE-CAP 8.0)
+;; Template for a child that writes its own pid to $1 and then sleeps (exec, so the sleep has the same pid). The sleep seconds are scaled per load to remain strictly longer than child-limit + gone-grace.
+(val PID-THEN-SLEEP-TEMPLATE "echo $$ > \"$1\"; exec sleep {}")
 ;; The child of the next task (the responder still runs children after the cancel) and its answer.
 (val NEXT-ARGV #("true"))
 (val NEXT-OUTCOME (ProcessOutcome :exit-code 0 :stdout "" :stderr ""))
-;; RunProcess's stop-grace for the (c)(d) child (seconds -- the grace from sending SIGTERM on cancel to SIGKILL).
-(val CANCEL-GRACE 0.5)
-;; The (c)(d) child: run without a time limit; if nobody stops it, it remains for 30 seconds. On the process-group path it starts one grandchild in the background and writes the child's and grandchild's pids to
-;; $1 (exec, so the sleep has the same pid as the child). (d) ignores SIGTERM at the start (the ignore is inherited by the exec and the grandchild).
-(val LONE-UNBOUNDED "echo $$ > \"$1\"; exec sleep 30")
-(val GROUP-UNBOUNDED "sleep 30 & echo $$ $! > \"$1\"; exec sleep 30")
+;; Base (unscaled, scale=1.0) RunProcess's stop-grace for the (c)(d) child (seconds -- the grace from sending SIGTERM on cancel to SIGKILL).
+(val BASE-CANCEL-GRACE 0.5)
+;; Templates for the (c)(d) child: run without a time limit; if nobody stops it, it remains for unbounded-sleep-seconds (>= 30s, strictly above cancel-grace + gone-grace across all scales).
+;; On the process-group path it starts one grandchild in the background and writes the child's and grandchild's pids to $1 (exec, so the sleep has the same pid as the child).
+;; (d) ignores SIGTERM at the start (the ignore is inherited by the exec and the grandchild).
+(val LONE-UNBOUNDED-TEMPLATE "echo $$ > \"$1\"; exec sleep {}")
+(val GROUP-UNBOUNDED-TEMPLATE "sleep {0} & echo $$ $! > \"$1\"; exec sleep {0}")
 (val IGNORE-TERM "trap '' TERM; ")
+
+
+(defrecord CancelBudgets
+  "Load-scaled wall-clock budgets and oracle-preserving child sleep durations derived from deadline_scale_factor (ADR-DOE-ENFORCE-001 R6):
+   scale = validated factor (>= 1.0, finite); child-limit, cancel-grace, gone-grace, scenario-limit = scaled limits (seconds);
+   child-sleep-seconds = (a)(b) sleep duration strictly above child-limit + gone-grace;
+   unbounded-sleep-seconds = (c)(d)(e)(f) sleep duration strictly above cancel-grace + gone-grace."
+  (#^ float scale)
+  (#^ float child-limit)
+  (#^ float cancel-grace)
+  (#^ float gone-grace)
+  (#^ float scenario-limit)
+  (#^ int child-sleep-seconds)
+  (#^ int unbounded-sleep-seconds))
+
+
+(defk cancel-budgets [scale]
+  {:pre [(: scale (| int float))] :post [(: % CancelBudgets)]
+   :tags {:context "process-test" :role "judgment"}}
+  "Compute load-scaled deadlines and oracle-preserving child sleep durations from deadline_scale_factor (scale >= 1.0, finite).
+   Rejects non-finite values, booleans, and values below 1.0 with ValueError instead of silently falling back to 1.0."
+  (when (or (isinstance scale bool) (not (math.isfinite scale)) (< scale 1.0))
+    (raise (ValueError (.format "deadline_scale_factor must be a finite number >= 1.0, got {!r}" scale))))
+  (val factor (float scale))
+  (val child-limit (* BASE-CHILD-LIMIT factor))
+  (val cancel-grace (* BASE-CANCEL-GRACE factor))
+  (val gone-grace (* BASE-GONE-GRACE factor))
+  (val scenario-limit (* BASE-SCENARIO-LIMIT factor))
+  (val child-sleep-seconds (+ (math.ceil (+ child-limit gone-grace)) 5))
+  (val unbounded-sleep-seconds (max 30 (+ (math.ceil (+ cancel-grace gone-grace)) 15)))
+  (CancelBudgets :scale factor
+                 :child-limit child-limit
+                 :cancel-grace cancel-grace
+                 :gone-grace gone-grace
+                 :scenario-limit scenario-limit
+                 :child-sleep-seconds child-sleep-seconds
+                 :unbounded-sleep-seconds unbounded-sleep-seconds))
+
+
+(defk pid-then-sleep-script [sleep-seconds]
+  {:pre [(: sleep-seconds int)] :post [(: % str)]
+   :tags {:context "process-test" :role "judgment"}}
+  "Format the (a)(b) child script that writes its pid to $1 and sleeps sleep-seconds seconds."
+  (.format PID-THEN-SLEEP-TEMPLATE sleep-seconds))
+
+
+(defk unbounded-script [sleep-seconds grouped ignores-term]
+  {:pre [(: sleep-seconds int) (: grouped bool) (: ignores-term bool)] :post [(: % str)]
+   :tags {:context "process-test" :role "judgment"}}
+  "Format the (c)(d) child script (with optional SIGTERM ignore and process-group grandchild) sleeping sleep-seconds seconds."
+  (+ (if ignores-term IGNORE-TERM "")
+     (.format (if grouped GROUP-UNBOUNDED-TEMPLATE LONE-UNBOUNDED-TEMPLATE) sleep-seconds)))
 
 
 (defrecord BeforeStart
@@ -95,8 +154,8 @@
 
 (defrecord Unbounded
   "What scenarios (c)(d) saw: pids = the pids of the child (child and grandchild for a process-group); ended-by-cancel = whether the cancelled task ended with TaskCancelledError;
-   moved-on-seconds = seconds from the cancel to the next child's answer; next-outcome = the next child's answer; survivors = the pids still alive past the grace (CANCEL-GRACE) and
-   GONE-GRACE."
+   moved-on-seconds = seconds from the cancel to the next child's answer; next-outcome = the next child's answer; survivors = the pids still alive past cancel-grace and
+   gone-grace."
   (#^ (get tuple #(int ...)) pids)
   (#^ bool ended-by-cancel)
   (#^ float moved-on-seconds)
@@ -105,8 +164,10 @@
 
 
 (defrecord CountedStops
-  "What scenario (e) saw: terminated, killed = the meter's counters (number stopped by SIGTERM, number that needed SIGKILL); survivors = the pids still alive after the grace of
+  "What scenario (e) saw: pids = the stopped child leader pids (used to isolate caplog assertions from any earlier detached test);
+   terminated, killed = the meter's counters (number stopped by SIGTERM, number that needed SIGKILL); survivors = the pids still alive after the grace of
    the two cancels."
+  (#^ (get tuple #(int ...)) pids)
   (#^ float terminated)
   (#^ float killed)
   (#^ (get tuple #(int ...)) survivors))
@@ -117,13 +178,14 @@
    (a test shell -- a resource, so not a value type). Passes the submitted Future to submitted, and whether the work started after the gate
    (the answer of set_running_or_notify_cancel -- False for a cancelled Future) to decided."
 
-  (deff __init__ [self gate submitted decided]  ; cannot be a defk: initializing the resources of the test shell
-    {:pre [(: self GatedStart) (: gate threading.Event) (: submitted (get ExternalPromise Future)) (: decided (get ExternalPromise bool))]
+  (deff __init__ [self gate submitted decided scenario-limit]  ; cannot be a defk: initializing the resources of the test shell
+    {:pre [(: self GatedStart) (: gate threading.Event) (: submitted (get ExternalPromise Future)) (: decided (get ExternalPromise bool)) (: scenario-limit float)]
      :post [(: % None)]}
-    "To hold the gate and two promises that receive notifications."
+    "To hold the gate, two promises that receive notifications, and the scaled gate wait limit (seconds)."
     (setv self.gate gate
           self.submitted submitted
-          self.decided decided))
+          self.decided decided
+          self.scenario-limit scenario-limit))
 
   (deff submit [self call #* args]  ; cannot be a defk: the Executor's interface (a concurrent.futures contract -- outside the VM)
     {:pre [(: self GatedStart) (: call Callable) (: args tuple)] :post [(: % Future)]}
@@ -135,8 +197,8 @@
 
   (deff start-after-gate [self future call args]  ; cannot be a defk: the body of the work thread (outside the VM)
     {:pre [(: self GatedStart) (: future Future) (: call Callable) (: args tuple)] :post [(: % None)]}
-    "To wait for the gate to open (up to SCENARIO-LIMIT seconds) and, if the Future was not cancelled, run call and put the answer in the Future."
-    (.wait self.gate SCENARIO-LIMIT)
+    "To wait for the gate to open (up to self.scenario-limit seconds) and, if the Future was not cancelled, run call and put the answer in the Future."
+    (.wait self.gate self.scenario-limit)
     (setv started (.set-running-or-notify-cancel future))
     (.complete self.decided started)
     (when started
@@ -200,16 +262,17 @@
   left)
 
 
-(defk cancelled-before-the-call-starts [monkeypatch pid-file]
-  {:pre [(: monkeypatch pytest.MonkeyPatch) (: pid-file str)] :post [(: % BeforeStart)]
+(defk cancelled-before-the-call-starts [monkeypatch pid-file budgets]
+  {:pre [(: monkeypatch pytest.MonkeyPatch) (: pid-file str) (: budgets CancelBudgets)] :post [(: % BeforeStart)]
    :tags {:context "process-test" :role "program"}}
   "Scenario (a) (see the header note): after handing the work that spawns the child to a thread, and before that thread starts the work, cancel the waiting task. After opening the gate,
    put back the real PROCESS-THREADS and run the next child."
   (<- submitted (CreateExternalPromise))
   (<- decided (CreateExternalPromise))
   (val gate (threading.Event))
-  (.setattr monkeypatch process-module "PROCESS_THREADS" (GatedStart gate submitted decided))
-  (<- task (Spawn (RunProcess :argv #("/bin/sh" "-c" PID-THEN-SLEEP "sh" pid-file))))
+  (.setattr monkeypatch process-module "PROCESS_THREADS" (GatedStart gate submitted decided budgets.scenario-limit))
+  (<- script str (pid-then-sleep-script budgets.child-sleep-seconds))
+  (<- task (Spawn (RunProcess :argv #("/bin/sh" "-c" script "sh" pid-file))))
   (<- held Future (Wait submitted.future))
   ;; Future.cancel inside the lock-holding give-up calls deliver on the same thread (with a lock that cannot be re-entered, it hangs here).
   (<- (Cancel task))
@@ -223,15 +286,16 @@
                :pid-written (os.path.exists pid-file) :next-outcome after))
 
 
-(defk cancelled-while-the-child-runs [fifo grouped]
-  {:pre [(: fifo str) (: grouped bool)] :post [(: % WhileRunning)]
+(defk cancelled-while-the-child-runs [fifo grouped budgets]
+  {:pre [(: fifo str) (: grouped bool) (: budgets CancelBudgets)] :post [(: % WhileRunning)]
    :tags {:context "process-test" :role "program"}}
   "Scenario (b) (see the header note): cancel the waiting task after the child wrote its pid (while it runs), run the next child, and see whether the child
    is gone within the limit and the grace. grouped = whether to run with a process-group (the run-watched path)."
   (<- seen-pid (CreateExternalPromise))
   (os.mkfifo fifo)
   (.start (threading.Thread :target report-pid :args #(fifo seen-pid) :name "doeff-pid-reader" :daemon True))
-  (<- task (Spawn (RunProcess :argv #("/bin/sh" "-c" PID-THEN-SLEEP "sh" fifo) :timeout CHILD-LIMIT :process-group grouped)))
+  (<- script str (pid-then-sleep-script budgets.child-sleep-seconds))
+  (<- task (Spawn (RunProcess :argv #("/bin/sh" "-c" script "sh" fifo) :timeout budgets.child-limit :process-group grouped)))
   (<- pid int (Wait seen-pid.future))
   (val cancelled-at (time.monotonic))
   (<- (Cancel task))
@@ -239,21 +303,21 @@
   (<- next (Spawn (RunProcess :argv NEXT-ARGV)))
   (<- after ProcessOutcome (Wait next))
   (val moved-on (- (time.monotonic) cancelled-at))
-  (<- left bool (alive-at-deadline pid (+ cancelled-at CHILD-LIMIT GONE-GRACE)))
+  (<- left bool (alive-at-deadline pid (+ cancelled-at budgets.child-limit budgets.gone-grace)))
   (WhileRunning :pid pid :ended-by-cancel ended :moved-on-seconds moved-on :next-outcome after :alive-at-deadline left))
 
 
-(defk cancelled-without-a-time-limit [fifo grouped ignores-term]
-  {:pre [(: fifo str) (: grouped bool) (: ignores-term bool)] :post [(: % Unbounded)]
+(defk cancelled-without-a-time-limit [fifo grouped ignores-term budgets]
+  {:pre [(: fifo str) (: grouped bool) (: ignores-term bool) (: budgets CancelBudgets)] :post [(: % Unbounded)]
    :tags {:context "process-test" :role "program"}}
   "Scenarios (c)(d) (see the header note): cancel the waiting task after a child with no time limit wrote its pid (while it runs), run the next child, and see whether the child (and
    grandchild) are gone within the grace. grouped = whether to run with a process-group (the run-watched path); ignores-term = whether the child and grandchild
-   ignore SIGTERM. The pids remaining after the grace are named in the answer and stopped with SIGKILL as test cleanup (so a red run does not leave a 30-second sleep)."
+   ignore SIGTERM. The pids remaining after the grace are named in the answer and stopped with SIGKILL as test cleanup (so a red run does not leave a long-running sleep)."
   (<- seen-pids (CreateExternalPromise))
   (os.mkfifo fifo)
   (.start (threading.Thread :target report-pids :args #(fifo seen-pids) :name "doeff-pid-reader" :daemon True))
-  (val script (+ (if ignores-term IGNORE-TERM "") (if grouped GROUP-UNBOUNDED LONE-UNBOUNDED)))
-  (<- task (Spawn (RunProcess :argv #("/bin/sh" "-c" script "sh" fifo) :process-group grouped :stop-grace CANCEL-GRACE)))
+  (<- script str (unbounded-script budgets.unbounded-sleep-seconds grouped ignores-term))
+  (<- task (Spawn (RunProcess :argv #("/bin/sh" "-c" script "sh" fifo) :process-group grouped :stop-grace budgets.cancel-grace)))
   (<- pids tuple (Wait seen-pids.future))
   (val cancelled-at (time.monotonic))
   (<- (Cancel task))
@@ -261,7 +325,7 @@
   (<- next (Spawn (RunProcess :argv NEXT-ARGV)))
   (<- after ProcessOutcome (Wait next))
   (val moved-on (- (time.monotonic) cancelled-at))
-  (<- left tuple (survivors pids (+ cancelled-at CANCEL-GRACE GONE-GRACE)))
+  (<- left tuple (survivors pids (+ cancelled-at budgets.cancel-grace budgets.gone-grace)))
   (for [pid left]
     (with [(contextlib.suppress ProcessLookupError PermissionError)]
       (os.kill pid signal.SIGKILL)))
@@ -283,35 +347,39 @@
       snapshot))
 
 
-(defk counted-cancels [term-fifo kill-fifo grouped place]
-  {:pre [(: term-fifo str) (: kill-fifo str) (: grouped bool) (: place str)] :post [(: % CountedStops)]
+(defk counted-cancels [term-fifo kill-fifo grouped place budgets]
+  {:pre [(: term-fifo str) (: kill-fifo str) (: grouped bool) (: place str) (: budgets CancelBudgets)] :post [(: % CountedStops)]
    :tags {:context "process-test" :role "program"}}
   "Scenario (e) (see the header note): cancel one child that stops on SIGTERM and one that ignores SIGTERM (the (c)(d) scenario), and read the two counters of the meter place
    place."
-  (<- by-term Unbounded (cancelled-without-a-time-limit term-fifo grouped False))
-  (<- by-kill Unbounded (cancelled-without-a-time-limit kill-fifo grouped True))
-  (<- snapshot MeterSnapshot (meter-by place (+ (time.monotonic) GONE-GRACE)))
-  (CountedStops :terminated (.get snapshot.counters CANCEL-TERMINATED-METRIC 0.0)
+  (<- by-term Unbounded (cancelled-without-a-time-limit term-fifo grouped False budgets))
+  (<- by-kill Unbounded (cancelled-without-a-time-limit kill-fifo grouped True budgets))
+  (<- snapshot MeterSnapshot (meter-by place (+ (time.monotonic) budgets.gone-grace)))
+  (CountedStops :pids #((get by-term.pids 0) (get by-kill.pids 0))
+                :terminated (.get snapshot.counters CANCEL-TERMINATED-METRIC 0.0)
                 :killed (.get snapshot.counters CANCEL-KILLED-METRIC 0.0)
                 :survivors (+ by-term.survivors by-kill.survivors)))
 
 
-(defk settled-within [scenario what [handler offloaded-subprocess-handler]]
-  {:pre [(: scenario Program) (: what str) (: handler Callable)] :post [(: % "the scenario's answer (the type depends on the scenario)")]
+(defk settled-within [scenario what scenario-limit [handler offloaded-subprocess-handler]]
+  {:pre [(: scenario Program) (: what str) (: scenario-limit float) (: handler Callable)] :post [(: % "the scenario's answer (the type depends on the scenario)")]
    :tags {:context "process-test" :role "program"}}
   "To run the scenario once, in a new VM on a daemon thread separate from the test thread, under handler (default offloaded-subprocess-handler) and scheduled,
-   waiting for the answer up to SCENARIO-LIMIT seconds. Past it, fail naming what (the hung thread is left as a daemon -- see the header note)."
+   waiting for the answer up to scenario-limit seconds. Past it, fail naming what (the hung thread is left as a daemon -- see the header note)."
   (val running (.submit (ThreadPerCall) run-detached (scheduled (with_handlers [handler] scenario))))
   (try
-    (.result running :timeout SCENARIO-LIMIT)
+    (.result running :timeout scenario-limit)
     (except [TimeoutError]
-      (raise (AssertionError (.format "{} did not finish in {} seconds (the scheduler thread hung)" what SCENARIO-LIMIT))))))
+      (raise (AssertionError (.format "{} did not finish in {} seconds (the scheduler thread hung)" what scenario-limit))))))
 
 
-(deftest test-a-run-cancelled-before-its-call-starts-moves-on-and-starts-no-child [monkeypatch tmp-path]
-  ;; (a) (header note): with a lock that cannot be re-entered, the scheduler thread hangs inside the cancel and the test goes red at SCENARIO-LIMIT.
+(deftest test-a-run-cancelled-before-its-call-starts-moves-on-and-starts-no-child [monkeypatch tmp-path deadline-scale-factor]
+  ;; (a) (header note): with a lock that cannot be re-entered, the scheduler thread hangs inside the cancel and the test goes red at budgets.scenario-limit.
+  (<- budgets CancelBudgets (cancel-budgets deadline-scale-factor))
   (val pid-file (str (/ tmp-path "pid")))
-  (<- seen BeforeStart (settled-within (cancelled-before-the-call-starts monkeypatch pid-file) "cancel before the work starts"))
+  (<- seen BeforeStart (settled-within (cancelled-before-the-call-starts monkeypatch pid-file budgets)
+                                       "cancel before the work starts"
+                                       budgets.scenario-limit))
   (assert seen.ended-by-cancel seen)
   (assert seen.held-cancelled seen)
   ;; The cancelled work does not start even after the gate opens, and the child is never spawned.
@@ -320,64 +388,79 @@
   (assert (= seen.next-outcome NEXT-OUTCOME) seen))
 
 
-(deftest test-a-run-cancelled-while-its-child-runs-moves-on-and-leaves-no-child [#^ bool grouped tmp-path]
+(deftest test-a-run-cancelled-while-its-child-runs-moves-on-and-leaves-no-child [#^ bool grouped tmp-path deadline-scale-factor]
   {:params {"grouped" [False True]}}
   ;; (b) (header note): the cancel moves on to the next task without waiting for the child to end, and the child is gone within the limit and the grace.
+  (<- budgets CancelBudgets (cancel-budgets deadline-scale-factor))
   (val fifo (str (/ tmp-path "pid.fifo")))
-  (<- seen WhileRunning (settled-within (cancelled-while-the-child-runs fifo grouped) "cancel while the child runs"))
+  (<- seen WhileRunning (settled-within (cancelled-while-the-child-runs fifo grouped budgets)
+                                        "cancel while the child runs"
+                                        budgets.scenario-limit))
   (assert seen.ended-by-cancel seen)
   (assert (= seen.next-outcome NEXT-OUTCOME) seen)
-  (assert (< seen.moved-on-seconds CHILD-LIMIT)
-          (.format "{:.2f} seconds from the cancel to the next child's answer (waited for the child's limit of {} seconds)" seen.moved-on-seconds CHILD-LIMIT))
+  (assert (< seen.moved-on-seconds budgets.child-limit)
+          (.format "{:.2f} seconds from the cancel to the next child's answer (waited for the child's limit of {} seconds)" seen.moved-on-seconds budgets.child-limit))
   (assert (not seen.alive-at-deadline)
-          (.format "child {} remains after the limit of {} seconds and the grace of {} seconds" seen.pid CHILD-LIMIT GONE-GRACE)))
+          (.format "child {} remains after the limit of {} seconds and the grace of {} seconds" seen.pid budgets.child-limit budgets.gone-grace)))
 
 
-(deftest test-a-cancelled-child-without-a-time-limit-is-stopped-within-the-grace [#^ bool grouped tmp-path]
+(deftest test-a-cancelled-child-without-a-time-limit-is-stopped-within-the-grace [#^ bool grouped tmp-path deadline-scale-factor]
   {:params {"grouped" [False True]}}
-  ;; (c) (header note): if the cancel handling does not stop the child, the child with no limit (and the grandchild) remains for 30 seconds and the test goes red.
+  ;; (c) (header note): if the cancel handling does not stop the child, the child with no limit (and the grandchild) remains for unbounded-sleep-seconds and the test goes red.
+  (<- budgets CancelBudgets (cancel-budgets deadline-scale-factor))
   (val fifo (str (/ tmp-path "pid.fifo")))
-  (<- seen Unbounded (settled-within (cancelled-without-a-time-limit fifo grouped False) "cancel of a child with no limit"))
+  (<- seen Unbounded (settled-within (cancelled-without-a-time-limit fifo grouped False budgets)
+                                     "cancel of a child with no limit"
+                                     budgets.scenario-limit))
   (assert seen.ended-by-cancel seen)
   (assert (= seen.next-outcome NEXT-OUTCOME) seen)
-  (assert (< seen.moved-on-seconds CANCEL-GRACE)
+  (assert (< seen.moved-on-seconds budgets.cancel-grace)
           (.format "{:.2f} seconds from the cancel to the next child's answer (waited for the child to stop)" seen.moved-on-seconds))
   (assert (= seen.survivors #())
-          (.format "of child and grandchild {}, {} remain after the cancel plus the grace of {} seconds and {} seconds" seen.pids seen.survivors CANCEL-GRACE GONE-GRACE)))
+          (.format "of child and grandchild {}, {} remain after the cancel plus the grace of {} seconds and {} seconds" seen.pids seen.survivors budgets.cancel-grace budgets.gone-grace)))
 
 
-(deftest test-a-cancelled-child-that-ignores-term-is-killed-after-the-grace [#^ bool grouped tmp-path]
+(deftest test-a-cancelled-child-that-ignores-term-is-killed-after-the-grace [#^ bool grouped tmp-path deadline-scale-factor]
   {:params {"grouped" [False True]}}
   ;; (d) (header note): a child (and grandchild) that ignores SIGTERM remains and the test goes red unless SIGKILL is sent after the grace.
+  (<- budgets CancelBudgets (cancel-budgets deadline-scale-factor))
   (val fifo (str (/ tmp-path "pid.fifo")))
-  (<- seen Unbounded (settled-within (cancelled-without-a-time-limit fifo grouped True) "cancel of a child that ignores SIGTERM"))
+  (<- seen Unbounded (settled-within (cancelled-without-a-time-limit fifo grouped True budgets)
+                                     "cancel of a child that ignores SIGTERM"
+                                     budgets.scenario-limit))
   (assert seen.ended-by-cancel seen)
   (assert (= seen.next-outcome NEXT-OUTCOME) seen)
-  (assert (< seen.moved-on-seconds CANCEL-GRACE)
+  (assert (< seen.moved-on-seconds budgets.cancel-grace)
           (.format "{:.2f} seconds from the cancel to the next child's answer (waited for the child to stop)" seen.moved-on-seconds))
   (assert (= seen.survivors #())
-          (.format "of child and grandchild {}, {} remain after the cancel plus the grace of {} seconds and {} seconds" seen.pids seen.survivors CANCEL-GRACE GONE-GRACE)))
+          (.format "of child and grandchild {}, {} remain after the cancel plus the grace of {} seconds and {} seconds" seen.pids seen.survivors budgets.cancel-grace budgets.gone-grace)))
 
 
-(deftest test-children-stopped-by-cancel-are-counted-by-how-they-stopped [#^ bool grouped tmp-path caplog]
+(deftest test-children-stopped-by-cancel-are-counted-by-how-they-stopped [#^ bool grouped tmp-path caplog deadline-scale-factor]
   {:params {"grouped" [False True]}}
   ;; (e) (header note): if stopped children are not counted, the counters stay at 0 (or absent) and the test goes red. The place name is separate per test (one per process).
-  ;; The two stopped children each also appear as one line in the log, naming the head of argv (/bin/sh).
+  ;; The two stopped children each also appear as one line in the log, naming the head of argv (/bin/sh) and this test's child leader pids.
+  (<- budgets CancelBudgets (cancel-budgets deadline-scale-factor))
   (val place (.format "test-offloaded-process-cancel:{}" tmp-path))
-  (<- seen CountedStops (settled-within (counted-cancels (str (/ tmp-path "term.fifo")) (str (/ tmp-path "kill.fifo")) grouped place)
+  (<- seen CountedStops (settled-within (counted-cancels (str (/ tmp-path "term.fifo")) (str (/ tmp-path "kill.fifo")) grouped place budgets)
                                         "counting of stopped children"
+                                        budgets.scenario-limit
                                         (metered-offloaded-subprocess-handler (process-meter-handler place (MeterSettings)))))
   (assert (= seen.survivors #()) seen)
   (assert (= seen.terminated 1.0) (.format "the number stopped by SIGTERM is {} (should be 1)" seen.terminated))
   (assert (= seen.killed 1.0) (.format "the number that needed SIGKILL is {} (should be 1)" seen.killed))
-  (val lines (lfor record caplog.records :if (= record.name process-module.__name__) (.getMessage record)))
+  (val pid-markers (tuple (gfor pid seen.pids (.format ", pid {}, " pid))))
+  (val lines (lfor record caplog.records
+                   :if (and (= record.name process-module.__name__)
+                            (any (gfor marker pid-markers (in marker (.getMessage record)))))
+                   (.getMessage record)))
   (assert (and (= (len lines) 2) (all (gfor line lines (in "'/bin/sh'" line)))) lines))
 
 
 ;; (f) A machine where the OS refuses to send signals (EPERM -- on node-c on 2026-11-01 AppArmor refused signals between processes inside the container):
 ;; neither SIGTERM nor SIGKILL reaches the child that the cancel stops. The stop handling returns after the refused SIGKILL without waiting for the child to end (if it waited, the stopping
 ;; thread would not return until the child ended), does not count it as stopped, and names the failure to stop in one warning line. The child keeps running.
-;; Counterexamples = the form that waits for the child after the refused SIGKILL (before the fix) goes red at SCENARIO-LIMIT; the form that sends to a non-group child with Popen's terminate
+;; Counterexamples = the form that waits for the child after the refused SIGKILL (before the fix) goes red at budgets.scenario-limit; the form that sends to a non-group child with Popen's terminate
 ;; goes red with PermissionError.
 
 (defrecord RefusedStop
@@ -387,14 +470,14 @@
   (#^ float killed))
 
 
-(defk refused-cancel-stop [grouped place]
-  {:pre [(: grouped bool) (: place str)] :post [(: % RefusedStop)]
+(defk refused-cancel-stop [grouped place budgets]
+  {:pre [(: grouped bool) (: place str) (: budgets CancelBudgets)] :post [(: % RefusedStop)]
    :tags {:context "process-test" :role "program"}}
   "Scenario (f): have the cancel handling stop a running child under a stand-in for a machine that refuses all signal sends (os.killpg and os.kill raise EPERM),
    and read the child's liveness and the counters of the meter place. The child is finally cleaned up with a real SIGKILL."
-  (val child (subprocess.Popen ["sleep" "30"] :start-new-session grouped))
+  (val child (subprocess.Popen ["sleep" (str budgets.unbounded-sleep-seconds)] :start-new-session grouped))
   (try
-    (val watch (process-module.ChildWatch CANCEL-GRACE (process-meter-handler place (MeterSettings))))
+    (val watch (process-module.ChildWatch budgets.cancel-grace (process-meter-handler place (MeterSettings))))
     (with [_ (mock.patch.object os "killpg" :side-effect (PermissionError 1 "Operation not permitted"))
            _ (mock.patch.object os "kill" :side-effect (PermissionError 1 "Operation not permitted"))]
       (<- (process-module.stop-cancelled-child child grouped watch)))
@@ -408,12 +491,223 @@
       (.wait child))))
 
 
-(deftest test-a-cancelled-child-whose-kill-the-os-refuses-is-not-waited-for-nor-counted [#^ bool grouped tmp-path caplog]
+(deftest test-a-cancelled-child-whose-kill-the-os-refuses-is-not-waited-for-nor-counted [#^ bool grouped tmp-path caplog deadline-scale-factor]
   {:params {"grouped" [False True]}}
   ;; (f) (note above).
+  (<- budgets CancelBudgets (cancel-budgets deadline-scale-factor))
   (val place (.format "test-offloaded-process-cancel-refused:{}" tmp-path))
-  (<- seen RefusedStop (settled-within (refused-cancel-stop grouped place) "stop on cancel on a machine that refuses signals"))
+  (<- seen RefusedStop (settled-within (refused-cancel-stop grouped place budgets)
+                                       "stop on cancel on a machine that refuses signals"
+                                       budgets.scenario-limit))
   (assert seen.alive seen)
   (assert (= #(seen.terminated seen.killed) #(0.0 0.0)) seen)
   (val lines (lfor record caplog.records :if (= record.name process-module.__name__) (.getMessage record)))
   (assert (and (= (len lines) 1) (in "could not stop" (get lines 0)) (in "'sleep'" (get lines 0))) lines))
+
+
+(deftest test-oracle-invariants-at-max-scale
+  ;; Checks scale=1.0..8.0 (up to DEADLINE-SCALE-CAP): baseline parity at 1.0, bounded limits at 8.0, and strict sleep-oracle preservation across the range.
+  (<- unit CancelBudgets (cancel-budgets 1.0))
+  (assert (= unit.child-limit BASE-CHILD-LIMIT) unit)
+  (assert (= unit.cancel-grace BASE-CANCEL-GRACE) unit)
+  (assert (= unit.gone-grace BASE-GONE-GRACE) unit)
+  (assert (= unit.scenario-limit BASE-SCENARIO-LIMIT) unit)
+  (assert (= unit.child-sleep-seconds 7) unit)
+  (assert (= unit.unbounded-sleep-seconds 30) unit)
+
+  (<- max-scaled CancelBudgets (cancel-budgets DEADLINE-SCALE-CAP))
+  (assert (<= max-scaled.child-limit 4.0) max-scaled)
+  (assert (<= max-scaled.cancel-grace 4.0) max-scaled)
+  (assert (<= max-scaled.gone-grace 8.0) max-scaled)
+  (assert (<= max-scaled.scenario-limit 40.0) max-scaled)
+  (assert (< max-scaled.scenario-limit (* PER-TEST-BASE-DEADLINE DEADLINE-SCALE-CAP)) max-scaled)
+
+  (for [scale #(1.0 1.5 2.0 4.0 4.7 6.5 DEADLINE-SCALE-CAP)]
+    (<- budgets CancelBudgets (cancel-budgets scale))
+    (assert (= budgets.child-limit (* BASE-CHILD-LIMIT scale)) budgets)
+    (assert (= budgets.cancel-grace (* BASE-CANCEL-GRACE scale)) budgets)
+    (assert (= budgets.gone-grace (* BASE-GONE-GRACE scale)) budgets)
+    (assert (= budgets.scenario-limit (* BASE-SCENARIO-LIMIT scale)) budgets)
+    (assert (> budgets.child-sleep-seconds (+ budgets.child-limit budgets.gone-grace)) budgets)
+    (assert (> budgets.unbounded-sleep-seconds (+ budgets.cancel-grace budgets.gone-grace)) budgets)
+    (assert (> budgets.scenario-limit (* 2.0 (+ budgets.cancel-grace budgets.gone-grace))) budgets)
+    (assert (< budgets.scenario-limit (* PER-TEST-BASE-DEADLINE scale)) budgets)
+    (<- pid-script str (pid-then-sleep-script budgets.child-sleep-seconds))
+    (assert (in (.format "exec sleep {}" budgets.child-sleep-seconds) pid-script) pid-script)
+    (when (> scale 1.0)
+      (assert (not-in "exec sleep 5" pid-script) pid-script))
+    (<- lone-script str (unbounded-script budgets.unbounded-sleep-seconds False False))
+    (<- group-script str (unbounded-script budgets.unbounded-sleep-seconds True True))
+    (assert (in (.format "exec sleep {}" budgets.unbounded-sleep-seconds) lone-script) lone-script)
+    (assert (in (.format "sleep {} &" budgets.unbounded-sleep-seconds) group-script) group-script)))
+
+
+(deftest test-cancel-budgets-reject-invalid-scales
+  ;; Invalid scales (< 1.0, non-finite, or bool) must fail with ValueError instead of silently falling back to 1.0.
+  (for [bad #(0.99 0.5 0.0 -1.0 (float "nan") (float "inf") (float "-inf") True False)]
+    (setv rejected False)
+    (try
+      (<- _ (cancel-budgets bad))
+      (except [ValueError]
+        (setv rejected True)))
+    (assert rejected (.format "expected ValueError for invalid scale {!r}" bad))))
+
+
+(defk probe-value []
+  {:pre [] :post [(: % str)] :tags {:context "process-test" :role "program"}}
+  "Trivial program for verifying settled-within passes scaled scenario-limit."
+  "ok")
+
+
+(defhandler recording-handler [observed]
+  "Test-only handler recording RunProcess parameters and returning immediate stub answers."
+  (RunProcess [argv stdin timeout cwd env env-mode output-path env-drop process-group stop-grace stream-output]
+    (setv (get observed "runs") (+ (get observed "runs") #({"argv" argv "timeout" timeout "stop-grace" stop-grace})))
+    (resume NEXT-OUTCOME))
+  (ProcessAlive [pid]
+    (resume False))
+  (ReadMeter []
+    (resume (MeterSnapshot :counters {CANCEL-TERMINATED-METRIC 1.0 CANCEL-KILLED-METRIC 1.0} :gauges {} :durations {}))))
+
+
+(defhandler run-recorder [observed]
+  "Test-only passthrough handler recording RunProcess parameters while forwarding non-NEXT-ARGV runs."
+  (RunProcess [argv stdin timeout cwd env env-mode output-path env-drop process-group stop-grace stream-output]
+    (setv (get observed "runs") (+ (get observed "runs") #({"argv" argv "timeout" timeout "stop-grace" stop-grace})))
+    (if (= argv NEXT-ARGV)
+        (resume NEXT-OUTCOME)
+        (do
+          (<- outcome ProcessOutcome (RunProcess :argv argv :stdin stdin :timeout timeout :cwd cwd :env env :env-mode env-mode
+                                                 :output-path output-path :env-drop env-drop :process-group process-group
+                                                 :stop-grace stop-grace :stream-output stream-output))
+          (resume outcome)))))
+
+
+(deftest test-scaled-budgets-flow-to-all-cancel-paths [monkeypatch tmp-path]
+  ;; At scale > 1.0 (8.0), no scenario or helper silently falls back to unscaled constants.
+  (<- budgets CancelBudgets (cancel-budgets DEADLINE-SCALE-CAP))
+  (val observed {"waited-timeout" None
+                 "future-timeout" None
+                 "gated-limit" None
+                 "runs" #()
+                 "deadlines" #()
+                 "popen-argv" None
+                 "watch-grace" None})
+
+  ;; 1. GatedStart uses the passed scenario-limit (40.0) in gate.wait, not fixed 5.0.
+  (val fake-gate (threading.Event))
+  (.setattr monkeypatch fake-gate "wait" (fn [[timeout None]] (setv (get observed "waited-timeout") timeout) True))
+  (<- submitted (CreateExternalPromise))
+  (<- decided (CreateExternalPromise))
+  (val gated (GatedStart fake-gate submitted decided budgets.scenario-limit))
+  (val cancelled-future (Future))
+  (.cancel cancelled-future)
+  (.start-after-gate gated cancelled-future (fn [] None) #())
+  (assert (= (get observed "waited-timeout") 40.0) observed)
+  (.undo monkeypatch)
+
+  ;; 2. settled-within passes budgets.scenario-limit (40.0) as Future.result timeout.
+  (val fake-future (types.SimpleNamespace :result (fn [[timeout None]] (setv (get observed "future-timeout") timeout) "ok")))
+  (.setattr monkeypatch ThreadPerCall "submit" (fn [self call #* args] fake-future))
+  (<- settled-answer (settled-within (probe-value) "scaled probe" budgets.scenario-limit))
+  (assert (= settled-answer "ok") settled-answer)
+  (assert (= (get observed "future-timeout") 40.0) observed)
+  (.undo monkeypatch)
+
+  ;; 3. Record RunProcess effects and scaled deadlines across scenarios (a)-(f).
+  (val module-obj (get sys.modules __name__))
+  (val spy-handler (recording-handler observed))
+
+  (val orig-gated-init GatedStart.__init__)
+  (.setattr monkeypatch GatedStart "__init__"
+            (fn [self gate sub dec limit]
+              (setv (get observed "gated-limit") limit)
+              (orig-gated-init self gate sub dec limit)))
+  (.setattr monkeypatch os "mkfifo" (fn [path] None))
+  (.setattr monkeypatch module-obj "report_pid" (fn [fifo promise] (.complete promise 12345)))
+  (.setattr monkeypatch module-obj "report_pids" (fn [fifo promise] (.complete promise #(12345 12346))))
+
+  (val orig-alive alive-at-deadline)
+  (.setattr monkeypatch module-obj "alive_at_deadline"
+            (fn [pid deadline]
+              (setv (get observed "deadlines") (+ (get observed "deadlines") #(#("alive" (- deadline (time.monotonic))))))
+              (orig-alive pid deadline)))
+
+  (val orig-survivors survivors)
+  (.setattr monkeypatch module-obj "survivors"
+            (fn [pids deadline]
+              (setv (get observed "deadlines") (+ (get observed "deadlines") #(#("survivors" (- deadline (time.monotonic))))))
+              (orig-survivors pids deadline)))
+
+  (val orig-meter-by meter-by)
+  (.setattr monkeypatch module-obj "meter_by"
+            (fn [place deadline]
+              (setv (get observed "deadlines") (+ (get observed "deadlines") #(#("meter" (- deadline (time.monotonic))))))
+              (orig-meter-by place deadline)))
+
+  ;; Scenario (a): runs under real offloaded-subprocess-handler so GatedStart receives budgets.scenario-limit (40.0);
+  ;; the cancelled RunProcess never starts because Cancel happens before the gate opens.
+  (<- _ (with_handlers [offloaded-subprocess-handler (run-recorder observed)]
+          (cancelled-before-the-call-starts monkeypatch (str (/ tmp-path "pid")) budgets)))
+  (assert (= (get observed "gated-limit") 40.0) observed)
+  (assert (in "exec sleep 17" (get (get (get (get observed "runs") 0) "argv") 2)) observed)
+
+  ;; Re-apply patches cleared by cancelled-before-the-call-starts's (.undo monkeypatch)
+  (.setattr monkeypatch os "mkfifo" (fn [path] None))
+  (.setattr monkeypatch module-obj "report_pid" (fn [fifo promise] (.complete promise 12345)))
+  (.setattr monkeypatch module-obj "report_pids" (fn [fifo promise] (.complete promise #(12345 12346))))
+  (.setattr monkeypatch module-obj "process_meter_handler" (fn [place settings] spy-handler))
+  (.setattr monkeypatch module-obj "alive_at_deadline"
+            (fn [pid deadline]
+              (setv (get observed "deadlines") (+ (get observed "deadlines") #(#("alive" (- deadline (time.monotonic))))))
+              (orig-alive pid deadline)))
+  (.setattr monkeypatch module-obj "survivors"
+            (fn [pids deadline]
+              (setv (get observed "deadlines") (+ (get observed "deadlines") #(#("survivors" (- deadline (time.monotonic))))))
+              (orig-survivors pids deadline)))
+  (.setattr monkeypatch module-obj "meter_by"
+            (fn [place deadline]
+              (setv (get observed "deadlines") (+ (get observed "deadlines") #(#("meter" (- deadline (time.monotonic))))))
+              (orig-meter-by place deadline)))
+
+  ;; Scenario (b)
+  (setv (get observed "runs") #()
+        (get observed "deadlines") #())
+  (<- _ (with_handlers [spy-handler]
+          (cancelled-while-the-child-runs (str (/ tmp-path "b.fifo")) True budgets)))
+  (assert (= (get (get (get observed "runs") 0) "timeout") 4.0) observed)
+  (assert (in "exec sleep 17" (get (get (get (get observed "runs") 0) "argv") 2)) observed)
+  (assert (and (= (get (get (get observed "deadlines") 0) 0) "alive")
+               (> (get (get (get observed "deadlines") 0) 1) 11.0))
+          observed)
+
+  ;; Scenarios (c) and (d)
+  (setv (get observed "runs") #()
+        (get observed "deadlines") #())
+  (<- _ (with_handlers [spy-handler]
+          (cancelled-without-a-time-limit (str (/ tmp-path "c.fifo")) True False budgets)))
+  (assert (= (get (get (get observed "runs") 0) "stop-grace") 4.0) observed)
+  (assert (in "sleep 30" (get (get (get (get observed "runs") 0) "argv") 2)) observed)
+  (assert (and (= (get (get (get observed "deadlines") 0) 0) "survivors")
+               (> (get (get (get observed "deadlines") 0) 1) 11.0))
+          observed)
+
+  ;; Scenario (e)
+  (setv (get observed "runs") #()
+        (get observed "deadlines") #())
+  (<- _ (with_handlers [spy-handler]
+          (counted-cancels (str (/ tmp-path "et.fifo")) (str (/ tmp-path "ek.fifo")) True "scaled-place" budgets)))
+  (assert (= (get (get (get observed "runs") 0) "stop-grace") 4.0) observed)
+  (assert (= (get (get (get observed "runs") 2) "stop-grace") 4.0) observed)
+  (val meter-deadlines (tuple (gfor item (get observed "deadlines") :if (= (get item 0) "meter") (get item 1))))
+  (assert (and (= (len meter-deadlines) 1) (> (get meter-deadlines 0) 7.0)) observed)
+
+  ;; Scenario (f) refused-cancel-stop (assert ChildWatch receives scaled cancel-grace=4.0 without sleeping 4.0s in stop-for-cancel)
+  (.setattr monkeypatch process-module "stop_cancelled_child"
+            (fn [child grouped watch]
+              (setv (get observed "popen-argv") child.args
+                    (get observed "watch-grace") watch.stop-grace)
+              (probe-value)))
+  (<- _ (refused-cancel-stop True "scaled-refused-place" budgets))
+  (assert (= (get observed "popen-argv") ["sleep" "30"]) observed)
+  (assert (= (get observed "watch-grace") 4.0) observed))
