@@ -21,6 +21,12 @@ impl NoticeRelay {
         Ok(NoticeRelay { env_name: env_name.to_string(), read_fd, write_fd })
     }
 
+    /// The write end an adopting caller already set up (the job holds the read end; this process never starts the job).
+    pub fn given(write_fd: RawFd) -> NoticeRelay {
+        sys::set_nonblocking(write_fd);
+        NoticeRelay { env_name: String::new(), read_fd: -1, write_fd }
+    }
+
     /// The variable's value: `<fd number>:<pipe inode>` (the reader uses the fd only when it is the same pipe).
     fn variable(&self) -> String {
         let inode = sys::fstat(self.read_fd).map(|s| s.st_ino as u64).unwrap_or(0);
