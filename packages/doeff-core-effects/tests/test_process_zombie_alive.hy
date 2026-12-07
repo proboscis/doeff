@@ -26,14 +26,14 @@
 
 
 (defk wait-zombie [child]
-  {:pre [(: child subprocess.Popen)] :post [(: % None)] :tags {:context "process" :role "test"}}
+  {:pre [(: child subprocess.Popen)] :post [(: % None)] :tags {:context "process" :role "foundation"}}
   "To wait until the child has ended without reaping it (waitid with WNOWAIT - the child stays a zombie for the test to read)."
   (os.waitid os.P-PID child.pid (| os.WEXITED os.WNOWAIT))
   None)
 
 
 (defk zombie-in-group [pgid]
-  {:pre [(: pgid int)] :post [(: % subprocess.Popen)] :tags {:context "process" :role "test"}}
+  {:pre [(: pgid int)] :post [(: % subprocess.Popen)] :tags {:context "process" :role "foundation"}}
   "To leave one zombie in process group pgid: a child of the test process that joins the group, ends at once, and is not reaped."
   (val member (subprocess.Popen ["true"] :process-group pgid))
   (<- (wait-zombie member))
@@ -62,7 +62,7 @@
 (deftest test-a-refused-pid-without-a-state-reader-stays-alive [monkeypatch]
   ;; (2) A pid of another user (signal 0 refused with EPERM) on a machine with no state reader (WarmProcUnavailable): the signal 0 answer is kept.
   (defk refuse [pid sig]
-    {:pre [(: pid int) (: sig int)] :post [(: % None)] :tags {:context "process" :role "test"}}
+    {:pre [(: pid int) (: sig int)] :post [(: % None)] :tags {:context "process" :role "foundation"}}
     "Refuse every signal as the OS does for another user's process."
     (raise (PermissionError 1 "Operation not permitted")))
   (.setattr monkeypatch os "kill" (fn [pid sig] (run (refuse pid sig))))
