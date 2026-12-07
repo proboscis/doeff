@@ -8,6 +8,7 @@ matching signals in the queue at that moment — several notices arriving at the
 """
 
 import inspect
+from collections import Counter
 from dataclasses import fields, is_dataclass, replace
 from typing import TYPE_CHECKING, Final, Protocol, TypeGuard, final
 
@@ -192,13 +193,16 @@ class SubscriberQueue:
     share the waiting behavior of the ``WaitForEvent`` side (``take`` -> if none, wait as a waiter via the promise).
     """
 
-    __slots__ = ("_event_types", "_pending", "_waiters")
+    __slots__ = ("_counts", "_event_types", "_pending", "_waiters")
 
     def __init__(self, event_types: tuple[type, ...]) -> None:
         """Create an empty queue — only signals ``offer``ed after this point are queued (the start of the subscription)."""
         self._event_types: Final = _require_types(tuple(event_types))
         self._pending: Final[list[object]] = []
         self._waiters: Final[list[_Waiter]] = []
+        # How many queued signals there are per concrete type (kept with every place and removal), so that ``count`` does not walk
+        # the queue: an event loop that asks several counts per event over a long queue would otherwise pay the queue length each time.
+        self._counts: Final[Counter[type]] = Counter()
 
     @property
     def event_types(self) -> tuple[type, ...]:
@@ -246,6 +250,7 @@ class SubscriberQueue:
                 None,
             )
             self._pending.insert(len(self._pending) if ahead is None else ahead, event)
+            self._counts[type(event)] += 1
             return
         if isinstance(event, TimerFired):
             ahead = next(
@@ -253,30 +258,48 @@ class SubscriberQueue:
                 None,
             )
             self._pending.insert(len(self._pending) if ahead is None else ahead, event)
+            self._counts[type(event)] += 1
             return
         if _coalescible(event):
             for index, queued in enumerate(self._pending):
                 if _coalescible(queued) and _same_apart_from_keys(queued, event):
-                    self._pending[index] = _with_keys_of(queued, event)
+                    merged = _with_keys_of(queued, event)
+                    self._pending[index] = merged
+                    self._drop_count(type(queued))
+                    self._counts[type(merged)] += 1
                     return
         self._pending.append(event)
+        self._counts[type(event)] += 1
+
+    def _drop_count(self, kind: type) -> None:
+        """Count one signal of the concrete type ``kind`` as having left the queue (a type with none left is removed, so ``count`` only walks queued types)."""
+        left = self._counts[kind] - 1
+        if left > 0:
+            self._counts[kind] = left
+        else:
+            del self._counts[kind]
 
     def take(self, wanted: tuple[type, ...]) -> object | Empty:
         """Remove the first signal matching ``wanted`` from the head of the queue. ``EMPTY`` if none."""
         for index, event in enumerate(self._pending):
             if isinstance(event, wanted):
                 del self._pending[index]
+                self._drop_count(type(event))
                 return event
         return EMPTY
 
     def count(self, wanted: tuple[type, ...]) -> int:
-        """How many signals matching ``wanted`` are in the queue (a merged signal counts once). The queue is left as it is."""
-        return sum(1 for event in self._pending if isinstance(event, wanted))
+        """How many signals matching ``wanted`` are in the queue (a merged signal counts once). The queue is left as it is.
+
+        Reads the per-type counts, not the queue: the time grows with the number of queued concrete types, not with the queue length."""
+        return sum(n for kind, n in self._counts.items() if issubclass(kind, wanted))
 
     def take_all(self, wanted: tuple[type, ...]) -> tuple[object, ...]:
         """Remove all signals matching ``wanted`` from the head of the queue and return them as a tuple in arrival order. Empty tuple if none. Non-matching signals stay in the queue."""
         taken = tuple(event for event in self._pending if isinstance(event, wanted))
         self._pending[:] = [event for event in self._pending if not isinstance(event, wanted)]
+        for event in taken:
+            self._drop_count(type(event))
         return taken
 
     def add_waiter(self, wanted: tuple[type, ...], promise: Promise[object]) -> None:
