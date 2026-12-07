@@ -79,4 +79,4 @@ def test_a_factory_read_without_its_call_leaves_the_hook_unresolved(pkg: str) ->
 
     programs = importlib.import_module(f"{pkg}.programs")
     handler = analyze_handler(programs.runs_hook, name="runs-hook")
-    assert handler.unresolved != ()
+    assert any(clause.emits.unresolved for clause in handler.clauses)
