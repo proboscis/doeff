@@ -19,11 +19,21 @@ waiting for the deadline it chose before an earlier one was armed, a queue that 
 out of arming order — fail the checks below (each check names the timer the broken form would have fired first).
 """
 
+import gc
+import types
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from doeff_core_effects import await_handler, vm_probe_handler
-from doeff_core_effects import CompletePromise, CreatePromise, Spawn, scheduled
+from doeff_core_effects import (
+    Cancel,
+    CompletePromise,
+    CreatePromise,
+    Spawn,
+    TaskCancelledError,
+    Wait,
+    scheduled,
+)
 from doeff_events import (
     ArmedTimer,
     ArmedTimers,
@@ -341,3 +351,73 @@ def test_many_deadlines_are_worked_by_one_task() -> None:
     assert ended == T0 + timedelta(minutes=30)
     assert seen["Spawn"] == 1, seen
     assert seen.get("CreatePromise", 0) <= 2, seen
+
+
+def _queue_tasks_parked() -> int:
+    """How many timer handlers' queue tasks are still parked (their generator has not finished), after a collection
+    so that only the tasks something still holds are counted."""
+    gc.collect()
+    return sum(
+        1
+        for thing in gc.get_objects()
+        if isinstance(thing, types.GeneratorType) and thing.gi_code.co_name == "run_queue" and thing.gi_frame is not None
+    )
+
+
+@do
+def _one_deadline_under_its_own_handlers(fails: bool):
+    """A task's own deadline layer, as a server builds one per wait: a fresh queue and timer handler around one
+    deadline a second away (``fails`` = the body raises after the deadline fired)."""
+
+    @do
+    def body():
+        now = yield GetTime()
+        yield ArmTimer("deadline", now + timedelta(seconds=1))
+        fired = yield WaitForEvent(TimerFired)
+        if fails:
+            raise ValueError("the body failed after its deadline")
+        return fired
+
+    try:
+        return (yield _on_events(body()))
+    except ValueError:
+        return None
+
+
+def test_the_queue_task_ends_with_the_body_it_serves() -> None:
+    # A handler installed for one wait used to leave its task parked on its wake promise for the rest of the run,
+    # holding the handlers it was spawned under: 20 waits here left 20 tasks (agora-screen left ~10,500 in five
+    # hours). The body's end — normal or by an exception — ends the task.
+    @do
+    def program():
+        for lap in range(20):
+            _ = yield _one_deadline_under_its_own_handlers(fails=lap % 2 == 1)
+        return _queue_tasks_parked()
+
+    assert run(scheduled(sim_time_handler(start_time=T0)(program()))) == 0
+
+
+def test_a_body_cancelled_while_its_deadline_waits_ends_the_queue_task() -> None:
+    # A task cancelled before its deadline (a server withdrawing a wait it no longer needs) ends its queue task too.
+    @do
+    def waiting_forever():
+        now = yield GetTime()
+        yield ArmTimer("deadline", now + timedelta(hours=1))
+        return (yield WaitForEvent(TimerFired))
+
+    @do
+    def program():
+        for _ in range(5):
+            waiter = yield Spawn(_on_events(waiting_forever()))
+            now = yield GetTime()
+            yield ArmTimer("tick", now + timedelta(seconds=1))
+            _ = yield WaitForEvent(TimerFired)
+            yield Cancel(waiter)
+            try:
+                yield Wait(waiter)
+            except TaskCancelledError:
+                pass
+        return _queue_tasks_parked()
+
+    # The outer queue task (the program's own ticks) is the one left parked while the program runs.
+    assert run_on_sim(program()) == 1

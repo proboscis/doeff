@@ -39,12 +39,23 @@ from datetime import datetime, timedelta
 from itertools import count
 from typing import Any
 
-from doeff_core_effects import CompletePromise, CreatePromise, Promise, Spawn, Wait
+from doeff_core_effects import (
+    Cancel,
+    CompletePromise,
+    CreatePromise,
+    Promise,
+    Spawn,
+    Task,
+    TaskCancelledError,
+    Wait,
+    shielded,
+)
 from doeff_time import GetTime, WaitWithin
 
 from doeff import Pass, Transfer, do
 from doeff import handler as _program_handler
-from doeff.program import ProgramHandler
+from doeff._named import named
+from doeff.program import _NO_PROGRAM, ProgramHandler
 from doeff_events._effects import (
     ArmedTimer,
     ArmedTimersEffect,
@@ -74,12 +85,14 @@ class _Arming:
 @dataclass(frozen=True)
 class _TaskState:
     """Where the handler's one task is, as its clauses see it: whether it was started, whether it is in its wait now,
-    its ``wake`` promise (None once the handler completed it) and the arming it waits until (None = no deadline)."""
+    its ``wake`` promise (None once the handler completed it), the arming it waits until (None = no deadline) and
+    its handle (None until the spawn answered — the body's end cancels it)."""
 
     running: bool = False
     waiting: bool = False
     wake: Promise[bool] | None = None
     target: _Arming | None = None
+    handle: Task[None] | None = None
 
 
 def _earliest(armed: dict[Hashable, _Arming]) -> _Arming | None:
@@ -170,9 +183,12 @@ def timer_handler() -> ProgramHandler:
         nonlocal task
         if not task.running:
             task = replace(task, running=True)
-            # daemon: the task waits for the next deadline when the root body returns, and is abandoned with
-            # it — that is its lifecycle, not lost work (#501).
-            _ = yield Spawn(run_queue(), daemon=True)
+            # daemon: the run does not wait for it. It ends with the body the handler wraps (``queue_ended``): a
+            # handler installed per call (a deadline a task waits for) left its task parked on its wake promise
+            # for the life of the process, holding the handlers it was spawned under (agora-screen: ~10,500
+            # tasks and ~2 million objects in five hours, each collection walking them).
+            handle = yield Spawn(run_queue(), daemon=True)
+            task = replace(task, handle=handle)
             return None
         wake = task.wake
         if task.waiting and wake is not None and _earliest(armed) is not task.target:
@@ -218,4 +234,51 @@ def timer_handler() -> ProgramHandler:
             return (yield Transfer(k, timers))
         yield Pass(effect, k)
 
-    return _program_handler(handler)
+    @do
+    def queue_ended():
+        # End the task with the body: the deadlines were the body's, and nobody waits for them any more. The
+        # handler goes back to its first state, so an arming after the end (a task the body spawned and left
+        # running) starts a task of its own.
+        nonlocal task
+        handle = task.handle
+        task = _TaskState()
+        armed.clear()
+        if handle is None:
+            return None
+        yield Cancel(handle)
+        try:
+            # Until it is unwound (shielded: the body may be ending by a cancel of its own, and its waits raise
+            # again). The task never fails on its own, so the cancel is the only way it ends.
+            yield shielded(Wait(handle))
+        except TaskCancelledError:
+            return None
+        return None
+
+    @do
+    def ended_with_the_body(program: Any):
+        # The body under the handler, then the queue's end — on the normal end and on an exception, not in
+        # ``finally``: yielding inside the GeneratorExit of a discarded process is an error (as the notice
+        # wrappers do).
+        try:
+            answer = yield program
+        except Exception:
+            _ = yield queue_ended()
+            raise
+        _ = yield queue_ended()
+        return answer
+
+    installed = _program_handler(handler)
+
+    def install_timers(program: object = _NO_PROGRAM) -> object:
+        """(documentation given at run time by doeff._named)"""
+        if program is _NO_PROGRAM:
+            # The installer's own refusal names the call meant.
+            return installed()
+        return installed(ended_with_the_body(program))
+
+    # Made under the installer's names (doeff._named); the marks the VM and doeff-effect-analyzer read are its.
+    install = named(install_timers, installed.__name__, installed.__qualname__)
+    for mark, value in vars(installed).items():
+        if mark.startswith(("_doeff", "__doeff")):
+            setattr(install, mark, value)
+    return install

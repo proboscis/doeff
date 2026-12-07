@@ -474,15 +474,20 @@ def _rust_handler_installer(raw_handler: "StateHandler") -> ProgramHandler:
     The installer carries the marker and the names the handler object gives. It also
     declares what the handler answers (its effect types) and that it performs no effect,
     since there is no source for doeff-effect-analyzer to read the clauses from.
-    """
 
-    def install(program: object = _NO_PROGRAM) -> WithHandlerType:
+    The closure holds the handler object and its name, not the installer: ``state()`` builds one
+    installer per call, and an installer naming itself through its closure was a reference cycle
+    left to the cycle collector on every build (as ``_install_raw`` notes).
+    """
+    installer_name = raw_handler.__name__
+
+    def install_rust_handler(program: object = _NO_PROGRAM) -> WithHandlerType:
         if program is _NO_PROGRAM:
-            raise TypeError(_called_without_program(install.__name__))
+            raise TypeError(_called_without_program(installer_name))
         return WithHandlerType(raw_handler, program)
 
-    # Made under the handler object's names (doeff._named); the closure reads the named one.
-    install = named(install, raw_handler.__name__, raw_handler.__qualname__)
+    # Made under the handler object's names (doeff._named).
+    install = named(install_rust_handler, installer_name, raw_handler.__qualname__)
     install_meta = cast(Any, install)
     install_meta._doeff_is_handler_fn = True
     install_meta.__doeff_handler_data__ = raw_handler

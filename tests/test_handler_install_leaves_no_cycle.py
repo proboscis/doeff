@@ -65,10 +65,18 @@ def _cyclic_garbage_of(build: Callable[[], object], times: int) -> int:
     return gc.collect()
 
 
+def _state() -> object:
+    # The VM's own handler (``doeff_vm.StateHandler``): built per call by every Hy session and
+    # writer; the agora-screen service built ~49,500 in 40 minutes, each a cycle of ~13 objects.
+    from doeff_core_effects import state
+
+    return state({"key": 1})
+
+
 @pytest.mark.parametrize(
     "build",
-    [lambda: handler(_pass_body), _local_handler, _on_raise],
-    ids=["handler-of-a-do-function", "handler-of-a-local-do-function", "on-raise"],
+    [lambda: handler(_pass_body), _local_handler, _on_raise, _state],
+    ids=["handler-of-a-do-function", "handler-of-a-local-do-function", "on-raise", "state"],
 )
 def test_a_handler_built_per_call_leaves_no_cyclic_garbage(
     collector_paused: None, build: Callable[[], object]
