@@ -801,6 +801,17 @@ class _WholeTree:
         return None if at is None else _Place(module, 0, at)
 
 
+def _holds_line(definition: ast.AST, line: int) -> bool:
+    """Whether ``line`` is among the lines of ``definition`` (its decorators' included); a
+    definition without lines may hold any."""
+    start = getattr(definition, "lineno", None)
+    end = getattr(definition, "end_lineno", None)
+    if start is None or end is None:
+        return True
+    decorators = [d.lineno for d in getattr(definition, "decorator_list", ()) if getattr(d, "lineno", None) is not None]
+    return min([start, *decorators]) <= line <= end
+
+
 @dataclass(frozen=True)
 class _WholePlaces:
     """The index of each node of a whole tree in its walk (by the node's id — the tree keeps the nodes)."""
@@ -1082,26 +1093,36 @@ class _ChunkedTree:
         self._whole = whole
         self._loaded: dict[int, tuple[ast.AST, ...]] = dict(loaded)
         self._tree: ast.Module | None = tree
-        # The place of every node of the chunks indexed so far (``place_of``), and those chunks.
-        self._places: dict[int, _Place] = {}
+        # The place (chunk, index in its walk) of every node of the chunks indexed so far
+        # (``place_of``), and those chunks.
+        self._places: dict[int, tuple[int, int]] = {}
         self._indexed: set[int] = set()
 
     def place_of(self, node: ast.AST, module: str) -> "_Place | None":
         """Where ``node`` is: the chunk that holds it and its index in the walk of the chunk's
         top-level definition — the same in every process that reads this tree, and one place per
         node, so a value written at it is named by it across processes (``_identity``). None for a
-        node outside the chunks built so far (a statement at module level, a node the reader made)."""
+        node outside the chunks built so far (a statement at module level, a node the reader made).
+
+        Only the chunks whose lines hold the node's line are walked (a node without a line has no
+        place): before, a node with no place walked every chunk built so far — 13,000 - 25,000 lookups
+        made 14 - 17 s of a closure check that keeps nothing."""
         found = self._places.get(id(node))
-        if found is not None:
-            return found
-        for chunk, definitions in tuple(self._loaded.items()):
-            if chunk in self._indexed or not definitions:
-                continue
-            self._indexed.add(chunk)
-            self._places.update(
-                (id(each), _Place(module, chunk, at)) for at, each in enumerate(ast.walk(definitions[0]))
-            )
-        return self._places.get(id(node))
+        if found is None:
+            line = getattr(node, "lineno", None)
+            if line is None:
+                return None
+            for chunk, definitions in tuple(self._loaded.items()):
+                if chunk in self._indexed or not definitions or not _holds_line(definitions[0], line):
+                    continue
+                self._indexed.add(chunk)
+                self._places.update((id(each), (chunk, at)) for at, each in enumerate(ast.walk(definitions[0])))
+                found = self._places.get(id(node))
+                if found is not None:
+                    break
+            else:
+                return None
+        return _Place(module, found[0], found[1])
 
     @classmethod
     def built(cls, derived: _Derived, tree: ast.Module) -> "_ChunkedTree":

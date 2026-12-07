@@ -51,6 +51,7 @@ import pickle
 import sys
 import tempfile
 import types
+import typing
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -323,6 +324,11 @@ def _by_value(value: object) -> _Portable:
     if isinstance(value, types.MemberDescriptorType):
         owner = value.__objclass__
         return _SlotOf(_required(_name(owner)), value.__name__)
+    if isinstance(value, typing.TypeVar):
+        # A TypeVar has a name but no qualified name: it is found as the module's attribute.
+        held = sys.modules.get(value.__module__)
+        if held is not None and getattr(held, value.__name__, None) is value:
+            return _ByName(value.__module__, value.__name__)
     return _name(value)
 
 
