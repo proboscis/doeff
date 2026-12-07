@@ -1,0 +1,598 @@
+//! Shipping the job's log lines as OTLP/HTTP logs (JSON) when the environment names a collector (line_stamp.py: job_log_plan, JobLogShipper,
+//! record_json, logs_body; otlp_post.py: OtlpPoster). The reading thread only queues lines (bounded, overflow is dropped and counted); one
+//! shipping thread batches and POSTs them. Only plain http is spoken (no TLS stack in this small process): an https collector is refused with a
+//! reason line and the file still gets every line.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+const JOB_LOG_OTLP_VAR: &str = "DOEFF_JOB_LOG_OTLP";
+const JOB_LOG_ATTRIBUTES_VAR: &str = "DOEFF_JOB_LOG_ATTRIBUTES";
+const WORKER_NAME_VAR: &str = "DOEFF_WORKER_NAME";
+const WORKER_JOB_VAR: &str = "DOEFF_WORKER_JOB";
+const WORKER_ATTEMPT_VAR: &str = "DOEFF_WORKER_ATTEMPT";
+const WORKER_INSTANCE_VAR: &str = "DOEFF_WORKER_INSTANCE";
+const JOB_LOG_SERVICE: &str = "doeff.job-log";
+const LOGS_PATH: &str = "/v1/logs";
+
+/// Shipping limits (line_stamp.py ShipLimits — the shim's values).
+#[derive(Clone, Copy, Debug)]
+pub struct ShipLimits {
+    pub queue_lines: usize,
+    pub queue_bytes: usize,
+    pub line_bytes: usize,
+    pub batch_lines: usize,
+    pub batch_bytes: usize,
+    pub interval: Duration,
+    pub post: Duration,
+    pub end: Duration,
+    pub pause: Duration,
+}
+
+pub const SHIP_LIMITS: ShipLimits = ShipLimits {
+    queue_lines: 10_000,
+    queue_bytes: 4 << 20,
+    line_bytes: 4 << 10,
+    batch_lines: 1_000,
+    batch_bytes: 1 << 20,
+    interval: Duration::from_secs(1),
+    post: Duration::from_secs(5),
+    end: Duration::from_millis(500),
+    pause: Duration::from_secs(2),
+};
+
+/// Where (and whether) the lines are shipped.
+#[derive(Debug, PartialEq)]
+pub enum JobLogPlan {
+    Target { endpoint: Endpoint, resource: Vec<(String, String)> },
+    Off,
+    Refused(String),
+}
+
+/// A plain-http collector endpoint.
+#[derive(Debug, PartialEq, Clone)]
+pub struct Endpoint {
+    host: String,
+    port: u16,
+    path: String,
+}
+
+fn endpoint_of(url: &str) -> Result<Endpoint, String> {
+    let bad = format!("{JOB_LOG_OTLP_VAR} が http か https の絶対の URL でない");
+    let (scheme, rest) = url.split_once("://").ok_or_else(|| bad.clone())?;
+    match scheme {
+        "http" => {}
+        "https" => return Err(format!("{JOB_LOG_OTLP_VAR} が https — native の見張りは http だけを送る")),
+        _ => return Err(bad),
+    }
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(at) => (&rest[..at], &rest[at..]),
+        None => (rest, "/"),
+    };
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !host.ends_with(']') || authority.starts_with('[') => {
+            let port: u16 = port.parse().map_err(|_| bad.clone())?;
+            (host, port)
+        }
+        _ => (authority, 80),
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() || port == 0 {
+        return Err(bad);
+    }
+    let path = if path.starts_with('?') { format!("/{path}") } else { path.to_string() };
+    Ok(Endpoint { host: host.to_string(), port, path })
+}
+
+/// Reads DOEFF_JOB_LOG_ATTRIBUTES (`name=value` joined with `,`); empty items are skipped, an item without `=` or a name is refused by number.
+fn extra_attributes(text: &str) -> Result<Vec<(String, String)>, String> {
+    let items: Vec<&str> = text.split(',').map(str::trim).filter(|item| !item.is_empty()).collect();
+    for (index, item) in items.iter().enumerate() {
+        match item.split_once('=') {
+            Some((name, _)) if !name.trim().is_empty() => {}
+            _ => return Err(format!("{JOB_LOG_ATTRIBUTES_VAR} の {} 番目の項が `名=値` の形でない", index + 1)),
+        }
+    }
+    Ok(items
+        .iter()
+        .filter_map(|item| item.split_once('='))
+        .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+        .collect())
+}
+
+/// Decides where the job's lines go from the environment (line_stamp.py job_log_plan).
+pub fn job_log_plan(environ: &HashMap<String, String>) -> JobLogPlan {
+    let base = environ.get(JOB_LOG_OTLP_VAR).map(|v| v.trim()).unwrap_or("");
+    if base.is_empty() {
+        return JobLogPlan::Off;
+    }
+    let endpoint = match endpoint_of(&format!("{}{LOGS_PATH}", base.trim_end_matches('/'))) {
+        Ok(endpoint) => endpoint,
+        Err(reason) => return JobLogPlan::Refused(reason),
+    };
+    let context = [WORKER_NAME_VAR, WORKER_JOB_VAR, WORKER_ATTEMPT_VAR, WORKER_INSTANCE_VAR];
+    let missing: Vec<&str> = context.iter().copied().filter(|name| environ.get(*name).map_or(true, |v| v.is_empty())).collect();
+    if !missing.is_empty() {
+        return JobLogPlan::Refused(format!("job の文脈の環境変数が無い: {}", missing.join(",")));
+    }
+    let extra = match extra_attributes(environ.get(JOB_LOG_ATTRIBUTES_VAR).map(String::as_str).unwrap_or("")) {
+        Ok(extra) => extra,
+        Err(reason) => return JobLogPlan::Refused(reason),
+    };
+    let own = vec![
+        ("service.name".to_string(), JOB_LOG_SERVICE.to_string()),
+        ("doeff.worker".to_string(), environ[WORKER_NAME_VAR].clone()),
+        ("doeff.job".to_string(), environ[WORKER_JOB_VAR].clone()),
+        ("doeff.attempt".to_string(), environ[WORKER_ATTEMPT_VAR].clone()),
+        ("doeff.instance".to_string(), environ[WORKER_INSTANCE_VAR].clone()),
+    ];
+    let mut resource: Vec<(String, String)> = extra.into_iter().filter(|(name, _)| !own.iter().any(|(owned, _)| owned == name)).collect();
+    resource.extend(own);
+    JobLogPlan::Target { endpoint, resource }
+}
+
+/// One line to ship: the wall clock of its first byte, its head up to line_bytes (no newline), and whether it was longer.
+#[derive(Clone, Debug, PartialEq)]
+struct OpenLine {
+    at_ns: i128,
+    head: Vec<u8>,
+    cut: bool,
+}
+
+fn extended(mut line: OpenLine, piece: &[u8], line_bytes: usize) -> OpenLine {
+    let room = line_bytes.saturating_sub(line.head.len());
+    line.head.extend_from_slice(&piece[..piece.len().min(room)]);
+    line.cut = line.cut || piece.len() > room;
+    line
+}
+
+/// Cuts one read chunk into lines (line_stamp.py cut_lines): closed lines in order and the unterminated tail.
+fn cut_lines(chunk: &[u8], open: Option<OpenLine>, at_ns: i128, line_bytes: usize) -> (Vec<OpenLine>, Option<OpenLine>) {
+    let pieces: Vec<&[u8]> = chunk.split(|&b| b == b'\n').collect();
+    let (tail, inner) = pieces.split_last().map(|(t, i)| (*t, i)).unwrap_or((&[][..], &[][..]));
+    let fresh = || OpenLine { at_ns, head: Vec::new(), cut: false };
+    if inner.is_empty() {
+        let open = if tail.is_empty() { open } else { Some(extended(open.unwrap_or_else(fresh), tail, line_bytes)) };
+        return (Vec::new(), open);
+    }
+    let mut closed = vec![extended(open.unwrap_or_else(fresh), inner[0], line_bytes)];
+    closed.extend(inner[1..].iter().map(|piece| extended(fresh(), piece, line_bytes)));
+    let open = if tail.is_empty() { None } else { Some(extended(fresh(), tail, line_bytes)) };
+    (closed, open)
+}
+
+struct QueuedLine {
+    number: u64,
+    line: OpenLine,
+}
+
+fn json_string(out: &mut String, text: &str) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// The longest prefix of `bytes` up to `limit` that ends on a UTF-8 character boundary (characters cut in the middle are dropped).
+fn utf8_prefix(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn record_json(out: &mut String, item: &QueuedLine, dropped: u64, line_bytes: usize) {
+    let head = &item.line.head;
+    let raw = if head.ends_with(b"\r") && !item.line.cut { &head[..head.len() - 1] } else { &head[..] };
+    let text = String::from_utf8_lossy(raw);
+    let body = utf8_prefix(&text, line_bytes);
+    let cut = item.line.cut || body.len() < text.len();
+    out.push_str(&format!("{{\"timeUnixNano\":\"{}\",\"body\":{{\"stringValue\":", item.line.at_ns));
+    json_string(out, body);
+    out.push_str(&format!("}},\"attributes\":[{{\"key\":\"doeff.line\",\"value\":{{\"intValue\":\"{}\"}}}}", item.number));
+    if cut {
+        out.push_str(",{\"key\":\"doeff.cut\",\"value\":{\"boolValue\":true}}");
+    }
+    if dropped > 0 {
+        out.push_str(&format!(",{{\"key\":\"doeff.dropped\",\"value\":{{\"intValue\":\"{dropped}\"}}}}"));
+    }
+    out.push_str("]}");
+}
+
+fn logs_body(resource: &[(String, String)], batch: &[QueuedLine], dropped: u64, line_bytes: usize) -> Vec<u8> {
+    let mut out = String::from("{\"resourceLogs\":[{\"resource\":{\"attributes\":[");
+    for (index, (key, value)) in resource.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"key\":");
+        json_string(&mut out, key);
+        out.push_str(",\"value\":{\"stringValue\":");
+        json_string(&mut out, value);
+        out.push_str("}}");
+    }
+    out.push_str(&format!("]}},\"scopeLogs\":[{{\"scope\":{{\"name\":\"{JOB_LOG_SERVICE}\"}},\"logRecords\":["));
+    for (index, item) in batch.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        record_json(&mut out, item, dropped, line_bytes);
+    }
+    out.push_str("]}]}]}");
+    out.into_bytes()
+}
+
+/// One kept-alive plain-http connection to the collector.
+struct Poster {
+    endpoint: Endpoint,
+    stream: Option<TcpStream>,
+}
+
+impl Poster {
+    fn connected(&mut self, timeout: Duration) -> std::io::Result<&mut TcpStream> {
+        if self.stream.is_none() {
+            let address = (self.endpoint.host.as_str(), self.endpoint.port)
+                .to_socket_addrs()?
+                .next()
+                .ok_or_else(|| std::io::Error::other("送り先の名を引けない"))?;
+            self.stream = Some(TcpStream::connect_timeout(&address, timeout)?);
+        }
+        let stream = self.stream.as_mut().ok_or_else(|| std::io::Error::other("接続が無い"))?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        Ok(stream)
+    }
+
+    fn exchanged(&mut self, body: &[u8], timeout: Duration) -> std::io::Result<(u16, bool)> {
+        let host = if self.endpoint.port == 80 { self.endpoint.host.clone() } else { format!("{}:{}", self.endpoint.host, self.endpoint.port) };
+        let head = format!(
+            "POST {} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            self.endpoint.path,
+            body.len()
+        );
+        let stream = self.connected(timeout)?;
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(body)?;
+        let mut reader = BufReader::new(&*stream);
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line)?;
+        let status: u16 =
+            status_line.split_whitespace().nth(1).and_then(|word| word.parse().ok()).ok_or_else(|| std::io::Error::other("答えの行を読めない"))?;
+        let mut length: Option<usize> = None;
+        let mut chunked = false;
+        let mut close = false;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                return Err(std::io::Error::other("頭の途中で切れた"));
+            }
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                let (name, value) = (name.trim().to_ascii_lowercase(), value.trim());
+                match name.as_str() {
+                    "content-length" => length = value.parse().ok(),
+                    "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
+                    "connection" => close = value.eq_ignore_ascii_case("close"),
+                    _ => {}
+                }
+            }
+        }
+        if chunked {
+            loop {
+                let mut size_line = String::new();
+                reader.read_line(&mut size_line)?;
+                let size = usize::from_str_radix(size_line.trim().split(';').next().unwrap_or(""), 16)
+                    .map_err(|_| std::io::Error::other("chunk の大きさを読めない"))?;
+                let mut chunk = vec![0u8; size + 2];
+                reader.read_exact(&mut chunk)?;
+                if size == 0 {
+                    break;
+                }
+            }
+        } else if let Some(length) = length {
+            let mut rest = vec![0u8; length];
+            reader.read_exact(&mut rest)?;
+        } else {
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest)?;
+            close = true;
+        }
+        Ok((status, close))
+    }
+
+    /// POSTs one body; answers whether the collector took it with 2xx. A failed connection is closed and opened again by the next POST.
+    fn posted(&mut self, body: &[u8], timeout: Duration) -> bool {
+        match self.exchanged(body, timeout) {
+            Ok((status, close)) => {
+                if close {
+                    self.stream = None;
+                }
+                (200..300).contains(&status)
+            }
+            Err(_) => {
+                self.stream = None;
+                false
+            }
+        }
+    }
+}
+
+struct ShipState {
+    open: Option<OpenLine>,
+    queue: VecDeque<QueuedLine>,
+    seen: u64,
+    dropped: u64,
+    queued_bytes: usize,
+    end_at: Option<Instant>,
+    finished: bool,
+}
+
+/// The shipper of one job's lines.
+pub struct Shipper {
+    endpoint: Endpoint,
+    resource: Vec<(String, String)>,
+    limits: ShipLimits,
+    shared: Arc<(Mutex<ShipState>, Condvar)>,
+}
+
+/// Shipping of the job's lines: none, or one shipper.
+pub enum Shipping {
+    Off,
+    On(Shipper),
+}
+
+impl Shipping {
+    /// Makes the shipping from the plan; an unusable value is named on one stderr line (the job runs on, the file gets every line).
+    pub fn of(plan: JobLogPlan, limits: ShipLimits) -> Shipping {
+        match plan {
+            JobLogPlan::Target { endpoint, resource } => Shipping::On(Shipper {
+                endpoint,
+                resource,
+                limits,
+                shared: Arc::new((
+                    Mutex::new(ShipState {
+                        open: None,
+                        queue: VecDeque::new(),
+                        seen: 0,
+                        dropped: 0,
+                        queued_bytes: 0,
+                        end_at: None,
+                        finished: false,
+                    }),
+                    Condvar::new(),
+                )),
+            }),
+            JobLogPlan::Off => Shipping::Off,
+            JobLogPlan::Refused(reason) => {
+                eprintln!("line_stamp: job の log の行を送らない — {reason}(file には全部書く)");
+                Shipping::Off
+            }
+        }
+    }
+
+    /// Takes one read chunk from the reading thread (never waits).
+    pub fn take(&self, chunk: &[u8], at_ns: i128) {
+        if let Shipping::On(shipper) = self {
+            let (lock, ready) = &*shipper.shared;
+            let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let (closed, open) = cut_lines(chunk, state.open.take(), at_ns, shipper.limits.line_bytes);
+            state.open = open;
+            queued(&mut state, closed, &shipper.limits);
+            ready.notify_all();
+        }
+    }
+
+    /// Queues the unterminated last line as one line (the file side closes it with a newline too).
+    pub fn finish(&self) {
+        if let Shipping::On(shipper) = self {
+            let (lock, ready) = &*shipper.shared;
+            let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(last) = state.open.take() {
+                queued(&mut state, vec![last], &shipper.limits);
+            }
+            ready.notify_all();
+        }
+    }
+
+    /// Starts the shipping thread.
+    pub fn begin(&self) {
+        if let Shipping::On(shipper) = self {
+            let shared = Arc::clone(&shipper.shared);
+            let endpoint = shipper.endpoint.clone();
+            let resource = shipper.resource.clone();
+            let limits = shipper.limits;
+            let _ = std::thread::Builder::new()
+                .name("job-log-ship".into())
+                .stack_size(128 << 10)
+                .spawn(move || shipped(Poster { endpoint, stream: None }, &resource, limits, &shared));
+        }
+    }
+
+    /// After the reader drained the pipe: lets the shipping thread send what is left within the end limit, and waits no longer than that.
+    pub fn end(&self) {
+        if let Shipping::On(shipper) = self {
+            let (lock, ready) = &*shipper.shared;
+            let limit = Instant::now() + shipper.limits.end;
+            let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+            state.end_at = Some(limit);
+            ready.notify_all();
+            while !state.finished {
+                let now = Instant::now();
+                if now >= limit {
+                    break;
+                }
+                state = ready.wait_timeout(state, limit - now).unwrap_or_else(|p| p.into_inner()).0;
+            }
+        }
+    }
+}
+
+fn queued(state: &mut ShipState, lines: Vec<OpenLine>, limits: &ShipLimits) {
+    let total = lines.len() as u64;
+    let mut kept = 0u64;
+    for line in lines {
+        let fits = state.queue.len() < limits.queue_lines && state.queued_bytes + line.head.len() <= limits.queue_bytes;
+        if !fits {
+            break;
+        }
+        kept += 1;
+        state.queued_bytes += line.head.len();
+        let number = state.seen + kept;
+        state.queue.push_back(QueuedLine { number, line });
+    }
+    state.seen += total;
+    state.dropped += total - kept;
+}
+
+fn shipped(mut poster: Poster, resource: &[(String, String)], limits: ShipLimits, shared: &(Mutex<ShipState>, Condvar)) {
+    let (lock, ready) = shared;
+    loop {
+        let (batch, timeout, ending, dropped) = {
+            let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+            while state.queue.is_empty() && state.end_at.is_none() {
+                state = ready.wait(state).unwrap_or_else(|p| p.into_inner());
+            }
+            let gather_until = Instant::now() + limits.interval;
+            while state.end_at.is_none() && state.queue.len() < limits.batch_lines && state.queued_bytes < limits.batch_bytes {
+                let now = Instant::now();
+                if now >= gather_until {
+                    break;
+                }
+                state = ready.wait_timeout(state, gather_until - now).unwrap_or_else(|p| p.into_inner()).0;
+            }
+            let left = match state.end_at {
+                None => Some(limits.post),
+                Some(at) => at.checked_duration_since(Instant::now()).map(|d| d.min(limits.post)),
+            };
+            let left = match left {
+                Some(left) if !left.is_zero() && !state.queue.is_empty() => left,
+                _ => break,
+            };
+            let mut size = 0usize;
+            let mut bytes = 0usize;
+            for item in state.queue.iter().take(limits.batch_lines) {
+                if size > 0 && bytes + item.line.head.len() > limits.batch_bytes {
+                    break;
+                }
+                bytes += item.line.head.len();
+                size += 1;
+            }
+            let batch: Vec<QueuedLine> = state.queue.drain(..size).collect();
+            state.queued_bytes -= bytes;
+            (batch, left, state.end_at.is_some(), state.dropped)
+        };
+        let body = logs_body(resource, &batch, dropped, limits.line_bytes);
+        if poster.posted(&body, timeout) {
+            continue;
+        }
+        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        state.dropped += batch.len() as u64;
+        if ending {
+            break;
+        }
+        let pause_until = Instant::now() + limits.pause;
+        while state.end_at.is_none() {
+            let now = Instant::now();
+            if now >= pause_until {
+                break;
+            }
+            state = ready.wait_timeout(state, pause_until - now).unwrap_or_else(|p| p.into_inner()).0;
+        }
+    }
+    let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let left = state.queue.len() as u64;
+    state.queue.clear();
+    state.dropped += left;
+    state.queued_bytes = 0;
+    state.finished = true;
+    ready.notify_all();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    const CONTEXT: [(&str, &str); 4] =
+        [("DOEFF_WORKER_NAME", "w"), ("DOEFF_WORKER_JOB", "j"), ("DOEFF_WORKER_ATTEMPT", "1"), ("DOEFF_WORKER_INSTANCE", "i")];
+
+    #[test]
+    fn the_plan_reads_the_collector_and_the_context() {
+        assert_eq!(job_log_plan(&env(&[])), JobLogPlan::Off);
+        let mut pairs = vec![("DOEFF_JOB_LOG_OTLP", "http://otel.example:4318/"), ("DOEFF_JOB_LOG_ATTRIBUTES", "team=a, doeff.job=x")];
+        pairs.extend(CONTEXT);
+        match job_log_plan(&env(&pairs)) {
+            JobLogPlan::Target { endpoint, resource } => {
+                assert_eq!(endpoint, Endpoint { host: "otel.example".into(), port: 4318, path: "/v1/logs".into() });
+                assert_eq!(resource[0], ("team".to_string(), "a".to_string()));
+                assert!(resource.contains(&("doeff.job".to_string(), "j".to_string())));
+                assert!(!resource.contains(&("doeff.job".to_string(), "x".to_string())));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(job_log_plan(&env(&[("DOEFF_JOB_LOG_OTLP", "http://h")])), JobLogPlan::Refused(_)));
+        let mut broken = vec![("DOEFF_JOB_LOG_OTLP", "http://h"), ("DOEFF_JOB_LOG_ATTRIBUTES", "a=1,b")];
+        broken.extend(CONTEXT);
+        assert!(matches!(job_log_plan(&env(&broken)), JobLogPlan::Refused(r) if r.contains("2 番目")));
+        let mut secure = vec![("DOEFF_JOB_LOG_OTLP", "https://h")];
+        secure.extend(CONTEXT);
+        assert!(matches!(job_log_plan(&env(&secure)), JobLogPlan::Refused(_)));
+    }
+
+    #[test]
+    fn chunks_are_cut_into_lines_keeping_the_first_byte_time() {
+        let (closed, open) = cut_lines(b"ab", None, 1, 100);
+        assert!(closed.is_empty());
+        let (closed, open) = cut_lines(b"c\nde\nf", open, 2, 100);
+        assert_eq!(closed.iter().map(|l| (l.at_ns, l.head.clone())).collect::<Vec<_>>(), vec![(1, b"abc".to_vec()), (2, b"de".to_vec())]);
+        assert_eq!(open.map(|l| l.head), Some(b"f".to_vec()));
+        let (closed, open) = cut_lines(b"0123456789\n", None, 3, 4);
+        assert_eq!((closed[0].head.clone(), closed[0].cut, open), (b"0123".to_vec(), true, None));
+    }
+
+    #[test]
+    fn the_body_is_otlp_json_with_marks() {
+        let batch = vec![QueuedLine { number: 7, line: OpenLine { at_ns: 5, head: "é\"\r".as_bytes().to_vec(), cut: false } }];
+        let body = String::from_utf8(logs_body(&[("k".into(), "v".into())], &batch, 2, 100)).unwrap();
+        assert_eq!(
+            body,
+            "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"k\",\"value\":{\"stringValue\":\"v\"}}]},\"scopeLogs\":[{\"scope\":{\"name\":\"doeff.job-log\"},\"logRecords\":[{\"timeUnixNano\":\"5\",\"body\":{\"stringValue\":\"é\\\"\"},\"attributes\":[{\"key\":\"doeff.line\",\"value\":{\"intValue\":\"7\"}},{\"key\":\"doeff.dropped\",\"value\":{\"intValue\":\"2\"}}]}]}]}]}"
+        );
+    }
+
+    #[test]
+    fn the_queue_drops_and_counts_what_does_not_fit() {
+        let mut state =
+            ShipState { open: None, queue: VecDeque::new(), seen: 0, dropped: 0, queued_bytes: 0, end_at: None, finished: false };
+        let limits = ShipLimits { queue_lines: 2, ..SHIP_LIMITS };
+        let line = |n: u8| OpenLine { at_ns: 0, head: vec![n], cut: false };
+        queued(&mut state, vec![line(1), line(2), line(3)], &limits);
+        assert_eq!((state.seen, state.dropped, state.queue.len()), (3, 1, 2));
+        assert_eq!(state.queue.iter().map(|q| q.number).collect::<Vec<_>>(), vec![1, 2]);
+    }
+}

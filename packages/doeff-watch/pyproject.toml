@@ -1,0 +1,35 @@
+[project]
+name = "doeff-watch"
+dynamic = ["version"]
+description = "Small native watcher between the doeff-cluster worker and one job (same contract as doeff_cluster._worker.entry.shim)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "Proboscis", email = "3684241+proboscis@users.noreply.github.com"}
+]
+classifiers = [
+    "Programming Language :: Rust",
+    "Operating System :: POSIX",
+]
+
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+# Wraps maturin and puts cargo's target in a temporary dir outside the working tree (tools/doeff_cargo_backend.py — ADR-DOE-BUILD-001).
+build-backend = "doeff_cargo_backend"
+backend-path = ["."]
+
+[tool.maturin]
+# A pure Rust binary (installed as <venv>/bin/doeff-watch), not a Python extension.
+bindings = "bin"
+strip = true
+include = [{ path = "doeff_cargo_backend.py", format = "sdist" }]
+
+# Every input of the binary, so a change to any .rs rebuilds it (the same reason as doeff-linter's list).
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "Cargo.lock" },
+    { file = "src/**/*.rs" },
+]

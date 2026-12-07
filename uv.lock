@@ -41,6 +41,7 @@ members = [
     "doeff-validation",
     "doeff-vm",
     "doeff-vm-core",
+    "doeff-watch",
 ]
 excludes = ["ruamel-yaml-clib"]
 
@@ -1410,6 +1411,10 @@ source = { editable = "packages/doeff-vm" }
 name = "doeff-vm-core"
 version = "0.1.0"
 source = { virtual = "packages/doeff-vm-core" }
+
+[[package]]
+name = "doeff-watch"
+source = { editable = "packages/doeff-watch" }
 
 [[package]]
 name = "exceptiongroup"

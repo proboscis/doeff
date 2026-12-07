@@ -1,0 +1,22 @@
+[package]
+name = "doeff-watch"
+version = "0.1.0"
+edition = "2021"
+description = "Small native watcher that sits between the doeff-cluster worker and one job (the same contract as doeff_cluster._worker.entry.shim)"
+license = "MIT"
+repository = "https://github.com/proboscis/doeff"
+
+[[bin]]
+name = "doeff-watch"
+path = "src/main.rs"
+
+[dependencies]
+# Only libc: the watcher runs once per job (about 50 per machine), so its private memory must stay small (no async runtime, no TLS stack).
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
