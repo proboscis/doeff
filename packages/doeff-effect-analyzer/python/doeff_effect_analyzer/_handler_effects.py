@@ -104,6 +104,7 @@ from doeff_effect_analyzer._program_effects import (
     _locate,
     _location_of,
     _no_carrier,
+    _NO_BINDINGS,
     _passed_arguments,
     _passes_declaration,
     _positional_params,
@@ -152,11 +153,14 @@ class Coverage:
 # --------------------------------------------------------------------------- handlers
 
 
-def analyze_handler(target: Any, *, name: str | None = None) -> HandlerEffects:
-    """What a handler (factory, value or dispatcher; or ``"module:attr"``) handles and performs."""
+def analyze_handler(
+    target: Any, *, name: str | None = None, bound: _Bound = _NO_BINDINGS
+) -> HandlerEffects:
+    """What a handler (factory, value or dispatcher; or ``"module:attr"``) handles and performs.
+    ``bound``: the factory's parameters bound to the arguments of the call that built the handler."""
     obj = resolve_target(target) if isinstance(target, str) else target
     label = name or (target if isinstance(target, str) else _label_of(obj))
-    return _analyze_handler(obj, label, depth=0)
+    return _analyze_handler(obj, label, depth=0, bound=bound)
 
 
 _MAX_FACTORY_HOPS = 3
@@ -169,7 +173,9 @@ _READING: contextvars.ContextVar[Mapping[Any, Callable[[], HandlerEffects | None
 )
 
 
-def _analyze_handler(obj: Any, label: str, *, depth: int) -> HandlerEffects:
+def _analyze_handler(
+    obj: Any, label: str, *, depth: int, bound: _Bound = _NO_BINDINGS
+) -> HandlerEffects:
     """Clauses read from source, else the declaration marks — with the basis kept."""
     declared = _declared(obj, label)
     optional = _optional_effects(obj)
@@ -178,10 +184,11 @@ def _analyze_handler(obj: Any, label: str, *, depth: int) -> HandlerEffects:
         read = _unread(label, Unresolved("not a handler or handler factory", repr(obj), _nowhere()))
         return _with_optional(_decide(read, declared), optional)
     reading = _READING.get()
-    if function in reading:
+    reading_key = function if not bound.bindings else (function, bound.key)
+    if reading_key in reading:
         return _installed_again(
             label,
-            reading[function](),
+            reading[reading_key](),
             Unresolved(
                 "handler installs itself inside its own clause",
                 function.__qualname__,
@@ -193,10 +200,10 @@ def _analyze_handler(obj: Any, label: str, *, depth: int) -> HandlerEffects:
     def done() -> HandlerEffects | None:
         return answer
 
-    token = _READING.set({**reading, function: done})
+    token = _READING.set({**reading, reading_key: done})
     try:
         installed = getattr(obj, "__doeff_handler_data__", None) is not None
-        read = _read_function(function, label, depth=depth, installed=installed)
+        read = _read_function(function, label, depth=depth, installed=installed, bound=bound)
     finally:
         _READING.reset(token)
     answer = _with_optional(_decide(read, declared), optional)
@@ -245,12 +252,12 @@ def _installed_again(label: str, done: HandlerEffects | None, why: Unresolved) -
 
 
 def _read_function(
-    function: Any, label: str, *, depth: int, installed: bool = False
+    function: Any, label: str, *, depth: int, installed: bool = False, bound: _Bound = _NO_BINDINGS
 ) -> HandlerEffects:
     """The clauses in ``function``'s source, following a factory to the dispatcher it returns.
     ``installed``: ``function`` is the raw ``(effect, k)`` a handler value installs, which the VM
     filters by its effect parameter's annotation (``_annotated_clauses``)."""
-    located = _locate(function)
+    located = _locate(function, bound)
     if isinstance(located, Unresolved):
         return _unread(label, located)
     root, scope, filename = located.node, located.scope, located.filename
@@ -1034,7 +1041,18 @@ def raw_handler_of(expr: ast.expr, scope: _Scope, filename: str, label: str) -> 
         return _unread(
             label, Unresolved("handler is not a module-level name", ast.unparse(expr), location)
         )
-    return analyze_handler(value, name=label)
+    return analyze_handler(value, name=label, bound=_factory_bindings(expr, value, scope))
+
+
+def _factory_bindings(expr: ast.expr, value: Any, scope: _Scope) -> _Bound:
+    """The factory's parameters bound to the arguments of the call ``expr`` that builds the
+    handler (none for a handler value, whose function is not the callee of ``expr``)."""
+    if not isinstance(expr, ast.Call) or getattr(value, "__doeff_handler_data__", None) is not None:
+        return _NO_BINDINGS
+    function = _function_of(value)
+    if function is None or _handler_function(value) is not function:
+        return _NO_BINDINGS
+    return _call_bindings(function, expr, scope)
 
 
 def element_of(
@@ -1066,7 +1084,7 @@ def _element_handler(element: ast.expr, value: Any, scope: _Scope, text: str) ->
     first argument is itself a handler factory call, the wrapped handler is read
     (``wrap`` only adapts it — e.g. gives a ``functools.partial`` a name).
     """
-    direct = analyze_handler(value, name=text)
+    direct = analyze_handler(value, name=text, bound=_factory_bindings(element, value, scope))
     if direct.known or not isinstance(element, ast.Call) or not element.args:
         return direct
     inner = element.args[0]
@@ -1075,7 +1093,9 @@ def _element_handler(element: ast.expr, value: Any, scope: _Scope, text: str) ->
     inner_value = scope.resolve(inner.func)
     if inner_value is UNBOUND:
         return direct
-    wrapped = analyze_handler(inner_value, name=text)
+    wrapped = analyze_handler(
+        inner_value, name=text, bound=_factory_bindings(inner, inner_value, scope)
+    )
     return wrapped if wrapped.known else direct
 
 
