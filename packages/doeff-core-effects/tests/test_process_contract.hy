@@ -22,12 +22,14 @@
 ;;;   * offloaded-subprocess-handler, which runs the real one on a thread, also returns the same answers as the real one (passes the same deftests)
 ;;; Properties only the real one has (WorkingDirectory is its own process's working dir) and properties only the fake has (a working dir per job, running a script from a script,
 ;;; a script receiving env None as None) are in test_process_file_effects.hy.
-(require doeff-hy.macros [defk deftest <- val var])
+(require doeff-hy.macros [defhandler defk deftest <- val var with-handler])
 (import contextlib)
 (import unittest [mock])
 (import os)
 (import signal)
 (import sys)
+(import time)
+(import pytest)
 (import doeff_core_effects [MakeDirectory PathKind PathStat ReadText StatPath WriteText])
 (import doeff_core_effects [EnvEntry EnvMode ExecutableAt ProcessAlive ProcessOutcome ReadEnvironment RunProcess WorkingDirectory StartProcess PollProcess StopProcess ProcessStarted ProcessNotStarted ProcessRunning ProcessExited ProcessNotChild SignalProcess ProcessSignal ProcessSignalled ProcessSignalRefused WriteProcessInput ProcessInputWritten ReadInterpreter ReadMachineName ResolveModule InterpreterFacts ModuleFound ModuleNotFound environment-mapping])
 (import process_contract_handlers [BIG-OUTPUT BIG-OUTPUT-TEXT CAT ContractRoot ENV-PROBE FIRST-THEN-WAIT KILLED LEFT-BEHIND LEFT-BEHIND-THEN-WAIT NOT-UTF-8
@@ -36,6 +38,22 @@
 
 (val MISSING-COMMAND "/nonexistent/doeff-command")
 (val GIVEN-ENV #((EnvEntry :name "DOEFF_SHADOWED" :value "added") (EnvEntry :name "DOEFF_ADDED" :value "added")))
+
+;; Wait helpers poll external processes and stdout/PID files against wall-clock monotonic deadlines scaled by deadline_scale_factor
+;; rather than spawning RunProcess("sleep ...") subprocesses (registered in tests/realtime_tests.toml for DOEFF211).
+(val pytestmark pytest.mark.realtime)
+(val POLL-INTERVAL 0.05)
+(var FIRST-LINE-BASE-SECONDS 10.0)
+(var GONE-BASE-SECONDS 2.0)
+(var EXITED-BASE-SECONDS 5.0)
+(var STOP-GRACE-BASE-SECONDS 2.0)
+
+
+(defn #^ float scaled-limit [#^ float base-seconds #^ float scale]
+  "Compute a finite positive wait limit in seconds scaled by deadline_scale_factor."
+  (when (<= scale 0.0)
+    (raise (ValueError (.format "deadline_scale_factor must be positive, got {!r}" scale))))
+  (* base-seconds scale))
 
 
 (defk shell [script #** options]
@@ -232,18 +250,20 @@
   (assert (= seen.kind PathKind.DIRECTORY) (.format "kind of working dir {}: {}" here seen.kind)))
 
 
-(defk gone-soon [pid]
-  {:pre [(: pid int)] :post [(: % bool)] :tags {:context "process-test" :role "program"}}
-  "Whether the process at pid died within 2 seconds -- a stopped grandchild looks alive only until init reaps it (signal 0 reaches a zombie too), so re-check every
-   0.05 seconds."
+(defk gone-soon [pid [scale 1.0]]
+  {:pre [(: pid int) (: scale (| int float))] :post [(: % bool)] :tags {:context "process-test" :role "program"}}
+  "Whether the process at pid died within (* GONE-BASE-SECONDS scale) seconds -- a stopped grandchild looks alive only until init reaps it (signal 0 reaches a zombie too), so re-check without spawning sleep processes."
+  (val limit (scaled-limit (float GONE-BASE-SECONDS) (float scale)))
+  (val deadline (+ (time.monotonic) limit))
   (var alive True)
-  (var tries 0)
-  (while (and alive (< tries 40))
+  (while alive
     (<- seen bool (ProcessAlive pid))
     (:= alive seen)
     (when alive
-      (<- (RunProcess :argv #("sleep" "0.05")))
-      (:= tries (+ tries 1))))
+      (val remaining (- deadline (time.monotonic)))
+      (when (<= remaining 0.0)
+        (break))
+      (time.sleep (min POLL-INTERVAL remaining))))
   (not alive))
 
 
@@ -259,19 +279,19 @@
   (assert (= #(zero negative) #(False False)) (.format "answers for a pid of 0 or less {}" #(zero negative))))
 
 
-(deftest test-a-group-stops-what-the-child-left-behind
+(deftest test-a-group-stops-what-the-child-left-behind [#^ float deadline-scale-factor]
   {:interpreters ["subprocess" "offloaded-subprocess" "scripted-process"]}
   (<- finished ProcessOutcome (shell LEFT-BEHIND :process-group True))
   (assert (= finished.exit-code 0) finished)
-  (<- stopped bool (gone-soon (int (.strip finished.stdout))))
+  (<- stopped bool (gone-soon (int (.strip finished.stdout)) deadline-scale-factor))
   (assert stopped (.format "the grandchild sent to the background (pid {}) is still alive after the group cleanup" (.strip finished.stdout))))
 
 
-(deftest test-a-timeout-stops-the-whole-group
+(deftest test-a-timeout-stops-the-whole-group [#^ float deadline-scale-factor]
   {:interpreters ["subprocess" "offloaded-subprocess" "scripted-process"]}
   (<- slow ProcessOutcome (shell LEFT-BEHIND-THEN-WAIT :process-group True :timeout 0.5 :stop-grace 2.0))
   (assert (and slow.timed-out (= slow.exit-code 124)) (.format "answer on timeout {}" slow))
-  (<- stopped bool (gone-soon (int (.strip slow.stdout))))
+  (<- stopped bool (gone-soon (int (.strip slow.stdout)) deadline-scale-factor))
   (assert stopped (.format "the grandchild of the group stopped by the timeout (pid {}) is alive" (.strip slow.stdout))))
 
 
@@ -290,40 +310,50 @@
 
 ;; ---- Children that return as soon as they are started (StartProcess, PollProcess, StopProcess) ---------------------------------------------
 
-(defk exited-soon [pid]
-  {:pre [(: pid int)] :post [(: % (| ProcessExited ProcessRunning ProcessNotChild))] :tags {:context "process-test" :role "program"}}
-  "Ask the started child every 0.05 seconds until it finishes, within 5 seconds -- a real child just after starting may still be running. Answer = the answer of the last PollProcess."
+(defk exited-soon [pid [scale 1.0]]
+  {:pre [(: pid int) (: scale (| int float))] :post [(: % (| ProcessExited ProcessRunning ProcessNotChild))] :tags {:context "process-test" :role "program"}}
+  "Ask the started child until it finishes, within (* EXITED-BASE-SECONDS scale) seconds -- a real child just after starting may still be running. Answer = the answer of the last PollProcess."
+  (val limit (scaled-limit (float EXITED-BASE-SECONDS) (float scale)))
+  (val deadline (+ (time.monotonic) limit))
   (var seen (ProcessRunning :pid pid))
-  (var tries 0)
-  (while (and (isinstance seen ProcessRunning) (< tries 100))
+  (while (isinstance seen ProcessRunning)
     (<- polled (PollProcess pid))
     (:= seen polled)
     (when (isinstance seen ProcessRunning)
-      (<- (RunProcess :argv #("sleep" "0.05")))
-      (:= tries (+ tries 1))))
+      (val remaining (- deadline (time.monotonic)))
+      (when (<= remaining 0.0)
+        (break))
+      (time.sleep (min POLL-INTERVAL remaining))))
   seen)
 
 
-(defk first-line-of [path]
-  {:pre [(: path str)] :post [(: % str)] :tags {:context "process-test" :role "program"}}
-  "Re-read the file every 0.05 seconds within 2 seconds until its first line is written, and return that line -- the output of a child that returns as soon as it is started may not exist yet when it returns."
-  (var text "")
-  (var tries 0)
-  (while (and (not-in "\n" text) (< tries 40))
-    (<- read str (ReadText path))
-    (:= text read)
-    (when (not-in "\n" text)
-      (<- (RunProcess :argv #("sleep" "0.05")))
-      (:= tries (+ tries 1))))
-  (get (.split text "\n") 0))
+(defk first-line-of [path [scale 1.0]]
+  {:pre [(: path str) (: scale (| int float))] :post [(: % str)] :tags {:context "process-test" :role "program"}}
+  "Re-read the file until its first line is written within (* FIRST-LINE-BASE-SECONDS scale) seconds, and return that line -- raises TimeoutError instead of returning empty string on expiry."
+  (val limit (scaled-limit (float FIRST-LINE-BASE-SECONDS) (float scale)))
+  (val deadline (+ (time.monotonic) limit))
+  (var last-text "")
+  (var line None)
+  (while (is line None)
+    (<- read (ReadText path))
+    (if (and (isinstance read str) (in "\n" read))
+        (:= line (get (.split read "\n") 0))
+        (do
+          (:= last-text (if (isinstance read str) read (str read)))
+          (val remaining (- deadline (time.monotonic)))
+          (when (<= remaining 0.0)
+            (raise (TimeoutError (.format "timed out after {:.2f}s (scale={}) waiting for first line in {!r}; last read={!r}"
+                                          limit scale path last-text))))
+          (time.sleep (min POLL-INTERVAL remaining)))))
+  line)
 
 
-(deftest test-a-started-child-is-polled-until-it-exits
+(deftest test-a-started-child-is-polled-until-it-exits [#^ float deadline-scale-factor]
   {:interpreters ["subprocess" "offloaded-subprocess" "scripted-process"]}
   (<- root str (ContractRoot))
   (<- started (StartProcess :argv #("/bin/sh" "-c" OUT-ERR-EXIT) :stdout-path (+ root "/out") :stderr-path (+ root "/err")))
   (assert (isinstance started ProcessStarted) started)
-  (<- exited (exited-soon started.pid))
+  (<- exited (exited-soon started.pid deadline-scale-factor))
   (<- out str (ReadText (+ root "/out")))
   (<- err str (ReadText (+ root "/err")))
   (<- again (PollProcess started.pid))
@@ -349,36 +379,36 @@
 ;; ---- A child holding the standard-input pipe, and a child that stops what remains of a finished group (hold-stdin and reap-group of StartProcess -- #2471) ----------------------
 ;; Consumer = the worker's child process in doeff-cluster (the shim stops the job's group on EOF of standard input, and reaps grandchildren of a finished job's group).
 
-(deftest test-a-child-holding-stdin-keeps-running-until-it-is-collected
+(deftest test-a-child-holding-stdin-keeps-running-until-it-is-collected [#^ float deadline-scale-factor]
   ;; The scripted world has no standard-input pipe, so only the real answerer. A hold-stdin child keeps running without reading EOF; a child without one (DEVNULL) ends at once on EOF.
   {:interpreters ["subprocess" "offloaded-subprocess"]}
   (<- held (StartProcess :argv #("/bin/sh" "-c" "cat >/dev/null; exit 5") :hold-stdin True))
   (<- free (StartProcess :argv #("/bin/sh" "-c" "cat >/dev/null; exit 5")))
   (<- (RunProcess :argv #("sleep" "0.3")))
   (<- held-seen (PollProcess held.pid))
-  (<- free-seen (exited-soon free.pid))
+  (<- free-seen (exited-soon free.pid deadline-scale-factor))
   (assert (= held-seen (ProcessRunning :pid held.pid)) (.format "the child holding standard input read EOF: {}" held-seen))
   (assert (= free-seen (ProcessExited :pid free.pid :exit-code 5)) free-seen)
   (<- stopped (StopProcess :pid held.pid :stop-grace 2.0))
   (assert (isinstance stopped ProcessExited) stopped))
 
 
-(deftest test-collecting-a-reap-group-child-stops-what-it-left-behind
+(deftest test-collecting-a-reap-group-child-stops-what-it-left-behind [#^ float deadline-scale-factor]
   {:interpreters ["subprocess" "offloaded-subprocess" "scripted-process"]}
   (<- root str (ContractRoot))
   (val out (+ root "/pid"))
   (<- started (StartProcess :argv #("/bin/sh" "-c" LEFT-BEHIND) :stdout-path out :process-group True :reap-group True))
   (assert (isinstance started ProcessStarted) started)
-  (<- grandchild str (first-line-of out))
-  (<- exited (exited-soon started.pid))
+  (<- grandchild str (first-line-of out deadline-scale-factor))
+  (<- exited (exited-soon started.pid deadline-scale-factor))
   (assert (= exited (ProcessExited :pid started.pid :exit-code 0)) exited)
-  (<- gone bool (gone-soon (int grandchild)))
+  (<- gone bool (gone-soon (int grandchild) deadline-scale-factor))
   (assert gone (.format "the grandchild sent to the background (pid {}) is still alive after the reap-group child was reaped" grandchild)))
 
 ;; ---- Send a signal without waiting (SignalProcess -- #2461) ------------------------------------------------------------------------------
 ;; Consumer = the worker's per-stage stopping in doeff-cluster (send TERM every beat, KILL if it does not stop; the finish is confirmed with PollProcess).
 
-(deftest test-a-signalled-child-ends-and-is-collected-by-poll
+(deftest test-a-signalled-child-ends-and-is-collected-by-poll [#^ float deadline-scale-factor]
   {:interpreters ["subprocess" "offloaded-subprocess" "scripted-process"]}
   (for [#(sent code) [#(ProcessSignal.TERM -15) #(ProcessSignal.KILL -9)]]
     (<- started (StartProcess :argv #("sleep" "30")))
@@ -386,7 +416,7 @@
     (<- answer (SignalProcess :pid started.pid :signal sent))
     (assert (= answer (ProcessSignalled :pid started.pid :delivered True)) #(sent answer))
     ;; It only sends and does not wait -- PollProcess answers the finish and reaps.
-    (<- exited (exited-soon started.pid))
+    (<- exited (exited-soon started.pid deadline-scale-factor))
     (assert (= exited (ProcessExited :pid started.pid :exit-code code)) #(sent exited))
     (<- again (SignalProcess :pid started.pid :signal sent))
     (assert (= again (ProcessNotChild :pid started.pid)) again)))
@@ -450,7 +480,7 @@
 ;; ---- Write to the held standard-input pipe (WriteProcessInput -- #3672) -------------------------------------------------------------------
 ;; Consumer = the worker in doeff-cluster (sends the job's retreat notice line to the shim's standard input -- the shim relays it to the job's notice pipe).
 
-(deftest test-a-line-written-to-a-held-stdin-reaches-the-child
+(deftest test-a-line-written-to-a-held-stdin-reaches-the-child [#^ float deadline-scale-factor]
   ;; The scripted world has no standard-input pipe, so only the real answerer. A hold-stdin child can read the written line on the spot (does not wait for the child to end).
   {:interpreters ["subprocess" "offloaded-subprocess"]}
   (<- root str (ContractRoot))
@@ -458,7 +488,7 @@
   (<- started (StartProcess :argv #("/bin/sh" "-c" "read line; echo \"got $line\"; cat >/dev/null") :stdout-path out :hold-stdin True))
   (assert (isinstance started ProcessStarted) started)
   (<- written (WriteProcessInput :pid started.pid :text "retired\n"))
-  (<- line str (first-line-of out))
+  (<- line str (first-line-of out deadline-scale-factor))
   (assert (= written (ProcessInputWritten :pid started.pid :delivered True)) written)
   (assert (= line "got retired") line)
   (<- stopped (StopProcess :pid started.pid :stop-grace 2.0))
@@ -484,16 +514,16 @@
   (assert (= stranger (ProcessNotChild :pid 1)) stranger))
 
 
-(deftest test-stopping-a-group-stops-what-the-child-left-behind
+(deftest test-stopping-a-group-stops-what-the-child-left-behind [#^ float deadline-scale-factor]
   {:interpreters ["subprocess" "offloaded-subprocess" "scripted-process"]}
   (<- root str (ContractRoot))
   (val out (+ root "/pid"))
   (<- started (StartProcess :argv #("/bin/sh" "-c" LEFT-BEHIND-THEN-WAIT) :stdout-path out :process-group True))
   (assert (isinstance started ProcessStarted) started)
-  (<- grandchild str (first-line-of out))
+  (<- grandchild str (first-line-of out deadline-scale-factor))
   (<- stopped (StopProcess :pid started.pid :stop-grace 2.0))
   (assert (= stopped (ProcessExited :pid started.pid :exit-code -15)) (.format "answer of the child whose group was stopped {}" stopped))
-  (<- gone bool (gone-soon (int grandchild)))
+  (<- gone bool (gone-soon (int grandchild) deadline-scale-factor))
   (assert gone (.format "the grandchild the child sent to the background (pid {}) is still alive after the group was stopped" grandchild)))
 
 
@@ -518,13 +548,13 @@
   (assert init "answer says init (pid 1) is not alive"))
 
 
-(deftest test-a-large-output-does-not-stop-the-child
+(deftest test-a-large-output-does-not-stop-the-child [#^ float deadline-scale-factor]
   {:interpreters ["subprocess" "offloaded-subprocess" "scripted-process"]}
   ;; Output flows to a file, so even far beyond the pipe capacity the child ends without stalling.
   (<- root str (ContractRoot))
   (<- started (StartProcess :argv #("/bin/sh" "-c" BIG-OUTPUT) :stdout-path (+ root "/big")))
   (assert (isinstance started ProcessStarted) started)
-  (<- exited (exited-soon started.pid))
+  (<- exited (exited-soon started.pid deadline-scale-factor))
   (<- big str (ReadText (+ root "/big")))
   (assert (= exited (ProcessExited :pid started.pid :exit-code 0)) exited)
   (assert (= (len big) (len BIG-OUTPUT-TEXT)) (.format "length of the child output {}" (len big))))
@@ -552,85 +582,342 @@
   None)
 
 
-(defk starter-and-child [launch mode root child-out]
-  {:pre [(: launch tuple) (: mode str) (: root str) (: child-out str)] :post [(: % tuple)] :tags {:context "process-test" :role "program"}}
-  "Start the starter with launch (how to start) and mode, and wait for and read the child pid the starter wrote. Answer = #(starter-pid child-pid)."
+(defk read-optional-text [path]
+  {:pre [(: path str)] :post [(: % str)] :tags {:context "process-test" :role "program"}}
+  "Read text at path for diagnostics, returning a descriptive string if missing or unreadable."
+  (<- read (ReadText path))
+  (if (isinstance read str) read (str read)))
+
+
+(defk starter-diagnostics [starter-out starter-err]
+  {:pre [(: starter-out str) (: starter-err str)] :post [(: % str)] :tags {:context "process-test" :role "program"}}
+  "Format starter stdout and stderr for failure diagnostics."
+  (<- out-text str (read-optional-text starter-out))
+  (<- err-text str (read-optional-text starter-err))
+  (.format "stdout={!r}, stderr={!r}" out-text err-text))
+
+
+(defk stop-and-reap-starter [pid scale]
+  {:pre [(: pid int) (: scale float)] :post [(: % str)] :tags {:context "process-test" :role "program"}}
+  "Stop and reap starter pid on failure so no starter process leaks, returning a summary of the stop outcome."
+  (val grace (scaled-limit (float STOP-GRACE-BASE-SECONDS) scale))
+  (<- stopped (StopProcess :pid pid :stop-grace grace))
+  (when (not (isinstance stopped #(ProcessExited ProcessNotChild)))
+    (<- (killed-leftovers #(pid)))
+    (<- (PollProcess pid)))
+  (repr stopped))
+
+
+(defk starter-and-child [launch mode root child-out [scale 1.0]]
+  {:pre [(: launch tuple) (: mode str) (: root str) (: child-out str) (: scale (| int float))]
+   :post [(: % tuple)] :tags {:context "process-test" :role "program"}}
+  "Start the starter with launch and mode, wait for the child pid while detecting early starter exit, and stop/reap starter with explicit diagnostics on failure. Answer = #(starter-pid child-pid starter-exit)."
+  (val scale-f (float scale))
+  (val limit (scaled-limit (float FIRST-LINE-BASE-SECONDS) scale-f))
   (val out (+ root "/child-" mode))
-  ;; first-line-of re-reads an existing file, so create it empty before the starter writes.
+  (val starter-out (+ out ".starter.stdout"))
+  (val starter-err (+ out ".starter.stderr"))
+  ;; Prepare empty output/pid files before starting so ReadText sees str while waiting.
   (<- (WriteText out ""))
+  (<- (WriteText starter-out ""))
+  (<- (WriteText starter-err ""))
   (when (!= child-out "-") (<- (WriteText child-out "")))
-  (<- started (StartProcess :argv #(#* launch mode out child-out)))
+  (<- started (StartProcess :argv #(#* launch mode out child-out) :stdout-path starter-out :stderr-path starter-err))
   (assert (isinstance started ProcessStarted) started)
-  (<- child str (first-line-of out))
-  #(started.pid (int child)))
+  (val deadline (+ (time.monotonic) limit))
+  (var line None)
+  (var last-text "")
+  (var starter-exit None)
+  (try
+    (while (is line None)
+      (<- read (ReadText out))
+      (if (and (isinstance read str) (in "\n" read))
+          (:= line (get (.split read "\n") 0))
+          (do
+            (:= last-text (if (isinstance read str) read (str read)))
+            (<- polled (PollProcess started.pid))
+            (when (isinstance polled ProcessExited)
+              (:= starter-exit polled)
+              ;; Re-read out once in case starter wrote its pid and exited between ReadText and PollProcess.
+              (<- read-after (ReadText out))
+              (if (and (isinstance read-after str) (in "\n" read-after))
+                  (:= line (get (.split read-after "\n") 0))
+                  (do
+                    (<- diag-early str (starter-diagnostics starter-out starter-err))
+                    (raise (RuntimeError (.format "starter pid {} exited early with code {} before writing child pid to {!r} ({}, last_out={!r})"
+                                                  started.pid polled.exit-code out diag-early last-text))))))
+            (when (isinstance polled ProcessNotChild)
+              (:= starter-exit (ProcessExited :pid started.pid :exit-code -1))
+              (<- diag-gone str (starter-diagnostics starter-out starter-err))
+              (raise (RuntimeError (.format "starter pid {} disappeared from child table before writing child pid to {!r} ({})"
+                                            started.pid out diag-gone))))
+            (val remaining (- deadline (time.monotonic)))
+            (when (<= remaining 0.0)
+              (<- stop-detail str (stop-and-reap-starter started.pid scale-f))
+              (:= starter-exit (ProcessExited :pid started.pid :exit-code -1))
+              (<- diag-timeout str (starter-diagnostics starter-out starter-err))
+              (raise (TimeoutError (.format "starter pid {} timed out after {:.2f}s (scale={}) waiting for child pid in {!r}; stop={}, {}, last_out={!r}"
+                                            started.pid limit scale-f out stop-detail diag-timeout last-text))))
+            (time.sleep (min POLL-INTERVAL remaining)))))
+    (try
+      (val child-pid (int (.strip line)))
+      #(started.pid child-pid starter-exit)
+      (except [err ValueError]
+        (when (is starter-exit None)
+          (<- (stop-and-reap-starter started.pid scale-f))
+          (:= starter-exit (ProcessExited :pid started.pid :exit-code -1)))
+        (<- diag-invalid str (starter-diagnostics starter-out starter-err))
+        (raise (RuntimeError (.format "starter pid {} wrote invalid child pid {!r} to {!r} ({}): {}"
+                                      started.pid line out diag-invalid err)))))
+    (except [err BaseException]
+      (when (is starter-exit None)
+        (<- (stop-and-reap-starter started.pid scale-f)))
+      (raise))))
 
 
-(deftest test-a-child-ends-when-its-starter-is-killed
+(deftest test-a-child-ends-when-its-starter-is-killed [#^ float deadline-scale-factor]
   {:interpreters ["subprocess" "offloaded-subprocess"]}
   (<- root str (ContractRoot))
-  (<- pids tuple (starter-and-child PYTHON-STARTER "hold" root "-"))
+  (val scale (float deadline-scale-factor))
+  (<- pids tuple (starter-and-child PYTHON-STARTER "hold" root "-" scale))
   (val starter (get pids 0))
   (val child (get pids 1))
   (<- (SignalProcess :pid starter :signal ProcessSignal.KILL))
-  (<- (exited-soon starter))
-  (<- gone bool (gone-soon child))
+  (<- (exited-soon starter scale))
+  (<- gone bool (gone-soon child scale))
   (<- (killed-leftovers #(child)))
   (assert gone (.format "the child (pid {}) is still alive after the starter was SIGKILLed" child)))
 
 
-(deftest test-a-child-ends-when-its-starter-exits-without-stopping-it
+(deftest test-a-child-ends-when-its-starter-exits-without-stopping-it [#^ float deadline-scale-factor]
   {:interpreters ["subprocess" "offloaded-subprocess"]}
   (<- root str (ContractRoot))
-  (<- pids tuple (starter-and-child PYTHON-STARTER "exit" root "-"))
+  (val scale (float deadline-scale-factor))
+  (<- pids tuple (starter-and-child PYTHON-STARTER "exit" root "-" scale))
   (val starter (get pids 0))
   (val child (get pids 1))
-  (<- exited (exited-soon starter))
-  (<- gone bool (gone-soon child))
+  (val starter-exit (get pids 2))
+  (<- exited (if (is-not starter-exit None) starter-exit (exited-soon starter scale)))
+  (<- gone bool (gone-soon child scale))
   (<- (killed-leftovers #(child)))
   (assert (= exited (ProcessExited :pid starter :exit-code 0)) exited)
   (assert gone (.format "the child (pid {}) is still alive after the starter ended without calling StopProcess" child)))
 
 
-(deftest test-a-grandchild-in-another-session-ends-with-the-first-starter
+(deftest test-a-grandchild-in-another-session-ends-with-the-first-starter [#^ float deadline-scale-factor]
   {:interpreters ["subprocess" "offloaded-subprocess"]}
   ;; The child (starter hold) further StartProcesses a grandchild in a new session. SIGKILLing the topmost starter leaves neither the child nor the grandchild.
   (<- root str (ContractRoot))
+  (val scale (float deadline-scale-factor))
   (val grand-out (+ root "/grandchild"))
-  (<- pids tuple (starter-and-child PYTHON-STARTER "hold" root grand-out))
+  (<- pids tuple (starter-and-child PYTHON-STARTER "hold" root grand-out scale))
   (val starter (get pids 0))
   (val child (get pids 1))
-  (<- grandchild str (first-line-of grand-out))
+  (var grandchild-raw "")
+  (try
+    (<- grandchild str (first-line-of grand-out scale))
+    (:= grandchild-raw grandchild)
+    (finally
+      (when (= grandchild-raw "")
+        (<- (stop-and-reap-starter starter scale))
+        (<- (killed-leftovers #(child))))))
+  (val grandchild-pid (int grandchild-raw))
   (<- (SignalProcess :pid starter :signal ProcessSignal.KILL))
-  (<- (exited-soon starter))
-  (<- child-gone bool (gone-soon child))
-  (<- grandchild-gone bool (gone-soon (int grandchild)))
-  (<- (killed-leftovers #(child (int grandchild))))
+  (<- (exited-soon starter scale))
+  (<- child-gone bool (gone-soon child scale))
+  (<- grandchild-gone bool (gone-soon grandchild-pid scale))
+  (<- (killed-leftovers #(child grandchild-pid)))
   (assert child-gone (.format "the child (pid {}) is still alive after the topmost starter was SIGKILLed" child))
-  (assert grandchild-gone (.format "the grandchild in another session (pid {}) is still alive after the topmost starter was SIGKILLed" grandchild)))
+  (assert grandchild-gone (.format "the grandchild in another session (pid {}) is still alive after the topmost starter was SIGKILLed" grandchild-pid)))
 
 
-(deftest test-a-child-that-outlives-its-starter-is-left-running
+(deftest test-a-child-that-outlives-its-starter-is-left-running [#^ float deadline-scale-factor]
   {:interpreters ["subprocess" "offloaded-subprocess"]}
   (<- root str (ContractRoot))
-  (<- pids tuple (starter-and-child PYTHON-STARTER "outlive" root "-"))
+  (val scale (float deadline-scale-factor))
+  (<- pids tuple (starter-and-child PYTHON-STARTER "outlive" root "-" scale))
   (val starter (get pids 0))
   (val child (get pids 1))
-  (<- exited (exited-soon starter))
-  (<- gone bool (gone-soon child))
+  (val starter-exit (get pids 2))
+  (<- exited (if (is-not starter-exit None) starter-exit (exited-soon starter scale)))
+  (<- gone bool (gone-soon child scale))
   (<- (killed-leftovers #(child)))
   (assert (= exited (ProcessExited :pid starter :exit-code 0)) exited)
   (assert (not gone) (.format "the OUTLIVES-STARTER child (pid {}) was stopped when the starter ended" child)))
 
 
-(deftest test-a-child-ends-when-its-starter-started-from-hy-is-killed
+(deftest test-a-child-ends-when-its-starter-started-from-hy-is-killed [#^ float deadline-scale-factor]
   {:interpreters ["subprocess" "offloaded-subprocess"]}
   ;; The Hy entry point rewrites sys.executable to the hy launcher. Even if the starter is like that, the watcher wakes, and SIGKILLing the starter ends the child.
   (<- root str (ContractRoot))
-  (<- pids tuple (starter-and-child HY-STARTER "hold" root "-"))
+  (val scale (float deadline-scale-factor))
+  (<- pids tuple (starter-and-child HY-STARTER "hold" root "-" scale))
   (val starter (get pids 0))
   (val child (get pids 1))
   (<- (SignalProcess :pid starter :signal ProcessSignal.KILL))
-  (<- (exited-soon starter))
-  (<- gone bool (gone-soon child))
+  (<- (exited-soon starter scale))
+  (<- gone bool (gone-soon child scale))
   (<- (killed-leftovers #(child)))
   (assert gone (.format "the child (pid {}) is still alive after the starter started from the Hy entry point was SIGKILLed" child)))
+
+
+;; ---- Regression checks for starter failure handling, zero sleep-process polling, and deadline scaling ------------------------------------
+
+(defhandler spy-run-process [seen]
+  "Record RunProcess argvs and forward each request to the outer handler."
+  {:tags {:context "process-test" :role "foundation"}}
+  (RunProcess [argv]
+    (.append seen argv)
+    (<- outcome effect)
+    (resume outcome)))
+
+
+(defhandler spy-start-process [pids]
+  "Record pids of ProcessStarted outcomes and forward each StartProcess to the outer handler."
+  {:tags {:context "process-test" :role "foundation"}}
+  (StartProcess [argv]
+    (<- answer effect)
+    (when (isinstance answer ProcessStarted)
+      (.append pids answer.pid))
+    (resume answer)))
+
+
+(defk probe-starter-with-fallback [launch mode root child-out scale]
+  {:pre [(: launch tuple) (: mode str) (: root str) (: child-out str) (: scale float)]
+   :post [(: % (| tuple None))] :tags {:context "process-test" :role "program"}}
+  "Run starter-and-child with scale and fall back to the legacy 4-arg call when testing pre-fix behavior."
+  (try
+    (<- result tuple (starter-and-child launch mode root child-out scale))
+    result
+    (except [TypeError]
+      (<- result tuple (starter-and-child launch mode root child-out))
+      result)))
+
+
+(defk probe-wait-helpers [empty-path scale]
+  {:pre [(: empty-path str) (: scale float)] :post [(: % tuple)] :tags {:context "process-test" :role "program"}}
+  "Run first-line-of on an empty file (catching its error) and gone-soon on pid 1."
+  (var line-error None)
+  (try
+    (<- (first-line-of empty-path scale))
+    (except [TypeError]
+      (try
+        (<- (first-line-of empty-path))
+        (except [err Exception]
+          (:= line-error err))))
+    (except [err Exception]
+      (:= line-error err)))
+  (var gone True)
+  (try
+    (<- g bool (gone-soon 1 scale))
+    (:= gone g)
+    (except [TypeError]
+      (<- g bool (gone-soon 1))
+      (:= gone g)))
+  #(line-error gone))
+
+
+(deftest test-starter-early-failure-reports-cause-and-leaves-no-process [#^ float deadline-scale-factor]
+  {:interpreters ["subprocess" "offloaded-subprocess"]}
+  (<- root str (ContractRoot))
+  (val failing-starter #(sys.executable "-c" "import sys; sys.stderr.write('boom-starter\\n'); sys.exit(7)"))
+  (val started-pids [])
+  (var raised None)
+  (try
+    (<- (with-handler [(spy-start-process started-pids)]
+          (probe-starter-with-fallback failing-starter "hold" root "-" (float deadline-scale-factor))))
+    (except [err Exception]
+      (:= raised err)))
+  (try
+    (assert (is-not raised None) "expected starter-and-child to fail when starter exits early without writing a pid")
+    (assert (not (isinstance raised ValueError)) (.format "got raw ValueError instead of explicit cause: {!r}" raised))
+    (assert (isinstance raised RuntimeError) (.format "expected RuntimeError with starter cause, got {!r}" raised))
+    (assert (in "7" (str raised)) (.format "exit code missing from failure message: {!r}" (str raised)))
+    (assert (in "boom-starter" (str raised)) (.format "stderr missing from failure message: {!r}" (str raised)))
+    (assert (= (len started-pids) 1) started-pids)
+    (val pid (get started-pids 0))
+    (<- alive bool (ProcessAlive pid))
+    (<- polled (PollProcess pid))
+    (assert (not alive) (.format "starter pid {} is still alive after early failure" pid))
+    (assert (= polled (ProcessNotChild :pid pid)) (.format "starter pid {} was not reaped: {}" pid polled))
+    (finally
+      (<- (killed-leftovers (tuple started-pids))))))
+
+
+(deftest test-starter-timeout-stops-starter-and-reports-cause [monkeypatch #^ float deadline-scale-factor]
+  {:interpreters ["subprocess" "offloaded-subprocess"]}
+  (monkeypatch.setattr (get sys.modules __name__) "FIRST_LINE_BASE_SECONDS" 0.3 :raising False)
+  (<- root str (ContractRoot))
+  (val stuck-starter #(sys.executable "-S" "-c" "import signal, sys; sys.stderr.write('stuck-starter\\n'); sys.stderr.flush(); signal.pause()"))
+  (val started-pids [])
+  (var raised None)
+  (try
+    (<- (with-handler [(spy-start-process started-pids)]
+          (probe-starter-with-fallback stuck-starter "hold" root "-" (float deadline-scale-factor))))
+    (except [err Exception]
+      (:= raised err)))
+  (try
+    (assert (is-not raised None) "expected starter-and-child to time out when starter writes no pid")
+    (assert (not (isinstance raised ValueError)) (.format "got raw ValueError instead of explicit timeout: {!r}" raised))
+    (assert (isinstance raised TimeoutError) (.format "expected TimeoutError, got {!r}" raised))
+    (assert (in "stuck-starter" (str raised)) (.format "stderr missing from timeout message: {!r}" (str raised)))
+    (assert (= (len started-pids) 1) started-pids)
+    (val pid (get started-pids 0))
+    (<- alive bool (ProcessAlive pid))
+    (<- polled (PollProcess pid))
+    (assert (not alive) (.format "timed-out starter pid {} leaked and is still alive" pid))
+    (assert (= polled (ProcessNotChild :pid pid)) (.format "timed-out starter pid {} was not reaped: {}" pid polled))
+    (finally
+      (<- (killed-leftovers (tuple started-pids))))))
+
+
+(deftest test-wait-helpers-do-not-spawn-sleep [monkeypatch #^ float deadline-scale-factor]
+  {:interpreters ["subprocess" "offloaded-subprocess" "scripted-process"]}
+  (monkeypatch.setattr (get sys.modules __name__) "FIRST_LINE_BASE_SECONDS" 0.05 :raising False)
+  (monkeypatch.setattr (get sys.modules __name__) "GONE_BASE_SECONDS" 0.05 :raising False)
+  (<- root str (ContractRoot))
+  (val empty-path (+ root "/empty-wait"))
+  (<- (WriteText empty-path ""))
+  (val seen-argvs [])
+  (<- outcome tuple (with-handler [(spy-run-process seen-argvs)]
+                      (probe-wait-helpers empty-path (float deadline-scale-factor))))
+  (val line-error (get outcome 0))
+  (val gone (get outcome 1))
+  (val sleep-argvs (lfor argv seen-argvs :if (and argv (= (get argv 0) "sleep")) argv))
+  (assert (= sleep-argvs []) (.format "wait helpers spawned sleep subprocesses: {!r}" sleep-argvs))
+  (assert (isinstance line-error TimeoutError) (.format "expected TimeoutError from first-line-of, got {!r}" line-error))
+  (assert (not gone) "expected gone-soon on pid 1 to return False after timeout"))
+
+
+(deftest test-wait-helpers-scale-deadlines-with-deadline-scale-factor [monkeypatch #^ float deadline-scale-factor]
+  {:interpreters ["subprocess"]}
+  (assert (>= (float deadline-scale-factor) 1.0))
+  (<- root str (ContractRoot))
+  (val empty-path (+ root "/empty-scale"))
+  (<- (WriteText empty-path ""))
+  (val clock [0.0])
+  (monkeypatch.setattr time "monotonic" (fn [] (get clock 0)))
+  (monkeypatch.setattr time "sleep" (fn [dt] (setv (get clock 0) (+ (get clock 0) dt))))
+  ;; Measure first-line-of at scale 1.0 vs 2.5
+  (setv (get clock 0) 0.0)
+  (try
+    (<- (first-line-of empty-path 1.0))
+    (except [TimeoutError]))
+  (val line-t1 (get clock 0))
+  (setv (get clock 0) 0.0)
+  (try
+    (<- (first-line-of empty-path 2.5))
+    (except [TimeoutError]))
+  (val line-t2 (get clock 0))
+  (assert (= line-t2 (pytest.approx (* 2.5 line-t1))) #(line-t1 line-t2))
+  (assert (< line-t1 60.0) line-t1)
+  ;; Measure gone-soon at scale 1.0 vs 2.5 (pid 1 stays alive)
+  (setv (get clock 0) 0.0)
+  (<- g1 bool (gone-soon 1 1.0))
+  (val gone-t1 (get clock 0))
+  (setv (get clock 0) 0.0)
+  (<- g2 bool (gone-soon 1 2.5))
+  (val gone-t2 (get clock 0))
+  (assert (and (not g1) (not g2)))
+  (assert (= gone-t2 (pytest.approx (* 2.5 gone-t1))) #(gone-t1 gone-t2))
+  (assert (< gone-t1 60.0) gone-t1))
