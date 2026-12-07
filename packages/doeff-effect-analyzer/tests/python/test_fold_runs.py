@@ -51,6 +51,10 @@ from doeff_stream import Answered, Finish, Fold, Next, Run, fold_handler
 from {pkg}.effects import Helped, Inline, Planned, Tick, Work
 
 
+def dynamic_handler(table, name):
+    return table[name]
+
+
 @do
 def work():
     return (yield Work())
@@ -102,6 +106,11 @@ def folds_through_helpers(inputs):
 @do
 def folds_a_step_it_is_handed(step_given, inputs):
     return (yield Fold(step_given, 0, inputs))
+
+
+@do
+def under_a_handler_made_at_run_time(table, name):
+    return (yield with_handlers([dynamic_handler(table, name)], folds([])))
 
 
 @do
@@ -198,3 +207,33 @@ def test_a_run_taken_apart_outside_a_declaring_function_is_still_unfollowed(pkg:
     left = analyze_program(f"{pkg}.programs:runs_a_run_without_declaring").residual
 
     assert [u.text for u in left.unresolved] == ["program"]
+
+
+def test_fold_handler_itself_reads_with_no_unknown_handler_application() -> None:
+    # Regression: fold ran its runner through _launcher(name)(spawn), a code-object copy that reads as a handler
+    # application and surfaced as unknown=('_launcher(name)',). Spawn(site=name) names the frame instead.
+    from doeff_effect_analyzer._handler_effects import analyze_handler
+    from doeff_stream import fold_handler
+
+    handlers = analyze_handler(fold_handler)
+
+    assert handlers.clauses
+    for clause in handlers.clauses:
+        assert clause.emits.residual.unknown_handlers == (), clause.handles
+    assert "_launcher" not in repr(handlers)
+
+
+def test_the_runs_programs_stay_read_with_no_launcher_in_the_fold(pkg: str) -> None:
+    # Counter-case: the gap check on a Run's program still sees what it performs (Work, Tick, Inline are left).
+    left = analyze_program(f"{pkg}.programs:folds").residual_with(SPAWN)
+
+    assert {"Work", "Tick", "Inline"} <= _short(left.effect_names)
+    assert left.unknown_handlers == ()
+
+
+def test_a_handler_made_at_run_time_is_still_unknown(pkg: str) -> None:
+    # The real unknown stays named: only the Spawn naming is no longer read as a handler application.
+    left = analyze_program(f"{pkg}.programs:under_a_handler_made_at_run_time").residual
+
+    assert left.unknown_handlers != ()
+    assert not any("_launcher" in name for name in left.unknown_handlers)
