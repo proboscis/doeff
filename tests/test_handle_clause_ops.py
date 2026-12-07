@@ -352,15 +352,23 @@ _NAME = re.compile(r"[a-z][a-z0-9_!?-]*")
 
 def _written_names(path: Path) -> frozenset[str]:
     """Spellings that can be a head name, written in source as a string or quoted symbol -- candidates for places that hold an operation name without going through the table."""
-    if path.suffix == ".py":
-        return frozenset(
-            node.value
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
-            if isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
-            and _NAME.fullmatch(node.value)
-        )
     found: set[str] = set()
+    if path.suffix == ".py":
+        def walk_py(node: ast.AST) -> None:
+            if isinstance(node, ast.JoinedStr):
+                for value in node.values:
+                    if isinstance(value, ast.FormattedValue):
+                        walk_py(value)
+                return
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if _NAME.fullmatch(node.value):
+                    found.add(node.value)
+                return
+            for child in ast.iter_child_nodes(node):
+                walk_py(child)
+
+        walk_py(ast.parse(path.read_text(encoding="utf-8")))
+        return frozenset(found)
 
     def walk(form: object) -> None:
         match form:
@@ -417,3 +425,20 @@ def test_readers_name_operations_only_through_the_table() -> None:
                 with view:
                     rewritten = handle._rewrite_ops(form)
                 assert (rewritten != form) == rewrites, (name, count)
+
+
+def test_written_names_skips_fstring_fragments_but_keeps_literals_and_interpolations(
+    tmp_path: Path,
+) -> None:
+    """F-string text fragments inside ast.JoinedStr are not standalone operation-name literals, whereas standalone strings and expressions inside FormattedValue are still inspected."""
+    fstring_fragment = tmp_path / "fstring_fragment.py"
+    fstring_fragment.write_text('line = f"{indent}pass"\n', encoding="utf-8")
+    assert _written_names(fstring_fragment) == frozenset()
+
+    standalone_literal = tmp_path / "standalone_literal.py"
+    standalone_literal.write_text('name = "pass"\n', encoding="utf-8")
+    assert _written_names(standalone_literal) == frozenset({"pass"})
+
+    interpolated_literal = tmp_path / "interpolated_literal.py"
+    interpolated_literal.write_text("""name = f"{'pass'}"\n""", encoding="utf-8")
+    assert _written_names(interpolated_literal) == frozenset({"pass"})
