@@ -152,6 +152,14 @@ KEEP_FILES: dict[str, str] = {
         "copies of definitions from a downstream repository whose answer probabilities were measured as written;"
         " translating the sources would change what the calibration watch measures"
     ),
+    **{
+        f"packages/doeff-watch/src/{name}.rs": (
+            "the watcher's stderr lines and refusals are the same lines as the doeff-cluster Python shim's"
+            " (doeff_cluster._worker.entry.shim and line_stamp in doeff-agent-tools); the worker, its contract tests and"
+            " the log readers match them, and both watchers must write the same lines"
+        )
+        for name in ("feed", "flags", "job", "main", "owner", "reap", "ship")
+    },
 }
 
 # Moving to another repository, so not counted here.

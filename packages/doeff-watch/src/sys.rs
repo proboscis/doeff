@@ -1,0 +1,158 @@
+//! Thin wrappers over the system calls the watcher uses (each answers a value or an io::Error; EINTR is retried).
+
+use std::ffi::CString;
+use std::io;
+use std::os::fd::RawFd;
+use std::time::Duration;
+
+fn checked(result: libc::c_int) -> io::Result<libc::c_int> {
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(result)
+    }
+}
+
+fn set_cloexec(fd: RawFd, on: bool) -> io::Result<()> {
+    // SAFETY: fcntl on an fd we own.
+    let flags = checked(unsafe { libc::fcntl(fd, libc::F_GETFD) })?;
+    let next = if on { flags | libc::FD_CLOEXEC } else { flags & !libc::FD_CLOEXEC };
+    checked(unsafe { libc::fcntl(fd, libc::F_SETFD, next) }).map(|_| ())
+}
+
+/// A pipe whose both ends are closed on exec.
+pub fn pipe_cloexec() -> io::Result<(RawFd, RawFd)> {
+    let mut fds = [0 as RawFd; 2];
+    // SAFETY: pipe writes two fds into the array we own.
+    checked(unsafe { libc::pipe(fds.as_mut_ptr()) })?;
+    set_cloexec(fds[0], true)?;
+    set_cloexec(fds[1], true)?;
+    Ok((fds[0], fds[1]))
+}
+
+/// A copy of fd that is closed on exec.
+pub fn dup_cloexec(fd: RawFd) -> io::Result<RawFd> {
+    // SAFETY: fcntl F_DUPFD_CLOEXEC returns a new fd we own.
+    checked(unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) })
+}
+
+pub fn dup2(from: RawFd, to: RawFd) -> io::Result<()> {
+    loop {
+        // SAFETY: dup2 on fds we own.
+        match checked(unsafe { libc::dup2(from, to) }) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other.map(|_| ()),
+        }
+    }
+}
+
+pub fn close(fd: RawFd) {
+    // SAFETY: closing an fd we own (errors are of no use here).
+    unsafe { libc::close(fd) };
+}
+
+pub fn set_nonblocking(fd: RawFd) {
+    // SAFETY: fcntl on an fd we own.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+/// Whether two fds point at the same file (by device and inode — the worker opens the same path twice).
+pub fn same_file(first: RawFd, second: RawFd) -> bool {
+    match (fstat(first), fstat(second)) {
+        (Ok(one), Ok(other)) => one.st_dev == other.st_dev && one.st_ino == other.st_ino,
+        _ => false,
+    }
+}
+
+pub fn fstat(fd: RawFd) -> io::Result<libc::stat> {
+    // SAFETY: fstat fills the stat we own.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    checked(unsafe { libc::fstat(fd, &mut stat) })?;
+    Ok(stat)
+}
+
+/// Reads what is there (0 = end of file, would block, or an error — every case ends the reader).
+pub fn read(fd: RawFd, buffer: &mut [u8]) -> usize {
+    loop {
+        // SAFETY: read into the buffer we own, at most its length.
+        let n = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+        if n >= 0 {
+            return n as usize;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return 0;
+        }
+    }
+}
+
+/// Writes all of data (answers whether it could).
+pub fn write_all(fd: RawFd, mut data: &[u8]) -> bool {
+    while !data.is_empty() {
+        // SAFETY: write from the slice we own.
+        let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+        if n < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        data = &data[n as usize..];
+    }
+    true
+}
+
+/// One write that never waits (for the non-blocking notice pipe): errors (full pipe, closed reader) are dropped.
+pub fn write_once(fd: RawFd, data: &[u8]) {
+    // SAFETY: write from the slice we own.
+    unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+}
+
+/// Waits until one of fds is readable (or hung up), or the timeout passes. Answers the readable fds.
+pub fn poll_readable(fds: &[RawFd], timeout: Option<Duration>) -> Vec<RawFd> {
+    let mut entries: Vec<libc::pollfd> = fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+    let millis = timeout.map_or(-1, |t| t.as_millis().min(i32::MAX as u128) as libc::c_int);
+    // SAFETY: poll over the array we own.
+    let n = unsafe { libc::poll(entries.as_mut_ptr(), entries.len() as libc::nfds_t, millis) };
+    if n <= 0 {
+        return Vec::new();
+    }
+    entries.iter().filter(|e| e.revents != 0).map(|e| e.fd).collect()
+}
+
+pub fn getpid() -> libc::pid_t {
+    // SAFETY: no arguments.
+    unsafe { libc::getpid() }
+}
+
+/// Whether this process leads its process group (only then may the group be signalled — otherwise the group is the starter's).
+pub fn leads_group() -> bool {
+    // SAFETY: no pointers.
+    unsafe { libc::getpgid(0) == libc::getpid() }
+}
+
+/// Sends a signal; answers Err for a process that refuses (another uid) or is gone.
+pub fn kill(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
+    // SAFETY: no pointers.
+    checked(unsafe { libc::kill(pid, signal) }).map(|_| ())
+}
+
+pub fn killpg(group: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
+    // SAFETY: no pointers.
+    checked(unsafe { libc::killpg(group, signal) }).map(|_| ())
+}
+
+pub fn cstring(text: &str) -> CString {
+    CString::new(text.replace('\0', "")).unwrap_or_default()
+}
+
+/// Writes the text to the path through a temporary name and a rename (a reader never sees half a file).
+pub fn replaced_file(path: &str, text: &str) -> io::Result<()> {
+    let temporary = format!("{path}.tmp-{}", getpid());
+    std::fs::write(&temporary, text)?;
+    std::fs::rename(&temporary, path)
+}

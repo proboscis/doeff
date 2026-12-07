@@ -1,0 +1,119 @@
+//! doeff-watch: the native watcher between the doeff-cluster worker and one job — the same contract as
+//! `python -m doeff_cluster._worker.entry.shim` (doeff-agent-tools packages/doeff-cluster/src/doeff_cluster/_worker/entry/shim.py), in a small
+//! process (the Python watcher held about 20 MB of private heap per job).
+//!
+//! It adopts the job's descendants (PR_SET_CHILD_SUBREAPER), starts the job in its own process group, and ends only after one clean-up that
+//! leaves no descendant it can stop, with the job's exit code (a signal becomes 128 + its number). Three paths reach the clean-up:
+//!   (a) the stop signal (TERM to the group): deadline = signal + grace; wait for the job or the deadline;
+//!   (b) the owner vanished (end of file on stdin, or on the input pipe of the generation that took the job over the owner socket): TERM to the
+//!       group — or with --orphan-seconds, relay `retired` to the job and send TERM only after that many seconds;
+//!   (c) the job ended by itself.
+//! With --stamp-lines the job's stdout and stderr (the same log file) go through a pipe; each line gets a wall-clock stamp, and the lines are
+//! also shipped as OTLP/HTTP logs when DOEFF_JOB_LOG_OTLP names a collector. With --notice-env the job gets the read end of a notice pipe and
+//! the owner's lines are relayed there. With --exit-path the job's exit code is written to that file by replacement.
+
+mod feed;
+mod flags;
+mod job;
+mod owner;
+mod reap;
+mod ship;
+mod stamp;
+mod sys;
+
+use std::collections::HashMap;
+
+use feed::{OutputLines, WriterEnds};
+use ship::{job_log_plan, Shipping, SHIP_LIMITS};
+
+const JOB_LOG_ENV_NAMES: [&str; 6] = [
+    "DOEFF_JOB_LOG_OTLP",
+    "DOEFF_JOB_LOG_ATTRIBUTES",
+    "DOEFF_WORKER_NAME",
+    "DOEFF_WORKER_JOB",
+    "DOEFF_WORKER_ATTEMPT",
+    "DOEFF_WORKER_INSTANCE",
+];
+
+extern "C" {
+    /// Reads TZ (or the zone file) into the C library once (not every libc crate version exposes it).
+    fn tzset();
+}
+
+fn named_environ() -> HashMap<String, String> {
+    JOB_LOG_ENV_NAMES.iter().filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?))).collect()
+}
+
+/// Watches the job until the clean-up and answers its exit code (the output lines are ended by the caller in every case).
+fn watched(invocation: &flags::Invocation, lines: &mut OutputLines) -> Result<i32, String> {
+    let flags = &invocation.flags;
+    let adopting = match reap::become_subreaper() {
+        Ok(()) => true,
+        Err(reason) => {
+            eprintln!("shim: 子孫の引き取りを使えないので、process group への合図だけで止めます({reason})");
+            false
+        }
+    };
+    let leads_group = sys::leads_group();
+    let wake = reap::signal_wakeups(invocation.grace).map_err(|e| format!("shim: 起こしの pipe を作れない: {e}"))?;
+    let relay = match &flags.notice_env {
+        None => None,
+        Some(name) => Some(job::NoticeRelay::open(name).map_err(|e| format!("shim: 知らせの pipe を作れない: {e}"))?),
+    };
+    let job = job::spawn(&invocation.command, relay.as_ref())?;
+    lines.begin();
+    let loss = owner::OwnerLoss::new(leads_group, relay, flags.orphan_seconds);
+    owner::watch_stdin(&loss);
+    if let Some(path) = &flags.owner_socket {
+        owner::listen(path, &loss).map_err(|e| format!("shim: 持ち主の socket を開けない {path}: {e}"))?;
+    }
+    let code = reap::awaited(job, wake, leads_group)?;
+    reap::settled(job, code, adopting, leads_group)
+}
+
+fn main() {
+    // SAFETY: tzset reads the zone once before any thread stamps a line.
+    unsafe { tzset() };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let invocation = match flags::parse(&args) {
+        Ok(invocation) => invocation,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+    let mut lines = if invocation.flags.stamp_lines {
+        let plan = job_log_plan(&named_environ());
+        match WriterEnds::take_over_output() {
+            Ok(ends) => OutputLines::stamped(ends, Shipping::of(plan, SHIP_LIMITS)),
+            Err(message) => {
+                eprintln!("shim: {message}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        OutputLines::Raw
+    };
+    let outcome = watched(&invocation, &mut lines);
+    if let Err(message) = &outcome {
+        eprintln!("{message}");
+    }
+    lines.end();
+    if let Some(path) = &invocation.flags.owner_socket {
+        let _ = std::fs::remove_file(path);
+    }
+    let status = match outcome {
+        Ok(code) => {
+            if let Some(path) = &invocation.flags.exit_path {
+                if let Err(error) = sys::replaced_file(path, &code.to_string()) {
+                    eprintln!("shim: 終了コードの file を書けない {path}: {error}");
+                }
+            }
+            reap::exit_status(code)
+        }
+        Err(_) => 1,
+    };
+    // Leave without running destructors: helper threads (stdin reader, owner socket) are still blocked in reads.
+    // SAFETY: _exit ends the process at once.
+    unsafe { libc::_exit(status) };
+}
