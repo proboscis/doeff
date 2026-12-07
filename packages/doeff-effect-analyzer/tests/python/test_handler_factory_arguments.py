@@ -31,6 +31,7 @@ class Zap(EffectBase):
 PROGRAMS_HY = """\
 (require doeff-hy.macros [defk <-])
 (require doeff-hy.handle [defhandler with-handler])
+(import collections.abc [Callable])
 (import {pkg}.effects [Tick Zap])
 
 (defk body [] {:pre [] :post [(: % int)]} (<- (Tick)) 1)
@@ -49,7 +50,7 @@ PROGRAMS_HY = """\
   (<- r (with-handler [(runs-hook quiet)] (body)))
   r)
 
-(defk with-unbound [made] {:pre [(: made object)] :post [(: % int)]}
+(defk with-unbound [made] {:pre [(: made Callable)] :post [(: % int)]}
   (<- r (with-handler [(runs-hook (made))] (body)))
   r)
 """
