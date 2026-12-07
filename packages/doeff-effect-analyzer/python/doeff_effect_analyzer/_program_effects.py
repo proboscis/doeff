@@ -1910,8 +1910,13 @@ class _Scope:
             # ``(m := __import__(...)).open_bind`` — doeff-hy's bind names what it reaches.
             return self.resolve(expr.value)
         if isinstance(expr, ast.Subscript):
+            base = self.resolve(expr.value)
+            if isinstance(base, type) and getattr(base, "__parameters__", ()):
+                # ``CreatePromise[T]`` — a generic class written with its type argument: the
+                # call builds the same class (the argument is a type, not an element index).
+                return base
             # ``ports[0]`` — an element of a sequence of Programs the caller passed.
-            return _element_of(self.resolve(expr.value), expr.slice)
+            return _element_of(base, expr.slice)
         return UNBOUND
 
     def _imported_module(self, call: ast.Call) -> Any:
