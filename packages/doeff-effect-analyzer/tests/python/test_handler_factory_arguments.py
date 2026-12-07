@@ -49,7 +49,7 @@ PROGRAMS_HY = """\
   (<- r (with-handler [(runs-hook quiet)] (body)))
   r)
 
-(defk with-unbound [made] {:pre [] :post [(: % int)]}
+(defk with-unbound [made] {:pre [(: made object)] :post [(: % int)]}
   (<- r (with-handler [(runs-hook (made))] (body)))
   r)
 """
