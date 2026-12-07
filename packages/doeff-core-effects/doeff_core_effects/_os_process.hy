@@ -38,6 +38,7 @@
 (import io)
 (import logging)
 (import os)
+(import platform)
 (import signal)
 (import socket)
 (import subprocess)
@@ -49,6 +50,9 @@
 (import doeff_core_effects._handlers [state])
 (import doeff_core_effects._meter_effects [CountMetric])
 (import doeff_core_effects._os_file [stat-path])
+(import doeff_core_effects._process_stat [ProcStat ENDED-STATES])
+(import doeff_core_effects._os_warm_process [proc-stat-of WarmProcUnavailable PROC-ROOT])
+(import doeff_core_effects._darwin_proc [darwin-group-has-live-member])
 (import doeff_core_effects._offloaded_call [ThreadPerCall offloaded run-detached keep-nothing])
 (import doeff_lifeline._watch [Lifeline])
 (import doeff_core_effects._process_effects [ChildLifetime EnvEntry EnvMode ProcessOutcome RunProcess ExecutableAt ReadEnvironment WorkingDirectory
@@ -184,13 +188,22 @@
 (defk os-process-alive [pid]
   {:pre [(: pid int)] :post [(: % bool)] :tags {:context "process" :role "foundation"}}
   "To check with signal 0 whether the process with this pid is alive (the landing queue window tells apart the rows of dead runners). A process that merely lacks
-      permission to be signalled is alive. A pid of 0 or less would signal a group, so nothing is sent and the answer is not alive."
-  (if (<= pid 0)
+      permission to be signalled is alive. A pid of 0 or less would signal a group, so nothing is sent and the answer is not alive.
+      Signal 0 also succeeds for a process that has ended and waits to be reaped (Z) or is being reaped (X - ENDED-STATES of process_stat.hy), so a pid that
+      answers signal 0 is read once more with proc-stat-of and an ended one is not alive. A machine with no known reader (WarmProcUnavailable) keeps the signal 0 answer."
+  (when (<= pid 0)
+    (return False))
+  (val signalled (try
+                   (do (os.kill pid 0) True)
+                   (except [ProcessLookupError] False)
+                   (except [PermissionError] True)))
+  (if (not signalled)
       False
       (try
-        (do (os.kill pid 0) True)
-        (except [ProcessLookupError] False)
-        (except [PermissionError] True))))
+        (<- seen (| ProcStat None) (proc-stat-of pid))
+        (not (and (is-not seen None) (in seen.state ENDED-STATES)))
+        ;; State that cannot be read (no reader on this machine, or macOS refusing another user's process - EPERM) keeps the signal 0 answer.
+        (except [[WarmProcUnavailable PermissionError]] True))))
 
 
 (defk os-interpreter-facts []
@@ -265,6 +278,41 @@
     (except [PermissionError] True)))
 
 
+(defk linux-group-has-live-member [pgid]
+  {:pre [(: pgid int)] :post [(: % bool)] :tags {:context "process" :role "foundation"}}
+  "To answer on Linux whether process group pgid has a member that has not ended: read /proc/<pid>/stat of every process (the 3rd field = state, the 5th = pgrp -
+      comm in the 2nd field may hold spaces or parentheses, so the fields after the last ')' are split) and stop at the first one with pgrp = pgid outside ENDED-STATES.
+      A process that ends while reading is skipped. It walks the whole /proc (heavy on a machine with many processes - the note on _os_proc_table.hy), so it is called only
+      at the two edges of stop-for-cancel and group-gone-by, never in the GROUP-POLL loop."
+  (when (not (os.path.isdir PROC-ROOT))
+    (raise (WarmProcUnavailable (.format "On a machine without {}, the members of a process group cannot be read" PROC-ROOT))))
+  (for [name (os.listdir PROC-ROOT)]
+    (when (.isdigit name)
+      (val text (try (with [f (open (os.path.join PROC-ROOT name "stat") :encoding "utf-8" :errors "surrogateescape")] (.read f))
+                     (except [[FileNotFoundError ProcessLookupError]] None)))
+      (when (is-not text None)
+        (val fields (.split (get (.rsplit text ")" 1) 1)))
+        (when (and (= (int (get fields 2)) pgid) (not-in (get fields 0) ENDED-STATES))
+          (return True)))))
+  False)
+
+
+(defk group-has-live-member [pgid]
+  {:pre [(: pgid int)] :post [(: % bool)] :tags {:context "process" :role "foundation"}}
+  "To answer whether process group pgid has a member that has not ended (signal 0 to the group - group-alive - also succeeds while the only members left are zombies waiting
+      for a subreaper or PID 1 to reap them). Linux reads /proc (linux-group-has-live-member), macOS libproc (darwin-group-has-live-member). A machine with neither keeps the
+      signal 0 answer (group-alive)."
+  (val system (platform.system))
+  (try
+    (cond
+      (= system "Linux") (do (<- live bool (linux-group-has-live-member pgid)) live)
+      (= system "Darwin") (do (<- live bool (darwin-group-has-live-member pgid)) live)
+      True (raise (WarmProcUnavailable (.format "Machine with no known process group reader: {}" system))))
+    (except [WarmProcUnavailable]
+      (<- alive bool (group-alive pgid))
+      alive)))
+
+
 (defk group-gone-by [child deadline]
   {:pre [(: child subprocess.Popen) (: deadline float)] :post [(: % bool)] :tags {:context "process" :role "foundation"}}
   "To answer whether the group that was sent SIGTERM became empty within the deadline (monotonic seconds): wait until the deadline for the group's head child to end (and reap it), then
@@ -283,7 +331,12 @@
     (while (and left (< (time.monotonic) deadline))
       (time.sleep GROUP-POLL)
       (<- again bool (group-alive child.pid))
-      (:= left again)))
+      (:= left again))
+    ;; At the deadline signal 0 may still answer only for members that ended and wait to be reaped (Z/X): read the group's members once before the
+    ;; caller escalates to SIGKILL (group-has-live-member walks /proc, so it is not called in the GROUP-POLL loop above).
+    (when left
+      (<- live bool (group-has-live-member child.pid))
+      (:= left live)))
   (not left))
 
 
@@ -314,7 +367,12 @@
   (val leader-done (is-not (.poll child) None))
   (if process-group
       (do
-        (<- leftover bool (group-alive child.pid))
+        (<- signalled bool (group-alive child.pid))
+        ;; A finished head whose group answers signal 0 may have left only zombies (Z/X): read the members once (not on the common path where signal 0 fails).
+        (var leftover signalled)
+        (when (and leader-done signalled)
+          (<- live bool (group-has-live-member child.pid))
+          (:= leftover live))
         (if (and leader-done (not leftover))
             CancelStop.NOT-RUNNING
             (do

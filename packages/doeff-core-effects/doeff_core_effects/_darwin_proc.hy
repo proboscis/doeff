@@ -16,6 +16,9 @@
 ;;;                      memory the tree holds, never a PSS. A zombie (SZOMB) is None (not put in the table, as on Linux).
 ;;;   darwin-proc-table  Read the whole table once: proc_listallpids for the pids, then proc_pidinfo and proc_pid_rusage per pid. A process that ended
 ;;;                      while reading, or one this user may not read (EPERM -- another user's process when not root), is not put in the table.
+;;;   darwin-group-has-live-member  Answer whether a process group has a member that has not ended: proc_listpgrppids for the group's pids, then
+;;;                      proc_pidinfo per pid until the first member outside ENDED-STATES (a zombie waiting to be reaped is not live). A member this user may
+;;;                      not read (EPERM) counts as live (its state is unknown, so it is not judged gone).
 ;;;   An answer of the wrong size (partially written, or a version with a different layout) is refused with ValueError - a number from a shifted position is never used as a value. Reading the bytes does not depend on the machine,
 ;;;   so it is also checked on Linux tests; darwin-proc-stat and darwin-thread-count, which call proc_pidinfo, are called only on macOS.
 (require doeff-hy.macros [defk val lazy])
@@ -24,7 +27,7 @@
 (import errno)
 (import os)
 (import struct)
-(import doeff_core_effects._process_stat [ProcStat])
+(import doeff_core_effects._process_stat [ProcStat ENDED-STATES])
 (import doeff_core_effects._proc_table_effects [ProcRow])
 
 ;; The flavor numbers of proc_pidinfo, and the size and layout of the struct each answer is (<sys/proc_info.h>).
@@ -219,3 +222,31 @@
     (when (is-not row None)
       (.append rows row)))
   (tuple rows))
+
+
+(defk darwin-group-pids [pgid]
+  {:pre [(: pgid int)] :post [(: % tuple)] :tags {:context "process" :role "foundation"}}
+  "Read the pids of the members of process group pgid once with proc_listpgrppids (it answers a count of pids, like proc_listallpids). A group with no member = ()."
+  (val counted (.proc-listpgrppids LIBPROC (ctypes.c-int pgid) None (ctypes.c-int 0)))
+  (when (< counted 0)
+    (raise (OSError (ctypes.get-errno) (.format "proc_listpgrppids({}) refused to count" pgid))))
+  (val buffer ((* ctypes.c-int (+ counted PIDS-SLACK))))
+  (val listed (.proc-listpgrppids LIBPROC (ctypes.c-int pgid) buffer (ctypes.c-int (ctypes.sizeof buffer))))
+  (when (< listed 0)
+    (raise (OSError (ctypes.get-errno) (.format "proc_listpgrppids({}) refused to list" pgid))))
+  (tuple (gfor pid (cut buffer 0 (min listed (len buffer))) :if (> pid 0) pid)))
+
+
+(defk darwin-group-has-live-member [pgid]
+  {:pre [(: pgid int)] :post [(: % bool)] :tags {:context "process" :role "foundation"}}
+  "Answer whether process group pgid has a member that has not ended (header note): stop at the first member outside ENDED-STATES. A member that ended while reading
+   is not live; one this user may not read (EPERM) is live. Called only on macOS (proc_listpgrppids)."
+  (<- pids tuple (darwin-group-pids pgid))
+  (for [pid pids]
+    (try
+      (<- seen (| ProcStat None) (darwin-proc-stat pid))
+      (when (and (is-not seen None) (not-in seen.state ENDED-STATES))
+        (return True))
+      (except [PermissionError]
+        (return True))))
+  False)
