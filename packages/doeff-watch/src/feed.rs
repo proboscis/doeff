@@ -41,6 +41,12 @@ impl WriterEnds {
         sys::close(sink);
         Ok(WriterEnds { source, target, stop_read, stop_write })
     }
+
+    /// The ends an adopting caller already made (warm_child.py's stamp_ends, inherited across exec): pipe read end, log file, end-signal pipe
+    /// read and write ends. fd 1 and fd 2 already point at the pipe.
+    pub fn given([source, target, stop_read, stop_write]: [RawFd; 4]) -> WriterEnds {
+        WriterEnds { source, target, stop_read, stop_write }
+    }
 }
 
 enum Item {

@@ -42,6 +42,18 @@ fn poke() {
     }
 }
 
+/// Unblocks TERM (after signal_wakeups installed its handler): an adopting caller blocked it before forking the job and exec'd with it blocked,
+/// so a stop sent in the exec window is delivered now to the handler.
+pub fn unblock_term() {
+    // SAFETY: sigset operations on a local set, then one pthread_sigmask call on the calling (main) thread.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+    }
+}
+
 fn handled(signal: libc::c_int, handler: extern "C" fn(libc::c_int)) {
     // SAFETY: installs a plain handler (no SA_SIGINFO) for a signal; the action struct is ours.
     unsafe {

@@ -11,6 +11,8 @@
 //! With --stamp-lines the job's stdout and stderr (the same log file) go through a pipe; each line gets a wall-clock stamp, and the lines are
 //! also shipped as OTLP/HTTP logs when DOEFF_JOB_LOG_OTLP names a collector. With --notice-env the job gets the read end of a notice pipe and
 //! the owner's lines are relayed there. With --exit-path the job's exit code is written to that file by replacement.
+//! With --adopt the job is not started: it is the given child pid, and the stamped output pipe and the notice pipe are the inherited fds
+//! named by --writer-fds and --relay-fd (the forked child of the warm child execs this form — flags.rs).
 
 mod feed;
 mod flags;
@@ -56,11 +58,21 @@ fn watched(invocation: &flags::Invocation, lines: &mut OutputLines) -> Result<i3
     };
     let leads_group = sys::leads_group();
     let wake = reap::signal_wakeups(invocation.grace).map_err(|e| format!("shim: 起こしの pipe を作れない: {e}"))?;
-    let relay = match &flags.notice_env {
-        None => None,
-        Some(name) => Some(job::NoticeRelay::open(name).map_err(|e| format!("shim: 知らせの pipe を作れない: {e}"))?),
+    let (job, relay) = match &invocation.job {
+        flags::Job::Command(command) => {
+            let relay = match &flags.notice_env {
+                None => None,
+                Some(name) => Some(job::NoticeRelay::open(name).map_err(|e| format!("shim: 知らせの pipe を作れない: {e}"))?),
+            };
+            (job::spawn(command, relay.as_ref())?, relay)
+        }
+        // The caller forked the job with TERM blocked and exec'd this watcher with TERM still blocked: a stop that arrived in the exec window is
+        // pending and is taken now as the stop deadline (the handler is in place), like warm_watch.py's Adopted.
+        flags::Job::Adopted(pid) => {
+            reap::unblock_term();
+            (*pid, flags.relay_fd.map(job::NoticeRelay::given))
+        }
     };
-    let job = job::spawn(&invocation.command, relay.as_ref())?;
     lines.begin();
     let loss = owner::OwnerLoss::new(leads_group, relay, flags.orphan_seconds);
     owner::watch_stdin(&loss);
@@ -82,17 +94,17 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let mut lines = if invocation.flags.stamp_lines {
-        let plan = job_log_plan(&named_environ());
-        match WriterEnds::take_over_output() {
-            Ok(ends) => OutputLines::stamped(ends, Shipping::of(plan, SHIP_LIMITS)),
+    let shipping = || Shipping::of(job_log_plan(&named_environ()), SHIP_LIMITS);
+    let mut lines = match (invocation.flags.writer_fds, invocation.flags.stamp_lines) {
+        (Some(fds), _) => OutputLines::stamped(WriterEnds::given(fds), shipping()),
+        (None, true) => match WriterEnds::take_over_output() {
+            Ok(ends) => OutputLines::stamped(ends, shipping()),
             Err(message) => {
                 eprintln!("shim: {message}");
                 std::process::exit(1);
             }
-        }
-    } else {
-        OutputLines::Raw
+        },
+        (None, false) => OutputLines::Raw,
     };
     let outcome = watched(&invocation, &mut lines);
     if let Err(message) = &outcome {

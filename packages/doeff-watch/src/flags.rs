@@ -1,5 +1,9 @@
 //! The command line of the watcher: `doeff-watch <grace seconds> [flags] -- <job command...>` — the same words as
 //! `python -m doeff_cluster._worker.entry.shim` (shim_flags there), so the worker can name either program.
+//!
+//! The second form adopts a job that is already running: `doeff-watch <grace seconds> [flags] --adopt <pid> --writer-fds <s,t,r,w>
+//! [--relay-fd <fd>]` (no `--`). The forked child A of doeff-cluster's warm child (warm_child.py) forks the entry B, prepares the stamped
+//! output pipe and the notice pipe, and execs this form instead of the Python warm_watch: B is A's child, so the exec'd watcher waits for it.
 
 /// The flags between the grace and `--`.
 #[derive(Debug, Clone, PartialEq)]
@@ -14,6 +18,22 @@ pub struct Flags {
     pub owner_socket: Option<String>,
     /// File the job's exit code is written to by replacement (None = do not write).
     pub exit_path: Option<String>,
+    /// pid of the already-running job (a child of this process) to watch instead of starting a command.
+    pub adopt: Option<i32>,
+    /// The stamped output's writer fds the adopting caller already made (pipe read end, log file, end-signal pipe read and write ends —
+    /// line_stamp.py's stamp_ends).
+    pub writer_fds: Option<[i32; 4]>,
+    /// Write end of the notice pipe the adopting caller already handed to the job (owner lines are relayed there).
+    pub relay_fd: Option<i32>,
+}
+
+/// What the watcher watches.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Job {
+    /// Start this command (program and arguments).
+    Command(Vec<String>),
+    /// The job is already running as this child pid.
+    Adopted(i32),
 }
 
 /// The whole command line.
@@ -22,8 +42,7 @@ pub struct Invocation {
     /// Seconds from the stop signal until the job is killed.
     pub grace: f64,
     pub flags: Flags,
-    /// The job's command (program and arguments).
-    pub command: Vec<String>,
+    pub job: Job,
 }
 
 /// Reads a flag value as positive finite seconds (anything else is None).
@@ -36,10 +55,38 @@ fn refused(flags: &[String], why: &str) -> String {
     format!("shim: {why} {flags:?}")
 }
 
+/// Reads a flag value as a non-negative fd or pid number.
+fn number(word: &str) -> Option<i32> {
+    word.parse::<i32>().ok().filter(|n| *n >= 0)
+}
+
+/// Reads `--writer-fds` as four comma-separated fd numbers.
+fn four_fds(word: &str) -> Option<[i32; 4]> {
+    let fds: Vec<i32> = word.split(',').map(number).collect::<Option<Vec<i32>>>()?;
+    <[i32; 4]>::try_from(fds).ok()
+}
+
+/// Stores a flag's value once (a second copy is refused by name).
+fn once<T>(slot: &mut Option<T>, value: T, flags: &[String], name: &str) -> Result<(), String> {
+    match slot.replace(value) {
+        None => Ok(()),
+        Some(_) => Err(refused(flags, &format!("旗 {name} が 2 度ある"))),
+    }
+}
+
 /// Reads the flags between the grace and `--` (order does not matter). Unknown flags, a missing value and a second copy of a flag are refused by
 /// name — never silently fallen back to a default.
 pub fn parse_flags(flags: &[String]) -> Result<Flags, String> {
-    let mut parsed = Flags { stamp_lines: false, notice_env: None, orphan_seconds: None, owner_socket: None, exit_path: None };
+    let mut parsed = Flags {
+        stamp_lines: false,
+        notice_env: None,
+        orphan_seconds: None,
+        owner_socket: None,
+        exit_path: None,
+        adopt: None,
+        writer_fds: None,
+        relay_fd: None,
+    };
     let mut rest = flags;
     loop {
         match rest {
@@ -75,10 +122,22 @@ pub fn parse_flags(flags: &[String]) -> Result<Flags, String> {
                 }
                 rest = tail;
             }
+            [flag, pid, tail @ ..] if flag == "--adopt" && number(pid).is_some_and(|p| p > 0) => {
+                once(&mut parsed.adopt, number(pid).unwrap_or(0), flags, "--adopt")?;
+                rest = tail;
+            }
+            [flag, fds, tail @ ..] if flag == "--writer-fds" && four_fds(fds).is_some() => {
+                once(&mut parsed.writer_fds, four_fds(fds).unwrap_or([0; 4]), flags, "--writer-fds")?;
+                rest = tail;
+            }
+            [flag, fd, tail @ ..] if flag == "--relay-fd" && number(fd).is_some() => {
+                once(&mut parsed.relay_fd, number(fd).unwrap_or(0), flags, "--relay-fd")?;
+                rest = tail;
+            }
             _ => {
                 return Err(format!(
-                    "shim: 知らない旗 {flags:?}(猶予と「--」の間に置けるのは --stamp-lines と --notice-env <名> と --orphan-seconds <正の秒> と \
-                     --owner-socket <path> と --exit-path <path> だけ)"
+                    "shim: 知らない旗 {flags:?}(猶予の後に置けるのは --stamp-lines と --notice-env <名> と --orphan-seconds <正の秒> と \
+                     --owner-socket <path> と --exit-path <path>、引き取りの形の --adopt <pid> と --writer-fds <4 つの fd> と --relay-fd <fd> だけ)"
                 ))
             }
         }
@@ -87,19 +146,32 @@ pub fn parse_flags(flags: &[String]) -> Result<Flags, String> {
 
 /// Reads the whole command line (argv without the program name).
 pub fn parse(args: &[String]) -> Result<Invocation, String> {
-    let usage = "usage: doeff-watch <猶予秒> [--stamp-lines] [--notice-env <名>] [--orphan-seconds <秒>] [--owner-socket <path>] [--exit-path <path>] -- <job の命令…>";
+    let usage = "usage: doeff-watch <猶予秒> [--stamp-lines] [--notice-env <名>] [--orphan-seconds <秒>] [--owner-socket <path>] [--exit-path <path>] -- <job の命令…>\n   or: doeff-watch <猶予秒> --adopt <pid> --writer-fds <s,t,r,w> [--relay-fd <fd>] [--orphan-seconds <秒>] [--owner-socket <path>] [--exit-path <path>]";
     let grace_word = args.first().ok_or_else(|| usage.to_string())?;
     let grace: f64 = grace_word.parse().map_err(|_| format!("shim: 猶予の秒 {grace_word:?} を数に読めない — {usage}"))?;
-    let split = args.iter().position(|word| word == "--").ok_or_else(|| usage.to_string())?;
-    if split == 0 {
+    let split = args.iter().position(|word| word == "--");
+    if split == Some(0) {
         return Err(usage.to_string());
     }
-    let flags = parse_flags(&args[1..split])?;
-    let command = args[split + 1..].to_vec();
-    if command.is_empty() {
-        return Err(format!("shim: job の命令が無い — {usage}"));
+    let flags = parse_flags(&args[1..split.unwrap_or(args.len())])?;
+    let adopting = flags.adopt.is_some() || flags.writer_fds.is_some() || flags.relay_fd.is_some();
+    match (split, flags.adopt) {
+        (Some(split), None) if !adopting => {
+            let command = args[split + 1..].to_vec();
+            if command.is_empty() {
+                return Err(format!("shim: job の命令が無い — {usage}"));
+            }
+            Ok(Invocation { grace, flags, job: Job::Command(command) })
+        }
+        // The adopting caller made the output pipe and the notice pipe itself: the starting form's flags for them are refused.
+        (None, Some(pid)) if flags.writer_fds.is_some() && !flags.stamp_lines && flags.notice_env.is_none() => {
+            Ok(Invocation { grace, flags, job: Job::Adopted(pid) })
+        }
+        _ => Err(format!(
+            "shim: 命令を起こす形(「--」の後の命令)と引き取りの形(--adopt と --writer-fds、--stamp-lines と --notice-env は無し)の \
+             どちらでもない — {usage}"
+        )),
     }
-    Ok(Invocation { grace, flags, command })
 }
 
 #[cfg(test)]
@@ -121,10 +193,37 @@ mod tests {
                 notice_env: Some("N".into()),
                 orphan_seconds: Some(3.0),
                 owner_socket: Some("/s".into()),
-                exit_path: Some("/e".into())
+                exit_path: Some("/e".into()),
+                adopt: None,
+                writer_fds: None,
+                relay_fd: None,
             }
         );
-        assert_eq!(parsed.command, words("job a b"));
+        assert_eq!(parsed.job, Job::Command(words("job a b")));
+    }
+
+    #[test]
+    fn the_adopting_form_reads_the_pid_and_the_fds_without_a_command() {
+        let parsed = parse(&words("8.5 --adopt 42 --writer-fds 3,4,5,6 --relay-fd 7 --orphan-seconds 2 --exit-path /e")).unwrap();
+        assert_eq!(parsed.job, Job::Adopted(42));
+        assert_eq!(parsed.flags.writer_fds, Some([3, 4, 5, 6]));
+        assert_eq!(parsed.flags.relay_fd, Some(7));
+        assert_eq!(parsed.flags.orphan_seconds, Some(2.0));
+    }
+
+    #[test]
+    fn the_two_forms_do_not_mix() {
+        // adopting needs the writer fds, has no command, and does not make its own output or notice pipe
+        assert!(parse(&words("1 --adopt 42")).is_err());
+        assert!(parse(&words("1 --adopt 42 --writer-fds 3,4,5,6 -- job")).is_err());
+        assert!(parse(&words("1 --adopt 42 --writer-fds 3,4,5,6 --stamp-lines")).is_err());
+        assert!(parse(&words("1 --adopt 42 --writer-fds 3,4,5,6 --notice-env N")).is_err());
+        assert!(parse(&words("1 --adopt 0 --writer-fds 3,4,5,6")).is_err());
+        assert!(parse(&words("1 --adopt 42 --writer-fds 3,4,5")).is_err());
+        // the starting form refuses the adopting flags
+        assert!(parse(&words("1 --writer-fds 3,4,5,6 -- job")).is_err());
+        assert!(parse(&words("1 --relay-fd 7 -- job")).is_err());
+        assert!(parse(&words("1 --stamp-lines")).is_err());
     }
 
     #[test]
