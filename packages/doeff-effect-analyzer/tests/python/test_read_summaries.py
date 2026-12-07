@@ -1,0 +1,372 @@
+"""A coverage check restores, from the read summaries the checks before it kept, every function read whose
+module files are unchanged, and reads only the others (``_read_summaries``).
+
+The result cache keeps the answer of a whole check; one changed byte in any module the answer depends on
+made the next check read every function again (a downstream closure test: 39-53 s against 11-20 s
+when its answer was kept). Each read is now kept on its own, named by what finds it again in another process, with
+the modules it depends on: a change of one module reads again the reads of that module's functions and
+the reads that depend on it, and restores the rest — with the same answer as a check that keeps nothing
+(``DOEFF_EFFECT_ANALYZER_RESULT_CACHE=off``).
+
+Failure cases: a summary file that does not read, a directory that cannot be written, a binding with no
+name, a kept name that no longer resolves — each reads again only the reads it concerns (never the whole
+check) and is counted in the session's tally.
+"""
+
+import importlib
+import shutil
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping
+from pathlib import Path
+
+import pytest
+from doeff import run
+from doeff_effect_analyzer import CheckCoverage, Coverage, FoldCarried, effect_analysis
+from doeff_effect_analyzer import _program_effects as pe
+from doeff_effect_analyzer import _read_summaries as rs
+
+EFFECTS_PY = """\
+from doeff import EffectBase
+
+
+class Ping(EffectBase):
+    pass
+
+
+class Pong(EffectBase):
+    pass
+
+
+class Far(EffectBase):
+    pass
+
+
+class Tick(EffectBase):
+    pass
+
+
+class Left(EffectBase):
+    pass
+"""
+
+FAR_PY = """\
+from doeff import do
+
+from {pkg}.effects import Far
+
+
+@do
+def far_away():
+    yield Far()
+"""
+
+LEAF_PY = """\
+from doeff import do
+
+from {pkg}.effects import Tick
+
+
+@do
+def leaf():
+    yield Tick()
+"""
+
+OTHER_PY = """\
+from doeff import do
+
+from {pkg}.effects import Left
+
+
+@do
+def other():
+    yield Left()
+"""
+
+HANDLERS_PY = """\
+from doeff import Pass, Transfer
+
+from {pkg}.effects import Ping, Pong
+from {pkg}.far import far_away
+
+
+def two_clauses(effect, k):
+    if isinstance(effect, Ping):
+        yield far_away()
+        return (yield Transfer(k, None))
+    if isinstance(effect, Pong):
+        return (yield Transfer(k, None))
+    yield Pass(effect, k)
+"""
+
+RUNNER_PY = """\
+from doeff import do
+
+from {pkg}.effects import Pong
+
+
+@do
+def runs(program):
+    yield Pong()
+    return (yield program)
+
+
+@do
+def picks(table):
+    return (yield runs(table["program"]()))
+"""
+
+JOBS_PY = """\
+from doeff import do
+from doeff.program import with_handlers
+from doeff_core_effects import Spawn
+
+from {pkg}.effects import Ping
+from {pkg}.handlers import two_clauses
+from {pkg}.leaf import leaf
+from {pkg}.other import other
+from {pkg}.runner import picks, runs
+
+TABLE = {"program": other}
+
+
+@do
+def body():
+    yield Ping()
+    yield leaf()
+
+
+@do
+def uses_table():
+    yield picks(TABLE)
+
+
+@do
+def job():
+    yield with_handlers([two_clauses], body())
+    yield runs(leaf())
+    yield Spawn(other())
+    yield other()
+    yield uses_table()
+"""
+
+FILES = {
+    "effects.py": EFFECTS_PY,
+    "far.py": FAR_PY,
+    "leaf.py": LEAF_PY,
+    "other.py": OTHER_PY,
+    "handlers.py": HANDLERS_PY,
+    "runner.py": RUNNER_PY,
+    "jobs.py": JOBS_PY,
+}
+
+
+@pytest.fixture
+def cache_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    directory = tmp_path / "trees"
+    monkeypatch.setenv("DOEFF_EFFECT_ANALYZER_CACHE", str(directory))
+    monkeypatch.delenv("DOEFF_EFFECT_ANALYZER_RESULT_CACHE", raising=False)
+    monkeypatch.delenv("DOEFF_EFFECT_ANALYZER_READ_SUMMARIES", raising=False)
+    return directory
+
+
+@pytest.fixture
+def pkg(make_package: Callable[[Mapping[str, str]], str]) -> str:
+    return make_package(FILES)
+
+
+class Reads:
+    """The functions read in full (``_Reader.read_into`` — not restored) since ``restart``, by
+    ``module.qualname`` (the module's last name)."""
+
+    def __init__(self) -> None:
+        self._mut_counted: Counter[str] = Counter()
+
+    def restart(self) -> None:
+        """Count from now on."""
+        self._mut_counted = Counter()
+
+    def read(self, function: Callable[..., object]) -> None:
+        """Count one read of ``function``."""
+        self._mut_counted = self._mut_counted + Counter(
+            [f"{function.__module__.rpartition('.')[2]}.{function.__qualname__}"]
+        )
+
+    def __getitem__(self, name: str) -> int:
+        return self._mut_counted[name]
+
+
+@pytest.fixture
+def reads(monkeypatch: pytest.MonkeyPatch) -> Iterator[Reads]:
+    """The reads in full of the checks the test runs."""
+    counted = Reads()
+    real = pe._Reader.read_into
+
+    def read_into(self: pe._Reader, function, bound, facts) -> None:  # noqa: ANN001 - the reader's own signature
+        counted.read(function)
+        real(self, function, bound, facts)
+
+    monkeypatch.setattr(pe._Reader, "read_into", read_into)
+    yield counted
+
+
+def check(pkg: str, *, result_cache: bool = True) -> Coverage:
+    """The coverage check of the package's job (carried Programs folded in where they run)."""
+    jobs = importlib.import_module(f"{pkg}.jobs")
+    asked = CheckCoverage(jobs.job, fold=FoldCarried(declared=True))
+    return run(effect_analysis(result_cache=result_cache)(asked))
+
+
+def unkept(pkg: str, monkeypatch: pytest.MonkeyPatch) -> Coverage:
+    """The answer of a check that keeps nothing (``DOEFF_EFFECT_ANALYZER_RESULT_CACHE=off``)."""
+    with monkeypatch.context() as off:
+        off.setenv("DOEFF_EFFECT_ANALYZER_RESULT_CACHE", "off")
+        return check(pkg)
+
+
+def forget_answers(cache_dir: Path) -> None:
+    """Drop the whole-check answers, so the next check reads (from the summaries where it can)."""
+    shutil.rmtree(cache_dir / "results", ignore_errors=True)
+
+
+def touch(pkg: str, module: str) -> None:
+    """Change one module's file (a comment at its end), as the closure tests' probe does."""
+    path = Path(importlib.import_module(f"{pkg}.{module}").__file__)
+    path.write_text(path.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8")
+
+
+def tally() -> rs.Tally:
+    tallied = rs.last_tally()
+    assert tallied is not None
+    return tallied
+
+
+def test_a_changed_module_reads_again_only_the_reads_that_depend_on_it(
+    cache_dir: Path, pkg: str, reads: Reads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected = unkept(pkg, monkeypatch)
+    reads.restart()
+    first = check(pkg)
+    assert first == expected
+    assert tally().kept > 0
+    assert reads["other.other"] >= 1 and reads["leaf.leaf"] >= 1
+
+    touch(pkg, "leaf")
+    reads.restart()
+    second = check(pkg)
+
+    assert second == expected
+    assert tally().restored > 0
+    # leaf's own read, and the reads leaf.py is among the dependencies of (the job and what it
+    # wrote ``leaf()`` in) are read again; other.py's and far.py's are restored.
+    assert reads["leaf.leaf"] >= 1
+    assert reads["jobs.job"] == 1
+    assert reads["other.other"] == 0
+    assert reads["far.far_away"] == 0
+    assert tally().changed >= 1
+
+
+def test_a_restored_check_answers_as_one_that_keeps_nothing_after_each_change(
+    cache_dir: Path, pkg: str, reads: Reads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    check(pkg)
+    for module in ("other", "far", "runner", "handlers", "jobs"):
+        touch(pkg, module)
+        assert check(pkg) == unkept(pkg, monkeypatch), module
+
+
+def test_a_changed_reader_reads_every_function_again(
+    cache_dir: Path, pkg: str, reads: Reads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    check(pkg)
+    forget_answers(cache_dir)
+    reads.restart()
+    check(pkg)
+    assert reads["other.other"] == 0  # restored
+
+    monkeypatch.setattr(pe, "_reader_digest", lambda: "reader=another")
+    forget_answers(cache_dir)
+    reads.restart()
+    check(pkg)
+    assert reads["other.other"] >= 1
+    assert tally().restored == 0
+
+
+def test_the_summaries_are_used_only_with_the_result_cache(
+    cache_dir: Path, pkg: str, reads: Reads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    check(pkg)
+    forget_answers(cache_dir)
+    reads.restart()
+    check(pkg, result_cache=False)  # effect_analysis() without the result cache reads everything
+    assert reads["other.other"] >= 1
+    monkeypatch.setenv("DOEFF_EFFECT_ANALYZER_READ_SUMMARIES", "off")
+    reads.restart()
+    check(pkg)
+    assert reads["other.other"] >= 1
+    monkeypatch.setenv("DOEFF_EFFECT_ANALYZER_RESULT_CACHE", "off")
+    reads.restart()
+    check(pkg)
+    assert reads["other.other"] >= 1
+
+
+def summary_file(cache_dir: Path, pkg: str, module: str) -> Path:
+    [found] = list((cache_dir / "reads").glob(f"*/modules/{pkg}.{module}.pickle"))
+    return found
+
+
+def test_a_summary_file_that_does_not_read_reads_its_module_again_only(
+    cache_dir: Path, pkg: str, reads: Reads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected = unkept(pkg, monkeypatch)
+    check(pkg)
+    summary_file(cache_dir, pkg, "other").write_bytes(b"not a pickle")
+    forget_answers(cache_dir)
+    reads.restart()
+
+    assert check(pkg) == expected
+    assert reads["other.other"] >= 1
+    assert reads["far.far_away"] == 0 and reads["leaf.leaf"] == 0
+    assert tally().corrupt >= 1
+
+
+def test_a_directory_that_cannot_be_written_keeps_nothing_and_answers_the_same(
+    cache_dir: Path, pkg: str, reads: Reads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected = unkept(pkg, monkeypatch)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / "reads").write_text("a file where the directory would be", encoding="utf-8")
+    assert check(pkg) == expected
+    assert tally().unwritable >= 1
+    assert tally().kept == 0
+
+
+def test_a_binding_without_a_name_reads_again_only_the_reads_it_is_in(
+    cache_dir: Path, pkg: str, reads: Reads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected = unkept(pkg, monkeypatch)
+    check(pkg)
+    forget_answers(cache_dir)
+    reads.restart()
+
+    assert check(pkg) == expected
+    # picks(TABLE) binds a dict no name finds: read every time, and uses_table, whose call holds it, too.
+    assert reads["runner.picks"] >= 1
+    assert reads["jobs.uses_table"] >= 1
+    assert reads["jobs.job"] == 0 and reads["leaf.leaf"] == 0
+    assert tally().unnamed >= 1
+
+
+def test_a_kept_name_that_no_longer_resolves_reads_that_read_again(
+    cache_dir: Path, pkg: str, reads: Reads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    check(pkg)
+    effects = importlib.import_module(f"{pkg}.effects")
+    monkeypatch.delattr(effects, "Left")  # other.py still holds the class it imported
+    expected = unkept(pkg, monkeypatch)
+    forget_answers(cache_dir)
+    reads.restart()
+
+    assert check(pkg) == expected
+    assert reads["other.other"] >= 1
+    assert reads["leaf.leaf"] == 0
+    assert tally().unresolvable >= 1

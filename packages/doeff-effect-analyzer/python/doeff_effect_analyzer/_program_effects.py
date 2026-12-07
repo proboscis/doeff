@@ -790,6 +790,27 @@ class _WholeTree:
         """The def of ``function`` (see ``_find_function``)."""
         return _find_function(self.tree, function)
 
+    def place_of(self, node: ast.AST, module: str) -> "_Place | None":
+        """Where ``node`` is in the tree (see ``_ChunkedTree.place_of``): chunk 0 = the whole module."""
+        cached = _WHOLE_PLACES.get(id(self.tree))
+        if cached is None or cached.tree is not self.tree:
+            cached = _WholePlaces(self.tree, {id(each): at for at, each in enumerate(ast.walk(self.tree))})
+            _WHOLE_PLACES[id(self.tree)] = cached
+        at = cached.places.get(id(node))
+        return None if at is None else _Place(module, 0, at)
+
+
+@dataclass(frozen=True)
+class _WholePlaces:
+    """The index of each node of a whole tree in its walk (by the node's id — the tree keeps the nodes)."""
+
+    tree: ast.Module
+    places: dict[int, int]
+
+
+# The places of the nodes of each whole tree a written value was named in (``_WholeTree.place_of``).
+_WHOLE_PLACES: dict[int, _WholePlaces] = {}
+
 
 @dataclass(frozen=True)
 class _ModuleSource:
@@ -1060,6 +1081,26 @@ class _ChunkedTree:
         self._whole = whole
         self._loaded: dict[int, tuple[ast.AST, ...]] = dict(loaded)
         self._tree: ast.Module | None = tree
+        # The place of every node of the chunks indexed so far (``place_of``), and those chunks.
+        self._places: dict[int, _Place] = {}
+        self._indexed: set[int] = set()
+
+    def place_of(self, node: ast.AST, module: str) -> "_Place | None":
+        """Where ``node`` is: the chunk that holds it and its index in the walk of the chunk's
+        top-level definition — the same in every process that reads this tree, and one place per
+        node, so a value written at it is named by it across processes (``_identity``). None for a
+        node outside the chunks built so far (a statement at module level, a node the reader made)."""
+        found = self._places.get(id(node))
+        if found is not None:
+            return found
+        for chunk, definitions in tuple(self._loaded.items()):
+            if chunk in self._indexed or not definitions:
+                continue
+            self._indexed.add(chunk)
+            self._places.update(
+                (id(each), _Place(module, chunk, at)) for at, each in enumerate(ast.walk(definitions[0]))
+            )
+        return self._places.get(id(node))
 
     @classmethod
     def built(cls, derived: _Derived, tree: ast.Module) -> "_ChunkedTree":
@@ -1453,11 +1494,26 @@ class _IdentityKind(Enum):
 
 
 @dataclass(frozen=True)
+class _Place:
+    """Where a node is written, named the same in every process that reads the module's tree: the
+    module, the chunk (top-level definition) that holds it and its index in the walk of the chunk
+    (``_ChunkedTree.place_of``)."""
+
+    module: str
+    chunk: int
+    at: int
+
+
+@dataclass(frozen=True)
 class _Identity:
-    """A hashable identity for a bound value (bound objects need not be hashable)."""
+    """A hashable identity for a bound value (bound objects need not be hashable).
+
+    ``ident`` names a value written in a body by its ``_Place`` while a read-summary store is
+    asked (``_READ_STORE`` — the store names reads across processes by it), else by the node's id;
+    one place is one node, so within a process the two name the same values alike."""
 
     kind: _IdentityKind
-    ident: int
+    ident: "int | _Place"
     bindings: "_BindingsKey | None" = None
 
 
@@ -1796,6 +1852,8 @@ def _identity(value: Imported) -> _Identity:
     if written is not None:
         return written
     match value:
+        case _Pending(identity=identity):
+            return identity
         case ReceivedField():
             return _Identity(_IdentityKind.RECEIVED_FIELD, hash(value))
         case BuiltField():
@@ -1813,19 +1871,116 @@ def _written_identity(value: Imported) -> _Identity | None:
     an element of one, a local function): where it was written and the scope's bindings."""
     match value:
         case _ProgramArg(expr=expr, scope=scope):
-            return _Identity(_IdentityKind.PROGRAM, id(expr), scope.bound.key)
+            return _Identity(_IdentityKind.PROGRAM, _written_at(expr, scope), scope.bound.key)
         case _ProgramSeq(expr=expr, scope=scope):
-            return _Identity(_IdentityKind.PROGRAM_SEQUENCE, id(expr), scope.bound.key)
+            return _Identity(_IdentityKind.PROGRAM_SEQUENCE, _written_at(expr, scope), scope.bound.key)
         case _ProgramAnyOf(sequence=sequence):
             return _Identity(
-                _IdentityKind.PROGRAM_ELEMENT, id(sequence.expr), sequence.scope.bound.key
+                _IdentityKind.PROGRAM_ELEMENT,
+                _written_at(sequence.expr, sequence.scope),
+                sequence.scope.bound.key,
             )
         case _LocalFunction(node=node, scope=scope):
-            return _Identity(_IdentityKind.LOCAL_FUNCTION, id(node), scope.bound.key)
+            return _Identity(_IdentityKind.LOCAL_FUNCTION, _written_at(node, scope), scope.bound.key)
         case _WrittenArgument(expr=expr, scope=scope):
-            return _Identity(_IdentityKind.WRITTEN_ARGUMENT, id(expr), scope.bound.key)
+            return _Identity(_IdentityKind.WRITTEN_ARGUMENT, _written_at(expr, scope), scope.bound.key)
         case _:
             return None
+
+
+def _written_at(node: ast.AST, scope: "_Scope") -> "int | _Place":
+    """The ``ident`` of a value written at ``node`` in ``scope``'s module: its place while a
+    read-summary store is asked and the node has one, else its id (``_Identity``)."""
+    if _READ_STORE.get() is None:
+        return id(node)
+    place = _place_of(node, scope.module)
+    return id(node) if place is None else place
+
+
+def _place_of(node: ast.AST, module: types.ModuleType) -> "_Place | None":
+    """Where ``node`` is in ``module``'s tree as this process reads it (None when it is not one of
+    its nodes — a node the reader made, or a module read another way)."""
+    source = _MODULE_CACHE.get(module.__name__)
+    if source is None or source.module is not module:
+        return None
+    return source.definitions.place_of(node, module.__name__)
+
+
+@dataclass(frozen=True, eq=False)
+class _Pending:
+    """A value written in a body that a read restored from its summary binds (``_READ_STORE``),
+    named by its identity: it stands in a restored call's bindings, so the call names the same
+    read as the real value would; ``resolve`` reads the body it was written in again to give the
+    real value, for a callee that has to be read itself."""
+
+    identity: _Identity
+    resolve: Callable[[], Imported]
+    # The name the store gave the value (its own type — ``_read_summaries``): what the store names
+    # a read that binds this pending value by, as it named the read that wrote it.
+    portable: object
+
+
+class ReadStore(typing.Protocol):
+    """Where the reader keeps what it read across processes (``_read_summaries``): asked by
+    ``_Reader.facts`` before a function is read, told what is read, and told where a read's facts
+    depend on the order the reader went (those are not kept). The reader asks it only while one is
+    set (``reading_with``) — the result cache sets it around an analysis it will store."""
+
+    def restore(self, reader: "_Reader", key: "_ReadKey", function: types.FunctionType, bound: "_Bound") -> "_Facts | None": ...
+
+    def materialized(self, bound: "_Bound") -> "_Bound": ...
+
+    def reading(
+        self, reader: "_Reader", key: "_ReadKey", function: types.FunctionType, bound: "_Bound", facts: "_Facts"
+    ) -> contextlib.AbstractContextManager[None]: ...
+
+    def reused(self, reader: "_Reader", key: "_ReadKey") -> None: ...
+
+    def order_dependent(self) -> None: ...
+
+    def handler_probed(self, key: object, module: types.ModuleType | None, *, again: bool) -> None: ...
+
+    def read_emits(self, read: "Callable[[], ProgramEffects]") -> "ProgramEffects": ...
+
+
+# The read-summary store asked while an analysis is read (None = none: every function is read).
+_READ_STORE: contextvars.ContextVar[ReadStore | None] = contextvars.ContextVar(
+    "doeff_effect_analyzer_read_store", default=None
+)
+
+
+@contextlib.contextmanager
+def reading_with(store: ReadStore | None) -> Iterator[None]:
+    """Read with ``store`` asked (``None``: with none)."""
+    token = _READ_STORE.set(store)
+    try:
+        yield
+    finally:
+        _READ_STORE.reset(token)
+
+
+def _order_dependent() -> None:
+    """Tell the store that the reads under way see something that depends on the order the reader
+    went (a read reached again while it is read, a handler installed inside its own clause)."""
+    store = _READ_STORE.get()
+    if store is not None:
+        store.order_dependent()
+
+
+def _handler_probed(key: object, module: types.ModuleType | None, *, again: bool) -> None:
+    """Tell the store that a handler (its function, or the dispatcher ``key`` written in
+    ``module``) was looked up among the handlers being read (``handler_effects._READING``):
+    what the reads under way find depends on whether it is there, and ``again`` = it is (the
+    handler is installed inside its own clause)."""
+    store = _READ_STORE.get()
+    if store is not None:
+        store.handler_probed(key, module, again=again)
+
+
+def read_emits(read: "Callable[[], ProgramEffects]") -> "ProgramEffects":
+    """A clause's emits, read by ``read`` (the store, when one is asked, notes what it read)."""
+    store = _READ_STORE.get()
+    return read() if store is None else store.read_emits(read)
 
 
 @dataclass(frozen=True)
@@ -2457,8 +2612,9 @@ class _Facts:
     unresolved: list[tuple[str, str, Location]] = field(default_factory=list)
     handled: list[_HandledFacts] = field(default_factory=list)
     # Program arguments (from the caller) this body performs — a callee that runs the
-    # Program it is given is read as running it, not as carrying it.
-    performed_arguments: set[_Identity] = field(default_factory=set)
+    # Program it is given is read as running it, not as carrying it. By identity, with the value
+    # it names (a read-summary store names it again in another process — ``_read_summaries``).
+    performed_arguments: dict[_Identity, Imported] = field(default_factory=dict)
     # Effect classes declared in ``__doeff_optional_effects__`` on this function.
     optional_effects: frozenset[type] = frozenset()
 
@@ -3762,20 +3918,40 @@ class _Reader:
         self._reports.setdefault(id(kept.start), []).append(kept)
 
     def facts(self, function: types.FunctionType, bound: _Bound = _NO_BINDINGS) -> _Facts:
-        """What ``function`` does when read with ``bound`` (cached)."""
+        """What ``function`` does when read with ``bound`` (cached) — while a read-summary store
+        is asked (``_READ_STORE``), from the summary it kept of the same read when it has one, and
+        told what is read here."""
         key = _ReadKey(function, bound.key)
         known = self._facts.get(key)
+        store = _READ_STORE.get()
         if known is not None:
+            if store is not None:
+                store.reused(self, key)
             return known
+        if store is not None:
+            restored = store.restore(self, key, function, bound)
+            if restored is not None:
+                self._facts[key] = restored
+                return restored
+            bound = store.materialized(bound)
         facts = _Facts()
         self._facts[key] = facts  # recursion sees an (empty) entry, not a loop
+        if store is None:
+            self.read_into(function, bound, facts)
+        else:
+            with store.reading(self, key, function, bound, facts):
+                self.read_into(function, bound, facts)
+        return facts
+
+    def read_into(self, function: types.FunctionType, bound: _Bound, facts: _Facts) -> None:
+        """Read ``function``'s body with ``bound`` into ``facts`` (what ``facts`` keeps once per key)."""
         optional = _optional_effects_of(function, _location_of(function))
         facts.optional_effects = optional.found
         facts.unresolved.extend(optional.problems)
         located = _locate(function, bound)
         if isinstance(located, Unresolved):
             facts.unresolved.append((located.reason, located.text, located.location))
-            return facts
+            return
         self.collect(
             _body_nodes(located.node),
             located.scope,
@@ -3783,7 +3959,6 @@ class _Reader:
             facts,
             generator=_is_generator(located.node),
         )
-        return facts
 
     def collect(
         self,
@@ -3864,9 +4039,9 @@ class _Reader:
     def _performed_passed(self, passed: _ProgramArg | _ProgramAnyOf, facts: _Facts) -> None:
         """A Program the caller passed (or an element of the sequence it passed): it runs
         here, read where it was written — each element when the reader cannot tell which."""
-        facts.performed_arguments.add(_identity(passed))
+        facts.performed_arguments[_identity(passed)] = passed
         for program in _programs_of(passed):
-            facts.performed_arguments.add(_identity(program))
+            facts.performed_arguments[_identity(program)] = program
             self._performed(program.expr, program.scope, program.filename, facts)
 
     def _performed_call(
@@ -3975,6 +4150,7 @@ class _Reader:
         def's ``return``s)."""
         identity = _identity(local)
         if identity in self._local_reads:
+            _order_dependent()  # what is read here depends on where the reading started
             return  # a local function calling itself: its body is being read further up
         params = _positional_params(local.node)
         leading = itertools.takewhile(lambda a: not isinstance(a, ast.Starred), call.args)
@@ -4191,7 +4367,7 @@ class _Reader:
         pending = [self.facts(function, bound)]
         while pending:  # noqa: DOEFF012 - a depth-first walk over the call graph
             facts = pending.pop()
-            found |= facts.performed_arguments & arguments
+            found |= facts.performed_arguments.keys() & arguments
             for called in facts.calls:
                 key = _ReadKey(called.function, called.bound.key)
                 if key not in visited:

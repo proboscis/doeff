@@ -36,6 +36,7 @@ from doeff_effect_analyzer._program_effects import (
     resolve_target,
     runs_where_performed,
 )
+from doeff_effect_analyzer._read_summaries import open_session
 from doeff_effect_analyzer._result_cache import cached_result, importable_name
 
 
@@ -144,8 +145,11 @@ def effect_analysis(*, result_cache: bool = False) -> ProgramHandler:
     ``result_cache=True`` keeps the answer of a ``CheckCoverage`` of a Program function read here
     (no ``env``; the function and its binding values found again by their import names — the key
     also names the fold and the supplied declarations) on disk, reused while every module file it
-    depends on has the same content (``DOEFF_EFFECT_ANALYZER_RESULT_CACHE=off`` turns it off).  Any
-    other effect is read every time.  An answer that cannot be stored is answered all the same.
+    depends on has the same content (``DOEFF_EFFECT_ANALYZER_RESULT_CACHE=off`` turns it off).  When
+    it is not, the analysis restores each function read whose module files are unchanged from the
+    read summaries the analyses before it kept (``_read_summaries`` —
+    ``DOEFF_EFFECT_ANALYZER_READ_SUMMARIES=off`` turns those off alone).  Any other effect is read
+    every time.  An answer that cannot be stored is answered all the same.
 
     Use: ``effect_analysis()(program)`` / ``effect_analysis(result_cache=True)(program)``.
     """
@@ -196,6 +200,7 @@ def _coverage(effect: CheckCoverage, *, result_cache: bool) -> Coverage:
         _identity(target, bound, effect.fold, effect.supplied),
         compute,
         depends_on=(target, *bound.values()),
+        read_store=open_session,
     )
 
 

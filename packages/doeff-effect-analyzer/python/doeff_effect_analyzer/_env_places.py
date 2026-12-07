@@ -25,3 +25,15 @@ def tree_cache_setting() -> str | None:
 def result_cache_setting() -> str | None:
     """The raw $DOEFF_EFFECT_ANALYZER_RESULT_CACHE ("off" turns the result cache off), or None."""
     return os.environ.get("DOEFF_EFFECT_ANALYZER_RESULT_CACHE")
+
+
+def read_summaries_setting() -> str | None:
+    """The raw $DOEFF_EFFECT_ANALYZER_READ_SUMMARIES ("off" turns the read summaries off while the
+    result cache stays on), or None."""
+    return os.environ.get("DOEFF_EFFECT_ANALYZER_READ_SUMMARIES")
+
+
+def read_summary_report_setting() -> str | None:
+    """The raw $DOEFF_EFFECT_ANALYZER_READ_SUMMARY_REPORT (a file each analysis that kept read
+    summaries appends its counts and the reads it read again to, one JSON line), or None."""
+    return os.environ.get("DOEFF_EFFECT_ANALYZER_READ_SUMMARY_REPORT")
