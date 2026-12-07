@@ -66,6 +66,12 @@
   (setv #^ (| ArmA ArmB None) ab None
         #^ (| (get dict #(str int)) ArmA None) da None))
 
+;; Arms of a union with several kinds of fields, for the parity comparison of union arms (test_wire_parity_union_arms.py): PickA and PickB are compared on their own next to Picks, OutsideArm is left out of that comparison.
+(defwire PickA {:names :camel} (#^ str kind-name) (#^ int size))
+(defwire PickB {:names :camel :unknown :ignore} (#^ str label) (setv #^ (| int None) count None))
+(defwire OutsideArm {:names :camel} (#^ int n))
+(defwire Picks {:names :camel} (#^ (get list (| PickA PickB OutsideArm)) picks))
+
 ;; A union mixing an accept-anything arm with other arms (rule 4 of section 3 - the answer that differs from pydantic is taken as correct, so it is checked by unit tests alone).
 (defwire Mixed {:names :camel}
   (setv #^ (| str OpaqueJson None) so None

@@ -89,6 +89,10 @@ DECODE_CASES: list[tuple[str, object]] = [
     ("Arms", {"ab": {"x": 1}, "da": {"k": 2}}),
     ("Arms", {"ab": {"x": 1, "y": 2}, "da": {"x": 3}}),
     ("Arms", {"ab": {"y": 1}}),
+    ("Picks", {"picks": [{"kindName": "a", "size": 1}, {"label": "b", "count": 2}, {"n": 3}]}),
+    ("Picks", {"picks": [{"label": "b"}, {"label": "b", "other": [1]}, {"kindName": "a"}]}),
+    ("Picks", {"picks": [{"kindName": "\ud800", "size": 1}, {"label": "\ud800"}, {"n": 1, "x": "\ud800"}]}),
+    ("Picks", {"picks": [{"zz": 1}, {}, {"size": 1}, {"kind_name": "a", "size": 1}]}),
     ("Mixed", {"so": "s", "oa": {"x": 1}, "io": "z"}),
     ("Mixed", {"so": {"a": 1}, "oa": [1], "io": 2}),
     ("Checked", {"n": 1}),
@@ -277,3 +281,29 @@ def test_ignored_unknown_fields_preserve_old_path_errors_and_edge_cases() -> Non
     fm = FrozenMap({"a": 1, "b": None})
     assert "a" in fm and "b" in fm and "c" not in fm
     assert fm.get("a") == 1 and fm.get("b", 9) is None and fm.get("c") is None and fm.get("c", 9) == 9
+
+
+def test_a_union_arm_that_lacks_a_required_field_is_refused_without_the_slow_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An arm whose required wire name is absent from the object is refused before any field is read: _fast_fallback (the _plain copy and decode_counted again) is not called for it.
+    Before this, every arm that was not the right one but had the fields of the object (an :ignore arm, or an arm with more fields) went through _fast_fallback."""
+    calls: list[str] = []
+    original = wire_codec._WireNode._fast_fallback
+
+    def counting(self: wire_codec._WireNode, value: object, room: int) -> object:
+        calls.append(self.wire_type.__name__)
+        return original(self, value, room)
+
+    monkeypatch.setattr(wire_codec._WireNode, "_fast_fallback", counting)
+    codec = codec_of(types.Picks)
+    for text, kind in (
+        ('{"picks":[{"kindName":"a","size":1}]}', types.PickA),
+        ('{"picks":[{"label":"b","count":2}]}', types.PickB),
+        ('{"picks":[{"label":"b"}]}', types.PickB),
+        ('{"picks":[{"n":3}]}', types.OutsideArm),
+    ):
+        decoded = codec.decode_json(text)
+        assert type(decoded.picks[0]) is kind, text
+    assert calls == []
+    refused = codec.decode_json('{"picks":[{"zz":1}]}')  # no arm has its required field: every arm refuses on the names alone
+    assert type(refused).__name__ == "Malformed"
+    assert calls == []
