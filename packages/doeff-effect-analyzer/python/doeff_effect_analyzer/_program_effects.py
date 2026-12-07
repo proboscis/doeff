@@ -69,14 +69,10 @@ import collections
 import contextlib
 import contextvars
 import functools
-import hashlib
 import importlib
 import inspect
 import itertools
-import os
-import pickle
 import sys
-import tempfile
 import threading
 import types
 import typing
@@ -86,15 +82,8 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, TypeGuard, TypeVar
 
-from doeff_effect_analyzer import _env_places as env_places
-from doeff_effect_analyzer._hy_expansion import (
-    _entry_name,
-    _Expanded,
-    _expansion,
-    _expansion_key,
-    _ExpansionKey,
-    _type_check_expansion,
-)
+from doeff_effect_analyzer import _derived_cache as derived_cache
+from doeff_effect_analyzer._hy_expansion import _expansion
 
 if TYPE_CHECKING:
     from doeff_effect_analyzer import _handler_effects as handler_effects
@@ -860,24 +849,26 @@ def _module_source(module: types.ModuleType) -> _ModuleSource:
     return loaded
 
 
-def _compile_hy(source: str, filename: str, module_name: str) -> "_WholeTree | _ChunkedTree":
+def _compile_hy(source: str, filename: str, module_name: str) -> "_WholeTree | derived_cache._ChunkedTree":
     """The macro-expanded tree of a Hy module: from this reader's entry when it read the same inputs
-    before; else the tree another reader's expansion stored, with only what this reader derives
-    built again; else expanded here."""
-    place = _hy_cache_place(source, module_name)
+    before; else the tree another reader's expansion stored, with an entry started for this reader; else
+    expanded here. What is derived from a definition is built when the reader first asks for it
+    (``derived_cache._ChunkedTree``), not here."""
+    place = derived_cache._hy_cache_place(source, module_name)
     if place is not None:
-        cached = _find_cached_tree(place, lambda: _expansion(source, filename, module_name, _hy_cache_dir()).tree)
+        cached = derived_cache._find_cached_tree(
+            place, _TREE_READING, lambda: _expansion(source, filename, module_name, derived_cache._hy_cache_dir()).tree
+        )
         if cached is not None:
             return cached
-    # The whole miss is observed: the expansion (or reading the tree it stored), and building and
-    # writing what is cached with it (the derived values of _CachedTree).
-    # All of it is paid once per changed source or reader, so none of it is a test's weight.
-    with contextlib.ExitStack() as observed:
-        for observer in tuple(_EXPANSION_OBSERVERS):
-            observed.enter_context(observer())
-        expanded = _expansion(source, filename, module_name, _hy_cache_dir())
-        built = None if place is None else _build_and_write(place, expanded)
-    return _WholeTree(expanded.tree) if built is None else built
+    # The whole miss is observed: the expansion (or reading the tree it stored) and writing the entry's index.
+    # All of it is paid once per changed source or reader, so none of it is a test's weight; so is building a
+    # chunk later (_TreeReading.observed).
+    with _TREE_READING.observed():
+        expanded = _expansion(source, filename, module_name, derived_cache._hy_cache_dir())
+        if place is None:
+            return _WholeTree(expanded.tree)
+        return derived_cache._start_entry(place, expanded, _TREE_READING)
 
 
 # Who wants to know when an expansion missed the cache (the expansion and writing the
@@ -900,99 +891,18 @@ def observe_expansions(observer: ExpansionObserver) -> Callable[[], None]:
     return stop
 
 
-# What the reader derives from an expanded tree (the definition index, the body nodes and the
-# body facts — _CachedTree) was most of what was left of an analysis once the tree was read
-# (#1590), so it is kept on disk with the tree in this reader's entries:
-# their key is what the tree is a function of (hy_expansion._ExpansionKey) and the reader's
-# source (_reader_digest). The tree is kept apart as well, under a key without the reader
-# (hy_expansion — only that module writes it), so a changed reader builds only what it derives
-# and expands nothing again. DOEFF_EFFECT_ANALYZER_CACHE names the directory of both; "off"
-# disables them.
-
-# The shape of the key; a new shape names other entries, and the old ones are never read.
-# v2: the tree is stored with what is derived from it alone. v3: cut into top-level
-# definitions that are built only when followed (_CachedTree).
-# v4: the body facts keep the names a destructuring binds (_Unpacked — #2674).
-# v5: the key names the reader's source (_reader_digest), so a change of what is
-# derived no longer waits for this tag to be bumped by hand (#2973 changed the shape
-# of _BodyFacts.rewraps and kept v4 — the newer reader read v4 entries and raised).
-# v6: the key names the source by its content and not by its path (_TreeKey — #3598).
-# v7: the macro files are every one the expansion went through, not only the modules the
-# source requires itself (_Expanded.macros — #3598).
-# v8: the record names the macros the expansion used, each with the digest of its code's
-# closure, not the files they lie in — a change of an unused macro of a file keeps the entry
-# (_entry_name is the record's fingerprint).
-# v9: the tree is also kept on its own under a key without the reader (hy_expansion),
-# and this key names the expansion's code as well (_ExpansionKey.expander).
-# v10: the reader's source is every Python file of this package, not this file alone (design
-# blind A).
-_TREE_KEY_FORMAT = "v10"
-
-
-@dataclass(frozen=True)
-class _TreeKey:
-    """What the place of what this reader derives from an expanded tree is a function of: what the
-    tree is a function of (``_ExpansionKey`` — the source's content, never its path), and the
-    reader's source, which builds the derived values (``_reader_digest`` — #2973). The macros used
-    name the entry within the place (``_entry_name``), as in the expansion's place."""
-
-    expansion: _ExpansionKey
-    reader: str
-
-    def place(self, directory: Path) -> Path:
-        """The directory of this source's entries: the digest of every field, so any change misses."""
-        text = "\n".join([_TREE_KEY_FORMAT, self.expansion.text(), self.reader])
-        return directory / hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _hy_cache_dir() -> Path | None:
-    """Where expanded trees and what is derived from them are kept (None = caching turned off, or
-    the expansions now are for type checking — ``hy_expansion._type_check_expansion``)."""
-    configured = env_places.tree_cache_setting()
-    if configured == "off" or _type_check_expansion():
-        return None
-    if configured:
-        return Path(configured)
-    return env_places.cache_home() / "doeff-effect-analyzer" / "hy-trees"
-
-
-def _tree_key(source: str, module_name: str) -> _TreeKey:
-    """The key of the place of what this reader derives from the trees ``source`` expands to as
-    ``module_name`` (see ``_TreeKey``)."""
-    return _TreeKey(expansion=_expansion_key(source, module_name), reader=_reader_digest())
-
-
-def _hy_cache_place(source: str, module_name: str) -> Path | None:
-    """The directory of what this reader derived from these exact inputs (None = caching turned
-    off); an entry in it is read only while the macros it was expanded with are unchanged."""
-    directory = _hy_cache_dir()
-    if directory is None:
-        return None
-    return _tree_key(source, module_name).place(directory)
-
-
-@functools.cache
-def _reader_digest() -> str:
-    """The digest of the reader's source: every Python file of this package, each by its name and
-    content. What is stored with a tree (the definition index, the body nodes and the body facts —
-    ``_derived``) is built by the reader's code, so an entry written by another version of it —
-    another shape of a fact — is never read by this one; the tree itself is read again from the
-    expansion's store (``hy_expansion``), which does not name it. The whole package and not this
-    file alone, so that code ``_derived`` follows may move to another of its modules (a
-    helper split into a module of its own and changed
-    there read the older facts); that it stays in this package is kept by a test."""
-    files = sorted(Path(__file__).parent.glob("*.py"))
-    text = "\n".join(f"{file.name}={hashlib.sha256(file.read_bytes()).hexdigest()}" for file in files)
-    return f"reader={hashlib.sha256(text.encode('utf-8')).hexdigest()}"
+# What the reader derives from an expanded tree (the definition index, the body nodes, the
+# body facts and the dispatch reading of each top-level definition — _Chunk) was most of what was
+# left of an analysis once the tree was read (#1590), so it is kept on disk beside the tree
+# (derived_cache — where it lies, how it is written and read, and when a chunk is built). This
+# module says what a chunk is and how it is read (_TreeReading).
 
 
 @dataclass(frozen=True)
 class _Definition:
-    """One def / class / lambda of a cached tree: which chunk holds it, its place among the
-    chunk's definitions, and what ``_find_function`` compares — so a candidate is chosen
-    without building any node."""
+    """One def / class / lambda of a chunk: its place among the chunk's definitions, and what
+    ``_find_function`` compares — so a candidate is chosen without building any node."""
 
-    chunk: int
     position: int
     is_class: bool
     lines: tuple[int, ...]
@@ -1001,157 +911,82 @@ class _Definition:
 
 @dataclass(frozen=True)
 class _Chunk:
-    """One top-level definition of a cached tree with what is derived from it alone: its
-    definitions (itself and the ones nested in it, in index order) and, for every def and
-    lambda in it, the body nodes, the body facts and what the handler reader finds in the def
+    """One top-level definition of a tree with what is derived from it alone: its
+    definitions (itself and the ones nested in it, in index order) with the name path of each
+    (``paths`` — the index ``find`` chooses from, in ``_definitions_by_path``'s order) and, for every
+    def and lambda in it, the body nodes, the body facts and what the handler reader finds in the def
     alone (its dispatchers and branches). Pickled on its own, so its values point at
     its own nodes; nothing in it points into another chunk (a def's facts are its own body's)."""
 
     definitions: tuple[ast.AST, ...]
+    paths: tuple[tuple[tuple[str, ...], _Definition], ...]
     body_nodes: tuple[tuple[FunctionNode, tuple[ast.AST, ...]], ...]
     body_facts: tuple[tuple[FunctionNode, _BodyFacts], ...]
     dispatch: "handler_effects.DispatchReading"
 
 
-@dataclass(frozen=True)
-class _CachedTree:
-    """An expanded tree as it is kept on disk: the definition index, and how long the pickle of each
-    top-level definition's chunk is (the chunks follow it in the entry, back to back).
+class _TreeReading:
+    """What the derived-value cache (``derived_cache``) asks of this reader: the top-level definitions,
+    the chunk of one, how a chunk read back is put in the per-process memos, and how a def is chosen
+    among the chunks of its top-level name — the same one ``_find_function`` picks from the whole tree."""
 
-    An earlier change stored the derived values (definition index, body nodes and
-    facts) with the tree, since rebuilding them in every process was most of an analysis.
-    What stayed was building the whole tree from the pickle — 0.41–0.45 s of 1.17 s for one
-    closure test — although the reader follows a few definitions of each module (#1591).
-    The chunks are read as bytes and only the ones asked for are built. The whole tree is not kept
-    here at all — the expansion's store (``hy_expansion``) holds it, and only ``module_ast`` asks
-    for it (reading the entries was half of what an analysis that missed paid)."""
+    chunk_type = _Chunk
 
-    index: dict[tuple[str, ...], tuple[_Definition, ...]]
-    spans: tuple[int, ...]
+    def roots(self, tree: ast.Module) -> Sequence[ast.AST]:
+        """The top-level definitions of ``tree`` (what ``_definitions_by_path`` walks first)."""
+        return tuple(_direct_definitions(tree.body))
 
+    def name_of(self, root: ast.AST) -> str:
+        """The first part of the name path of every definition in ``root``."""
+        return "<lambda>" if isinstance(root, ast.Lambda) else typing.cast(Any, root).name
 
-@dataclass(frozen=True)
-class _Derived:
-    """What ``_derived`` builds from an expanded tree: the index and the pickle of each chunk (the two parts
-    of an entry), and the definitions of each chunk as the nodes of the tree itself — what the process that
-    built them reads from (``_ChunkedTree.built``), instead of reading back what it wrote."""
+    def derive(self, root: ast.AST) -> _Chunk:
+        """The chunk of ``root`` (``_derive_chunk``)."""
+        return _derive_chunk(root)
 
-    index: _CachedTree
-    chunks: tuple[bytes, ...]
-    definitions: tuple[tuple[ast.AST, ...], ...]
+    def adopt(self, chunk: _Chunk) -> None:
+        """Place a chunk's derived values in the per-process memos (keyed by its nodes) so the reader
+        finds them as if it had built them."""
+        for function, nodes in chunk.body_nodes:
+            _BODY_NODES[id(function)] = (function, nodes)
+        for function, facts in chunk.body_facts:
+            _BODY_FACTS[id(function)] = (function, facts)
+        from doeff_effect_analyzer import _handler_effects as handler_effects  # the handler reader imports this module
 
+        handler_effects.adopt_dispatch(chunk.dispatch)
 
-class _ChunkedTree:
-    """A cached tree read one top-level definition at a time: ``find`` chooses the candidate
-    from the index (as ``_find_function`` would) and builds only the chunk that holds it."""
-
-    def __init__(
-        self,
-        cached: _CachedTree,
-        payload: bytes,
-        whole: Callable[[], ast.Module],
-        *,
-        loaded: Mapping[int, tuple[ast.AST, ...]] = types.MappingProxyType({}),
-        tree: ast.Module | None = None,
-    ) -> None:
-        self._cached = cached
-        self._payload = payload
-        self._starts = tuple(itertools.accumulate(cached.spans, initial=0))
-        self._whole = whole
-        self._loaded: dict[int, tuple[ast.AST, ...]] = dict(loaded)
-        self._tree: ast.Module | None = tree
-
-    @classmethod
-    def built(cls, derived: _Derived, tree: ast.Module) -> "_ChunkedTree":
-        """The tree of what this process has just built from ``tree``: every chunk is already in hand, as the
-        nodes of ``tree`` with their derived values in the per-process memos. Before, this process read the
-        module through ``_WholeTree`` and built a second definition index over the whole tree to find a def
-        (``_definitions_by_path``), beside the one it had just built for the entry."""
-        return cls(derived.index, b"", lambda: tree, loaded=dict(enumerate(derived.definitions)), tree=tree)
-
-    def find(self, function: types.FunctionType) -> FunctionNode | None:
-        """The def of ``function`` — the same one ``_find_function`` picks from the whole tree."""
+    def find(self, tree: "derived_cache._ChunkedTree", function: types.FunctionType) -> FunctionNode | None:
+        """The def of ``function``: the candidates of its name path among the chunks of its top-level
+        name, in the order the whole tree's index lists them, so ties resolve as in ``_find_function``
+        (which reads the whole tree when a chunk cannot be built)."""
+        path = _qualname_path(function)
+        chunks = tree.chunks_named(path[0])
+        if chunks is None:
+            return _find_function(tree.tree, function)
         candidates = [
-            definition
-            for definition in self._cached.index.get(_qualname_path(function), ())
-            if not definition.is_class
+            (chunk, definition)
+            for chunk in chunks
+            for here, definition in chunk.paths
+            if here == path and not definition.is_class
         ]
         if not candidates:
             return None
-        chosen = min(candidates, key=lambda d: _closeness(d.lines, d.params, function.__code__))
-        node = self._definitions_of(chosen.chunk)[chosen.position]
+        code = function.__code__
+        chunk, chosen = min(candidates, key=lambda candidate: _closeness(candidate[1].lines, candidate[1].params, code))
+        node = chunk.definitions[chosen.position]
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             raise TypeError(f"cached definition {chosen!r} is a {type(node).__name__}, not a def")
         return node
 
-    @property
-    def tree(self) -> ast.Module:
-        """The whole tree, taken from the expansion's store the first time it is asked for (``module_ast``)."""
-        if self._tree is None:
-            self._tree = self._whole()  # noqa: DOEFF002 — field for the lazily built tree cache
-        return self._tree
-
-    def _definitions_of(self, chunk: int) -> tuple[ast.AST, ...]:
-        """Build a chunk once, placing its derived values in the per-process memos (keyed by
-        its nodes) so the reader finds them as if it had built them."""
-        loaded = self._loaded.get(chunk)
-        if loaded is not None:
-            return loaded
-        read = pickle.loads(self._payload[self._starts[chunk] : self._starts[chunk + 1]])
-        if not isinstance(read, _Chunk):
-            raise TypeError(f"cached chunk {chunk} is a {type(read).__name__}")
-        for function, nodes in read.body_nodes:
-            _BODY_NODES[id(function)] = (function, nodes)
-        for function, facts in read.body_facts:
-            _BODY_FACTS[id(function)] = (function, facts)
-        from doeff_effect_analyzer import _handler_effects as handler_effects  # the handler reader imports this module
-
-        handler_effects.adopt_dispatch(read.dispatch)
-        self._loaded[chunk] = read.definitions
-        return read.definitions
+    def observed(self) -> contextlib.AbstractContextManager[None]:
+        """Every observer of a miss (``observe_expansions``) entered."""
+        stack = contextlib.ExitStack()
+        for observer in tuple(_EXPANSION_OBSERVERS):
+            stack.enter_context(observer())
+        return stack
 
 
-def _find_cached_tree(place: Path, whole: Callable[[], ast.Module]) -> _ChunkedTree | None:
-    """The tree of the entry in ``place`` whose macros are this environment's (None when no
-    entry is — the caller expands again). The entry written last is tried first: the others are
-    of macros that changed since, and reading one only to find that costs a file read."""
-    return next(
-        (tree for entry in _entries_newest_first(place) if (tree := _read_cached_tree(entry, whole)) is not None),
-        None,
-    )
-
-
-def _entries_newest_first(place: Path) -> list[Path]:
-    """The entries of ``place`` (``*.pickle``), the one written last first (none when ``place`` is absent)."""
-    try:
-        with os.scandir(place) as listing:
-            found = [(entry.stat().st_mtime_ns, entry.name) for entry in listing if entry.name.endswith(".pickle")]
-    except OSError:  # absent, or an entry removed while it was listed
-        return []
-    return [place / name for _, name in sorted(found, reverse=True)]
-
-
-def _read_cached_tree(path: Path, whole: Callable[[], ast.Module]) -> _ChunkedTree | None:
-    """The entry's tree when the macros it was expanded with are this environment's; None when
-    they are not, or the entry is absent or unreadable. The entry starts with the record of those
-    macros, so an entry of other macros is not read past it."""
-    from doeff_hy_bytecode_guard._loader_hooks import record_is_current_here
-    from doeff_hy_bytecode_guard._records import MacroRecord
-
-    try:
-        with path.open("rb") as handle:
-            macros = pickle.load(handle)
-            if not isinstance(macros, MacroRecord) or not record_is_current_here(macros):
-                return None
-            cached = pickle.load(handle)
-            if not isinstance(cached, _CachedTree):
-                return None
-            payload = handle.read()
-    except (OSError, pickle.UnpicklingError, EOFError, AttributeError, ImportError, IndexError):
-        return None
-    if sum(cached.spans) != len(payload):
-        return None
-    return _ChunkedTree(cached, payload, whole)
+_TREE_READING = _TreeReading()
 
 
 def _members_of(definition: ast.AST) -> list[ast.AST]:
@@ -1175,11 +1010,11 @@ def _definitions_under(definition: ast.AST, path: tuple[str, ...]) -> list[tuple
     return placed
 
 
-def _derived(tree: ast.Module) -> _Derived:
-    """The tree cut into its top-level definitions, each with its body nodes and body facts
-    (a def the reader cannot read is left out and read on demand as before), and the index
-    that names where each definition is. The index keeps ``_definitions_by_path``'s order,
-    so ties in ``find`` resolve as they do on the whole tree.
+def _derive_chunk(root: ast.AST) -> _Chunk:
+    """The chunk of one top-level definition: its definitions with their name paths, and the body nodes,
+    body facts and dispatch reading of each def and lambda in it (a def the reader cannot read is left out
+    and read on demand as before). The paths keep ``_definitions_by_path``'s order, so ties in ``find``
+    resolve as they do on the whole tree.
 
     The definitions of a chunk are found through the body nodes of its defs — the lists
     that are kept for the chunk anyway — and not by walking the chunk again for them, and once more
@@ -1189,74 +1024,35 @@ def _derived(tree: ast.Module) -> _Derived:
     as any def the reader finds elsewhere is."""
     from doeff_effect_analyzer import _handler_effects as handler_effects  # the handler reader imports this module
 
-    index: dict[tuple[str, ...], list[_Definition]] = {}
-    chunks: list[bytes] = []
-    loaded: list[tuple[ast.AST, ...]] = []
-    for number, root in enumerate(_direct_definitions(tree.body)):
-        placed = _definitions_under(root, ())
-        definitions = [definition for definition, _ in placed]
-        for position, (definition, here) in enumerate(placed):
-            is_class = isinstance(definition, ast.ClassDef)
-            index.setdefault(here, []).append(
+    placed = _definitions_under(root, ())
+    paths = []
+    for position, (definition, here) in enumerate(placed):
+        is_class = isinstance(definition, ast.ClassDef)
+        paths.append(
+            (
+                here,
                 _Definition(
-                    chunk=number,
                     position=position,
                     is_class=is_class,
                     lines=() if is_class else _definition_lines(definition),
                     params=() if is_class else _definition_params(definition),
-                )
+                ),
             )
-        functions = [node for node in definitions if isinstance(node, FunctionNode)]
-        facts: list[tuple[FunctionNode, _BodyFacts]] = []
-        for function in functions:
-            try:
-                facts.append((function, _body_facts(function)))
-            except Exception:  # noqa: BLE001 — a def the reader cannot read now is read (and fails) when followed, as before
-                continue
-        chunk = _Chunk(
-            definitions=tuple(definitions),
-            body_nodes=tuple((function, _body_nodes(function)) for function in functions),
-            body_facts=tuple(facts),
-            dispatch=handler_effects.read_dispatch(functions),
         )
-        chunks.append(pickle.dumps(chunk, protocol=pickle.HIGHEST_PROTOCOL))
-        loaded.append(chunk.definitions)
-    return _Derived(
-        index=_CachedTree(
-            index={path: tuple(entries) for path, entries in index.items()},
-            spans=tuple(len(chunk) for chunk in chunks),
-        ),
-        chunks=tuple(chunks),
-        definitions=tuple(loaded),
+    functions = [definition for definition, _ in placed if isinstance(definition, FunctionNode)]
+    facts: list[tuple[FunctionNode, _BodyFacts]] = []
+    for function in functions:
+        try:
+            facts.append((function, _body_facts(function)))
+        except Exception:  # noqa: BLE001 — a def the reader cannot read now is read (and fails) when followed, as before
+            continue
+    return _Chunk(
+        definitions=tuple(definition for definition, _ in placed),
+        paths=tuple(paths),
+        body_nodes=tuple((function, _body_nodes(function)) for function in functions),
+        body_facts=tuple(facts),
+        dispatch=handler_effects.read_dispatch(functions),
     )
-
-
-def _build_and_write(place: Path, expanded: _Expanded) -> _ChunkedTree | None:
-    """Build what is derived from the expanded tree, write it as the entry of the macros the
-    expansion used in ``place``, and return the tree to read from in this process (None when what is
-    derived cannot be built — the whole tree is read, as before)."""
-    try:
-        derived = _derived(expanded.tree)
-    except (pickle.PicklingError, RecursionError):
-        return None
-    _write_cached_tree(place, expanded, derived)
-    return _ChunkedTree.built(derived, expanded.tree)
-
-
-def _write_cached_tree(place: Path, expanded: _Expanded, derived: _Derived) -> None:
-    """Write the entry of the macros the expansion used in ``place`` — their record, the index, then
-    the chunks — atomically; a cache that cannot be written only costs the next expansion."""
-    try:
-        place.mkdir(parents=True, exist_ok=True)
-        handle, temporary = tempfile.mkstemp(dir=place, suffix=".tmp")
-        with os.fdopen(handle, "wb") as out:
-            pickle.dump(expanded.macros, out, protocol=pickle.HIGHEST_PROTOCOL)
-            pickle.dump(derived.index, out, protocol=pickle.HIGHEST_PROTOCOL)
-            for chunk in derived.chunks:
-                out.write(chunk)
-        os.replace(temporary, place / _entry_name(expanded.macros))
-    except (OSError, pickle.PicklingError, RecursionError):
-        return
 
 
 def resolve_target(spec: str) -> Any:

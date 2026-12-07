@@ -17,6 +17,7 @@ import inspect
 import pickle
 import re
 import shutil
+import typing
 import sys
 import types
 import uuid
@@ -32,6 +33,7 @@ pytest.importorskip("hy")
 pytest.importorskip("doeff_hy")
 
 from doeff_effect_analyzer import _handler_effects as handler_effects, _hy_expansion as hy_expansion  # noqa: E402
+from doeff_effect_analyzer import _derived_cache as derived_cache  # noqa: E402
 from doeff_effect_analyzer import _program_effects as pe  # noqa: E402
 
 SOURCE = """
@@ -89,8 +91,13 @@ def expansions(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 def entries(cache_dir: Path) -> list[Path]:
     """Every entry of what the reader derives: one directory per source and reader, one entry in it
-    per set of macros used."""
-    return sorted(cache_dir.glob("*/*.pickle"))
+    per set of macros used — a directory of its index and its chunks."""
+    return sorted(index.parent for index in cache_dir.glob("*/*/index.pickle"))
+
+
+def chunk_files(entry: Path) -> list[str]:
+    """The names of the chunk files of an entry (``<number>.pickle``), in their order."""
+    return sorted((path.name for path in entry.glob("*.pickle") if path.name != "index.pickle"), key=lambda name: int(name.split(".")[0]))
 
 
 def expansion_entries(cache_dir: Path) -> list[Path]:
@@ -139,7 +146,7 @@ def two_checkouts(tmp_path: Path, name: str, first: str, second: str) -> TwoChec
     )
 
 
-def compile_file(path: Path) -> "pe._WholeTree | pe._ChunkedTree":
+def compile_file(path: Path) -> "pe._WholeTree | derived_cache._ChunkedTree":
     """Expand the file as the reader does (``_module_source`` reads the text and passes its path)."""
     return pe._compile_hy(path.read_text(encoding="utf-8"), str(path), "m")
 
@@ -355,12 +362,12 @@ def test_an_unreadable_cache_file_is_expanded_again_and_rewritten(
     pe._compile_hy(SOURCE, "/src/m.hy", "m")
     (cached,) = entries(cache_dir)
     (stored,) = expansion_entries(cache_dir)
-    cached.write_bytes(b"not a pickle")
+    (cached / "index.pickle").write_bytes(b"not a pickle")
     stored.write_bytes(b"not a pickle")
     tree = pe._compile_hy(SOURCE, "/src/m.hy", "m")
     assert seen == ["m", "m"]
     assert isinstance(tree.tree, ast.Module)
-    assert pe._read_cached_tree(cached, lambda: tree.tree) is not None
+    assert derived_cache._read_index(cached) is not None
     assert hy_expansion._read_expansion(stored) is not None
 
 
@@ -370,11 +377,11 @@ def test_an_unreadable_derived_entry_is_built_again_from_the_stored_tree(
     seen = expansions(monkeypatch)
     pe._compile_hy(SOURCE, "/src/m.hy", "m")
     (cached,) = entries(cache_dir)
-    cached.write_bytes(b"not a pickle")
+    (cached / "index.pickle").write_bytes(b"not a pickle")
     tree = pe._compile_hy(SOURCE, "/src/m.hy", "m")
     assert seen == ["m"]
     assert isinstance(tree.tree, ast.Module)
-    assert pe._read_cached_tree(cached, lambda: tree.tree) is not None
+    assert derived_cache._read_index(cached) is not None
 
 
 def test_an_observer_sees_only_the_expansions_that_missed_the_cache(cache_dir: Path) -> None:
@@ -456,7 +463,8 @@ def test_a_cached_tree_finds_the_same_def_with_its_body_facts_without_walking(
     walk the module and every def again — and chooses the same def, with the same facts, as
     ``_find_function`` does on the whole tree (nested defs included; the line and the
     parameters decide between candidates)."""
-    written = pe._compile_hy(DEFS, "/src/defs.hy", "defs").tree
+    first = pe._compile_hy(DEFS, "/src/defs.hy", "defs")
+    written = first.tree
     named = functions_named(written)
     qualnames = {qualname for qualname, _ in named}
     assert "outer" in qualnames and nested_in(qualnames, "outer", "inner")
@@ -466,7 +474,7 @@ def test_a_cached_tree_finds_the_same_def_with_its_body_facts_without_walking(
             for params in (pe._definition_params(node), ("other",)):
                 function = function_at(qualname, line=line, params=params)
                 expected = pe._find_function(written, function)
-                assert expected is not None
+                assert expected is not None and first.find(function) is expected
                 facts = pe._body_facts(expected)
                 asked.append((function, ast.dump(expected), sorted(facts.names), sorted(facts.imports)))
     a_new_process()
@@ -498,10 +506,14 @@ def test_a_cached_tree_builds_only_the_definition_it_is_asked_for(cache_dir: Pat
     analysis (0.41–0.45 s of 1.17 s for one closure test), although the reader follows a few
     defs of each module. Finding a def builds only its top-level definition (a nested def
     comes with it, as the same nodes); the whole tree is built only when asked for."""
-    written = pe._compile_hy(TWO, "/src/two.hy", "two").tree
+    first = pe._compile_hy(TWO, "/src/two.hy", "two")
+    written = first.tree
     named = dict(functions_named(written))
     inside_name = nested_in(named, "second_one", "inside")
     inside, outer = named[inside_name], named["second_one"]
+    assert first.find(function_at(inside_name, line=inside.lineno, params=pe._definition_params(inside))) is inside
+    (entry,) = entries(cache_dir)
+    assert chunk_files(entry) == ["1.pickle"]  # the first process wrote only the chunk it asked for
     a_new_process()
     read = pe._compile_hy(TWO, "/src/two.hy", "two")
     found_inside = read.find(function_at(inside_name, line=inside.lineno, params=pe._definition_params(inside)))
@@ -528,7 +540,8 @@ def test_a_cached_tree_brings_what_the_handler_reader_finds_in_a_def(
     although they are a function of its nodes. They are stored with the chunk, and a process that reads
     the chunk finds them where the handler reader looks — the same dispatchers and branches it would
     find by walking, without walking."""
-    written = pe._compile_hy(DISPATCHER, "/src/d.hy", "d").tree
+    first = pe._compile_hy(DISPATCHER, "/src/d.hy", "d")
+    written = first.tree
     named = dict(functions_named(written))
     dispatch = named["dispatch"]
     asked = function_at("dispatch", line=dispatch.lineno, params=pe._definition_params(dispatch))
@@ -539,6 +552,7 @@ def test_a_cached_tree_brings_what_the_handler_reader_finds_in_a_def(
     assert len(expected_clauses) == 2, expected_clauses
     expected_branches = [(ast.dump(branch.at), ast.dump(branch.classes)) for branch in handler_effects._dispatch_of(dispatch).branches]
     assert expected_branches
+    assert first.find(asked) is dispatch  # its chunk is written
     a_new_process()
     read = pe._compile_hy(DISPATCHER, "/src/d.hy", "d")
     found = read.find(asked)
@@ -561,48 +575,114 @@ def test_the_whole_tree_of_a_cached_entry_comes_from_the_expansions_store(
 ) -> None:
     """The entry kept the whole tree beside the chunks, so reading an entry read it twice
     over; ``module_ast`` is the only one who asks for it, and the expansion's store holds it. The entry
-    holds no tree, and asking for it reads the store (not expanding again)."""
+    holds no tree — its index names the chunks of each top-level name, and each chunk is a file of its
+    own — and asking for the tree reads the store (not expanding again)."""
     seen = expansions(monkeypatch)
-    written = pe._compile_hy(TWO, "/src/two.hy", "two").tree
+    first = pe._compile_hy(TWO, "/src/two.hy", "two")
+    written = first.tree
+    for qualname, node in functions_named(written):
+        assert first.find(function_at(qualname, line=node.lineno, params=pe._definition_params(node))) is node
     (entry,) = entries(cache_dir)
-    stored = read_entry(entry)
-    assert sum(len(chunk) for chunk in stored.chunks) == entry.stat().st_size - len(pickle.dumps(stored.macros, protocol=pickle.HIGHEST_PROTOCOL)) - len(pickle.dumps(stored.tree, protocol=pickle.HIGHEST_PROTOCOL))
+    with (entry / "index.pickle").open("rb") as handle:
+        pickle.load(handle)  # the record of the macros
+        index = pickle.load(handle)
+        assert handle.read() == b""
+    assert isinstance(index, derived_cache._TopLevelIndex)
+    assert (index.names["first_one"], index.names["second_one"]) == ((0,), (1,))
+    assert index.count == len(pe._TREE_READING.roots(written))
+    assert chunk_files(entry) == ["0.pickle", "1.pickle"]
     a_new_process()
     read = pe._compile_hy(TWO, "/src/two.hy", "two")
-    assert isinstance(read, pe._ChunkedTree) and read._tree is None
+    assert isinstance(read, derived_cache._ChunkedTree) and read._tree is None
     assert ast.dump(read.tree) == ast.dump(written)
     assert seen == ["two"]
 
 
-def test_an_entry_cut_short_is_not_read(cache_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A chunk shorter than the index says it is would be pickled from the next chunk's bytes; such an entry
-    (a write cut short) is unreadable, and the tree is built again from the store."""
+def derivations(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Count the chunks this process builds, by the name of their top-level definition."""
+    built: list[str] = []
+    real = pe._derive_chunk
+
+    def counting(root: ast.AST) -> pe._Chunk:
+        built.append(pe._TREE_READING.name_of(root))
+        return real(root)
+
+    monkeypatch.setattr(pe, "_derive_chunk", counting)
+    return built
+
+
+def asked_of(tree: ast.Module) -> dict[str, SimpleNamespace]:
+    """The stand-in function of every def and lambda of ``tree``, by its qualname."""
+    return {
+        qualname: function_at(qualname, line=node.lineno, params=pe._definition_params(node))
+        for qualname, node in functions_named(tree)
+    }
+
+
+def test_a_chunk_file_cut_short_is_built_again_on_its_own(cache_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A chunk file cut short (a write cut short, a disk error) is unreadable: that chunk is built again from
+    the stored tree and written again, and no other chunk is built."""
     seen = expansions(monkeypatch)
-    pe._compile_hy(TWO, "/src/two.hy", "two")
+    first = pe._compile_hy(TWO, "/src/two.hy", "two")
+    asked = asked_of(first.tree)
+    for function in asked.values():
+        assert first.find(function) is not None
     (entry,) = entries(cache_dir)
-    entry.write_bytes(entry.read_bytes()[:-10])
+    broken = entry / "1.pickle"
+    broken.write_bytes(broken.read_bytes()[:-10])
     a_new_process()
-    assert pe._read_cached_tree(entry, lambda: ast.Module(body=[], type_ignores=[])) is None
+    assert derived_cache._read_chunk(broken, pe._Chunk) is None
+    built = derivations(monkeypatch)
     read = pe._compile_hy(TWO, "/src/two.hy", "two")
+    assert read.find(asked["first_one"]) is not None
+    assert read.find(asked["second_one"]) is not None
+    assert built == ["second_one"]
     assert seen == ["two"]
-    assert isinstance(read.tree, ast.Module)
-    assert pe._read_cached_tree(entry, lambda: read.tree) is not None
+    assert derived_cache._read_chunk(broken, pe._Chunk) is not None
+
+
+def test_an_index_cut_short_starts_the_entry_again_without_building_a_chunk(
+    cache_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An index cut short is the miss of the entry: the tree is read from the store and a new index is
+    written, but no chunk is built for it — a chunk is built when it is asked for, and one whose file the
+    entry already holds is read from it."""
+    seen = expansions(monkeypatch)
+    first = pe._compile_hy(TWO, "/src/two.hy", "two")
+    asked = asked_of(first.tree)
+    assert first.find(asked["second_one"]) is not None
+    (entry,) = entries(cache_dir)
+    index = entry / "index.pickle"
+    index.write_bytes(index.read_bytes()[:-5])
+    a_new_process()
+    built = derivations(monkeypatch)
+    read = pe._compile_hy(TWO, "/src/two.hy", "two")
+    assert derived_cache._read_index(entry) is not None
+    assert built == []
+    assert read.find(asked["second_one"]) is not None
+    assert built == []  # read from the file the entry holds
+    assert read.find(asked["first_one"]) is not None
+    assert built == ["first_one"]
+    assert seen == ["two"]
+    assert chunk_files(entry) == ["0.pickle", "1.pickle"]
 
 
 def test_the_entry_written_last_is_tried_first(tmp_path: Path) -> None:
     """The other entries of a place are of macros that changed since; reading one only to find that costs
-    a file read."""
+    a file read. An entry is a directory whose index is written last; one without an index is not an entry yet."""
     import os
 
     place = tmp_path / "place"
     place.mkdir()
     for age, name in enumerate(("c", "a", "b")):
-        entry = place / f"{name}.pickle"
-        entry.write_bytes(b"")
-        os.utime(entry, ns=(10**18 - age * 10**9, 10**18 - age * 10**9))
+        (place / name).mkdir()
+        index = place / name / "index.pickle"
+        index.write_bytes(b"")
+        os.utime(index, ns=(10**18 - age * 10**9, 10**18 - age * 10**9))
+    (place / "no-index-yet").mkdir()
     (place / "left-over.tmp").write_bytes(b"")
-    assert [entry.name for entry in pe._entries_newest_first(place)] == ["c.pickle", "a.pickle", "b.pickle"]
-    assert pe._entries_newest_first(tmp_path / "absent") == []
+    assert [entry.name for entry in derived_cache._entries_newest_first(place)] == ["c", "a", "b"]
+    assert derived_cache._entries_newest_first(tmp_path / "absent") == []
 
 
 def test_the_names_a_value_reads_are_those_of_a_walk() -> None:
@@ -631,34 +711,6 @@ def as_the_older_reader_wrote(raw: bytes) -> bytes:
     return pickle.dumps(replace(chunk, body_facts=older_facts), protocol=pickle.HIGHEST_PROTOCOL)
 
 
-@dataclass(frozen=True)
-class StoredEntry:
-    """What one entry file holds, in its order: the record of the macro files, the index, then the
-    pickle of each chunk (``tree.spans`` says how long each is)."""
-
-    macros: object
-    tree: object
-    chunks: tuple[bytes, ...]
-
-
-def read_entry(path: Path) -> StoredEntry:
-    with path.open("rb") as handle:
-        macros, tree = pickle.load(handle), pickle.load(handle)
-        assert isinstance(tree, pe._CachedTree)
-        chunks = tuple(handle.read(span) for span in tree.spans)
-        assert handle.read() == b""
-        return StoredEntry(macros=macros, tree=tree, chunks=chunks)
-
-
-def write_entry(path: Path, entry: StoredEntry) -> None:
-    tree = replace(entry.tree, spans=tuple(len(chunk) for chunk in entry.chunks))
-    with path.open("wb") as handle:
-        pickle.dump(entry.macros, handle, protocol=pickle.HIGHEST_PROTOCOL)
-        pickle.dump(tree, handle, protocol=pickle.HIGHEST_PROTOCOL)
-        for chunk in entry.chunks:
-            handle.write(chunk)
-
-
 def test_an_entry_written_by_another_reader_is_not_read(cache_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The body facts stored with a tree are built by the reader's code.
     #2973 changed ``_BodyFacts.rewraps`` from one first value per local to a tuple of them and
@@ -669,30 +721,35 @@ def test_an_entry_written_by_another_reader_is_not_read(cache_dir: Path, monkeyp
     from the expansion's store (not expanded again) and its facts are this
     reader's."""
     seen = expansions(monkeypatch)
-    reader = pe._reader_digest
-    monkeypatch.setattr(pe, "_reader_digest", lambda: "reader=an older reader")
-    pe._compile_hy(REWRAPPED, "/src/r.hy", "r")
+    reader = derived_cache._reader_digest
+    monkeypatch.setattr(derived_cache, "_reader_digest", lambda: "reader=an older reader")
+    older = pe._compile_hy(REWRAPPED, "/src/r.hy", "r")
+    asked = asked_of(older.tree)["clause"]
+    assert older.find(asked) is not None
     (entry,) = entries(cache_dir)
-    stored = read_entry(entry)
-    assert isinstance(stored.tree, pe._CachedTree)
-    older_chunks = tuple(as_the_older_reader_wrote(raw) for raw in stored.chunks)
-    write_entry(entry, replace(stored, chunks=older_chunks))
+    for name in chunk_files(entry):
+        (entry / name).write_bytes(as_the_older_reader_wrote((entry / name).read_bytes()))
     a_new_process()
-    monkeypatch.setattr(pe, "_reader_digest", reader)
-    pe._compile_hy(REWRAPPED, "/src/r.hy", "r")
+    monkeypatch.setattr(derived_cache, "_reader_digest", reader)
+    read = pe._compile_hy(REWRAPPED, "/src/r.hy", "r")
+    assert read.find(asked) is not None
     assert seen == ["r"]
-    place = pe._hy_cache_place(REWRAPPED, "r")
+    place = derived_cache._hy_cache_place(REWRAPPED, "r")
     assert place is not None
     assert place != entry.parent
-    (path,) = sorted(place.glob("*.pickle"))
-    rewraps = [facts.rewraps for raw in read_entry(path).chunks for _, facts in pickle.loads(raw).body_facts]
+    (path,) = [found for found in entries(cache_dir) if found.parent == place]
+    rewraps = [
+        facts.rewraps
+        for name in chunk_files(path)
+        for _, facts in pickle.loads((path / name).read_bytes()).body_facts
+    ]
     assert rewraps == [{"prog": rewraps[0]["prog"]}], rewraps
     assert isinstance(rewraps[0]["prog"], tuple), rewraps
 
 
 def test_writing_the_cache_entry_is_inside_the_observed_miss(cache_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Building and writing what is cached with the tree (the derived values)
-    is part of the miss the budget subtracts — outside it, a cold cache would count against the test."""
+    """Building and writing what is cached with the tree (the index, and a chunk when it is first asked
+    for) is part of the miss the budget subtracts — outside it, a cold cache would count against the test."""
     import contextlib
 
     inside: list[bool] = []
@@ -706,20 +763,18 @@ def test_writing_the_cache_entry_is_inside_the_observed_miss(cache_dir: Path, mo
         finally:
             state["observing"] = False
 
-    real_derived, real_write = pe._derived, pe._write_cached_tree
-    monkeypatch.setattr(pe, "_derived", lambda tree: inside.append(state["observing"]) or real_derived(tree))
+    real_derive, real_write = pe._derive_chunk, derived_cache._write_file
+    monkeypatch.setattr(pe, "_derive_chunk", lambda root: inside.append(state["observing"]) or real_derive(root))
     monkeypatch.setattr(
-        pe, "_write_cached_tree", lambda *args: inside.append(state["observing"]) or real_write(*args)
+        derived_cache, "_write_file", lambda *args: inside.append(state["observing"]) or real_write(*args)
     )
     stop = pe.observe_expansions(watching)
     try:
-        pe._compile_hy(SOURCE, "/src/w.hy", "w")
+        read = pe._compile_hy(TWO, "/src/w.hy", "w")
+        assert read.find(asked_of(read.tree)["first_one"]) is not None
     finally:
         stop()
-    assert inside == [True, True]
-
-
-ChangeFile = Callable[..., None]
+    assert inside == [True, True, True]  # the index written; the chunk built, then written
 
 
 @pytest.fixture
@@ -745,7 +800,7 @@ def changed_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Ch
 
 def forget_digests() -> None:
     """Forget the digests of the analyzer's own files, so the next key reads them again."""
-    pe._reader_digest.cache_clear()
+    derived_cache._reader_digest.cache_clear()
     hy_expansion._expander_digest.cache_clear()
 
 
@@ -768,7 +823,7 @@ def test_a_changed_reader_expands_nothing_again_and_answers_the_same(
     name = f"tree_reader_{uuid.uuid4().hex[:8]}"
     file = written_file(tmp_path / "checkout", f"{name}.hy", ASKING)
     before = analyzed_from(file, monkeypatch)
-    changed_file(pe)
+    changed_file(derived_cache, "_program_effects.py")
     after = analyzed_from(file, monkeypatch)
     assert seen == [name], "a change of the reader expanded the module again"
     assert the_answer(after) == the_answer(before)
@@ -784,7 +839,7 @@ def test_building_what_a_changed_reader_derives_is_inside_the_observed_miss(
     are paid once per change, like an expansion: the budget subtracts them."""
     watching = mock.Mock(side_effect=contextlib.nullcontext)
     pe._compile_hy(SOURCE, "/src/m.hy", "m")
-    changed_file(pe)
+    changed_file(derived_cache, "_program_effects.py")
     a_new_process()
     stop = pe.observe_expansions(watching)
     try:
@@ -819,7 +874,7 @@ def test_a_changed_module_of_the_reader_builds_what_is_derived_again(
     derived again — and still expands nothing."""
     seen = expansions(monkeypatch)
     pe._compile_hy(SOURCE, "/src/m.hy", "m")
-    changed_file(pe, "_handler_effects.py")
+    changed_file(derived_cache, "_handler_effects.py")
     a_new_process()
     pe._compile_hy(SOURCE, "/src/m.hy", "m")
     assert seen == ["m"]
@@ -832,10 +887,10 @@ def test_the_same_files_of_the_reader_elsewhere_read_the_same_entry(
     """The reader's digest is made of the files' names and contents, not of where they lie: another
     checkout of the same version reads what this one derived."""
     pe._compile_hy(SOURCE, "/src/m.hy", "m")
-    changed_file(pe, None)
+    changed_file(derived_cache, None)
     a_new_process()
     read = pe._compile_hy(SOURCE, "/src/m.hy", "m")
-    assert isinstance(read, pe._ChunkedTree)
+    assert isinstance(read, derived_cache._ChunkedTree)
     assert len(entries(cache_dir)) == 1
 
 
@@ -927,8 +982,8 @@ def test_what_is_derived_is_built_by_code_of_this_package() -> None:
     """Blind A: the derived values are keyed on the reader's digest — every file of this package —
     so the code that builds them (``_derived`` and all it reaches) may lie in any module of the
     package but nowhere else; a helper outside it could change and leave the entries as they were."""
-    assert len(reached(pe._derived)) > 20  # the walk reaches the reader's code (not a vacuous pass)
-    assert foreign_uses(pe._derived) == []
+    assert len(reached(pe._derive_chunk)) > 20  # the walk reaches the reader's code (not a vacuous pass)
+    assert foreign_uses(pe._derive_chunk) == []
 
 
 def a_helper_outside_the_package(node: ast.AST) -> tuple[int, ...]:
@@ -938,7 +993,7 @@ def a_helper_outside_the_package(node: ast.AST) -> tuple[int, ...]:
 def test_a_helper_outside_the_package_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
     """The negative case of the walk above: a helper of ``_derived`` from another module is named."""
     monkeypatch.setattr(pe, "_definition_lines", a_helper_outside_the_package)
-    assert foreign_uses(pe._derived) == [f"{pe.__name__}._definition_lines → {__name__}"]
+    assert foreign_uses(pe._derive_chunk) == [f"{pe.__name__}._definition_lines → {__name__}"]
 
 
 EXPANSION_STORE = frozenset({"_store_expansion", "_stored_expansion", "_read_expansion"})
@@ -1132,3 +1187,208 @@ def test_a_patch_version_update_keeps_the_place_of_the_trees(monkeypatch: pytest
     assert place((3, 14, 3), "t") == place((3, 14, 7), "t")
     assert place((3, 14, 3), "t") != place((3, 15, 0), "t")
     assert place((3, 14, 3), "t") != place((3, 14, 3), "")
+
+
+# --------------------------------------------------------------------------- chunks built when asked for
+
+MANY = """
+(defn alpha [x] (+ x 1))
+(defn beta [y]
+  (defn inner [z] z)
+  (inner y))
+(defn gamma [w] w)
+"""
+
+
+def node_name(node: ast.AST) -> str:
+    return "<lambda>" if isinstance(node, ast.Lambda) else typing.cast(typing.Any, node).name
+
+
+@dataclass(frozen=True)
+class Reads:
+    """The defs whose body facts this process builds, and the defs of each dispatch reading it builds."""
+
+    facts: list[str]
+    dispatched: list[list[str]]
+
+
+def facts_and_dispatch_read(monkeypatch: pytest.MonkeyPatch) -> Reads:
+    """The defs whose body facts and dispatch reading this process builds (by name)."""
+    facts: list[str] = []
+    dispatched: list[list[str]] = []
+    real_facts, real_dispatch = pe._body_facts, handler_effects.read_dispatch
+
+    def counting_facts(function: ast.AST) -> object:
+        facts.append(node_name(function))
+        return real_facts(function)
+
+    def counting_dispatch(functions: Iterable[ast.AST]) -> object:
+        functions = list(functions)
+        dispatched.append([node_name(function) for function in functions])
+        return real_dispatch(functions)
+
+    monkeypatch.setattr(pe, "_body_facts", counting_facts)
+    monkeypatch.setattr(handler_effects, "read_dispatch", counting_dispatch)
+    return Reads(facts=facts, dispatched=dispatched)
+
+
+def test_a_cold_entry_builds_and_writes_only_the_chunk_of_the_definition_asked_for(
+    cache_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cold entry built what is derived from every top-level definition of every module reached — 46.0 s and
+    83.6 s of the two closure tests' cold runs, while the analysis followed half of the chunks. Reaching the
+    module builds nothing; finding ``beta`` builds the facts and the dispatch reading of ``beta`` and the def
+    nested in it, and writes its chunk alone — ``alpha`` and ``gamma`` are neither built nor written."""
+    reads = facts_and_dispatch_read(monkeypatch)
+    facts, dispatched = reads.facts, reads.dispatched
+    read = pe._compile_hy(MANY, "/src/many.hy", "many")
+    assert (facts, dispatched) == ([], [])
+    beta = dict(functions_named(read.tree))["beta"]
+    assert read.find(function_at("beta", line=beta.lineno, params=("y",))) is beta
+    assert "beta" in facts and set(facts) <= {"beta", "inner"}, facts
+    assert dispatched == [["beta", "inner"]], dispatched
+    (entry,) = entries(cache_dir)
+    assert chunk_files(entry) == ["1.pickle"]
+
+
+DUPLICATES = """
+(defn twice [x] x)
+(defn other [y]
+  (defn twice [z] z)
+  (twice y))
+(defn twice [x y]
+  (defn helper [a] a)
+  (helper x))
+(defn twice [x]
+  (defn helper [b] b)
+  (defn helper [c d] c)
+  (helper x))
+(setv twice-lambda (fn [p] p))
+(defclass Holder []
+  (defn twice [self] self))
+"""
+
+
+def placed(node: ast.AST | None) -> str | None:
+    """A def with its place in the source (a def read from a chunk file is another node than the tree's)."""
+    return None if node is None else ast.dump(node, include_attributes=True)
+
+
+def test_the_def_found_among_the_chunks_is_the_one_the_whole_tree_finds(
+    cache_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The index of an entry names the chunks of each top-level name, and a def is chosen among the chunks of
+    its name: with a name defined at the top level three times, defined again inside another def and in a
+    class, with nested defs of one name and a top-level lambda, every def is found — cold (the chunks built
+    as they are asked for) and warm (read from their files) — as ``_find_function`` finds it in the whole tree,
+    for its own line and parameters and for others."""
+    first = pe._compile_hy(DUPLICATES, "/src/dups.hy", "dups")
+    whole = first.tree
+    named = functions_named(whole)
+    assert sum(1 for qualname, _ in named if qualname == "twice") == 3
+    assert {"other.twice", "Holder.twice", "<lambda>"} <= {qualname for qualname, _ in named}
+    asked = [
+        function_at(qualname, line=line, params=params)
+        for qualname, node in named
+        for line in (node.lineno - 1, node.lineno, node.lineno + 1, node.lineno + 4)
+        for params in (pe._definition_params(node), ("other",))
+    ] + [function_at("nowhere", line=1, params=())]
+    expected = [pe._find_function(whole, function) for function in asked]
+    assert [first.find(function) for function in asked] == expected  # the very nodes of the tree, cold
+    a_new_process()
+    read = pe._compile_hy(DUPLICATES, "/src/dups.hy", "dups")
+    assert [placed(read.find(function)) for function in asked] == [placed(node) for node in expected]
+
+
+def test_a_name_no_top_level_definition_has_builds_no_chunk(cache_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A qualname whose first part names no top-level definition is not found, and nothing is built for it."""
+    built = derivations(monkeypatch)
+    read = pe._compile_hy(MANY, "/src/many.hy", "many")
+    assert read.find(function_at("nowhere", line=2, params=("x",))) is None
+    assert read.find(function_at("nowhere.alpha", line=2, params=("x",))) is None
+    assert built == []
+    (entry,) = entries(cache_dir)
+    assert chunk_files(entry) == []
+
+
+def test_an_entry_of_other_macros_or_of_the_older_shape_builds_no_chunk_it_is_not_asked_for(
+    cache_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An index of other macros (the record is not this environment's) and an entry of the shape before v11
+    (one file of the record, the index and every chunk) are the miss of the entry: a new index is written and
+    a chunk is built only when it is asked for."""
+    first = pe._compile_hy(MANY, "/src/many.hy", "many")
+    (entry,) = entries(cache_dir)
+    (entry.parent / f"{entry.name}.pickle").write_bytes(b"an entry of v10")  # the older shape, beside it
+    from doeff_hy_bytecode_guard import _loader_hooks as loader_hooks
+
+    with monkeypatch.context() as other_macros:
+        other_macros.setattr(loader_hooks, "record_is_current_here", lambda record: False)
+        assert derived_cache._read_index(entry) is None
+        assert derived_cache._find_cached_tree(entry.parent, pe._TREE_READING, lambda: first.tree) is None
+    shutil.rmtree(entry)  # the older shape alone is left
+    a_new_process()
+    built = derivations(monkeypatch)
+    read = pe._compile_hy(MANY, "/src/many.hy", "many")
+    assert built == []
+    gamma = dict(functions_named(read.tree))["gamma"]
+    assert read.find(function_at("gamma", line=gamma.lineno, params=("w",))) is gamma
+    assert built == ["gamma"]
+    assert chunk_files(entry) == ["2.pickle"]
+
+
+TWO_ASKS = """
+(require doeff-hy.macros [defk <-])
+(import doeff_core_effects._effects [Ask])
+
+(defk unfollowed [x] {:pre [(: x int)] :post [(: % int)]} (+ x 1))
+
+(defk asks [conv]
+  {:pre [(: conv str)] :post [(: % str)]}
+  (<- who str (Ask "worker"))
+  (+ conv who))
+"""
+
+
+class _Refusing:
+    """``pickle`` as ``derived_cache`` sees it, whose ``dump`` raises ``error`` (the rest is pickle's)."""
+
+    def __init__(self, error: BaseException) -> None:
+        self._error = error
+
+    def dump(self, *_: object, **__: object) -> None:
+        raise self._error
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(pickle, name)
+
+
+@pytest.mark.parametrize("how", ["off", "unwritable", "pickling-error", "recursion-error", "warm"])
+def test_every_way_the_entry_is_not_written_or_read_answers_the_same(
+    how: str, cache_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whether the cache is off, its directory cannot be written, a chunk or an index cannot be pickled
+    (``PicklingError``, ``RecursionError``) or the entry is read warm, the analysis answers what the cold
+    entry answered."""
+    monkeypatch.setenv("DOEFF_HY_CODE_STORE", "off")
+    name = f"tree_ways_{uuid.uuid4().hex[:8]}"
+    file = written_file(tmp_path / "checkout", f"{name}.hy", TWO_ASKS)
+    cold = analyzed_from(file, monkeypatch)
+    assert [use.effect.__name__ for use in cold.effects] == ["Ask"]
+    if how == "off":
+        monkeypatch.setenv("DOEFF_EFFECT_ANALYZER_CACHE", "off")
+    elif how == "unwritable":
+        blocked = tmp_path / "a-file"
+        blocked.write_text("not a directory", encoding="utf-8")
+        monkeypatch.setenv("DOEFF_EFFECT_ANALYZER_CACHE", str(blocked))
+    elif how == "pickling-error":
+        shutil.rmtree(cache_dir)
+        monkeypatch.setattr(derived_cache, "pickle", _Refusing(pickle.PicklingError("refused")))
+    elif how == "recursion-error":
+        shutil.rmtree(cache_dir)
+        monkeypatch.setattr(derived_cache, "pickle", _Refusing(RecursionError("too deep")))
+    again = analyzed_from(file, monkeypatch)
+    assert the_answer(again) == the_answer(cold)
+    if how in ("pickling-error", "recursion-error"):
+        assert all(chunk_files(entry) == [] for entry in entries(cache_dir))
+        assert not list(cache_dir.glob("*/*/*.tmp")), "a temporary file was left"
