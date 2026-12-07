@@ -3,6 +3,7 @@
 import json
 import subprocess
 from pathlib import Path
+from unittest import mock
 
 import pytest
 import yaml
@@ -72,7 +73,15 @@ def test_collection_internals_have_one_owner_with_repo_fixtures(tmp_path: Path) 
     config.write_text(yaml.safe_dump({"rules": [rule]}))
     cases = root / "tests/semgrep/fixtures/doeff_adr"
     result = subprocess.run(
-        ["semgrep", "--test", "--config", str(config), str(cases / "collection_internals.txt")],
+        [
+            "semgrep",
+            "--test",
+            "--metrics=off",
+            "--disable-version-check",
+            "--config",
+            str(config),
+            str(cases / "collection_internals.txt"),
+        ],
         capture_output=True,
         text=True,
         timeout=30,
@@ -98,6 +107,23 @@ def test_collection_internals_have_one_owner_with_repo_fixtures(tmp_path: Path) 
     )
     assert found.returncode == 0, found.stdout + found.stderr
     assert json.loads(found.stdout)["results"] == []
+
+
+def test_collection_internals_semgrep_test_disables_network_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spy = mock.Mock(
+        return_value=subprocess.CompletedProcess(
+            args=["semgrep"], returncode=0, stdout='{"results": []}', stderr=""
+        )
+    )
+    monkeypatch.setattr(subprocess, "run", spy)
+    test_collection_internals_have_one_owner_with_repo_fixtures(tmp_path)
+
+    test_calls = [call.args[0] for call in spy.call_args_list if "--test" in call.args[0]]
+    assert len(test_calls) == 1
+    assert "--metrics=off" in test_calls[0]
+    assert "--disable-version-check" in test_calls[0]
 
 
 def test_empty_hy_files_still_do_not_count_as_collected_for_wiring(

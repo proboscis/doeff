@@ -5,6 +5,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -461,7 +462,15 @@ info = manager.getfixtureinfo(item, function, None)
 item = Function.from_parent(collector, name=name, fixtureinfo=info)
 """)
     result = subprocess.run(
-        ["semgrep", "--test", "--config", str(config), str(fixture)],
+        [
+            "semgrep",
+            "--test",
+            "--metrics=off",
+            "--disable-version-check",
+            "--config",
+            str(config),
+            str(fixture),
+        ],
         capture_output=True,
         text=True,
         timeout=child_deadline,
@@ -469,6 +478,25 @@ item = Function.from_parent(collector, name=name, fixtureinfo=info)
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "All tests passed" in result.stdout + result.stderr
+
+
+def test_pytest_patch_guard_semgrep_test_disables_network_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spy = mock.Mock(
+        return_value=subprocess.CompletedProcess(
+            args=["semgrep"], returncode=0, stdout="1/1: All tests passed\n", stderr=""
+        )
+    )
+    monkeypatch.setattr(subprocess, "run", spy)
+    test_pytest_patch_guard_rejects_mutation_and_accepts_local_cache(
+        tmp_path, CHILD_DEADLINE_SECONDS
+    )
+
+    test_calls = [call.args[0] for call in spy.call_args_list if "--test" in call.args[0]]
+    assert len(test_calls) == 1
+    assert "--metrics=off" in test_calls[0]
+    assert "--disable-version-check" in test_calls[0]
 
 
 def test_unknown_report_wrapper_preserves_module_additions(
