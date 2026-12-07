@@ -106,8 +106,8 @@ PROGRAMS_HY = """\
   (<- r (with-handler [fence-after-tick] (three)))
   r)
 
-;; what it passes given as an argument of the factory: the argument is not bound when the clauses
-;; are read, so the guard is not known
+;; what it passes given as an argument of the factory: the argument is bound to what the call
+;; passes (``Nap``), so the guard is known
 (defhandler fence-of [passable]
   (Tick [] (resume None))
   (EffectBase [] :when (not (isinstance effect passable)) (raise (ValueError "fenced"))))
@@ -229,8 +229,9 @@ def test_the_effects_a_guard_certainly_sends_on_leave_the_handler(
         # Tick is certainly passed; a Nap passes only when its seconds are positive, which the class
         # does not tell, so the clause is taken to answer it.
         ("through_fence_compound", {"Tick"}),
-        # The argument of the factory is not bound when its clauses are read: the guard is not known.
-        ("through_fence_of", set()),
+        # The argument of the factory is bound to what the call passes: the guard is known, and
+        # the ``Nap`` it names is sent on.
+        ("through_fence_of", {"Nap"}),
         # The guard tests a field: the clause is taken to answer every Nap it can receive.
         ("through_long_naps", {"Tick", "Zap"}),
     ],
