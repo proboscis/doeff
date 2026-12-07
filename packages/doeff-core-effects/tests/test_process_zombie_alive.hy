@@ -22,9 +22,6 @@
 (import doeff_core_effects._os_process :as os-process-module)
 (import doeff_core_effects._os_process [os-process-alive stop-for-cancel group-gone-by CancelStop])
 
-(val linux-only (pytest.mark.skipif (!= sys.platform "linux") :reason "reads /proc/<pid>/stat to wait for the zombie state"))
-
-
 (defk wait-zombie [child]
   {:pre [(: child subprocess.Popen)] :post [(: % None)] :tags {:context "process" :role "foundation"}}
   "To wait until the child has ended without reaping it (waitid with WNOWAIT - the child stays a zombie for the test to read)."
@@ -40,7 +37,8 @@
   member)
 
 
-(deftest [linux-only] test-an-unreaped-child-that-ended-is-not-alive
+(deftest test-an-unreaped-child-that-ended-is-not-alive
+  (when (!= sys.platform "linux") (pytest.skip "the zombie state and process group members are read from /proc on Linux"))
   ;; (1) Failure case: signal 0 succeeds for a zombie, so before the fix os-process-alive answered True for a child that had ended.
   (val child (subprocess.Popen ["true"]))
   (try
@@ -70,7 +68,8 @@
   (assert (is (run (os-process-alive 4242)) True)))
 
 
-(deftest [linux-only] test-a-finished-group-of-zombies-is-not-running
+(deftest test-a-finished-group-of-zombies-is-not-running
+  (when (!= sys.platform "linux") (pytest.skip "the zombie state and process group members are read from /proc on Linux"))
   ;; (3) Failure case: the head was reaped and only a zombie is left in its group. Signal 0 to the group succeeds, so before the fix stop-for-cancel sent SIGTERM,
   ;; waited out the grace and answered KILLED.
   (val head (subprocess.Popen ["sleep" "30"] :process-group 0))
@@ -82,7 +81,8 @@
     (finally (.wait member))))
 
 
-(deftest [linux-only] test-a-group-left-with-zombies-at-the-deadline-is-terminated [monkeypatch]
+(deftest test-a-group-left-with-zombies-at-the-deadline-is-terminated [monkeypatch]
+  (when (!= sys.platform "linux") (pytest.skip "the zombie state and process group members are read from /proc on Linux"))
   ;; (3) Failure case: SIGTERM ends the head, the zombie member stays until reaped. Before the fix group-gone-by answered False at the deadline and
   ;; stop-for-cancel sent SIGKILL (KILLED - the daily packages run counted terminated=0, killed=2).
   (val head (subprocess.Popen ["sleep" "30"] :process-group 0))
@@ -99,7 +99,8 @@
       (.wait member))))
 
 
-(deftest [linux-only] test-group-gone-by-answers-true-for-zombies-only
+(deftest test-group-gone-by-answers-true-for-zombies-only
+  (when (!= sys.platform "linux") (pytest.skip "the zombie state and process group members are read from /proc on Linux"))
   ;; (3) group-gone-by alone: the head ended by SIGTERM, a zombie left in the group - gone by the deadline.
   (val head (subprocess.Popen ["sleep" "30"] :process-group 0))
   (val member (run (zombie-in-group head.pid)))
@@ -111,7 +112,8 @@
       (.wait member))))
 
 
-(deftest [linux-only] test-the-group-poll-loop-does-not-walk-members [monkeypatch]
+(deftest test-the-group-poll-loop-does-not-walk-members [monkeypatch]
+  (when (!= sys.platform "linux") (pytest.skip "the zombie state and process group members are read from /proc on Linux"))
   ;; (4) While the GROUP-POLL loop runs (a grandchild that ignores SIGTERM lives 0.4 s more), only signal 0 is asked; the walk of /proc is not called
   ;; once the group empties before the deadline.
   (val walks (mock.Mock :wraps os-process-module.group-has-live-member))
