@@ -596,6 +596,55 @@ def test_a_read_bound_to_values_a_module_holds_is_restored(
     assert tally().unnamed == 0
 
 
+class CountedHeld(rs._Held):
+    """A ``_Held`` as a new process has it, counting how often it indexes every module."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._mut_refreshed = 0
+
+    def _refresh(self) -> None:
+        self._mut_refreshed += 1
+        super()._refresh()
+
+
+def test_the_values_a_module_holds_are_found_by_the_names_kept_without_indexing_every_module(
+    cache_dir: Path, pkg: str, reads: Reads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The names ``_HELD`` gave are kept beside the summaries: another process seeds them and finds
+    # the held values without reading every loaded module.
+    expected = unkept(pkg, monkeypatch, target="held")
+    check(pkg, target="held")
+    assert list((cache_dir / "reads").glob("*/held.pickle"))
+    forget_answers(cache_dir)
+    held = CountedHeld()
+    monkeypatch.setattr(rs, "_HELD", held)
+    reads.restart()
+
+    assert check(pkg, target="held") == expected
+    assert reads["runner.tagged"] == 0
+    assert held._mut_refreshed == 0
+    assert tally().unnamed == 0
+
+
+def test_a_file_of_kept_names_that_does_not_read_finds_the_values_by_indexing(
+    cache_dir: Path, pkg: str, reads: Reads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected = unkept(pkg, monkeypatch, target="held")
+    check(pkg, target="held")
+    [kept] = list((cache_dir / "reads").glob("*/held.pickle"))
+    kept.write_bytes(b"not a pickle")
+    forget_answers(cache_dir)
+    held = CountedHeld()
+    monkeypatch.setattr(rs, "_HELD", held)
+    reads.restart()
+
+    assert check(pkg, target="held") == expected
+    assert reads["runner.tagged"] == 0
+    assert held._mut_refreshed >= 1
+    assert tally().held_corrupt == 1
+
+
 def test_a_value_named_by_its_parts_has_the_identity_it_had(pkg: str) -> None:
     # What another process finds for a portable name is equal, as the reader names it, to the value
     # this process named (a read restored under that name is the read of the value).

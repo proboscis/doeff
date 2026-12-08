@@ -333,19 +333,44 @@ class _Held:
         self._mut_index: dict[int, _HeldAt] = {}  # a cache keyed by the object's id, checked with ``is``
         self._mut_modules: dict[str, _Scanned] = {}
         self._mut_generation: _Generation | None = None
+        # The names ``name_of`` has given in this process (``Session.save`` keeps them, so the next
+        # process finds them by ``seed`` before it indexes every module).
+        self._mut_given: frozenset[_ByName] = frozenset()
 
     def name_of(self, obj: object) -> _ByName | None:
         """To name a value that has no name of its own (a closure, a resource handler, a codec) by
         the place a module holds it, so its read is kept; None when no module holds it."""
         found = self._found(obj)
-        if found is not None:
-            return found
-        now = _generation()
-        if now == self._mut_generation:
-            return None
-        self._refresh()
-        self._mut_generation = now
-        return self._found(obj)
+        if found is None:
+            now = _generation()
+            if now == self._mut_generation:
+                return None
+            self._refresh()
+            self._mut_generation = now
+            found = self._found(obj)
+        if found is not None and found not in self._mut_given:
+            self._mut_given = self._mut_given | {found}
+        return found
+
+    def given(self) -> frozenset[_ByName]:
+        """The names ``name_of`` has given in this process."""
+        return self._mut_given
+
+    def seed(self, names: Iterable[_ByName]) -> None:
+        """To index the objects ``names`` (given in an earlier process) find among the modules loaded
+        now, so ``name_of`` finds them without indexing every module. A name whose module is not
+        loaded is not imported, and one that finds nothing is passed over: ``name_of`` indexes the
+        modules for what it does not find (``_found`` checks each entry with ``is``)."""
+        index = dict(self._mut_index)
+        for name in names:
+            if name.unwrap or name.module not in sys.modules:
+                continue
+            try:
+                value = _named(name)
+            except _Unresolvable:
+                continue
+            index.setdefault(id(value), _HeldAt(value, name))
+        self._mut_index = index
 
     def _found(self, obj: object) -> _ByName | None:
         """To answer from the cache only a name that still finds the object."""
@@ -1450,6 +1475,9 @@ class Tally:
     unwritable: int = 0
     # Analyses set aside because a kept read no longer fit (``Stale``) and read again without the store.
     stale: int = 0
+    # An unreadable file of the names ``_HELD`` gave before (``Session._held_names``): those values
+    # are named by indexing every module instead.
+    held_corrupt: int = 0
 
 
 @dataclass
@@ -1576,6 +1604,8 @@ class Session:
         self._contexts: dict[int, tuple[Mapping[Any, Any], frozenset[_Probe] | None]] = {}
         self._why: dict[tuple[pe._Reader, pe._ReadKey], str] = {}
         self._mut_corrupt: frozenset[str] = frozenset()
+        # The names ``_HELD`` gave in earlier processes (``_held_names``), read once.
+        self._mut_held: frozenset[_ByName] | None = None
         # The reads being read again to give a pending value (``materialize``): one reached again
         # while it is read again has no real value to give.
         self._mut_materializing: dict[tuple[pe._Reader, pe._ReadKey], pe._Facts] = {}
@@ -1597,6 +1627,8 @@ class Session:
         self, reader: pe._Reader, key: pe._ReadKey, function: types.FunctionType, bound: pe._Bound
     ) -> pe._Facts | None:
         """The facts of the read from its summary, when one fits here (else None: it is read)."""
+        if self._mut_held is None:
+            _HELD.seed(self._held_names())
         try:
             name = _portable_read(function, bound)
         except _Unnamed as error:
@@ -1818,6 +1850,7 @@ class Session:
                 )
             )
         if not encoded:
+            self._keep_held_names()
             self._report()
             return
         seeds = frozenset(module for *_, modules, _ in encoded for module in modules)
@@ -1831,9 +1864,41 @@ class Session:
             kept.setdefault(module, {}).setdefault(text, summary)
         for module, reads in kept.items():
             self._write_module(module, reads)
+        self._keep_held_names()
         self._report()
 
     # --- the files
+
+    def _held_names(self) -> frozenset[_ByName]:
+        """The names ``_HELD`` gave in earlier processes (``held.pickle``), read once: what the next
+        restore seeds ``_HELD`` with. No file is none; an unreadable one is counted (``held_corrupt``)
+        and read as none — ``_HELD`` then indexes every module, as it does with no file."""
+        if self._mut_held is not None:
+            return self._mut_held
+        names: frozenset[_ByName] = frozenset()
+        try:
+            with (self.root / "held.pickle").open("rb") as handle:
+                loaded = pickle.load(handle)
+            if isinstance(loaded, frozenset) and all(isinstance(each, _ByName) for each in loaded):
+                names = loaded
+            else:
+                self.tally.held_corrupt += 1
+        except FileNotFoundError:
+            pass
+        except Exception:  # noqa: BLE001 — any unreadable file: the names are found by indexing
+            self.tally.held_corrupt += 1
+        self._mut_held = names
+        return names
+
+    def _keep_held_names(self) -> None:
+        """Add the names ``_HELD`` gave here to ``held.pickle`` (when there are new ones)."""
+        before = self._held_names()
+        names = before | _HELD.given()
+        if names != before:
+            if self._write(self.root / "held.pickle", names):
+                self._mut_held = names
+            else:
+                self.tally.unwritable += 1
 
     def _module_reads(self, module: str) -> _ModuleReads | None:
         """The summaries of ``module``'s reads (None when there is no file, or it does not read)."""
