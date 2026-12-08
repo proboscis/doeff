@@ -299,18 +299,86 @@ fn run_gate_counts(args: GateArgs) -> CliOutcome {
     prod_paths.sort();
     prod_paths.dedup();
 
+    let mut reads = GateReads { paths: prod_paths.len(), ..GateReads::default() };
+    let outcome = judge_gate_counts(&git, &base_commit, thresholds, &counts, &prod_paths, &mut reads);
+    eprintln!("{}", reads);
+    outcome
+}
+
+/// What one counts-mode gate read: written as one line on stderr after the judgment, so a slow land can be traced to its reads.
+#[derive(Default)]
+struct GateReads {
+    /// Production `.hy` paths among `--paths`.
+    paths: usize,
+    /// Changed paths still in the work tree whose base module `counts.json` holds.
+    counts_hits: usize,
+    /// Base blobs read and measured (`<base>:<path>` through `git cat-file --batch`).
+    base_blob_reads: usize,
+    /// Paths of `--paths` that the work tree no longer has (removed, or the source of a rename).
+    removed: usize,
+    /// Removed paths whose base blob was read (a rename source, or a source of what moved into another file).
+    removed_read: usize,
+    /// `git diff -M` runs to find renames.
+    rename_scans: usize,
+}
+
+impl std::fmt::Display for GateReads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "doeff-complexity: gate reads — paths={} counts_hits={} base_blob_reads={} removed={} removed_skipped={} rename_scans={}",
+            self.paths,
+            self.counts_hits,
+            self.base_blob_reads,
+            self.removed,
+            self.removed - self.removed_read,
+            self.rename_scans
+        )
+    }
+}
+
+/// Reads and measures the base blobs of `paths` into `into` (a path `counts.json` holds but the base lacks is left out: the counts are
+/// from an older commit, and judging without that base only adds violations).
+fn load_base_blobs(
+    git: &GitRepo,
+    base_commit: &str,
+    paths: &BTreeSet<String>,
+    removed: &BTreeSet<String>,
+    into: &mut BTreeMap<String, FileMetrics>,
+    reads: &mut GateReads,
+) -> Result<(), String> {
+    for base_path in paths {
+        reads.base_blob_reads += 1;
+        if removed.contains(base_path) {
+            reads.removed_read += 1;
+        }
+        match git.read_blob(&format!("{}:{}", base_commit, base_path)) {
+            FileRead::Present(src) => {
+                into.insert(base_path.clone(), measure_source(base_path, &src)?);
+            }
+            FileRead::Absent => {}
+            FileRead::Unreadable(reason) => return Err(reason),
+        }
+    }
+    Ok(())
+}
+
+fn judge_gate_counts(
+    git: &GitRepo,
+    base_commit: &str,
+    thresholds: charter::Thresholds,
+    counts: &CountsFile,
+    prod_paths: &[String],
+    reads: &mut GateReads,
+) -> CliOutcome {
     if prod_paths.is_empty() {
         return CliOutcome::Pass;
     }
 
     // Measure post-change working tree content for every changed prod .hy path.
     let mut after_files: BTreeMap<String, FileMetrics> = BTreeMap::new();
-    let mut has_missing_on_disk = false;
-    let mut has_new_not_in_counts = false;
-    for path in &prod_paths {
-        if !counts.modules.contains_key(path) {
-            has_new_not_in_counts = true;
-        }
+    let mut removed: BTreeSet<String> = BTreeSet::new();
+    for path in prod_paths {
         match git.read_worktree(path) {
             FileRead::Present(src) => match measure_source(path, &src) {
                 Ok(m) => {
@@ -319,25 +387,31 @@ fn run_gate_counts(args: GateArgs) -> CliOutcome {
                 Err(reason) => return CliOutcome::Unjudgeable(reason),
             },
             FileRead::Absent => {
-                has_missing_on_disk = true;
+                removed.insert(path.clone());
             }
             FileRead::Unreadable(reason) => return CliOutcome::Unjudgeable(reason),
         }
     }
+    reads.removed = removed.len();
 
-    // Detect git renames (-M) only when at least one path is absent on disk or absent from counts.
+    // Detect git renames (-M) only when a file in the work tree is absent from counts: a rename's destination is such a file, so
+    // without one no rename can map an after file to its old path. The scan over the given paths needs a given removed path (a
+    // rename's source); a new file it leaves unmapped is looked up once over all `*.hy`.
+    let new_files: Vec<String> =
+        after_files.keys().filter(|p| !counts.modules.contains_key(*p)).cloned().collect();
     let mut rename_map: BTreeMap<String, String> = BTreeMap::new();
-    if has_new_not_in_counts || has_missing_on_disk {
-        match git.renames_vs_worktree(&base_commit, &prod_paths) {
-            Ok(found) => rename_map = found,
-            Err(reason) => return CliOutcome::Unjudgeable(reason),
+    if !new_files.is_empty() {
+        if !removed.is_empty() {
+            let pathspecs: Vec<String> = removed.iter().chain(new_files.iter()).cloned().collect();
+            reads.rename_scans += 1;
+            match git.renames_vs_worktree(base_commit, &pathspecs) {
+                Ok(found) => rename_map = found,
+                Err(reason) => return CliOutcome::Unjudgeable(reason),
+            }
         }
-        // If a new file was passed without its old path, check all *.hy renames once.
-        let any_unmapped_new = after_files
-            .keys()
-            .any(|p| !counts.modules.contains_key(p) && !rename_map.contains_key(p));
-        if any_unmapped_new {
-            match git.renames_vs_worktree(&base_commit, &[]) {
+        if new_files.iter().any(|p| !rename_map.contains_key(p)) {
+            reads.rename_scans += 1;
+            match git.renames_vs_worktree(base_commit, &[]) {
                 Ok(all_renames) => {
                     for p in after_files.keys() {
                         if let Some(old) = all_renames.get(p) {
@@ -355,49 +429,49 @@ fn run_gate_counts(args: GateArgs) -> CliOutcome {
     for path in after_files.keys() {
         let base_path = rename_map.get(path).unwrap_or(path);
         if let Some(agg) = counts.modules.get(base_path) {
+            reads.counts_hits += 1;
             base_module_wmcs.insert(base_path.clone(), agg.wmc);
         }
     }
 
-    // Decide whether any changed file needs detailed base type/fn comparison.
-    let any_over_fn_or_type = after_files
-        .values()
-        .any(|m| m.fn_max() > thresholds.max_fn_cc || m.type_max() >= thresholds.max_type_wmc);
-
+    let over = |m: &FileMetrics| m.fn_max() > thresholds.max_fn_cc || m.type_max() >= thresholds.max_type_wmc;
     let mut base_files: BTreeMap<String, FileMetrics> = BTreeMap::new();
-    if any_over_fn_or_type {
-        // Load base blobs ONLY for:
-        // (a) the base_path of any after file that has fn_max > F or type_max >= T, AND
-        // (b) any changed path (or rename old path) whose counts entry had fn_max > F or type_max >= T
-        //     (the only files that could possibly supply a deleted fn > F or deleted type >= T).
-        let mut to_load: BTreeSet<String> = BTreeSet::new();
-        for (path, after) in &after_files {
-            if after.fn_max() > thresholds.max_fn_cc || after.type_max() >= thresholds.max_type_wmc
-            {
-                let base_path = rename_map.get(path).unwrap_or(path);
-                if counts.modules.contains_key(base_path) {
-                    to_load.insert(base_path.clone());
-                }
-            }
+    if after_files.values().any(over) {
+        // (a) The base of each after file over F or T: its own functions and types are compared with these.
+        let own: BTreeSet<String> = after_files
+            .iter()
+            .filter(|(_, after)| over(after))
+            .map(|(path, _)| rename_map.get(path).unwrap_or(path).clone())
+            .filter(|base_path| counts.modules.contains_key(base_path))
+            .collect();
+        if let Err(reason) = load_base_blobs(git, base_commit, &own, &removed, &mut base_files, reads) {
+            return CliOutcome::Unjudgeable(reason);
         }
-        for path in prod_paths.iter().chain(rename_map.values()) {
-            if let Some(agg) = counts.modules.get(path) {
-                if agg.fn_max > thresholds.max_fn_cc || agg.type_max >= thresholds.max_type_wmc {
-                    to_load.insert(path.clone());
-                }
-            }
-        }
-
-        for base_path in to_load {
-            match git.read_blob(&format!("{}:{}", base_commit, base_path)) {
-                FileRead::Present(src) => match measure_source(&base_path, &src) {
-                    Ok(m) => {
-                        base_files.insert(base_path, m);
-                    }
-                    Err(reason) => return CliOutcome::Unjudgeable(reason),
-                },
-                FileRead::Absent => {}
-                FileRead::Unreadable(reason) => return CliOutcome::Unjudgeable(reason),
+        // (b) Any other changed path, removed path, or rename source whose counts entry has a function over F or a type at or over T
+        // can only supply a function or type that left its file (the judge's deleted pool). The pool is consulted only for an after
+        // function over F or type at or over T that its own base lacks; without one, those bases change no verdict and are not read
+        // (a land that removes hundreds of files reads none of them).
+        let departed: BTreeSet<String> = prod_paths
+            .iter()
+            .chain(rename_map.values())
+            .filter(|path| !own.contains(*path))
+            .filter(|path| {
+                counts.modules.get(*path).is_some_and(|agg| {
+                    agg.fn_max > thresholds.max_fn_cc || agg.type_max >= thresholds.max_type_wmc
+                })
+            })
+            .cloned()
+            .collect();
+        if !departed.is_empty() && judge::reads_departed(thresholds, &base_files, &after_files, &rename_map) {
+            eprintln!(
+                "charter-gate-note: complexity-hy reads the base of {} more path(s) ({} removed) — a function over {} or a type at or over {} is not in its own base file, so it is matched against what left the other changed files",
+                departed.len(),
+                departed.iter().filter(|p| removed.contains(*p)).count(),
+                thresholds.max_fn_cc,
+                thresholds.max_type_wmc
+            );
+            if let Err(reason) = load_base_blobs(git, base_commit, &departed, &removed, &mut base_files, reads) {
+                return CliOutcome::Unjudgeable(reason);
             }
         }
     }

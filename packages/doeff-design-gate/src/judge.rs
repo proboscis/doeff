@@ -158,13 +158,8 @@ fn module_counts(at: &AtBase, rel: &str, base: Option<&str>) -> Result<Substitut
     SubstituteCounts::parse(&text)
 }
 
-/// The hits of one module of the population, as it is after the change.
-fn judge_module(at: &AtBase, now: &ChangedTree, rel: &str) -> Result<Vec<Hit>, String> {
-    let source = match now.read(rel) {
-        FileRead::Present(text) => text,
-        FileRead::Absent => return Ok(Vec::new()),
-        FileRead::Unreadable(reason) => return Err(reason),
-    };
+/// The hits of one module of the population, as it is after the change (`source`).
+fn judge_module(at: &AtBase, now: &ChangedTree, rel: &str, source: String) -> Result<Vec<Hit>, String> {
     let evidence_rel = evidence::evidence_rel(rel);
     let evidence_text = match now.read(&evidence_rel) {
         FileRead::Present(text) => Some(text),
@@ -259,9 +254,18 @@ pub(crate) fn judge(base: &BaseTree, now: &ChangedTree, declaration: &BaseDeclar
     for rel in paths {
         hits.extend(judge_guarded(&at, now, rel)?);
     }
+    // A module the change removed has no type after the change, so nothing of it can be made or grow: it is judged without reading its
+    // base (a land that removes hundreds of modules reads none of them). What a removal can loosen is still judged: a removed ledger or
+    // approvals file against the base's (judge_guarded above), and a removed evidence file through the module next to it that stays.
+    let mut removed = 0;
     for rel in modules(now, paths, at.decl()) {
-        hits.extend(judge_module(&at, now, &rel)?);
+        match now.read(&rel) {
+            FileRead::Present(source) => hits.extend(judge_module(&at, now, &rel, source)?),
+            FileRead::Absent => removed += 1,
+            FileRead::Unreadable(reason) => return Err(reason),
+        }
     }
+    clock.tally("removed_modules_skipped", removed);
     clock.mark("judge");
     Ok(hits)
 }

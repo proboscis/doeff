@@ -7,7 +7,7 @@
 //! paths). Each object is read once: a second read of the same name is answered from memory. Only `cohesion --include-meso` lists the whole
 //! base (`paths`, one `ls-tree`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -31,6 +31,8 @@ pub(crate) struct BaseTree {
     repo: PathBuf,
     commit: CommitId,
     reader: Batch,
+    /// Files read at the base (each name once — a second read is answered from memory and not counted).
+    blobs_read: Cell<usize>,
 }
 
 /// Where the tree after the change is read: the work tree (the default), the staged index (`--index` — the index `GIT_INDEX_FILE` names, else the repo's), or a
@@ -201,7 +203,7 @@ impl BaseTree {
     pub(crate) fn open(repo: &Path, reference: &str) -> Result<BaseTree, String> {
         let reader = Batch::new();
         let commit = reader.resolve(repo, reference)?;
-        Ok(BaseTree { repo: repo.to_path_buf(), commit, reader })
+        Ok(BaseTree { repo: repo.to_path_buf(), commit, reader, blobs_read: Cell::new(0) })
     }
 
     pub(crate) fn repo(&self) -> &Path {
@@ -210,7 +212,16 @@ impl BaseTree {
 
     /// A file's contents at the base: absent if the base has no such path, unreadable if git fails or the bytes are not UTF-8.
     pub(crate) fn read(&self, rel: &str) -> FileRead {
-        self.reader.read(&self.repo, &format!("{}:{}", self.commit.0, rel), rel, "at the base")
+        let name = format!("{}:{}", self.commit.0, rel);
+        if !self.reader.read.borrow().contains_key(&name) {
+            self.blobs_read.set(self.blobs_read.get() + 1);
+        }
+        self.reader.read(&self.repo, &name, rel, "at the base")
+    }
+
+    /// How many files the run read at the base (`--timings` and the refusal line report it).
+    pub(crate) fn blobs_read(&self) -> usize {
+        self.blobs_read.get()
     }
 
     /// The files under the dir `dir` of the base (`""` for the root), in path order, read from the tree objects under it through the batch (empty if the base has no

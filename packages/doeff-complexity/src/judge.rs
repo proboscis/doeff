@@ -110,6 +110,77 @@ impl fmt::Display for Violation {
     }
 }
 
+/// `(logical_path, owner, name)` of a function.
+type FnKey = (String, String, String);
+
+/// The CCs of the base files' functions by key, highest first.
+fn base_fn_groups(base_files: &BTreeMap<String, FileMetrics>) -> BTreeMap<FnKey, Vec<usize>> {
+    let mut base_groups: BTreeMap<FnKey, Vec<usize>> = BTreeMap::new();
+    for (base_path, bf) in base_files {
+        for func in &bf.fns {
+            base_groups
+                .entry((base_path.clone(), func.owner.clone(), func.name.clone()))
+                .or_default()
+                .push(func.cc);
+        }
+    }
+    for list in base_groups.values_mut() {
+        list.sort_by(|a, b| b.cmp(a));
+    }
+    base_groups
+}
+
+/// The after files' functions by key under their logical (pre-rename) path, highest CC first.
+fn after_fn_groups<'a>(
+    after_files: &'a BTreeMap<String, FileMetrics>,
+    rename_map: &BTreeMap<String, String>,
+) -> BTreeMap<FnKey, Vec<(String, &'a FnMetric)>> {
+    let mut after_groups: BTreeMap<FnKey, Vec<(String, &FnMetric)>> = BTreeMap::new();
+    for (path, after) in after_files {
+        let logical = rename_map.get(path).unwrap_or(path).clone();
+        for func in &after.fns {
+            after_groups
+                .entry((logical.clone(), func.owner.clone(), func.name.clone()))
+                .or_default()
+                .push((path.clone(), func));
+        }
+    }
+    for list in after_groups.values_mut() {
+        list.sort_by(|a, b| b.1.cc.cmp(&a.1.cc).then_with(|| a.1.line.cmp(&b.1.line)));
+    }
+    after_groups
+}
+
+/// Whether `judge_changes` would consult the functions and types that left their files (its deleted pool and deleted types):
+/// true when an after file holds a function over F that does not pair with one of the same key in its own base file, or a type
+/// at or over T that its own base file lacks.
+///
+/// `own_base_files` must hold the base of every after file that has a function over F or a type at or over T (keyed by its
+/// logical path). Every other base file — a removed file, a rename source of a file under the limits, a changed file under the
+/// limits — only feeds that pool: its keys never pair with an after file over the limits. So when this returns false, judging
+/// without those files gives exactly the violations judging with them gives, and the gate need not read them.
+pub fn reads_departed(
+    thresholds: Thresholds,
+    own_base_files: &BTreeMap<String, FileMetrics>,
+    after_files: &BTreeMap<String, FileMetrics>,
+    rename_map: &BTreeMap<String, String>,
+) -> bool {
+    let added_type_over = after_files.iter().any(|(path, after)| {
+        let base_types = own_base_files.get(rename_map.get(path).unwrap_or(path)).map(|bf| &bf.types);
+        after.types.iter().any(|(name, &wmc)| {
+            wmc >= thresholds.max_type_wmc && !base_types.is_some_and(|types| types.contains_key(name))
+        })
+    });
+    if added_type_over {
+        return true;
+    }
+    let base_groups = base_fn_groups(own_base_files);
+    after_fn_groups(after_files, rename_map).iter().any(|(key, as_)| {
+        let paired = base_groups.get(key).map_or(0, Vec::len);
+        as_.get(paired).is_some_and(|(_, af)| af.cc > thresholds.max_fn_cc)
+    })
+}
+
 /// Judges changed Hy files against `thresholds` using base module WMCs, loaded base file metrics,
 /// after file metrics, and git rename mappings (`new_path -> old_path`).
 pub fn judge_changes(
@@ -238,33 +309,8 @@ pub fn judge_changes(
         }
     }
 
-    type FnKey = (String, String, String); // (logical_path, owner, name)
-    let mut base_groups: BTreeMap<FnKey, Vec<usize>> = BTreeMap::new();
-    for (base_path, bf) in base_files {
-        for func in &bf.fns {
-            base_groups
-                .entry((base_path.clone(), func.owner.clone(), func.name.clone()))
-                .or_default()
-                .push(func.cc);
-        }
-    }
-    for list in base_groups.values_mut() {
-        list.sort_by(|a, b| b.cmp(a));
-    }
-
-    let mut after_groups: BTreeMap<FnKey, Vec<(String, &FnMetric)>> = BTreeMap::new();
-    for (path, after) in after_files {
-        let logical = rename_map.get(path).unwrap_or(path).clone();
-        for func in &after.fns {
-            after_groups
-                .entry((logical.clone(), func.owner.clone(), func.name.clone()))
-                .or_default()
-                .push((path.clone(), func));
-        }
-    }
-    for list in after_groups.values_mut() {
-        list.sort_by(|a, b| b.1.cc.cmp(&a.1.cc).then_with(|| a.1.line.cmp(&b.1.line)));
-    }
+    let base_groups = base_fn_groups(base_files);
+    let after_groups = after_fn_groups(after_files, rename_map);
 
     let mut all_keys: BTreeSet<FnKey> = BTreeSet::new();
     all_keys.extend(base_groups.keys().cloned());

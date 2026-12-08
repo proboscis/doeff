@@ -319,3 +319,47 @@ fn timings_writes_the_stages_on_stderr() {
     }
     assert!(timings["total_ms"].is_number(), "{}", line);
 }
+
+/// A land that removes many modules of the population judges them without reading their base (a removed module has no type after
+/// the change, so nothing of it can be made or grow): no object of a removed path is asked at the base, `--timings` reports the
+/// files read at the base and the removed modules skipped, and the refusal line ends with the same counts. A changed module next to
+/// the removals is refused as before, and a changed path that is a directory cannot be judged.
+#[test]
+fn removed_modules_are_judged_without_reading_their_base() {
+    let gone: Vec<(String, String)> =
+        (0..120).map(|i| (format!("app/gone/m{}/gone_{}.hy", i % 7, i), format!("(defrecord Gone{}\n  (#^ str card))\n", i))).collect();
+    let mut files: Vec<(&str, &str)> = gone.iter().map(|(r, t)| (r.as_str(), t.as_str())).collect();
+    files.push((LENDING_REL, LENDING));
+    let dir = base(&files);
+    let root = dir.path();
+    for (rel, _) in &gone {
+        std::fs::remove_file(root.join(rel)).unwrap();
+    }
+    let removed: Vec<&str> = gone.iter().map(|(r, _)| r.as_str()).collect();
+
+    let logs = tempfile::TempDir::new().unwrap();
+    let bin = counting_git(logs.path());
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let (code, out) = gate(root, &["--timings"], &[("PATH", Path::new(&path))], &removed);
+    assert_eq!(code, 0, "removing modules makes no type: {}", out);
+    let asked = std::fs::read_to_string(logs.path().join("asked")).unwrap();
+    let read_removed: Vec<&str> = asked.lines().filter(|name| name.contains("app/gone/")).collect();
+    assert!(read_removed.is_empty(), "the base of removed modules was read: {:?}", read_removed);
+    let line = out.lines().find(|l| l.starts_with("{\"stages_ms\"")).unwrap_or_else(|| panic!("no timings line: {}", out));
+    let timings: serde_json::Value = serde_json::from_str(line).unwrap();
+    assert_eq!(timings["reads"]["removed_modules_skipped"], 120, "{}", line);
+    let blobs = timings["reads"]["base_blob_reads"].as_u64().unwrap_or_else(|| panic!("no base_blob_reads: {}", line));
+    assert!(blobs <= 3, "only pyproject.toml, the declaration, and the approvals are read at the base: {}", line);
+
+    write(root, LENDING_REL, &grown());
+    let mut paths = removed.clone();
+    paths.push(LENDING_REL);
+    let (code, out) = gate(root, &[], &[], &paths);
+    refused_for_the_seventh_field(code, &out);
+    assert!(out.contains("the change is refused (base_blob_reads=") && out.contains("removed_modules_skipped=120)"), "{}", out);
+
+    std::fs::create_dir_all(root.join("app/core/dir.hy")).unwrap();
+    paths.push("app/core/dir.hy");
+    let (code, out) = gate(root, &[], &[], &paths);
+    assert_eq!(code, 2, "a changed path that is a directory cannot be judged: {}", out);
+}

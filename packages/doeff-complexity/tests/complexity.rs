@@ -462,3 +462,166 @@ fn symlinks_are_not_double_counted_in_count_or_rev() {
     assert!(parsed.modules.contains_key("pkg/real.hy"));
     assert!(!parsed.modules.contains_key("pkg/alias.hy"));
 }
+
+/// A `git` first on PATH that logs each process it starts (its first argument) to `<dir>/started` and what `cat-file --batch` is
+/// asked to `<dir>/asked`.
+#[cfg(unix)]
+fn counting_git(dir: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let real = Command::new("sh").args(["-c", "command -v git"]).output().unwrap();
+    let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\necho \"$1\" >> '{log}/started'\nif [ \"$1\" = cat-file ]; then tee -a '{log}/asked' | '{real}' \"$@\"; else exec '{real}' \"$@\"; fi\n",
+        log = dir.display(),
+        real = real
+    );
+    fs::write(bin.join("git"), script).unwrap();
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+/// Runs the gate with the counting git first on PATH: (exit code, stdout, stderr, processes started, objects asked).
+#[cfg(unix)]
+fn counted_gate(root: &Path, args: &[&str]) -> (i32, String, String, Vec<String>, Vec<String>) {
+    let logs = TempDir::new().unwrap();
+    let wrapper = counting_git(logs.path());
+    let path = format!("{}:{}", wrapper.display(), std::env::var("PATH").unwrap());
+    let out = Command::new(bin()).args(args).env("PATH", path).current_dir(root).output().unwrap();
+    let lines = |name: &str| -> Vec<String> {
+        fs::read_to_string(logs.path().join(name)).unwrap_or_default().lines().map(str::to_string).collect()
+    };
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+        lines("started"),
+        lines("asked"),
+    )
+}
+
+/// A base with 40 files that each hold a function over F (pkg/gone_<i>.hy, function gone-<i>-heavy CC 30 — counts.json marks each as
+/// a possible source of a moved function) and pkg/keep.hy with its own function over F (keep-heavy CC 30), so any change to keep.hy
+/// asks for the detailed comparison. Returns (dir, base sha, counts path).
+fn removal_fixture() -> (TempDir, String, String) {
+    let dir = init_repo(DEFAULT_CHARTER);
+    let root = dir.path();
+    for i in 0..40 {
+        write_file(
+            root,
+            &format!("pkg/gone_{}.hy", i),
+            &format!("{}{}", hy_fn(&format!("gone-{}-heavy", i), 30), hy_fn(&format!("gone-{}-small", i), 3)),
+        );
+    }
+    write_file(root, "pkg/keep.hy", &format!("{}{}", hy_fn("keep-heavy", 30), hy_fn("keep-small", 2)));
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "base"]);
+    let base = git(root, &["rev-parse", "HEAD"]);
+    let counts = root.join(".counts.json").to_str().unwrap().to_string();
+    assert_eq!(run_cmd(root, &["count", "--out", &counts]).0, 0);
+    (dir, base, counts)
+}
+
+fn remove_gone(root: &Path) -> Vec<String> {
+    let removed: Vec<String> = (0..40).map(|i| format!("pkg/gone_{}.hy", i)).collect();
+    for rel in &removed {
+        fs::remove_file(root.join(rel)).unwrap();
+    }
+    removed
+}
+
+/// A land that removes many files and changes one file over the limits reads only the changed file's base —
+/// not the removed files' (nothing was added that a removed function could be the source of), and runs no `git diff -M` (no file
+/// is new, so nothing can be a rename's destination).
+#[cfg(unix)]
+#[test]
+fn removed_files_are_not_read_when_nothing_moved_out_of_them() {
+    let (dir, base, counts) = removal_fixture();
+    let root = dir.path();
+    let removed = remove_gone(root);
+    write_file(root, "pkg/keep.hy", &format!("{}{}", hy_fn("keep-heavy", 30), hy_fn("keep-small", 3)));
+    let mut args = vec!["gate", "--base", &base, "--counts", &counts, "--paths", "pkg/keep.hy"];
+    args.extend(removed.iter().map(String::as_str));
+    let (rc, out, err, started, asked) = counted_gate(root, &args);
+    assert_eq!(rc, 0, "stdout: {} stderr: {}", out, err);
+    let read_removed: Vec<&String> = asked.iter().filter(|name| name.contains(":pkg/gone_")).collect();
+    assert!(read_removed.is_empty(), "removed files' base was read: {:?}", read_removed);
+    assert!(asked.iter().any(|name| name.ends_with(":pkg/keep.hy")), "keep.hy's base must be read: {:?}", asked);
+    assert!(!started.iter().any(|p| p == "diff"), "no rename scan without a new file: {:?}", started);
+    assert!(
+        err.contains("paths=41 counts_hits=1 base_blob_reads=1 removed=40 removed_skipped=40 rename_scans=0"),
+        "stderr: {}",
+        err
+    );
+    assert!(!err.contains("charter-gate-note:"), "stderr: {}", err);
+}
+
+/// What a removal can hide is still judged: a function moved out of a removed file into a changed file is matched against the
+/// removed file's base (the gate says so with a `charter-gate-note:` line before reading), so moving it keeps passing and growing
+/// it while moving it is refused; a new function over F with no source is refused as before.
+#[cfg(unix)]
+#[test]
+fn a_function_moved_out_of_a_removed_file_is_still_matched_and_additions_are_still_refused() {
+    let (dir, base, counts) = removal_fixture();
+    let root = dir.path();
+    let removed = remove_gone(root);
+    let with_paths = |extra: &[String]| -> Vec<String> {
+        let mut args: Vec<String> =
+            ["gate", "--base", &base, "--counts", &counts, "--paths", "pkg/keep.hy"].iter().map(|s| s.to_string()).collect();
+        args.extend(extra.iter().cloned());
+        args
+    };
+    let keep = format!("{}{}", hy_fn("keep-heavy", 30), hy_fn("keep-small", 2));
+
+    // Moved as it was (CC 30 -> 30): pass, the removed files are read once to find its source.
+    write_file(root, "pkg/keep.hy", &format!("{}{}", keep, hy_fn("gone-7-heavy", 30)));
+    let args = with_paths(&removed);
+    let (rc, out, err, _, asked) = counted_gate(root, &args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(rc, 0, "a moved function must pass: stdout: {} stderr: {}", out, err);
+    assert!(asked.iter().any(|name| name.ends_with(":pkg/gone_7.hy")), "the source must be read: {:?}", asked);
+    assert!(err.contains("charter-gate-note: complexity-hy reads the base of 40 more path(s) (40 removed)"), "stderr: {}", err);
+    assert!(err.contains("base_blob_reads=41 removed=40 removed_skipped=0"), "stderr: {}", err);
+
+    // Grown while moved (30 -> 31): refused against the removed file's function.
+    write_file(root, "pkg/keep.hy", &format!("{}{}", keep, hy_fn("gone-7-heavy", 31)));
+    let (rc, out, _) = run_cmd(root, &args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(rc, 1, "a grown moved function must be refused: {}", out);
+    assert!(out.contains("gone-7-heavy: 30 -> 31"), "stdout: {}", out);
+
+    // A new function over F and no removed file passed: refused from 0.
+    write_file(root, "pkg/keep.hy", &format!("{}{}", keep, hy_fn("brand-new", 26)));
+    let args = with_paths(&[]);
+    let (rc, out, _) = run_cmd(root, &args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(rc, 1, "a new function over F must be refused: {}", out);
+    assert!(out.contains("brand-new: 0 -> 26"), "stdout: {}", out);
+}
+
+/// The ways a run cannot judge stay exit 2 when the change removes files: counts.json missing, a base that names no commit, and a
+/// changed path that is a directory in the work tree.
+#[test]
+fn removals_do_not_hide_inputs_that_cannot_be_read() {
+    let (dir, base, counts) = removal_fixture();
+    let root = dir.path();
+    let removed = remove_gone(root);
+    let mut paths: Vec<&str> = removed.iter().map(String::as_str).collect();
+    paths.push("pkg/keep.hy");
+
+    let missing = root.join("no-such-counts.json");
+    let mut args = vec!["gate", "--base", &base, "--counts", missing.to_str().unwrap(), "--paths"];
+    args.extend(paths.iter().copied());
+    let (rc, _, err) = run_cmd(root, &args);
+    assert_eq!(rc, 2, "missing counts must exit 2: {}", err);
+    assert!(err.contains("cannot read counts file"), "stderr: {}", err);
+
+    let mut args = vec!["gate", "--base", "no-such-commit", "--counts", &counts, "--paths"];
+    args.extend(paths.iter().copied());
+    let (rc, _, err) = run_cmd(root, &args);
+    assert_eq!(rc, 2, "a base that names no commit must exit 2: {}", err);
+
+    fs::create_dir_all(root.join("pkg/dir.hy")).unwrap();
+    let mut args = vec!["gate", "--base", &base, "--counts", &counts, "--paths", "pkg/dir.hy"];
+    args.extend(paths.iter().copied());
+    let (rc, _, err) = run_cmd(root, &args);
+    assert_eq!(rc, 2, "a changed path that is a directory must exit 2: {}", err);
+}

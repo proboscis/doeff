@@ -14,7 +14,8 @@
 //! (`srp_review_required`, `triggers`). DOEFF217 (LCOM4 rose) refuses by default; `--disable DOEFF217` keeps it to the facts (the way back without a pin change).
 //!
 //! `--timings` writes the milliseconds of the run's stages (open, the declaration's listing, reading and parsing, facts, the ledgers' load, judging, output) as one JSON
-//! object on stderr after the outcome (src/timings.rs).
+//! object on stderr after the outcome (src/timings.rs), with `reads`: the files read at the base (`base_blob_reads`) and the modules of the population the change
+//! removed, judged without reading their base (`removed_modules_skipped`). The refusal line of the text format ends with the same two counts.
 //!
 //! `doeff-design-gate cohesion …` writes the EntityCohesionIR measures (k_fn, LCOM4 + TCC, k_mod / k_mod*, carrier branches, ResponsibilitySpec) of files or of
 //! the changed paths as one JSON object (src/cohesion.rs) — facts only, read from the source alone.
@@ -104,14 +105,19 @@ fn exit_code(verdict: &Verdict) -> ExitCode {
     }
 }
 
-fn write_text(verdict: &Verdict) {
+fn write_text(verdict: &Verdict, clock: &Clock) {
     match verdict {
         Verdict::Pass => {}
         Verdict::Reject(hits) => {
             for hit in hits {
                 println!("{}: {} {} — {}", hit.rel, hit.rule, hit.detail, hit.reason);
             }
-            println!("doeff-design-gate: {} hit(s) — the change is refused", hits.len());
+            println!(
+                "doeff-design-gate: {} hit(s) — the change is refused (base_blob_reads={} removed_modules_skipped={})",
+                hits.len(),
+                clock.tallied("base_blob_reads"),
+                clock.tallied("removed_modules_skipped")
+            );
         }
         Verdict::Unjudgeable(reason) => eprintln!("doeff-design-gate: cannot judge — {}", reason),
     }
@@ -198,21 +204,27 @@ fn run(args: Args, lcom4: Lcom4, clock: &Clock) -> (Verdict, Vec<Fact>) {
         Ok(base) => base,
         Err(reason) => return (Verdict::Unjudgeable(reason), Vec::new()),
     };
-    let now = match git::ChangedTree::open(&base, args.source) {
+    let outcome = judge_at(&base, args, lcom4, clock);
+    clock.tally("base_blob_reads", base.blobs_read());
+    outcome
+}
+
+fn judge_at(base: &git::BaseTree, args: Args, lcom4: Lcom4, clock: &Clock) -> (Verdict, Vec<Fact>) {
+    let now = match git::ChangedTree::open(base, args.source) {
         Ok(now) => now,
         Err(reason) => return (Verdict::Unjudgeable(reason), Vec::new()),
     };
     clock.mark("open");
-    let declaration = match declaration::at_base(&base, clock) {
+    let declaration = match declaration::at_base(base, clock) {
         Ok(declaration) => declaration,
         Err(reason) => return (Verdict::Unjudgeable(reason), Vec::new()),
     };
-    let facts = match facts::facts(&base, &now, &declaration.decl, &args.paths) {
+    let facts = match facts::facts(base, &now, &declaration.decl, &args.paths) {
         Ok(facts) => facts,
         Err(reason) => return (Verdict::Unjudgeable(reason), Vec::new()),
     };
     clock.mark("facts");
-    let verdict = match judge::judge(&base, &now, &declaration, &args.paths, clock) {
+    let verdict = match judge::judge(base, &now, &declaration, &args.paths, clock) {
         Ok(mut hits) => {
             if lcom4 == Lcom4::Refuses {
                 hits.extend(facts::lcom4_hits(&facts));
@@ -242,7 +254,7 @@ fn main() -> ExitCode {
         Err(reason) => (Verdict::Unjudgeable(reason), Vec::new(), Format::Text, Timings::Kept),
     };
     match format {
-        Format::Text => write_text(&verdict),
+        Format::Text => write_text(&verdict, &clock),
         Format::Json => write_json(&verdict, &facts, false),
         Format::JsonClassified => write_json(&verdict, &facts, true),
     }
