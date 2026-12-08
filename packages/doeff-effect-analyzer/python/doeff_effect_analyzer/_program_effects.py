@@ -1586,16 +1586,21 @@ class _Valued:
 
 
 def is_value_record(value: object) -> bool:
-    """Whether ``value`` is an instance of a frozen dataclass that compares by its fields."""
+    """Whether ``value`` is an instance of a frozen dataclass that compares by its fields — made
+    so by ``dataclass(frozen=True)``, or by its own ``__eq__`` and a ``__setattr__`` that refuses
+    (``defrecord`` writes them itself)."""
     if isinstance(value, type) or not dataclasses.is_dataclass(value):
         return False
-    params = type(value).__dataclass_params__  # type: ignore[attr-defined]
-    return bool(params.frozen and params.eq)
+    cls = type(value)
+    params = cls.__dataclass_params__  # type: ignore[attr-defined]
+    if params.frozen and params.eq:
+        return True
+    return cls.__eq__ is not object.__eq__ and cls.__setattr__ is not object.__setattr__
 
 
 def _valued_of(value: object) -> "_Valued | None":
-    """``value`` compared by value when it is a hashable frozen record or tuple, else None."""
-    if type(value) is not tuple and not is_value_record(value):
+    """``value`` compared by value when it is a hashable frozen record, tuple or frozenset, else None."""
+    if type(value) not in (tuple, frozenset) and not is_value_record(value):
         return None
     try:
         hash(value)

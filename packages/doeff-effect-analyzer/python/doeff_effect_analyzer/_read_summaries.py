@@ -164,6 +164,14 @@ class _Seq:
 
 
 @dataclass(frozen=True)
+class _SetOf:
+    """A frozenset by the portable names of its items, in the order of their ``repr`` (a set's
+    own order differs between processes)."""
+
+    items: tuple["_Portable", ...]
+
+
+@dataclass(frozen=True)
 class _SlotOf:
     """A class's slot descriptor (``Cls.attr`` of a class with ``__slots__``)."""
 
@@ -173,7 +181,18 @@ class _SlotOf:
 
 # The portable identity of a bound value (what names a read across processes).
 _Portable = (
-    _ByName | None | _InstanceOf | _FieldOf | _OneOf | _WrittenId | _Received | pe._Literal | _Struct | _Seq | _SlotOf
+    _ByName
+    | None
+    | _InstanceOf
+    | _FieldOf
+    | _OneOf
+    | _WrittenId
+    | _Received
+    | pe._Literal
+    | _Struct
+    | _Seq
+    | _SetOf
+    | _SlotOf
 )
 
 
@@ -314,6 +333,8 @@ def _by_value(value: object) -> _Portable:
     try:
         if type(value) is tuple:
             return _Seq(tuple(_portable(each) for each in value))  # type: ignore[union-attr]
+        if type(value) is frozenset:
+            return _SetOf(tuple(sorted((_portable(each) for each in value), key=repr)))  # type: ignore[union-attr]
         if pe.is_value_record(value):
             return _Struct(
                 _required(_name(type(value))),
@@ -398,6 +419,8 @@ def _value_here(portable: _Portable) -> object:
             return pe._literal_value(key)
         case _Seq(items=items):
             return tuple(_value_here(each) for each in items)
+        case _SetOf(items=items):
+            return frozenset(_value_here(each) for each in items)
         case _Struct(cls=cls, fields=fields):
             return _rebuilt(_named(cls), {name: _value_here(each) for name, each in fields})
         case _SlotOf(cls=cls, attr=attr):
@@ -841,7 +864,7 @@ def _names_in(portable: _Portable) -> tuple[_ByName, ...]:
             return tuple(name for _, each in bindings for name in _names_in(each))
         case _Struct(cls=cls, fields=fields):
             return (cls, *(name for _, each in fields for name in _names_in(each)))
-        case _Seq(items=items):
+        case _Seq(items=items) | _SetOf(items=items):
             return tuple(name for each in items for name in _names_in(each))
         case _SlotOf(cls=cls):
             return (cls,)

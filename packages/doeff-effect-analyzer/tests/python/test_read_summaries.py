@@ -137,7 +137,7 @@ from {pkg}.handlers import two_clauses
 from {pkg}.leaf import leaf
 from {pkg}.other import other
 from {pkg}.runner import nest, picks, runs, tagged
-from {pkg}.specs import SPECS, Slotted
+from {pkg}.specs import SEALED, SPECS, Slotted
 
 TABLE = {"program": other}
 
@@ -169,7 +169,7 @@ def constants():
 
 @do
 def records():
-    yield tagged(SPECS[1], (SPECS[0], Slotted.name))
+    yield tagged(SPECS[1], (SPECS[0], Slotted.name, SEALED[0]))
 
 
 @do
@@ -192,7 +192,26 @@ class Slotted:
     name: str
 
 
+@dataclass(eq=False)
+class Sealed:
+    # frozen by hand, as doeff-hy's defrecord writes it at runtime
+    name: str
+    tags: frozenset
+
+    def __eq__(self, other):
+        return type(other) is Sealed and (self.name, self.tags) == (other.name, other.tags)
+
+    def __hash__(self):
+        return hash((self.name, self.tags))
+
+    def __setattr__(self, name, value):
+        if name in self.__dict__:
+            raise AttributeError(name)
+        object.__setattr__(self, name, value)
+
+
 SPECS = (Spec("a", 1), Spec("b", 2))
+SEALED = (Sealed("s", frozenset({"x", "y"})),)
 """
 
 FILES = {
