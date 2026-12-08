@@ -66,6 +66,7 @@ from dataclasses import dataclass
 from types import FunctionType, MappingProxyType
 from typing import Any
 
+from doeff_effect_analyzer._body_walk import _body_kinds, _body_nodes, _children_of
 from doeff_effect_analyzer._program_effects import (
     UNBOUND,
     AllTest,
@@ -89,11 +90,9 @@ from doeff_effect_analyzer._program_effects import (
     Unresolved,
     _bind_expression,
     declared_builders,
-    _body_nodes,
     _Bound,
     _bound_operand,
     _call_bindings,
-    _children_of,
     _do_decorator,
     _Facts,
     _function_of,
@@ -554,7 +553,7 @@ def _nested_functions(parent: FunctionNode) -> Iterator[FunctionNode]:
     at most one, or when each is a statement of the body itself; any other layout is walked breadth-first as above
     (building what a changed module's entry holds, this walk was the largest part of the dispatch
     reading)."""
-    listed = [node for node in _body_nodes(parent) if isinstance(node, FunctionNode)]
+    listed = [node for node in _body_kinds(parent).scopes if not isinstance(node, ast.ClassDef)]
     statements = () if isinstance(parent, ast.Lambda) else {id(statement) for statement in parent.body}
     if len(listed) < 2 or all(id(node) in statements for node in listed):
         yield from listed
@@ -576,13 +575,8 @@ def _effect_param(node: FunctionNode) -> str | None:
     # The tests of the body's ifs and the subjects of its matches are listed once and asked of each parameter in
     # turn: a def takes many parameters and has a long body, and asking the body for each of them was most of the
     # dispatch reading of a changed module.
-    tests: list[ast.expr] = []
-    subjects: list[ast.expr] = []
-    for child in _body_nodes(node):
-        if isinstance(child, (ast.If, ast.IfExp)):
-            tests.append(child.test)
-        elif isinstance(child, ast.Match):
-            subjects.append(child.subject)
+    kinds = _body_kinds(node)
+    tests, subjects = kinds.tests, kinds.subjects
     for param in positional:
         if any(_isinstance_target(test, param) is not None for test in tests):
             return param

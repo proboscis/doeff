@@ -11,6 +11,7 @@ already lists. Each one gives what the long way gave; these tests compare them w
 import argparse
 import ast
 import asyncio.tasks
+import contextlib
 import dataclasses
 import inspect
 import pickle
@@ -21,6 +22,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from doeff_effect_analyzer import _body_walk as body_walk
 from doeff_effect_analyzer import _handler_effects as handler_effects
 from doeff_effect_analyzer import _derived_cache as derived_cache
 from doeff_effect_analyzer import _program_effects as pe
@@ -109,14 +111,18 @@ def preorder_by_iter_child_nodes(function: ast.AST) -> list[ast.AST]:
     return listed
 
 
+LEAVES = (ast.expr_context, ast.operator, ast.boolop, ast.unaryop, ast.cmpop)
+
+
 def test_a_body_is_listed_in_the_order_ast_iter_child_nodes_gives() -> None:
     """The walk reads the fields of each node's class itself; the nodes, and their order, are those of the walk
-    through ``ast.iter_child_nodes`` — in every def and lambda of the corpus."""
+    through ``ast.iter_child_nodes`` without the leaves nothing asks for (the contexts and the operators) — in every
+    def and lambda of the corpus."""
     checked = 0
     for name, tree in corpus():
         for function in functions_of(tree):
-            expected = preorder_by_iter_child_nodes(function)
-            found = pe._walk_body_nodes(function)
+            expected = [node for node in preorder_by_iter_child_nodes(function) if not isinstance(node, LEAVES)]
+            found = body_walk._walk_body_nodes(function)
             assert len(found) == len(expected), name
             assert all(a is b for a, b in zip(found, expected, strict=True)), name
             checked += 1
@@ -130,7 +136,7 @@ def test_the_nodes_the_facts_are_read_from_are_every_node_that_binds() -> None:
     asked = 0
     for name, tree in corpus():
         for node in ast.walk(tree):
-            if type(node) in pe._BINDING_NODES and not (isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Store)):
+            if type(node) in body_walk._BINDING_NODES and not (isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Store)):
                 continue
             asked += 1
             assert pe._bound_names(node) == set(), (name, node)
@@ -141,23 +147,168 @@ def test_the_nodes_the_facts_are_read_from_are_every_node_that_binds() -> None:
     assert asked > 50_000  # the corpus has what to ask (not a vacuous pass)
 
 
-def test_a_class_of_node_left_out_of_the_gate_is_found(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_stored_name_binds_itself_and_nothing_else() -> None:
+    """``_read_body_facts`` takes a stored name without asking the helpers: each of them gives nothing for it but its
+    own name, in every stored name of the corpus (a rule added to a helper for a name is found here)."""
+    asked = 0
+    for name, tree in corpus():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                asked += 1
+                assert pe._bound_names(node) == {node.id}, (name, node.id)
+                assert pe._import_bindings(node) == {}, (name, node.id)
+                assert pe._assignments(node) == (), (name, node.id)
+                assert pe._unpacked_places(node) == (), (name, node.id)
+    assert asked > 1_000  # the corpus has what to ask (not a vacuous pass)
+
+
+def forget_kinds() -> None:
+    """Forget what the sort made of each class of node and of each body (the gate was changed)."""
+    body_walk._ROLES.clear()
+    body_walk._BODY_KINDS.clear()
+
+
+@contextlib.contextmanager
+def binding_gate(nodes: frozenset[type]) -> Iterator[None]:
+    """``nodes`` as the gate of the facts, as the sort reads it, and the one before it again after."""
+    saved = body_walk._BINDING_NODES
+    body_walk._BINDING_NODES = nodes
+    forget_kinds()
+    try:
+        yield
+    finally:
+        body_walk._BINDING_NODES = saved
+        forget_kinds()
+
+
+def test_a_class_of_node_left_out_of_the_gate_is_found() -> None:
     """The negative case of the check above: without ``ast.Assign`` in the gate, nodes of that class give
     something and the check says so."""
-    monkeypatch.setattr(pe, "_BINDING_NODES", pe._BINDING_NODES - {ast.Assign})
-    with pytest.raises(AssertionError):
+    with binding_gate(body_walk._BINDING_NODES - {ast.Assign}), pytest.raises(AssertionError):
         test_the_nodes_the_facts_are_read_from_are_every_node_that_binds()
 
 
-def test_the_facts_read_from_the_gated_nodes_are_those_read_from_every_node(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_facts_read_from_the_gated_nodes_are_those_read_from_every_node() -> None:
     """The facts of every def and lambda of the corpus are the same whether the helpers are asked of the nodes of
     the gate only or of all of them (the facts hold the very nodes of the tree, so they compare by identity)."""
     trees = list(corpus())
     gated = [[pe._read_body_facts(function) for function in functions_of(tree)] for _, tree in trees]
-    monkeypatch.setattr(pe, "_BINDING_NODES", every_node_class())
-    everything = [[pe._read_body_facts(function) for function in functions_of(tree)] for _, tree in trees]
+    with binding_gate(every_node_class()):
+        everything = [[pe._read_body_facts(function) for function in functions_of(tree)] for _, tree in trees]
     assert gated == everything
     assert sum(len(facts) for facts in gated) > 800
+
+
+def test_the_kinds_the_walk_sorts_are_those_found_in_the_list_afterwards() -> None:
+    """The scopes, the binding nodes, the if tests and the match subjects are the ones asking the whole list of the
+    body finds, in the list's order — whether the walk sorted them as it listed, or they were sorted from a list
+    a cache entry gave."""
+    shapes = 0
+    for name, tree in corpus():
+        for function in functions_of(tree):
+            nodes, walked = body_walk._walk_body(function)
+            assert walked == body_walk._sort_kinds(nodes), name
+            assert walked.scopes == tuple(n for n in nodes if isinstance(n, (*FUNCTIONS, ast.ClassDef))), name
+            assert walked.tests == tuple(n.test for n in nodes if isinstance(n, (ast.If, ast.IfExp))), name
+            assert walked.subjects == tuple(n.subject for n in nodes if isinstance(n, ast.Match)), name
+            assert walked.bindings == tuple(
+                n
+                for n in nodes
+                if type(n) in body_walk._BINDING_NODES and not (isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Store))
+            ), name
+            shapes += bool(walked.scopes) + bool(walked.bindings) + bool(walked.tests) + bool(walked.subjects)
+    assert shapes > 1_000  # all four kinds are in the corpus (not a vacuous pass)
+
+
+def test_a_body_whose_list_came_from_an_entry_is_sorted_when_a_reader_asks() -> None:
+    """A def whose nodes were placed in the memo from a chunk (``adopt``) has no kinds; the first reader that asks
+    gets them sorted from the list, and the same answer as a def the walk listed."""
+    for name, tree in corpus():
+        for function in functions_of(tree):
+            nodes, walked = body_walk._walk_body(function)
+            body_walk._BODY_NODES[id(function)] = (function, nodes)
+            body_walk._BODY_KINDS.pop(id(function), None)
+            assert body_walk._body_kinds(function) == walked, name
+
+
+def annotation_parts(annotation: object) -> set[object]:
+    """The classes an ``_field_types`` annotation is made of: ``list[ast.cmpop]`` is ``{ast.cmpop}``, ``str | None``
+    is ``{str, NoneType}``."""
+    arguments = typing.get_args(annotation)
+    if not arguments:
+        return {annotation}
+    return {part for argument in arguments for part in annotation_parts(argument)}
+
+
+def test_the_fields_a_walk_leaves_out_hold_no_node_a_reader_asks_for() -> None:
+    """``_LEAF_FIELDS`` hold only a context or an operator, and ``_PLAIN_FIELDS`` only a name, a number or a flag —
+    in every class of node ``ast`` declares (its ``_field_types``) — so leaving them out leaves out no other node."""
+    leaf_types = {ast.expr_context, ast.operator, ast.boolop, ast.unaryop, ast.cmpop}
+    plain_types = {str, int, bool, type(None)}
+    checked = 0
+    for kind in every_node_class():
+        types_of = getattr(kind, "_field_types", None)
+        if types_of is None:
+            pytest.skip("this Python does not declare the field types of ast")
+        for name in body_walk._LEAF_FIELDS & set(kind._fields):
+            assert annotation_parts(types_of[name]) <= leaf_types, (kind, name)
+            checked += 1
+        for name in body_walk._PLAIN_FIELDS & set(kind._fields):
+            assert annotation_parts(types_of[name]) <= plain_types, (kind, name)
+            checked += 1
+    assert checked > 40
+
+
+def without_leaves(value: object) -> object:
+    """``value`` as plain data, a node as what ``ast.dump`` says of it, and the leaves not listed (the contexts and
+    the operators) left out of every list the answers hold — the nodes of a body, and the regions of a dispatch's
+    branches, which are cut from that list. A node's own fields are as they were: ``node.ctx`` and ``node.op`` stay."""
+    if isinstance(value, ast.AST):
+        return ast.dump(value)
+    if isinstance(value, (list, tuple)):
+        return [without_leaves(item) for item in value if not isinstance(item, LEAVES)]
+    if isinstance(value, (set, frozenset)):
+        return sorted(repr(without_leaves(item)) for item in value)
+    if isinstance(value, dict):
+        return {key: without_leaves(item) for key, item in value.items()}
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return (type(value).__name__, [without_leaves(getattr(value, f.name)) for f in dataclasses.fields(value)])
+    return repr(value)
+
+
+def test_no_reader_changes_its_answer_when_the_leaves_are_listed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The facts and the dispatch reading of every def of the corpus, and the chunks built from them, are the same
+    when the walk lists the contexts and the operators too, except that the lists hold those leaves — no reader of
+    the lists asks for them. (The corpus is parsed again by each ``corpus()``, so the answers hold different node
+    objects: they are compared by what they are, not by identity.)"""
+
+    def read() -> list[object]:
+        return [
+            without_leaves((name, chunk.paths, chunk.body_facts, chunk.dispatch, chunk.body_nodes))
+            for name, tree in corpus()
+            for chunk in chunks_of(tree)
+        ]
+
+    def forget_walks() -> None:
+        body_walk._NODE_FIELDS.clear()
+        body_walk._REVERSED_FIELDS.clear()
+        body_walk._BODY_NODES.clear()
+        pe._BODY_FACTS.clear()
+        handler_effects._CLAUSE_FUNCTIONS.clear()
+        handler_effects._DISPATCHES.clear()
+        forget_kinds()
+
+    lean = read()
+    monkeypatch.setattr(body_walk, "_LEAF_FIELDS", frozenset())
+    monkeypatch.setattr(body_walk, "_LEFT_OUT_FIELDS", body_walk._PLAIN_FIELDS)
+    forget_walks()
+    try:
+        full = read()
+    finally:
+        monkeypatch.undo()
+        forget_walks()
+    assert lean == full
+    assert len(lean) > 100
 
 
 def chunks_of(tree: ast.Module) -> list[pe._Chunk]:

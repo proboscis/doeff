@@ -83,6 +83,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, TypeGuard, TypeVar
 
 from doeff_effect_analyzer import _derived_cache as derived_cache
+from doeff_effect_analyzer._body_walk import _BODY_NODES, _body_kinds, _body_nodes, _children_of
 from doeff_effect_analyzer._hy_expansion import _expansion
 
 if TYPE_CHECKING:
@@ -992,11 +993,11 @@ _TREE_READING = _TreeReading()
 def _members_of(definition: ast.AST) -> list[ast.AST]:
     """The defs, classes and lambdas written directly in the body of a def, a lambda or a class (not
     in another one nested in it), in the order ``_direct_definitions`` finds them. A def's body is listed
-    for the chunk anyway (``_body_nodes`` — what the reader walks), so they are taken from that list
-    and the body is not walked a second time."""
+    for the chunk anyway (``_body_nodes`` — what the reader walks), so they are the ``scopes`` the walk of the
+    body sorted out, and the body is not read a second time."""
     if isinstance(definition, ast.ClassDef):
         return list(_direct_definitions(definition.body))
-    return [node for node in _body_nodes(definition) if isinstance(node, _SCOPE_NODES)]
+    return list(_body_kinds(definition).scopes)
 
 
 def _definitions_under(definition: ast.AST, path: tuple[str, ...]) -> list[tuple[ast.AST, tuple[str, ...]]]:
@@ -2048,7 +2049,15 @@ def _names_read(value: ast.expr) -> frozenset[str]:
     cached = _NAMES_READ.get(id(value))
     if cached is not None and cached[0] is value:
         return cached[1]
-    names = frozenset(node.id for node in ast.walk(value) if isinstance(node, ast.Name))
+    found: set[str] = set()
+    pending: list[ast.AST] = [value]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Name):
+            found.add(node.id)
+        else:
+            pending.extend(_children_of(node))
+    names = frozenset(found)
     _NAMES_READ[id(value)] = (value, names)
     return names
 
@@ -2259,64 +2268,6 @@ class _Facts:
     optional_effects: frozenset[type] = frozenset()
 
 
-_BODY_NODES: dict[int, tuple[ast.AST, tuple[ast.AST, ...]]] = {}
-
-
-def _body_nodes(function: FunctionNode) -> tuple[ast.AST, ...]:
-    """Nodes of the function body, not descending into nested functions/classes/lambdas.
-
-    Listed once per def node: the reader and the handler reader walk the same bodies many
-    times over (every call followed, every clause read), and the tree never changes.
-    """
-    cached = _BODY_NODES.get(id(function))
-    if cached is not None and cached[0] is function:
-        return cached[1]
-    nodes = _walk_body_nodes(function)
-    _BODY_NODES[id(function)] = (function, nodes)
-    return nodes
-
-
-_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-
-# The fields of each class of node, as ``ast.iter_fields`` reads them; kept per class so that a walk does not ask a
-# generator for each node (``_children_of``).
-_NODE_FIELDS: dict[type, tuple[str, ...]] = {}
-
-
-def _children_of(node: ast.AST) -> list[ast.AST]:
-    """The child nodes of ``node``, the ones ``ast.iter_child_nodes`` yields and in its order, read from the
-    fields of the node's class directly: the reader walks the nodes of every def of every module whose derived
-    values are built, and asking a generator for each node costs more than reading its fields."""
-    kind = type(node)
-    fields = _NODE_FIELDS.get(kind)
-    if fields is None:
-        fields = _NODE_FIELDS[kind] = tuple(kind._fields)
-    children: list[ast.AST] = []
-    for name in fields:
-        value = getattr(node, name, None)
-        if isinstance(value, ast.AST):
-            children.append(value)
-        elif isinstance(value, list):
-            children.extend(item for item in value if isinstance(item, ast.AST))
-    return children
-
-
-def _walk_body_nodes(function: FunctionNode) -> tuple[ast.AST, ...]:
-    """Walk the body depth-first in source order (the order ``_body_nodes`` keeps)."""
-    body: list[ast.AST] = (
-        [function.body] if isinstance(function, ast.Lambda) else list(function.body)
-    )
-    listed: list[ast.AST] = []
-    stack: list[ast.AST] = body[::-1]
-    while stack:
-        node = stack.pop()
-        listed.append(node)
-        if isinstance(node, _SCOPE_NODES):
-            continue
-        stack.extend(reversed(_children_of(node)))
-    return tuple(listed)
-
-
 def _positional_params(function: FunctionNode) -> list[str]:
     """Positional parameter names, in order (``self`` first for a method)."""
     return [arg.arg for arg in (*function.args.posonlyargs, *function.args.args)]
@@ -2420,30 +2371,6 @@ def _body_facts(function: FunctionNode) -> _BodyFacts:
     return facts
 
 
-# The classes of node the facts of a body are read from: what ``_bound_names``, ``_import_bindings``, ``_assignments``
-# and ``_unpacked_places`` find, and the loops and defs ``_read_body_facts`` takes by their class, are in nodes of
-# these classes and no others — and of a name, only one that is stored. Most nodes of a body (calls, attributes,
-# constants, names that are read) are none of them and are not asked at all — asking each one five questions was
-# two thirds of building the facts of a changed module. A test asks the helpers of the nodes of every
-# other class in real sources, so a rule added for another class cannot slip by.
-_BINDING_NODES = frozenset(
-    {
-        ast.Name,
-        ast.FunctionDef,
-        ast.AsyncFunctionDef,
-        ast.ClassDef,
-        ast.Import,
-        ast.ImportFrom,
-        ast.Assign,
-        ast.NamedExpr,
-        ast.AnnAssign,
-        ast.For,
-        ast.AsyncFor,
-        ast.MatchClass,
-    }
-)
-
-
 def _read_body_facts(function: FunctionNode) -> _BodyFacts:
     """Walk the body once and collect what it binds (parameters, assignments, loops, defs)."""
     arguments = function.args
@@ -2459,9 +2386,10 @@ def _read_body_facts(function: FunctionNode) -> _BodyFacts:
     places: list[_Unpacked] = []
     row_places: list[_Unpacked] = []
     captures: list[tuple[str, _Captured]] = []
-    for node in _body_nodes(function):
+    for node in _body_kinds(function).bindings:
         kind = type(node)
-        if kind not in _BINDING_NODES or (kind is ast.Name and not isinstance(node.ctx, ast.Store)):
+        if kind is ast.Name:  # a stored name binds itself and nothing else (the helpers below give nothing more)
+            names.add(node.id)
             continue
         if kind is ast.MatchClass:
             captures.extend(_captured_names(node))
