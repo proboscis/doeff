@@ -138,10 +138,17 @@ from {pkg}.handlers import two_clauses
 from {pkg}.leaf import leaf
 from {pkg}.other import other
 from {pkg}.runner import nest, picks, runs, tagged
-from {pkg}.specs import ALIASES, DATED, MAPPING, SEALED, SPECS, Frozen, Slotted, Spec
+from {pkg}.specs import ALIASES, CLOSING, DATED, MAPPING, POOL, SEALED, SPECS, Frozen, Row, Slotted, Spec
 
-# The list makes the dict unhashable: no value names it, and no name does.
-TABLE = {"program": other, "unnamed": []}
+
+
+class Box:
+    pass
+
+
+# The list makes the dict unhashable: no value names it, and, an instance's attribute, no module holds it.
+BOX = Box()
+BOX.table = {"program": other, "unnamed": []}
 
 
 @do
@@ -152,7 +159,7 @@ def body():
 
 @do
 def uses_table():
-    yield picks(TABLE)
+    yield picks(BOX.table)
 
 
 @do
@@ -182,6 +189,11 @@ def looping():
 @do
 def mappings():
     yield tagged(MAPPING, (Frozen({"k": SPECS[0]}), ALIASES, Spec.named, DATED))
+
+
+@do
+def held():
+    yield tagged(POOL, (CLOSING, Row.CODEC.decode))
 """
 
 SPECS_PY = """\
@@ -252,6 +264,34 @@ SEALED = (Sealed("s", frozenset({"x", "y"})),)
 MAPPING = {"first": SPECS[0], "second": (1, "two")}
 ALIASES = (int | None, list[int])
 DATED = (Kind.LINK, datetime.date(2026, 12, 8), datetime.timedelta(seconds=90), datetime.timezone.utc)
+
+
+class Pool:
+    # a resource handler: compared by identity, found again only as the global that holds it
+    pass
+
+
+class Codec:
+    # a codec kept on the class it decodes, as doeff-hy's row_codec_of keeps it
+    def decode(self, value):
+        return value
+
+
+def closing(tag):
+    def close(value):
+        return (tag, value)
+
+    return close
+
+
+@dataclass(frozen=True)
+class Row:
+    name: str
+
+
+Row.CODEC = Codec()
+POOL = Pool()
+CLOSING = closing("done")  # a closure: its qualname has <locals>
 """
 
 FILES = {
@@ -455,7 +495,7 @@ def test_a_binding_without_a_name_reads_again_only_the_reads_it_is_in(
     reads.restart()
 
     assert check(pkg) == expected
-    # picks(TABLE) binds a dict (with a list in it) no name finds: read every time, and uses_table, whose call holds it, too.
+    # picks(BOX.table) binds a dict (with a list in it) no name finds: read every time, and uses_table, whose call holds it, too.
     assert reads["runner.picks"] >= 1
     assert reads["jobs.uses_table"] >= 1
     assert reads["jobs.job"] == 0 and reads["leaf.leaf"] == 0
@@ -541,6 +581,21 @@ def test_a_read_bound_to_mappings_aliases_and_methods_is_restored(
     assert tally().unnamed == 0
 
 
+def test_a_read_bound_to_values_a_module_holds_is_restored(
+    cache_dir: Path, pkg: str, reads: Reads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A resource handler, a closure and a codec's bound method have no name of their own: each is
+    # named by the module's global or the class attribute that holds it, and found there again.
+    expected = unkept(pkg, monkeypatch, target="held")
+    check(pkg, target="held")
+    forget_answers(cache_dir)
+    reads.restart()
+
+    assert check(pkg, target="held") == expected
+    assert reads["runner.tagged"] == 0
+    assert tally().unnamed == 0
+
+
 def test_a_value_named_by_its_parts_has_the_identity_it_had(pkg: str) -> None:
     # What another process finds for a portable name is equal, as the reader names it, to the value
     # this process named (a read restored under that name is the read of the value).
@@ -553,6 +608,9 @@ def test_a_value_named_by_its_parts_has_the_identity_it_had(pkg: str) -> None:
         specs.Spec.named,
         *specs.DATED,
         pe.ReceivedEffect(effects.Ping),
+        specs.POOL,
+        specs.CLOSING,
+        specs.Row.CODEC.decode,
     )
     for value in values:
         assert rs._identity_here(rs._portable(value)) == pe._identity(value), value

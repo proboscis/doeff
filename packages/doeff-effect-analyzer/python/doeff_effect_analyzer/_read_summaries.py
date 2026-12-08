@@ -285,7 +285,120 @@ def _name(obj: object) -> _ByName | None:
             published = getattr(published, part, None)
         if published is not None and pe._function_of(published) is obj:
             return _ByName(obj.__module__, obj.__qualname__, unwrap=True)
+    held = _HELD.name_of(obj)
+    if held is not None:
+        return held
     raise _Unnamed(f"{type(obj).__module__}.{type(obj).__qualname__}")
+
+
+@dataclass(frozen=True)
+class _HeldAt:
+    """An object a module holds and the name that finds it there (one entry of ``_Held``'s cache)."""
+
+    value: object
+    name: _ByName
+
+
+@dataclass(frozen=True)
+class _Scanned:
+    """A module or a class ``_Held`` has indexed, with the size of its namespace then (a namespace
+    that grew or shrank is indexed again)."""
+
+    owner: object
+    size: int
+
+
+class _Held:
+    """Where a loaded module holds an object: a module's global (``module:name``) or an attribute of
+    a class the module defines (``module:Cls.attr``) -- the name ``_named`` finds it by again. It is
+    looked up by the object itself (``is``); on a miss the modules and classes whose namespace changed
+    since are indexed again, and an object still missing is not looked for again until one changes."""
+
+    def __init__(self) -> None:
+        self._mut_index: dict[int, _HeldAt] = {}  # a cache keyed by the object's id, checked with ``is``
+        self._mut_modules: dict[str, _Scanned] = {}
+        self._mut_classes: dict[int, _Scanned] = {}
+        self._mut_missing: dict[int, object] = {}  # objects no module held at the last refresh
+
+    def name_of(self, obj: object) -> _ByName | None:
+        """To name a value that has no name of its own (a closure, a resource handler, a codec) by
+        the place a module holds it, so its read is kept; None when no module holds it."""
+        found = self._found(obj)
+        if found is not None:
+            return found
+        if self._mut_missing.get(id(obj)) is obj:
+            return None
+        if self._refresh():
+            self._mut_missing = {}
+            found = self._found(obj)
+            if found is not None:
+                return found
+        self._mut_missing = {**self._mut_missing, id(obj): obj}
+        return None
+
+    def _found(self, obj: object) -> _ByName | None:
+        """To answer from the cache only a name that still finds the object."""
+        entry = self._mut_index.get(id(obj))
+        if entry is None or entry.value is not obj:
+            return None
+        try:
+            return entry.name if _named(entry.name) is obj else None
+        except _Unresolvable:
+            return None
+
+    def _refresh(self) -> bool:
+        """To index the namespaces that are new or changed since the last refresh; whether any was."""
+        index = dict(self._mut_index)
+        modules = dict(self._mut_modules)
+        classes = dict(self._mut_classes)
+        changed = False
+        for module_name, module in list(sys.modules.items()):
+            held = getattr(module, "__dict__", None)
+            if not isinstance(module, types.ModuleType) or not isinstance(held, dict):
+                continue
+            known = modules.get(module_name)
+            if known is None or known.owner is not module or known.size != len(held):
+                changed = True
+                modules[module_name] = _Scanned(module, len(held))
+                for entry in _module_entries(module_name, held):
+                    index.setdefault(id(entry.value), entry)
+                for cls in _classes_defined(module_name, held):
+                    classes[id(cls)] = _Scanned(cls, len(vars(cls)))
+                    for entry in _class_entries(module_name, cls):
+                        index.setdefault(id(entry.value), entry)
+        for key, known in list(classes.items()):
+            cls = typing.cast(type, known.owner)
+            if len(vars(cls)) != known.size:
+                changed = True
+                classes[key] = _Scanned(cls, len(vars(cls)))
+                for entry in _class_entries(cls.__module__, cls):
+                    index.setdefault(id(entry.value), entry)
+        self._mut_index, self._mut_modules, self._mut_classes = index, modules, classes
+        return changed
+
+
+def _module_entries(module_name: str, held: dict[str, object]) -> Iterator[_HeldAt]:
+    """To list what a module holds under its own globals (``_Held``)."""
+    for name, value in list(held.items()):
+        if isinstance(name, str) and not name.startswith("__"):
+            yield _HeldAt(value, _ByName(module_name, name))
+
+
+def _classes_defined(module_name: str, held: dict[str, object]) -> Iterator[type]:
+    """To list the classes a module defines under their own name (whose attributes ``_Held`` indexes)."""
+    for name, value in list(held.items()):
+        if isinstance(value, type) and value.__module__ == module_name and value.__qualname__ == name:
+            yield value
+
+
+def _class_entries(module_name: str, cls: type) -> Iterator[_HeldAt]:
+    """To list a class's own attributes that getattr finds as they are (not a descriptor's product)."""
+    for attr, each in list(vars(cls).items()):
+        if isinstance(attr, str) and not attr.startswith("__") and getattr(cls, attr, _MISSING) is each:
+            yield _HeldAt(each, _ByName(module_name, f"{cls.__qualname__}.{attr}"))
+
+
+_HELD = _Held()
 
 
 def _named(name: _ByName | None) -> object:
