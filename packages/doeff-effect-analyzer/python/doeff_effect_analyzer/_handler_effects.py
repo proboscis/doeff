@@ -105,6 +105,7 @@ from doeff_effect_analyzer._program_effects import (
     _location_of,
     _no_carrier,
     _NO_BINDINGS,
+    _handler_probed,
     _passed_arguments,
     _passes_declaration,
     _positional_params,
@@ -118,6 +119,7 @@ from doeff_effect_analyzer._program_effects import (
     bindings_for,
     pass_through,
     qualified_name,
+    read_emits,
     resolve_target,
     supplied_declarations,
 )
@@ -185,6 +187,7 @@ def _analyze_handler(
         return _with_optional(_decide(read, declared), optional)
     reading = _READING.get()
     reading_key = function if not bound.bindings else (function, bound.key)
+    _handler_probed(function, None, again=reading_key in reading)
     if reading_key in reading:
         return _installed_again(
             label,
@@ -881,9 +884,14 @@ def _emits_read_later(
             if answer is None:
                 token = _READING.set(reading)
                 try:
-                    facts = _Facts()
-                    reader.collect(region, scope, filename, facts, generator=True)
-                    answer = _report_facts(reader, facts, label=label)
+
+                    def emitted() -> ProgramEffects:
+                        """The clause's region read and walked (what it performs)."""
+                        facts = _Facts()
+                        reader.collect(region, scope, filename, facts, generator=True)
+                        return _report_facts(reader, facts, label=label)
+
+                    answer = read_emits(emitted)
                 finally:
                     _READING.reset(token)
             return answer
@@ -975,6 +983,7 @@ def _inline_handler(
     # it forever (each handler is read with a fresh reader) — at the second visit it is the
     # handler being read.
     reading = _READING.get()
+    _handler_probed(node, scope.module, again=node in reading)
     if node in reading:
         return _installed_again(
             label,

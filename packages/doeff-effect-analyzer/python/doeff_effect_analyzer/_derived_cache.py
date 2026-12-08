@@ -210,6 +210,10 @@ class _ChunkedTree:
             self._tree = self._whole()  # noqa: DOEFF002 — field for the lazily read tree
         return self._tree
 
+    def loaded(self) -> dict[int, Any]:
+        """The chunks read or built so far, by their number in the tree (a copy)."""
+        return dict(self._loaded)
+
     def chunks_named(self, name: str) -> list[Any] | None:
         """The chunks of the top-level definitions named ``name``, in the order of the tree (none when no
         top-level definition is); None when one of them cannot be built (the reader reads the whole tree)."""

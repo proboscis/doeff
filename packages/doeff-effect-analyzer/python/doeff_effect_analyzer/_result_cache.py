@@ -92,13 +92,16 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from importlib.machinery import ModuleSpec
 from pathlib import Path
-from typing import Generic, TypeVar, cast
+from typing import Generic, Protocol, TypeVar, cast
 
 from doeff_effect_analyzer import _env_places as env_places
 from doeff_effect_analyzer._derived_cache import _hy_cache_dir
 from doeff_effect_analyzer._program_effects import (
     _EXPANSION_OBSERVERS,
+    ReadStore,
+    SourcesRead,
     reading_sources,
+    reading_with,
 )
 
 T = TypeVar("T")
@@ -192,8 +195,34 @@ def importable_name(obj: object) -> str | None:
     return f"{module_name}:{qualname}" if found is obj else None
 
 
+@dataclass(frozen=True)
+class Dependencies:
+    """What an answer was keyed on, as a read-summary store keys each read of it: the module files
+    of the key, and the modules each module of the key depends on directly (``_dependencies``)."""
+
+    material: tuple[_Material, ...]
+    # module name → the modules it depends on directly: a graph over module names, read only by
+    # walking it (the closure of a read's modules — ``_read_summaries``).
+    edges: Mapping[str, frozenset[str]]
+
+
+class ReadSession(ReadStore, Protocol):
+    """A read-summary store asked while one analysis is read (``_read_summaries.Session``): it
+    keeps the reads of the analysis once its answer is stored, keyed on ``Dependencies``."""
+
+    def save(self, dependencies: Dependencies) -> None: ...
+
+    def stale(self) -> type[Exception]: ...
+
+    def set_aside(self, error: Exception) -> None: ...
+
+
 def cached_result(
-    identity: tuple[str, ...] | None, compute: Callable[[], T], *, depends_on: tuple[object, ...] = ()
+    identity: tuple[str, ...] | None,
+    compute: Callable[[], T],
+    *,
+    depends_on: tuple[object, ...] = (),
+    read_store: Callable[[], ReadSession | None] | None = None,
 ) -> T:
     """``compute()``, or an answer stored under ``identity`` whose module files have the same
     content here. ``identity`` names the analysis and its arguments (None = the arguments cannot be
@@ -201,7 +230,10 @@ def cached_result(
     a ``HandlerEffects`` in it would read its clauses not yet asked for when pickled — outside
     ``reading_sources``, so their modules would not be in the key (``_program_effects.Clause``).
     ``depends_on`` = the analysis' arguments (the Program function and the values bound to its
-    parameters): the modules they were built from are in the key as ``compute``'s own are."""
+    parameters): the modules they were built from are in the key as ``compute``'s own are.
+    ``read_store`` opens the read-summary store asked while ``compute`` reads on a miss (None, or
+    an answer of None: every function is read), and is told the answer's dependencies once it is
+    stored."""
     place = _place(identity)
     if place is None:
         return compute()
@@ -222,7 +254,8 @@ def cached_result(
     with contextlib.ExitStack() as observed:
         for observer in tuple(_EXPANSION_OBSERVERS):
             observed.enter_context(observer())
-        answer = reading_sources(compute)
+        session = None if read_store is None else read_store()
+        answer = _computed_with(session, compute)
         depended = _depended_modules(answer.read, (compute, *depends_on))
         installed = _installed(depended.installed)
         if installed is None:
@@ -232,7 +265,24 @@ def cached_result(
         entry = _Entry(material=_material(depended.modules), installed=installed, value=answer.value)
         _write_entry(place / _entry_name(entry.material, entry.installed), entry)
         _drop_least_used(place)
+        if session is not None:
+            session.save(Dependencies(material=entry.material, edges=depended.edges))
     return answer.value
+
+
+def _computed_with(session: ReadSession | None, compute: Callable[[], T]) -> "SourcesRead[T]":
+    """``compute()`` and the sources it read, with ``session`` asked for the reads it has kept. A
+    session that finds a kept read no longer fits what is read here (``session.stale()`` — a fault
+    of the store, never of the analysis) is set aside and ``compute`` runs again reading every
+    function, so a fault of the store costs time and never the answer."""
+    if session is None:
+        return reading_sources(compute)
+    try:
+        with reading_with(session):
+            return reading_sources(compute)
+    except session.stale() as error:
+        session.set_aside(error)
+        return reading_sources(compute)
 
 
 def _place(identity: tuple[str, ...] | None) -> Path | None:
@@ -423,6 +473,9 @@ class _Depended:
 
     modules: frozenset[str]
     installed: Mapping[str, "_Owned"]
+    # Each module walked (``__main__`` among them when reached), with the modules it depends on
+    # directly — what the read-summary store closes each read's modules over (``Dependencies``).
+    edges: Mapping[str, frozenset[str]] = dataclasses.field(default_factory=dict)
 
 
 def _depended_modules(read: frozenset[str], analysis: tuple[object, ...]) -> _Depended:
@@ -435,15 +488,17 @@ def _depended_modules(read: frozenset[str], analysis: tuple[object, ...]) -> _De
     used = frozenset(found for value in analysis for found in _value_modules(value, "", frozenset(), loaded))
     frontier = (read | used) & loaded.by_name.keys()
     reached: dict[str, _Owned | _Standard | None] = {}
+    edges: dict[str, frozenset[str]] = {}
     while frontier:
         found_here = {name: _installed_as(name, loaded.by_name[name]) for name in frontier}
         reached.update(found_here)
-        frontier = frozenset(
-            found for name, boundary in found_here.items() if boundary is None for found in _dependencies(name, loaded)
-        ) - reached.keys()
+        walked = {name: _dependencies(name, loaded) for name, boundary in found_here.items() if boundary is None}
+        edges.update(walked)
+        frontier = frozenset(found for direct in walked.values() for found in direct) - reached.keys()
     return _Depended(
         modules=frozenset(name for name, boundary in reached.items() if boundary is None) - {"__main__"},
         installed={name: boundary for name, boundary in reached.items() if isinstance(boundary, _Owned)},
+        edges=edges,
     )
 
 
