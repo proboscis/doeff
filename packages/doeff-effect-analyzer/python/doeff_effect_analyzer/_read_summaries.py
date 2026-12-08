@@ -325,19 +325,19 @@ def _generation() -> _Generation:
 class _Held:
     """Where a loaded module holds an object: a module's global (``module:name``) or an attribute of
     a class the module defines (``module:Cls.attr``) -- the name ``_named`` finds it by again. It is
-    looked up by the object itself (``is``); on a miss, when a module was imported since the last
-    refresh, the modules that are new or whose namespace changed since are indexed again (a miss with
-    no import since is a miss: a refresh reads every loaded module, too much for each unnamed value)."""
+    looked up by the object itself (``is``): first among the names kept by an earlier process
+    (``seed``), then in the module that defined it, then by looking for that one object in every
+    loaded module (``_search`` — again for the same object only after an import)."""
 
     def __init__(self) -> None:
         self._mut_index: dict[int, _HeldAt] = {}  # a cache keyed by the object's id, checked with ``is``
         self._mut_modules: dict[str, _Scanned] = {}
-        self._mut_generation: _Generation | None = None
+        self._mut_absent: dict[int, _Absent] = {}  # keyed by the object's id, checked with ``is``
         # The names ``name_of`` has given in this process (``Session.save`` keeps them, so the next
-        # process finds them by ``seed`` before it indexes every module).
+        # process finds them by ``seed`` before it looks in every module).
         self._mut_given: frozenset[_ByName] = frozenset()
         # The seeded names whose module was not loaded yet (``seed`` tries them again on a miss,
-        # before ``name_of`` indexes every module).
+        # before ``name_of`` looks in every module).
         self._mut_pending: frozenset[_ByName] = frozenset()
 
     def name_of(self, obj: object) -> _ByName | None:
@@ -354,11 +354,12 @@ class _Held:
                 found = self._found(obj)
         if found is None:
             now = _generation()
-            if now == self._mut_generation:
+            absent = self._mut_absent.get(id(obj))
+            if absent is not None and absent.value is obj and absent.generation == now:
                 return None
-            self._refresh()
-            self._mut_generation = now
-            found = self._found(obj)
+            found = self._search(obj)
+            if found is None:
+                self._mut_absent[id(obj)] = _Absent(obj, now)
         if found is not None and found not in self._mut_given:
             self._mut_given = self._mut_given | {found}
         return found
@@ -369,7 +370,7 @@ class _Held:
 
     def seed(self, names: Iterable[_ByName]) -> None:
         """To index the objects ``names`` (given in an earlier process) find among the modules loaded
-        now, so ``name_of`` finds them without indexing every module. A name whose module is not
+        now, so ``name_of`` finds them without looking in every module. A name whose module is not
         loaded is not imported: it is kept pending and tried again on a miss of ``name_of`` (the
         module may be imported by then). One that finds nothing is passed over: ``name_of`` indexes
         the modules for what it does not find (``_found`` checks each entry with ``is``)."""
@@ -392,16 +393,29 @@ class _Held:
         entry = self._mut_index.get(id(obj))
         if entry is None or entry.value is not obj:
             return None
+        return self._found_entry(entry)
+
+    def _search(self, obj: object) -> _ByName | None:
+        """To look for ``obj`` itself (``is``) in every loaded module's namespace and the classes it
+        defines, in the order ``sys.modules`` has them, and keep the name found. It indexes nothing
+        else: building the index of every module (hundreds of thousands of entries) cost seconds
+        for each process that saved a read bound to a value no module holds."""
+        for module_name, module in list(sys.modules.items()):
+            held = getattr(module, "__dict__", None) if isinstance(module, types.ModuleType) else None
+            if not isinstance(held, dict):
+                continue
+            entry = _held_in(module_name, held, obj)
+            if entry is not None and self._found_entry(entry) is not None:
+                self._mut_index[id(obj)] = entry
+                return entry.name
+        return None
+
+    def _found_entry(self, entry: _HeldAt) -> _ByName | None:
+        """The entry's name when it finds its value again (``_named``)."""
         try:
-            return entry.name if _named(entry.name) is obj else None
+            return entry.name if _named(entry.name) is entry.value else None
         except _Unresolvable:
             return None
-
-    def _refresh(self) -> None:
-        """To index the module namespaces (and the classes they define) that are new or changed
-        since the last refresh."""
-        for module_name, module in list(sys.modules.items()):
-            self._index(module_name, module)
 
     def _index(self, module_name: str, module: object) -> None:
         """To index one module's namespace (and the classes it defines) when it is new or changed
@@ -421,10 +435,32 @@ class _Held:
         self._mut_modules[module_name] = _Scanned(module, len(held))
 
 
+@dataclass(frozen=True)
+class _Absent:
+    """A value ``_Held._search`` found in no module, and the generation of ``sys.modules`` then
+    (it is looked for again only after an import)."""
+
+    value: object
+    generation: _Generation
+
+
+def _held_in(module_name: str, held: dict[str, object], obj: object) -> _HeldAt | None:
+    """Where one module holds ``obj``: one of its globals, else an attribute of a class it defines
+    (the first, as ``_module_entries`` and ``_class_entries`` list them); None when it does not."""
+    for name, value in list(held.items()):
+        if value is obj and isinstance(name, str) and not name.startswith("__"):
+            return _HeldAt(value, _ByName(module_name, name))
+    for cls in _classes_defined(module_name, held):
+        for attr, each in list(vars(cls).items()):
+            if each is obj and isinstance(attr, str) and not attr.startswith("__") and getattr(cls, attr, _MISSING) is each:
+                return _HeldAt(each, _ByName(module_name, f"{cls.__qualname__}.{attr}"))
+    return None
+
+
 def _defining_module(obj: object) -> str | None:
     """The module a function or class was defined in (read from its own ``__dict__``-backed
     attributes, not through a proxy's ``__getattr__``) — the first place ``name_of`` looks for it
-    before indexing every module; None for any other value."""
+    before looking in every module; None for any other value."""
     kind = type(obj)
     if issubclass(kind, types.FunctionType):
         # A plain function (its type checked above, so no proxy runs code here).
@@ -1509,7 +1545,7 @@ class Tally:
     # Analyses set aside because a kept read no longer fit (``Stale``) and read again without the store.
     stale: int = 0
     # An unreadable file of the names ``_HELD`` gave before (``Session._held_names``): those values
-    # are named by indexing every module instead.
+    # are named by looking in every module instead.
     held_corrupt: int = 0
 
 
@@ -1905,7 +1941,7 @@ class Session:
     def _held_names(self) -> frozenset[_ByName]:
         """The names ``_HELD`` gave in earlier processes (``held.pickle``), read once: what the next
         restore seeds ``_HELD`` with. No file is none; an unreadable one is counted (``held_corrupt``)
-        and read as none — ``_HELD`` then indexes every module, as it does with no file."""
+        and read as none — ``_HELD`` then looks in every module, as it does with no file."""
         if self._mut_held is not None:
             return self._mut_held
         names: frozenset[_ByName] = frozenset()

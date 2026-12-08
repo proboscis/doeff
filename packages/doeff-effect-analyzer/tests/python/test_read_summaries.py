@@ -598,7 +598,7 @@ def test_a_read_bound_to_values_a_module_holds_is_restored(
 
 
 class CountedHeld(rs._Held):
-    """A ``_Held`` as a new process has it, counting how often it indexes every module and how
+    """A ``_Held`` as a new process has it, counting how often it looks in every module and how
     often it indexes one module."""
 
     def __init__(self) -> None:
@@ -606,9 +606,9 @@ class CountedHeld(rs._Held):
         self._mut_refreshed = 0
         self._mut_indexed = 0
 
-    def _refresh(self) -> None:
+    def _search(self, obj: object) -> rs._ByName | None:
         self._mut_refreshed += 1
-        super()._refresh()
+        return super()._search(obj)
 
     def _index(self, module_name: str, module: object) -> None:
         self._mut_indexed += 1
@@ -648,8 +648,19 @@ def test_a_file_of_kept_names_that_does_not_read_finds_the_values_by_indexing(
 
     assert check(pkg, target="held") == expected
     assert reads["runner.tagged"] == 0
-    assert held._mut_indexed >= 1
+    assert held._mut_indexed + held._mut_refreshed >= 1
     assert tally().held_corrupt == 1
+
+
+def test_a_value_no_module_holds_is_looked_for_again_only_after_an_import(pkg: str) -> None:
+    # Looking in every module for a value no module holds is done once until a module is imported.
+    importlib.import_module(f"{pkg}.specs")
+    held = CountedHeld()
+    nowhere = object()
+
+    assert held.name_of(nowhere) is None
+    assert held.name_of(nowhere) is None
+    assert held._mut_refreshed == 1
 
 
 def test_a_kept_name_whose_module_is_imported_after_the_seed_is_found_without_indexing_every_module(
