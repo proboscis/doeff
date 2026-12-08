@@ -126,9 +126,9 @@ class _FieldOf:
 
 @dataclass(frozen=True)
 class _OneOf:
-    """``_Candidates``: each value by name (None = None)."""
+    """``_Candidates``: each value by its portable name (a constant by value, None = None)."""
 
-    values: tuple[_ByName | None, ...]
+    values: tuple["_Portable", ...]
     sequence: bool
 
 
@@ -358,7 +358,7 @@ def _portable(value: object) -> _Portable:
         case pe.BuiltField(cls=cls, attr=attr):
             return _FieldOf(False, _required(_name(cls)), attr)
         case pe._Candidates(values=values, sequence=sequence):
-            return _OneOf(tuple(_name(each) for each in values), sequence)
+            return _OneOf(tuple(_portable(each) for each in values), sequence)
         case pe.ReceivedEffect(cls=cls):
             return _Received(_required(_name(cls)))
         case _:
@@ -371,6 +371,7 @@ def _by_value(value: object) -> _Portable:
     literal = pe._literal_of(value)
     if literal is not None:
         return literal
+    part: _Unnamed | None = None
     try:
         if type(value) is tuple:
             return _Seq(tuple(_portable(each) for each in value))  # type: ignore[union-attr]
@@ -379,7 +380,7 @@ def _by_value(value: object) -> _Portable:
         if pe.is_value_record(value):
             return _Struct(
                 _required(_name(type(value))),
-                tuple((field.name, _portable(getattr(value, field.name))) for field in dataclasses.fields(value)),  # type: ignore[arg-type]
+                tuple((field.name, _field_portable(value, field.name)) for field in dataclasses.fields(value)),  # type: ignore[arg-type]
             )
         if (type(value) is dict or pe.is_hashable_mapping(value)) and pe._valued_of(value) is not None:
             return _map_of(value)  # type: ignore[arg-type]
@@ -389,8 +390,8 @@ def _by_value(value: object) -> _Portable:
             return _AliasOf(_portable(value.__origin__), tuple(_portable(each) for each in value.__args__))
         if isinstance(value, types.UnionType):
             return _AliasOf(None, tuple(_portable(each) for each in typing.get_args(value)))
-    except _Unnamed:
-        pass  # a part has no name: the value itself may have one
+    except _Unnamed as error:
+        part = error  # a part has no name: the value itself may have one
     if isinstance(value, enum.Enum):
         owner = _required(_name(type(value)))
         if getattr(type(value), value.name, None) is not value:
@@ -401,6 +402,11 @@ def _by_value(value: object) -> _Portable:
         return _Reduced(_required(_name(cls)), tuple(_portable(each) for each in args))
     if value is types.NoneType:
         return _ByName("types", "NoneType")  # ``int | None`` holds it; its own module is builtins
+    if part is not None:
+        try:
+            return _name(value)
+        except _Unnamed as error:
+            raise _Unnamed(f"{error} < {part}") from part
     if isinstance(value, types.MemberDescriptorType):
         owner = value.__objclass__
         return _SlotOf(_required(_name(owner)), value.__name__)
@@ -410,6 +416,14 @@ def _by_value(value: object) -> _Portable:
         if held is not None and getattr(held, value.__name__, None) is value:
             return _ByName(value.__module__, value.__name__)
     return _name(value)
+
+
+def _field_portable(record: object, name: str) -> _Portable:
+    """A record's field by its portable name; ``_Unnamed`` says which field has none."""
+    try:
+        return _portable(getattr(record, name))
+    except _Unnamed as error:
+        raise _Unnamed(f"{type(record).__qualname__}.{name}: {error}") from error
 
 
 # Immutable values of the standard library rebuilt from what they reduce to (``cls(*args)``).
@@ -485,7 +499,7 @@ def _value_here(portable: _Portable) -> object:
         case _FieldOf(received=received, cls=cls, attr=attr):
             return (pe.ReceivedField if received else pe.BuiltField)(_named(cls), attr)  # type: ignore[arg-type]
         case _OneOf(values=values, sequence=sequence):
-            return pe._Candidates(tuple(_named(each) for each in values), sequence)
+            return pe._Candidates(tuple(_value_here(each) for each in values), sequence)
         case _WrittenId():
             raise _Unresolvable("a value made by a read outside a summary's facts")
         case _Received(cls=cls):
@@ -965,7 +979,7 @@ def _names_in(portable: _Portable) -> tuple[_ByName, ...]:
         case _InstanceOf(cls=cls) | _FieldOf(cls=cls) | _Received(cls=cls):
             return (cls,)
         case _OneOf(values=values):
-            return tuple(each for each in values if each is not None)
+            return tuple(name for each in values for name in _names_in(each))
         case _WrittenId(bindings=bindings):
             return tuple(name for _, each in bindings for name in _names_in(each))
         case _Struct(cls=cls, fields=fields):
@@ -1333,6 +1347,12 @@ class _Frame:
     probes: set[_Probe] = field(default_factory=set)
     tainted: bool = False
     intrinsic: object = None
+    # The read this frame stands for (None for a clause's emits).
+    place: object = None
+    # The outermost read under way this frame saw part of the facts of (a recursion closed inside
+    # it): the frame's facts are those found when that read is entered first, so it is not kept,
+    # but that read is (it sees its own part only through reads that are not kept).
+    cut: object = None
 
 
 @dataclass(frozen=True)
@@ -1366,6 +1386,8 @@ class _Known:
     sources: frozenset[str]
     probes: frozenset[_Probe]
     tainted: bool
+    # The read under way whose part this read saw (``_Frame.cut``), None when it saw none.
+    cut: object = None
 
 
 class _Table:
@@ -1518,7 +1540,7 @@ class Session:
         self, reader: pe._Reader, key: pe._ReadKey, function: types.FunctionType, bound: pe._Bound, facts: pe._Facts
     ) -> Iterator[None]:
         """Note a read in full: the sources it reads and the handlers it looks up."""
-        frame = _Frame()
+        frame = _Frame(place=(reader, key))
         self._open.append(frame)
         self._open_keys.add((reader, key))
         token = pe._SOURCES_READ.set(frozenset())
@@ -1533,15 +1555,17 @@ class Session:
         if self._open:
             self._open[-1].probes |= frame.probes
         probes = frozenset(frame.probes)
-        self._known[(reader, key)] = _Known(sources, probes, frame.tainted)
+        self._known[(reader, key)] = _Known(sources, probes, frame.tainted, frame.cut)
         why = self._why.pop((reader, key), "absent")
-        self._done[(reader, key)] = _Done(function, bound, facts, sources, probes, frame.tainted, why)
+        unkept = frame.tainted or frame.cut is not None
+        self._done[(reader, key)] = _Done(function, bound, facts, sources, probes, unkept, why)
         self.tally.read += 1
 
     def reused(self, reader: pe._Reader, key: pe._ReadKey) -> None:
         """A read the reader has already: what it took is taken again by the reads under way."""
         if (reader, key) in self._open_keys:
-            self.order_dependent()  # reached again while it is read: it sees part of its own facts
+            # Reached again while it is read: the reads inside it see part of its facts.
+            self._cut_below((reader, key))
             return
         known = self._known.get((reader, key))
         if known is None:
@@ -1550,6 +1574,20 @@ class Session:
         self._note_probes(known.probes)
         if known.tainted:
             self.order_dependent()
+        elif known.cut is not None:
+            self._cut_below(known.cut)
+
+    def _cut_below(self, place: object) -> None:
+        """The reads under way inside the read ``place`` see part of its facts: they are not kept.
+        When ``place`` is no longer under way (or is no read), every read under way depends on order."""
+        depth = {frame.place: at for at, frame in enumerate(self._open) if frame.place is not None}
+        index = depth.get(place)
+        if index is None:
+            self.order_dependent()
+            return
+        for frame in self._open[index + 1 :]:
+            if frame.cut is None or depth.get(frame.cut, -1) > index:
+                frame.cut = place  # the outermost read whose part it saw
 
     def order_dependent(self) -> None:
         """What the reads under way find depends on the order the reader went: none is kept."""

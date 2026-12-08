@@ -1895,8 +1895,9 @@ class _Candidates:
 
     @functools.cached_property
     def ident(self) -> int:
-        """Equal candidates are read once: the values' ids (the values live as long as this does)."""
-        return hash((self.sequence, tuple(id(value) for value in self.values)))
+        """Equal candidates are read once: the values' identities (a constant by value, so a value
+        restored from a read summary names the same candidates; the values live as long as this does)."""
+        return hash((self.sequence, tuple(_identity(value) for value in self.values)))
 
 
 def _distinct(values: Iterable[Any]) -> tuple[Any, ...]:
