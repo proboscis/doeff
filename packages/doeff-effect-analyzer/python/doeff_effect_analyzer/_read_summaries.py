@@ -57,7 +57,7 @@ import typing
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from doeff_effect_analyzer import _env_places as env_places
 from doeff_effect_analyzer import _handler_effects as handler_effects
@@ -333,6 +333,8 @@ class _Held:
         self._mut_index: dict[int, _HeldAt] = {}  # a cache keyed by the object's id, checked with ``is``
         self._mut_modules: dict[str, _Scanned] = {}
         self._mut_absent: dict[int, _Absent] = {}  # keyed by the object's id, checked with ``is``
+        self._mut_places: dict[int, _Place] = {}  # every module's places, keyed by the value's id
+        self._mut_places_generation: _Generation | None = None
         # The names ``name_of`` has given in this process (``Session.save`` keeps them, so the next
         # process finds them by ``seed`` before it looks in every module).
         self._mut_given: frozenset[_ByName] = frozenset()
@@ -396,19 +398,24 @@ class _Held:
         return self._found_entry(entry)
 
     def _search(self, obj: object) -> _ByName | None:
-        """To look for ``obj`` itself (``is``) in every loaded module's namespace and the classes it
-        defines, in the order ``sys.modules`` has them, and keep the name found. It indexes nothing
-        else: building the index of every module (hundreds of thousands of entries) cost seconds
-        for each process that saved a read bound to a value no module holds."""
-        for module_name, module in list(sys.modules.items()):
-            held = getattr(module, "__dict__", None) if isinstance(module, types.ModuleType) else None
-            if not isinstance(held, dict):
-                continue
-            entry = _held_in(module_name, held, obj)
-            if entry is not None and self._found_entry(entry) is not None:
-                self._mut_index[id(obj)] = entry
-                return entry.name
-        return None
+        """To look for ``obj`` itself (``is``) among every loaded module's globals and the attributes
+        of the classes it defines -- the first place in the order ``sys.modules`` has them -- and keep
+        the name found. The places are listed once for each generation of ``sys.modules`` as plain
+        ``_Place`` tuples keyed by id: building ``_HeldAt`` records for every module (hundreds of
+        thousands) cost seconds, and so did walking every module once for each value."""
+        now = _generation()
+        if self._mut_places_generation != now:
+            self._mut_places = _places_now()
+            self._mut_places_generation = now
+        place = self._mut_places.get(id(obj))
+        if place is None or place.value is not obj:
+            return None
+        qualname = place.attr if place.owner is None else f"{place.owner.__qualname__}.{place.attr}"
+        entry = _HeldAt(obj, _ByName(place.module, qualname))
+        if self._found_entry(entry) is None:
+            return None
+        self._mut_index[id(obj)] = entry
+        return entry.name
 
     def _found_entry(self, entry: _HeldAt) -> _ByName | None:
         """The entry's name when it finds its value again (``_named``)."""
@@ -444,17 +451,34 @@ class _Absent:
     generation: _Generation
 
 
-def _held_in(module_name: str, held: dict[str, object], obj: object) -> _HeldAt | None:
-    """Where one module holds ``obj``: one of its globals, else an attribute of a class it defines
-    (the first, as ``_module_entries`` and ``_class_entries`` list them); None when it does not."""
-    for name, value in list(held.items()):
-        if value is obj and isinstance(name, str) and not name.startswith("__"):
-            return _HeldAt(value, _ByName(module_name, name))
-    for cls in _classes_defined(module_name, held):
-        for attr, each in list(vars(cls).items()):
-            if each is obj and isinstance(attr, str) and not attr.startswith("__") and getattr(cls, attr, _MISSING) is each:
-                return _HeldAt(each, _ByName(module_name, f"{cls.__qualname__}.{attr}"))
-    return None
+class _Place(NamedTuple):
+    """Where a module holds a value: its global ``attr`` (``owner`` None), or the attribute ``attr``
+    of the class ``owner`` it defines. A tuple, not a dataclass: ``_places_now`` makes one for every
+    global of every loaded module."""
+
+    value: object
+    module: str
+    owner: type | None
+    attr: str
+
+
+def _places_now() -> dict[int, _Place]:
+    """Every loaded module's globals and the attributes of the classes it defines, keyed by the
+    value's id, the first place of each value kept (``_Held._search`` checks it with ``is`` and
+    ``_named``)."""
+    places: dict[int, _Place] = {}
+    for module_name, module in list(sys.modules.items()):
+        held = getattr(module, "__dict__", None) if isinstance(module, types.ModuleType) else None
+        if not isinstance(held, dict):
+            continue
+        for name, value in list(held.items()):
+            if isinstance(name, str) and not name.startswith("__"):
+                places.setdefault(id(value), _Place(value, module_name, None, name))
+        for cls in _classes_defined(module_name, held):
+            for attr, each in list(vars(cls).items()):
+                if isinstance(attr, str) and not attr.startswith("__"):
+                    places.setdefault(id(each), _Place(each, module_name, cls, attr))
+    return places
 
 
 def _defining_module(obj: object) -> str | None:
