@@ -42,6 +42,8 @@ The store is asked only by the result cache's miss (``_effects._coverage`` passe
 import ast
 import contextlib
 import dataclasses
+import datetime
+import enum
 import hashlib
 import importlib
 import json
@@ -197,6 +199,15 @@ class _MethodOf:
 
 
 @dataclass(frozen=True)
+class _Reduced:
+    """An immutable value of the standard library (a date, a time ...) by its class and the
+    arguments it reduces to (rebuilt as ``cls(*args)``)."""
+
+    cls: _ByName
+    args: tuple["_Portable", ...]
+
+
+@dataclass(frozen=True)
 class _AliasOf:
     """A type alias by its parts: ``origin[args]`` (a ``types.GenericAlias``), or the union of
     ``args`` (``origin`` None)."""
@@ -222,6 +233,7 @@ _Portable = (
     | _MapOf
     | _MethodOf
     | _AliasOf
+    | _Reduced
 )
 
 
@@ -379,6 +391,14 @@ def _by_value(value: object) -> _Portable:
             return _AliasOf(None, tuple(_portable(each) for each in typing.get_args(value)))
     except _Unnamed:
         pass  # a part has no name: the value itself may have one
+    if isinstance(value, enum.Enum):
+        owner = _required(_name(type(value)))
+        if getattr(type(value), value.name, None) is not value:
+            raise _Unnamed(f"{type(value).__module__}.{type(value).__qualname__}")
+        return _ByName(owner.module, f"{owner.qualname}.{value.name}")
+    if type(value) in _REDUCED_TYPES:
+        cls, args = value.__reduce__()[:2]  # type: ignore[misc]  # the datetime types reduce to (cls, args)
+        return _Reduced(_required(_name(cls)), tuple(_portable(each) for each in args))
     if value is types.NoneType:
         return _ByName("types", "NoneType")  # ``int | None`` holds it; its own module is builtins
     if isinstance(value, types.MemberDescriptorType):
@@ -390,6 +410,10 @@ def _by_value(value: object) -> _Portable:
         if held is not None and getattr(held, value.__name__, None) is value:
             return _ByName(value.__module__, value.__name__)
     return _name(value)
+
+
+# Immutable values of the standard library rebuilt from what they reduce to (``cls(*args)``).
+_REDUCED_TYPES = (datetime.date, datetime.datetime, datetime.time, datetime.timedelta, datetime.timezone)
 
 
 def _map_of(value: Mapping[object, object]) -> _MapOf:
@@ -483,6 +507,11 @@ def _value_here(portable: _Portable) -> object:
             if not callable(made):
                 raise _Unresolvable(f"{cls.module}:{cls.qualname} is no longer a mapping class")
             return made(entries)
+        case _Reduced(cls=cls, args=args):
+            made = _named(cls)
+            if not isinstance(made, type):
+                raise _Unresolvable(f"{cls.module}:{cls.qualname} is no longer a class")
+            return made(*(_value_here(each) for each in args))
         case _MethodOf(owner=owner, name=name):
             found = getattr(_value_here(owner), name, _MISSING)
             if not isinstance(found, types.MethodType):
@@ -541,7 +570,7 @@ class _UnresolvedRecord:
 
 @dataclass(frozen=True)
 class _CarriedRecord:
-    carrier: _ByName | None
+    carrier: "_Portable"
     body: "_FactsRecord"
     label: str
     at: _At
@@ -628,7 +657,7 @@ class _UseRecord:
 
 @dataclass(frozen=True)
 class _CarriedProgramRecord:
-    carrier: _ByName | None
+    carrier: "_Portable"
     program: int
     at: _At
     via: tuple[str, ...]
@@ -730,6 +759,16 @@ class _Encoder:
             self.modules.add(found.module)
         return found
 
+    def carrier(self, obj: object) -> _Portable:
+        """What carries a Program (a builder, or a value standing for one), named as a bound value
+        is, noting the modules the summary depends on through it."""
+        portable = _portable(obj)
+        if isinstance(portable, _WrittenId | _Received):
+            raise _Unnamed(f"a carrier made by the read ({type(obj).__qualname__})")
+        for each in _names_in(portable):
+            self.modules.add(each.module)
+        return portable
+
     def cls(self, obj: object) -> _ByName:
         """A class's name."""
         return _required(self.name(obj))
@@ -768,7 +807,7 @@ class _Encoder:
             ),
             carried=tuple(
                 _CarriedRecord(
-                    self.name(item.carrier),
+                    self.carrier(item.carrier),
                     self.facts(item.body, (*path, _Step("carried", index))),
                     item.label,
                     self.at(item.location),
@@ -886,7 +925,7 @@ class _Encoder:
             ),
             carried=tuple(
                 _CarriedProgramRecord(
-                    self.name(item.carrier),
+                    self.carrier(item.carrier),
                     self.program(item.program, (*path, _Step("pcarried", place))),
                     self.at(item.location),
                     item.via,
@@ -940,6 +979,8 @@ def _names_in(portable: _Portable) -> tuple[_ByName, ...]:
             return parts if cls is None else (cls, *parts)
         case _MethodOf(owner=owner):
             return _names_in(owner)
+        case _Reduced(cls=cls, args=args):
+            return (cls, *(name for each in args for name in _names_in(each)))
         case _AliasOf(origin=origin, args=args):
             return (*_names_in(origin), *(name for each in args for name in _names_in(each)))
         case _:
@@ -1069,7 +1110,7 @@ class _Decoder:
                 for call in record.calls
             ],
             carried=[
-                pe._Carried(_named(item.carrier), self.facts(item.body), item.label, self.at(item.at))
+                pe._Carried(_value_here(item.carrier), self.facts(item.body), item.label, self.at(item.at))
                 for item in record.carried
             ],
             unresolved=[(item.reason, item.text, self.at(item.at)) for item in record.unresolved],
@@ -1184,7 +1225,7 @@ class _Decoder:
                 for use in record.effects
             ),
             carried=tuple(
-                pe.CarriedProgram(_named(item.carrier), self.program(item.program), self.at(item.at), item.via)
+                pe.CarriedProgram(_value_here(item.carrier), self.program(item.program), self.at(item.at), item.via)
                 for item in record.carried
             ),
             unresolved=tuple(self.unresolved(each) for each in record.unresolved),
@@ -1407,6 +1448,8 @@ class Session:
         # The reads read in full: the read, why, and whether a changed module is among the modules
         # it depends on (None where that is not known: a restored read read again for a value).
         self.again: list[tuple[str, str, bool | None]] = []
+        # The reads read in full that were not kept, and why (``order`` or what had no name).
+        self.not_kept: list[tuple[str, str]] = []
 
     def stale(self) -> type[Exception]:
         """What a kept read that no longer fits raises (``_result_cache._computed_with``)."""
@@ -1596,6 +1639,8 @@ class Session:
                 self.again.append((_text_of(done.function, done.bound), done.why, touches.of(done)))
             if done.tainted:
                 self.tally.order += 1
+                if touches is not None:
+                    self.not_kept.append((_text_of(done.function, done.bound), "order"))
                 continue
             try:
                 name = _portable_read(done.function, done.bound)
@@ -1607,6 +1652,8 @@ class Session:
             except (_Unnamed, Stale) as error:
                 self.tally.unencodable += 1
                 self._why_not_named(error)
+                if touches is not None:
+                    self.not_kept.append((_text_of(done.function, done.bound), f"unencodable:{error}"))
                 continue
             encoded.append(
                 (
@@ -1770,7 +1817,7 @@ class Session:
         target = env_places.read_summary_report_setting()
         if not target:
             return
-        line = json.dumps({"tally": dataclasses.asdict(self.tally), "set_aside": self._mut_set_aside, "not_named": self._mut_not_named, "again": self.again}, ensure_ascii=False)
+        line = json.dumps({"tally": dataclasses.asdict(self.tally), "set_aside": self._mut_set_aside, "not_named": self._mut_not_named, "again": self.again, "not_kept": self.not_kept}, ensure_ascii=False)
         with contextlib.suppress(OSError), open(target, "a", encoding="utf-8") as out:
             out.write(line + "\n")
 

@@ -138,7 +138,7 @@ from {pkg}.handlers import two_clauses
 from {pkg}.leaf import leaf
 from {pkg}.other import other
 from {pkg}.runner import nest, picks, runs, tagged
-from {pkg}.specs import ALIASES, MAPPING, SEALED, SPECS, Frozen, Slotted, Spec
+from {pkg}.specs import ALIASES, DATED, MAPPING, SEALED, SPECS, Frozen, Slotted, Spec
 
 # The list makes the dict unhashable: no value names it, and no name does.
 TABLE = {"program": other, "unnamed": []}
@@ -181,12 +181,19 @@ def looping():
 
 @do
 def mappings():
-    yield tagged(MAPPING, (Frozen({"k": SPECS[0]}), ALIASES, Spec.named))
+    yield tagged(MAPPING, (Frozen({"k": SPECS[0]}), ALIASES, Spec.named, DATED))
 """
 
 SPECS_PY = """\
+import datetime
+import enum
 from collections.abc import Mapping
 from dataclasses import dataclass
+
+
+class Kind(enum.Enum):
+    TEXT = "text"
+    LINK = "link"
 
 
 @dataclass(frozen=True)
@@ -244,6 +251,7 @@ SPECS = (Spec("a", 1), Spec("b", 2))
 SEALED = (Sealed("s", frozenset({"x", "y"})),)
 MAPPING = {"first": SPECS[0], "second": (1, "two")}
 ALIASES = (int | None, list[int])
+DATED = (Kind.LINK, datetime.date(2026, 12, 8), datetime.timedelta(seconds=90), datetime.timezone.utc)
 """
 
 FILES = {
@@ -520,7 +528,8 @@ def test_a_read_bound_to_frozen_records_is_restored(
 def test_a_read_bound_to_mappings_aliases_and_methods_is_restored(
     cache_dir: Path, pkg: str, reads: Reads, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A small dict, a frozen mapping, type aliases and a class's bound method: named by their parts,
+    # A small dict, a frozen mapping, type aliases, a class's bound method, an enum's member and
+    # dates: named by their parts or as attributes,
     # rebuilt equal in another process.
     expected = unkept(pkg, monkeypatch, target="mappings")
     check(pkg, target="mappings")
@@ -542,6 +551,7 @@ def test_a_value_named_by_its_parts_has_the_identity_it_had(pkg: str) -> None:
         specs.Frozen({"k": specs.SPECS[0]}),
         *specs.ALIASES,
         specs.Spec.named,
+        *specs.DATED,
         pe.ReceivedEffect(effects.Ping),
     )
     for value in values:

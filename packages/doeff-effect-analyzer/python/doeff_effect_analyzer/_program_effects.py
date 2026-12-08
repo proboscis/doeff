@@ -69,6 +69,7 @@ import collections
 import contextlib
 import contextvars
 import dataclasses
+import datetime
 import functools
 import hashlib
 import importlib
@@ -1616,6 +1617,10 @@ def is_hashable_mapping(value: object) -> bool:
     )
 
 
+# Immutable values of the standard library compared by value.
+_VALUE_TYPES = (datetime.date, datetime.datetime, datetime.time, datetime.timedelta, datetime.timezone)
+
+
 def _valued_of(value: object) -> "_Valued | None":
     """``value`` compared by value when it is one of the kinds ``_Valued`` names and hashable, else None."""
     kind = type(value)
@@ -1625,7 +1630,7 @@ def _valued_of(value: object) -> "_Valued | None":
                 return None
             return _Valued(value, hash((dict, frozenset(value.items()))))  # type: ignore[union-attr]
         if (
-            kind in (tuple, frozenset, types.MethodType, types.GenericAlias, types.UnionType)
+            kind in (tuple, frozenset, types.MethodType, types.GenericAlias, types.UnionType, *_VALUE_TYPES)
             or is_value_record(value)
             or is_hashable_mapping(value)
         ):
