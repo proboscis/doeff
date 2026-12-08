@@ -1251,6 +1251,20 @@ def test_a_cold_entry_builds_and_writes_only_the_chunk_of_the_definition_asked_f
     assert chunk_files(entry) == ["1.pickle"]
 
 
+def test_with_the_variable_unset_the_entry_lies_in_the_user_cache_and_holds_only_the_chunk_asked_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without ``DOEFF_EFFECT_ANALYZER_CACHE`` the entries lie under the XDG cache base, built the same lazy way:
+    finding ``beta`` writes its chunk alone."""
+    monkeypatch.delenv("DOEFF_EFFECT_ANALYZER_CACHE", raising=False)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    read = pe._compile_hy(MANY, "/src/many.hy", "many")
+    beta = dict(functions_named(read.tree))["beta"]
+    assert read.find(function_at("beta", line=beta.lineno, params=("y",))) is beta
+    (entry,) = entries(tmp_path / "xdg" / "doeff-effect-analyzer" / "hy-trees")
+    assert chunk_files(entry) == ["1.pickle"]
+
+
 DUPLICATES = """
 (defn twice [x] x)
 (defn other [y]
