@@ -16,6 +16,7 @@ check) and is counted in the session's tally.
 import importlib
 import json
 import shutil
+import sys
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
@@ -597,15 +598,21 @@ def test_a_read_bound_to_values_a_module_holds_is_restored(
 
 
 class CountedHeld(rs._Held):
-    """A ``_Held`` as a new process has it, counting how often it indexes every module."""
+    """A ``_Held`` as a new process has it, counting how often it indexes every module and how
+    often it indexes one module."""
 
     def __init__(self) -> None:
         super().__init__()
         self._mut_refreshed = 0
+        self._mut_indexed = 0
 
     def _refresh(self) -> None:
         self._mut_refreshed += 1
         super()._refresh()
+
+    def _index(self, module_name: str, module: object) -> None:
+        self._mut_indexed += 1
+        super()._index(module_name, module)
 
 
 def test_the_values_a_module_holds_are_found_by_the_names_kept_without_indexing_every_module(
@@ -641,8 +648,36 @@ def test_a_file_of_kept_names_that_does_not_read_finds_the_values_by_indexing(
 
     assert check(pkg, target="held") == expected
     assert reads["runner.tagged"] == 0
-    assert held._mut_refreshed >= 1
+    assert held._mut_indexed >= 1
     assert tally().held_corrupt == 1
+
+
+def test_a_kept_name_whose_module_is_imported_after_the_seed_is_found_without_indexing_every_module(
+    pkg: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A kept name of a module not imported yet when the store is opened is tried again once the
+    # module is imported, not dropped (dropping it made the miss index every loaded module).
+    specs = importlib.import_module(f"{pkg}.specs")
+    name = rs._ByName(f"{pkg}.specs", "MAPPING")
+    held = CountedHeld()
+    with monkeypatch.context() as unloaded:
+        unloaded.delitem(sys.modules, f"{pkg}.specs")
+        held.seed([name])
+    assert held._mut_indexed == 0
+
+    assert held.name_of(specs.MAPPING) == name
+    assert held._mut_refreshed == 0
+    assert held._mut_indexed == 0
+
+
+def test_a_class_is_looked_for_first_in_the_module_that_defined_it(pkg: str) -> None:
+    # A class (or function) no kept name finds is looked for in its own module before every loaded module.
+    specs = importlib.import_module(f"{pkg}.specs")
+    held = CountedHeld()
+
+    assert held.name_of(specs.Spec) == rs._ByName(f"{pkg}.specs", "Spec")
+    assert held._mut_refreshed == 0
+    assert held._mut_indexed == 1
 
 
 def test_a_value_named_by_its_parts_has_the_identity_it_had(pkg: str) -> None:

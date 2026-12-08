@@ -336,11 +336,22 @@ class _Held:
         # The names ``name_of`` has given in this process (``Session.save`` keeps them, so the next
         # process finds them by ``seed`` before it indexes every module).
         self._mut_given: frozenset[_ByName] = frozenset()
+        # The seeded names whose module was not loaded yet (``seed`` tries them again on a miss,
+        # before ``name_of`` indexes every module).
+        self._mut_pending: frozenset[_ByName] = frozenset()
 
     def name_of(self, obj: object) -> _ByName | None:
         """To name a value that has no name of its own (a closure, a resource handler, a codec) by
         the place a module holds it, so its read is kept; None when no module holds it."""
         found = self._found(obj)
+        if found is None and self._mut_pending:
+            self.seed(self._mut_pending)
+            found = self._found(obj)
+        if found is None:
+            home = _defining_module(obj)
+            if home is not None:
+                self._index(home, sys.modules.get(home))
+                found = self._found(obj)
         if found is None:
             now = _generation()
             if now == self._mut_generation:
@@ -359,18 +370,22 @@ class _Held:
     def seed(self, names: Iterable[_ByName]) -> None:
         """To index the objects ``names`` (given in an earlier process) find among the modules loaded
         now, so ``name_of`` finds them without indexing every module. A name whose module is not
-        loaded is not imported, and one that finds nothing is passed over: ``name_of`` indexes the
-        modules for what it does not find (``_found`` checks each entry with ``is``)."""
-        index = dict(self._mut_index)
+        loaded is not imported: it is kept pending and tried again on a miss of ``name_of`` (the
+        module may be imported by then). One that finds nothing is passed over: ``name_of`` indexes
+        the modules for what it does not find (``_found`` checks each entry with ``is``)."""
+        pending: set[_ByName] = set()
         for name in names:
-            if name.unwrap or name.module not in sys.modules:
+            if name.unwrap:
+                continue
+            if name.module not in sys.modules:
+                pending.add(name)
                 continue
             try:
                 value = _named(name)
             except _Unresolvable:
                 continue
-            index.setdefault(id(value), _HeldAt(value, name))
-        self._mut_index = index
+            self._mut_index.setdefault(id(value), _HeldAt(value, name))
+        self._mut_pending = frozenset(pending)
 
     def _found(self, obj: object) -> _ByName | None:
         """To answer from the cache only a name that still finds the object."""
@@ -385,22 +400,40 @@ class _Held:
     def _refresh(self) -> None:
         """To index the module namespaces (and the classes they define) that are new or changed
         since the last refresh."""
-        index = dict(self._mut_index)
-        modules = dict(self._mut_modules)
         for module_name, module in list(sys.modules.items()):
-            held = getattr(module, "__dict__", None)
-            if not isinstance(module, types.ModuleType) or not isinstance(held, dict):
-                continue
-            known = modules.get(module_name)
-            if known is not None and known.owner is module and known.size == len(held):
-                continue
-            modules[module_name] = _Scanned(module, len(held))
-            for entry in _module_entries(module_name, held):
+            self._index(module_name, module)
+
+    def _index(self, module_name: str, module: object) -> None:
+        """To index one module's namespace (and the classes it defines) when it is new or changed
+        since it was last indexed."""
+        held = getattr(module, "__dict__", None) if isinstance(module, types.ModuleType) else None
+        if not isinstance(held, dict):
+            return
+        known = self._mut_modules.get(module_name)
+        if known is not None and known.owner is module and known.size == len(held):
+            return
+        index = self._mut_index
+        for entry in _module_entries(module_name, held):
+            index.setdefault(id(entry.value), entry)
+        for cls in _classes_defined(module_name, held):
+            for entry in _class_entries(module_name, cls):
                 index.setdefault(id(entry.value), entry)
-            for cls in _classes_defined(module_name, held):
-                for entry in _class_entries(module_name, cls):
-                    index.setdefault(id(entry.value), entry)
-        self._mut_index, self._mut_modules = index, modules
+        self._mut_modules[module_name] = _Scanned(module, len(held))
+
+
+def _defining_module(obj: object) -> str | None:
+    """The module a function or class was defined in (read from its own ``__dict__``-backed
+    attributes, not through a proxy's ``__getattr__``) — the first place ``name_of`` looks for it
+    before indexing every module; None for any other value."""
+    kind = type(obj)
+    if issubclass(kind, types.FunctionType):
+        # A plain function (its type checked above, so no proxy runs code here).
+        defined: object = getattr(obj, "__module__", None)
+    elif issubclass(kind, type):
+        defined = vars(obj).get("__module__")
+    else:
+        return None
+    return defined if isinstance(defined, str) else None
 
 
 def _module_entries(module_name: str, held: dict[str, object]) -> Iterator[_HeldAt]:
