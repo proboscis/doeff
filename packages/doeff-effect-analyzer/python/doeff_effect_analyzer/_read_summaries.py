@@ -52,7 +52,7 @@ import sys
 import tempfile
 import types
 import typing
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -179,6 +179,32 @@ class _SlotOf:
     attr: str
 
 
+@dataclass(frozen=True)
+class _MapOf:
+    """A dict (``cls`` None) or a frozen mapping of class ``cls`` by the portable names of its keys
+    and values, in the order of the keys' ``repr`` (rebuilt as ``cls(dict)``)."""
+
+    cls: _ByName | None
+    items: tuple[tuple["_Portable", "_Portable"], ...]
+
+
+@dataclass(frozen=True)
+class _MethodOf:
+    """A bound method by the portable name of the object it is bound to and the method's name."""
+
+    owner: "_Portable"
+    name: str
+
+
+@dataclass(frozen=True)
+class _AliasOf:
+    """A type alias by its parts: ``origin[args]`` (a ``types.GenericAlias``), or the union of
+    ``args`` (``origin`` None)."""
+
+    origin: "_Portable"
+    args: tuple["_Portable", ...]
+
+
 # The portable identity of a bound value (what names a read across processes).
 _Portable = (
     _ByName
@@ -193,6 +219,9 @@ _Portable = (
     | _Seq
     | _SetOf
     | _SlotOf
+    | _MapOf
+    | _MethodOf
+    | _AliasOf
 )
 
 
@@ -340,8 +369,18 @@ def _by_value(value: object) -> _Portable:
                 _required(_name(type(value))),
                 tuple((field.name, _portable(getattr(value, field.name))) for field in dataclasses.fields(value)),  # type: ignore[arg-type]
             )
+        if (type(value) is dict or pe.is_hashable_mapping(value)) and pe._valued_of(value) is not None:
+            return _map_of(value)  # type: ignore[arg-type]
+        if isinstance(value, types.MethodType) and getattr(value.__self__, value.__name__, None) == value:
+            return _MethodOf(_portable(value.__self__), value.__name__)
+        if isinstance(value, types.GenericAlias):
+            return _AliasOf(_portable(value.__origin__), tuple(_portable(each) for each in value.__args__))
+        if isinstance(value, types.UnionType):
+            return _AliasOf(None, tuple(_portable(each) for each in typing.get_args(value)))
     except _Unnamed:
         pass  # a part has no name: the value itself may have one
+    if value is types.NoneType:
+        return _ByName("types", "NoneType")  # ``int | None`` holds it; its own module is builtins
     if isinstance(value, types.MemberDescriptorType):
         owner = value.__objclass__
         return _SlotOf(_required(_name(owner)), value.__name__)
@@ -351,6 +390,18 @@ def _by_value(value: object) -> _Portable:
         if held is not None and getattr(held, value.__name__, None) is value:
             return _ByName(value.__module__, value.__name__)
     return _name(value)
+
+
+def _map_of(value: Mapping[object, object]) -> _MapOf:
+    """A dict or a frozen mapping by its items; ``_Unnamed`` when a frozen mapping's class does not
+    rebuild it from a dict of its items."""
+    cls: _ByName | None = None
+    if type(value) is not dict:
+        if type(value)(dict(value)) != value:  # type: ignore[call-arg]
+            raise _Unnamed(f"{type(value).__module__}.{type(value).__qualname__}")
+        cls = _required(_name(type(value)))
+    items = tuple(sorted(((_portable(key), _portable(each)) for key, each in value.items()), key=repr))
+    return _MapOf(cls, items)
 
 
 def _required(name: _ByName | None) -> _ByName:
@@ -398,8 +449,6 @@ def _identity_here(portable: _Portable) -> pe._Identity:
             return pe._Identity(kind, hash(built))
         case _OneOf():
             return pe._Identity(pe._IdentityKind.CANDIDATES, _value_here(portable).ident)  # type: ignore[union-attr]
-        case _Received():
-            raise _Unresolvable("a clause's received effect: its identity is the object's own")
         case _:
             return pe._identity(_value_here(portable))
 
@@ -413,8 +462,11 @@ def _value_here(portable: _Portable) -> object:
             return (pe.ReceivedField if received else pe.BuiltField)(_named(cls), attr)  # type: ignore[arg-type]
         case _OneOf(values=values, sequence=sequence):
             return pe._Candidates(tuple(_named(each) for each in values), sequence)
-        case _WrittenId() | _Received():
+        case _WrittenId():
             raise _Unresolvable("a value made by a read outside a summary's facts")
+        case _Received(cls=cls):
+            # A frozen record of its class: equal to the one the clause read bound (``pe._Valued``).
+            return pe.ReceivedEffect(_named(cls))  # type: ignore[arg-type]  # _named finds the class
         case pe._Literal(value=key):
             return pe._literal_value(key)
         case _Seq(items=items):
@@ -423,6 +475,23 @@ def _value_here(portable: _Portable) -> object:
             return frozenset(_value_here(each) for each in items)
         case _Struct(cls=cls, fields=fields):
             return _rebuilt(_named(cls), {name: _value_here(each) for name, each in fields})
+        case _MapOf(cls=cls, items=items):
+            entries = {_value_here(key): _value_here(each) for key, each in items}
+            if cls is None:
+                return entries
+            made = _named(cls)
+            if not callable(made):
+                raise _Unresolvable(f"{cls.module}:{cls.qualname} is no longer a mapping class")
+            return made(entries)
+        case _MethodOf(owner=owner, name=name):
+            found = getattr(_value_here(owner), name, _MISSING)
+            if not isinstance(found, types.MethodType):
+                raise _Unresolvable(f"no method {name}")
+            return found
+        case _AliasOf(origin=None, args=args):
+            return typing.Union[tuple(_value_here(each) for each in args)]  # noqa: UP007 — built from its parts
+        case _AliasOf(origin=origin, args=args):
+            return types.GenericAlias(_value_here(origin), tuple(_value_here(each) for each in args))
         case _SlotOf(cls=cls, attr=attr):
             found = vars(_named(cls)).get(attr)
             if not isinstance(found, types.MemberDescriptorType):
@@ -676,8 +745,6 @@ class _Encoder:
         if own is not None:
             return own
         portable = _portable(value)
-        if isinstance(portable, _Received):
-            raise _Unnamed("a received effect the read was not bound to")
         if isinstance(portable, _WrittenId):
             return _Pending(portable, path)
         for each in _names_in(portable):
@@ -868,11 +935,68 @@ def _names_in(portable: _Portable) -> tuple[_ByName, ...]:
             return tuple(name for each in items for name in _names_in(each))
         case _SlotOf(cls=cls):
             return (cls,)
+        case _MapOf(cls=cls, items=items):
+            parts = tuple(name for pair in items for each in pair for name in _names_in(each))
+            return parts if cls is None else (cls, *parts)
+        case _MethodOf(owner=owner):
+            return _names_in(owner)
+        case _AliasOf(origin=origin, args=args):
+            return (*_names_in(origin), *(name for each in args for name in _names_in(each)))
         case _:
             return ()
 
 
 # --------------------------------------------------------------------------- decoding
+
+
+class _Touches:
+    """Whether a read read in full depends on a module changed since its summary was kept: one of
+    the modules it read, its function's, or those its bindings were written in or named by, or a
+    module they reach over the answer's module graph (for the report only)."""
+
+    def __init__(self, edges: Mapping[str, frozenset[str]], done: Iterable["_Done"]) -> None:
+        self._edges = edges
+        self._reach: dict[str, frozenset[str]] = {}
+        self.changed = frozenset(
+            module
+            for each in done
+            if each.why.startswith("changed:")
+            for module in each.why.removeprefix("changed:").split(",")
+        )
+
+    def of(self, done: "_Done") -> bool:
+        """Whether ``done`` depends on a changed module."""
+        modules = {*done.sources, done.function.__module__}
+        for binding in done.bound.bindings:
+            with contextlib.suppress(_Unnamed, Stale):
+                modules.update(_modules_in(_portable(binding.value)))
+        return any(self.changed & self._reached(module) for module in modules)
+
+    def _reached(self, root: str) -> frozenset[str]:
+        """``root`` and the modules it reaches over the graph."""
+        found = self._reach.get(root)
+        if found is not None:
+            return found
+        seen = {root}
+        work = [root]
+        while work:  # noqa: DOEFF012 - a walk over the module graph, without recursion
+            for successor in self._edges.get(work.pop(), ()):
+                if successor not in seen:
+                    seen.add(successor)
+                    work.append(successor)
+        found = frozenset(seen)
+        self._reach[root] = found
+        return found
+
+
+def _modules_in(portable: _Portable) -> frozenset[str]:
+    """The modules a portable identity names or was written in."""
+    written = (
+        {portable.place.module, *(m for _, each in portable.bindings for m in _modules_in(each))}
+        if isinstance(portable, _WrittenId)
+        else set()
+    )
+    return frozenset({*written, *(name.module for name in _names_in(portable))})
 
 
 @dataclass(frozen=True)
@@ -1280,7 +1404,9 @@ class Session:
         self._mut_materializing: dict[tuple[pe._Reader, pe._ReadKey], pe._Facts] = {}
         # The reads read in full or again here and why (named only when a report is asked for).
         self._reporting = bool(env_places.read_summary_report_setting())
-        self.again: list[tuple[str, str]] = []
+        # The reads read in full: the read, why, and whether a changed module is among the modules
+        # it depends on (None where that is not known: a restored read read again for a value).
+        self.again: list[tuple[str, str, bool | None]] = []
 
     def stale(self) -> type[Exception]:
         """What a kept read that no longer fits raises (``_result_cache._computed_with``)."""
@@ -1449,7 +1575,7 @@ class Session:
             self._real[place] = facts
             self.tally.materialized += 1
             if self._reporting:
-                self.again.append((_text_of(origin.function, origin.bound), "materialized"))
+                self.again.append((_text_of(origin.function, origin.bound), "materialized", None))
         return _follow(facts, path)
 
     # --- kept after the answer is stored
@@ -1464,9 +1590,10 @@ class Session:
         }
         kept: dict[str, dict[str, Summary]] = {}
         encoded: list[tuple[str, str, _FactsRecord, _Shared, frozenset[str], frozenset[_Probe]]] = []
+        touches = _Touches(dependencies.edges, self._done.values()) if self._reporting else None
         for done in self._done.values():
-            if self._reporting:
-                self.again.append((_text_of(done.function, done.bound), done.why))
+            if touches is not None:
+                self.again.append((_text_of(done.function, done.bound), done.why, touches.of(done)))
             if done.tainted:
                 self.tally.order += 1
                 continue

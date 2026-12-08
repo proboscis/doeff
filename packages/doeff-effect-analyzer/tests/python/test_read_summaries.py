@@ -14,6 +14,7 @@ check) and is counted in the session's tally.
 """
 
 import importlib
+import json
 import shutil
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
@@ -137,9 +138,10 @@ from {pkg}.handlers import two_clauses
 from {pkg}.leaf import leaf
 from {pkg}.other import other
 from {pkg}.runner import nest, picks, runs, tagged
-from {pkg}.specs import SEALED, SPECS, Slotted
+from {pkg}.specs import ALIASES, MAPPING, SEALED, SPECS, Frozen, Slotted, Spec
 
-TABLE = {"program": other}
+# The list makes the dict unhashable: no value names it, and no name does.
+TABLE = {"program": other, "unnamed": []}
 
 
 @do
@@ -175,9 +177,15 @@ def records():
 @do
 def looping():
     yield nest(leaf())
+
+
+@do
+def mappings():
+    yield tagged(MAPPING, (Frozen({"k": SPECS[0]}), ALIASES, Spec.named))
 """
 
 SPECS_PY = """\
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 
@@ -185,6 +193,10 @@ from dataclasses import dataclass
 class Spec:
     name: str
     size: int
+
+    @classmethod
+    def named(cls, name):
+        return cls(name, 0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,8 +222,28 @@ class Sealed:
         object.__setattr__(self, name, value)
 
 
+class Frozen(Mapping):
+    # a frozen mapping, as doeff-hy's FrozenMap: rebuilt from a dict of its items, hashed by them
+    def __init__(self, source):
+        self._entries = dict(source)
+
+    def __getitem__(self, key):
+        return self._entries[key]
+
+    def __iter__(self):
+        return iter(self._entries)
+
+    def __len__(self):
+        return len(self._entries)
+
+    def __hash__(self):
+        return hash(frozenset(self._entries.items()))
+
+
 SPECS = (Spec("a", 1), Spec("b", 2))
 SEALED = (Sealed("s", frozenset({"x", "y"})),)
+MAPPING = {"first": SPECS[0], "second": (1, "two")}
+ALIASES = (int | None, list[int])
 """
 
 FILES = {
@@ -415,7 +447,7 @@ def test_a_binding_without_a_name_reads_again_only_the_reads_it_is_in(
     reads.restart()
 
     assert check(pkg) == expected
-    # picks(TABLE) binds a dict no name finds: read every time, and uses_table, whose call holds it, too.
+    # picks(TABLE) binds a dict (with a list in it) no name finds: read every time, and uses_table, whose call holds it, too.
     assert reads["runner.picks"] >= 1
     assert reads["jobs.uses_table"] >= 1
     assert reads["jobs.job"] == 0 and reads["leaf.leaf"] == 0
@@ -483,3 +515,51 @@ def test_a_read_bound_to_frozen_records_is_restored(
     assert check(pkg, target="records") == expected
     assert reads["runner.tagged"] == 0
     assert tally().unnamed == 0
+
+
+def test_a_read_bound_to_mappings_aliases_and_methods_is_restored(
+    cache_dir: Path, pkg: str, reads: Reads, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A small dict, a frozen mapping, type aliases and a class's bound method: named by their parts,
+    # rebuilt equal in another process.
+    expected = unkept(pkg, monkeypatch, target="mappings")
+    check(pkg, target="mappings")
+    forget_answers(cache_dir)
+    reads.restart()
+
+    assert check(pkg, target="mappings") == expected
+    assert reads["runner.tagged"] == 0
+    assert tally().unnamed == 0
+
+
+def test_a_value_named_by_its_parts_has_the_identity_it_had(pkg: str) -> None:
+    # What another process finds for a portable name is equal, as the reader names it, to the value
+    # this process named (a read restored under that name is the read of the value).
+    specs = importlib.import_module(f"{pkg}.specs")
+    effects = importlib.import_module(f"{pkg}.effects")
+    values = (
+        specs.MAPPING,
+        specs.Frozen({"k": specs.SPECS[0]}),
+        *specs.ALIASES,
+        specs.Spec.named,
+        pe.ReceivedEffect(effects.Ping),
+    )
+    for value in values:
+        assert rs._identity_here(rs._portable(value)) == pe._identity(value), value
+
+
+def test_each_read_read_again_after_a_change_is_reported_with_whether_it_depends_on_it(
+    cache_dir: Path, pkg: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The report lists each read read in full, why, and whether the changed module is among the
+    # modules it depends on: every read read again because it was changed or not kept depends on it.
+    report = tmp_path / "report.jsonl"
+    check(pkg)
+    touch(pkg, "leaf")
+    monkeypatch.setenv("DOEFF_EFFECT_ANALYZER_READ_SUMMARY_REPORT", str(report))
+    check(pkg)
+
+    [line] = report.read_text(encoding="utf-8").splitlines()
+    again = json.loads(line)["again"]
+    assert any(why.startswith("changed:") for _, why, _ in again)
+    assert all(touches for _, why, touches in again if why.startswith(("changed:", "absent"))), again

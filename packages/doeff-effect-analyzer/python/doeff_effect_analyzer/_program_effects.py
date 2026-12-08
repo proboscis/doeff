@@ -1513,7 +1513,7 @@ class _IdentityKind(Enum):
     INSTANCE = "instance"  # an instance of a class
     CANDIDATES = "candidates"  # values a name may hold, read from a statically known tuple
     LITERAL = "literal"  # a constant (a string, a number, a tuple of them): by its value
-    VALUE = "value"  # a frozen record or a tuple, hashable: by its value (``_Valued``)
+    VALUE = "value"  # a frozen record, a tuple, a small dict ...: by its value (``_Valued``)
     OBJECT = "object"  # any other object, by id
 
 
@@ -1567,22 +1567,25 @@ def _literal_value(key: object) -> object:
 
 @dataclass(frozen=True, eq=False)
 class _Valued:
-    """A value compared by what it holds (``_valued_of``): a frozen dataclass's instance or a tuple,
-    hashable. A function read with an equal value reads the same (the reader reads its fields by
-    value), so equal values name one read — and a record restored from a summary, rebuilt equal,
-    names the read the record it stands for named."""
+    """A value compared by what it holds (``_valued_of``): a frozen record, a tuple, a frozenset, a
+    small dict or a hashable mapping, a bound method, a type alias. A function read with an equal
+    value reads the same (the reader reads it by value), so equal values name one read — and a value
+    restored from a summary, rebuilt equal, names the read the value it stands for named. ``digest``
+    is the hash taken when the value was met (a dict has none of its own)."""
 
     value: object
+    digest: int
 
     def __eq__(self, other: object) -> bool:
         return (
             isinstance(other, _Valued)
+            and self.digest == other.digest
             and type(self.value) is type(other.value)
             and bool(self.value == other.value)
         )
 
     def __hash__(self) -> int:
-        return hash((type(self.value), self.value))
+        return self.digest
 
 
 def is_value_record(value: object) -> bool:
@@ -1598,15 +1601,38 @@ def is_value_record(value: object) -> bool:
     return cls.__eq__ is not object.__eq__ and cls.__setattr__ is not object.__setattr__
 
 
+# A dict compared by value holds at most this many entries (its hash is taken over them each time
+# the reader names it; a larger one is a table the reader names by the object).
+_DICT_BY_VALUE = 64
+
+
+def is_hashable_mapping(value: object) -> bool:
+    """Whether ``value`` is a mapping that is not a dict and hashes by its items (a frozen mapping)."""
+    return (
+        isinstance(value, Mapping)
+        and not isinstance(value, dict)
+        and type(value).__hash__ is not None
+        and type(value).__hash__ is not object.__hash__
+    )
+
+
 def _valued_of(value: object) -> "_Valued | None":
-    """``value`` compared by value when it is a hashable frozen record, tuple or frozenset, else None."""
-    if type(value) not in (tuple, frozenset) and not is_value_record(value):
-        return None
+    """``value`` compared by value when it is one of the kinds ``_Valued`` names and hashable, else None."""
+    kind = type(value)
     try:
-        hash(value)
+        if kind is dict:
+            if len(value) > _DICT_BY_VALUE:  # type: ignore[arg-type]
+                return None
+            return _Valued(value, hash((dict, frozenset(value.items()))))  # type: ignore[union-attr]
+        if (
+            kind in (tuple, frozenset, types.MethodType, types.GenericAlias, types.UnionType)
+            or is_value_record(value)
+            or is_hashable_mapping(value)
+        ):
+            return _Valued(value, hash(value))
     except TypeError:
         return None
-    return _Valued(value)
+    return None
 
 
 @dataclass(frozen=True)

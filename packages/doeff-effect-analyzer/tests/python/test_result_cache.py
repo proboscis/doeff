@@ -336,7 +336,8 @@ def modules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     monkeypatch.syspath_prepend(str(directory))
     yield directory
     for name, module in tuple(sys.modules.items()):
-        if str(module.__dict__.get("__file__") or "").startswith(str(directory)):
+        # ``sys.modules`` may hold ``None`` (an import that is known to fail), which has no file.
+        if str(getattr(module, "__file__", None) or "").startswith(str(directory)):
             sys.modules.pop(name, None)
 
 
