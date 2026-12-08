@@ -58,6 +58,7 @@ import keyword
 import math
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import textwrap
@@ -499,17 +500,76 @@ def _syntax_of(source: str) -> str:
     return ast.dump(ast.parse(textwrap.dedent(source)))
 
 
-def probe_environment(
-    settings: Mapping[str, object], python: str, pyright: str, semantics: str, places: Places
-) -> Environment:
-    """Build the environment fingerprint (read the pyright version and the python search path in a child process; RuntimeError if they cannot be read). The spelling of places inside the configuration, search path, and .pth
-    contents is replaced by marks (places)."""
+def _pyright_version(pyright: str) -> str:
+    """Read pyright version directly from installed package.json when using the default 'pyright' command (~0.001s, no Node spawn); otherwise run `<pyright> --version`."""
+    if pyright == "pyright":
+        try:
+            import pyright as pyright_pkg
+
+            pkg_file = getattr(pyright_pkg, "__file__", None)
+            if isinstance(pkg_file, str):
+                pkg_json = Path(pkg_file).parent / "dist" / "package.json"
+                if pkg_json.is_file():
+                    data: object = json.loads(pkg_json.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        ver = data.get("version")
+                        if isinstance(ver, str):
+                            named = _PYRIGHT_VERSION.search(f"pyright {ver}")
+                            if named is not None:
+                                return named.group(0)
+        except Exception:
+            pass
     version = subprocess.run([pyright, "--version"], capture_output=True, text=True, check=False)
     named = _PYRIGHT_VERSION.search(version.stdout + version.stderr)
     if version.returncode != 0 or named is None:
         raise RuntimeError(
             f"cannot read the pyright version (exit {version.returncode}): {(version.stdout + version.stderr)[:400]}"
         )
+    return named.group(0)
+
+
+def _python_probe_key(python: str) -> str:
+    """Content key for caching the `-B -I` python search-path probe across runs of the same venv."""
+    py_path = Path(python)
+    try:
+        resolved = py_path.resolve()
+        st = resolved.stat()
+        exe_sig = f"{resolved}:{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        exe_sig = python
+    cfg_path = py_path.parent.parent / "pyvenv.cfg"
+    cfg_sig = _text_of(cfg_path) if cfg_path.is_file() else ""
+    return _digest(("env-probe-v1", python, exe_sig, cfg_sig))
+
+
+@dataclass(frozen=True)
+class _PythonProbe:
+    path: list[object]
+    prefix: str
+    base: str
+    version: str
+
+
+def _probe_python_path(python: str, cache_dir: Path | None) -> _PythonProbe:
+    """Run `[python, '-B', '-I', '-c', _PATH_PROBE]` or return its cached result from cache_dir (~0.001s on hit)."""
+    cache_path: Path | None = None
+    key = ""
+    if cache_dir is not None:
+        key = _python_probe_key(python)
+        cache_path = cache_dir / f"env-probe-v1-{key[:24]}.json"
+        try:
+            cached: object = json.loads(cache_path.read_text(encoding="utf-8"))
+            match cached:
+                case {
+                    "key": str(saved_key),
+                    "path": list(listed),
+                    "prefix": str(prefix),
+                    "base": str(base),
+                    "version": str(python_version),
+                } if saved_key == key:
+                    return _PythonProbe(listed, prefix, base, python_version)
+        except (OSError, ValueError):
+            pass
     probed = subprocess.run(
         [python, "-B", "-I", "-c", _PATH_PROBE], capture_output=True, text=True, check=False
     )
@@ -526,9 +586,45 @@ def probe_environment(
             "base": str(base),
             "version": str(python_version),
         }:
-            entries = tuple(str(e) for e in listed if isinstance(e, str) and e and Path(e).is_dir())
+            if cache_path is not None:
+                try:
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.tmp")
+                    tmp.write_text(
+                        json.dumps(
+                            {
+                                "key": key,
+                                "path": listed,
+                                "prefix": prefix,
+                                "base": base,
+                                "version": python_version,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        encoding="utf-8",
+                    )
+                    os.replace(tmp, cache_path)
+                except OSError:
+                    pass
+            return _PythonProbe(listed, prefix, base, python_version)
         case _:
             raise RuntimeError(f"the shape of the python search path differs: {probed.stdout[:400]}")
+
+
+def probe_environment(
+    settings: Mapping[str, object],
+    python: str,
+    pyright: str,
+    semantics: str,
+    places: Places,
+    cache_dir: Path | None = None,
+) -> Environment:
+    """Build the environment fingerprint (read the pyright version and the python search path; RuntimeError if they cannot be read). The spelling of places inside the configuration, search path, and .pth
+    contents is replaced by marks (places)."""
+    pyright_ver = _pyright_version(pyright)
+    probed = _probe_python_path(python, cache_dir)
+    listed, prefix, base, python_version = probed.path, probed.prefix, probed.base, probed.version
+    entries = tuple(str(e) for e in listed if isinstance(e, str) and e and Path(e).is_dir())
     fixed = tuple(Path(p).resolve() for p in (prefix, base))
     under_prefix = {
         entry: any(Path(entry).resolve().is_relative_to(f) for f in fixed) for entry in entries
@@ -542,7 +638,7 @@ def probe_environment(
     fingerprint = _digest(
         (
             str(CARRY_VERSION),
-            named.group(0),
+            pyright_ver,
             places.spell(
                 json.dumps(dict(settings), sort_keys=True, ensure_ascii=False, default=str)
             ),
@@ -1210,6 +1306,134 @@ def _join(base: str, *parts: str) -> str:
     return "/".join((base.rstrip("/"), *parts)) if parts else base
 
 
+_FACTS_CACHE_VERSION = 1
+_FACTS_CACHE_FILE = "carry-facts-v1.sqlite3"
+
+
+def _imported_to_list(imp: Imported) -> list[object]:
+    return [imp.module, imp.level, imp.name, imp.whole]
+
+
+def _imported_from_list(row: object) -> Imported:
+    assert isinstance(row, list) and len(row) == 4
+    mod, lvl, name, whole = row
+    assert isinstance(mod, str) and isinstance(lvl, int)
+    assert name is None or isinstance(name, str)
+    assert whole is None or isinstance(whole, str)
+    return Imported(mod, lvl, name, whole)
+
+
+def _facts_to_json(facts: Facts) -> str:
+    payload = {
+        "s": [
+            [
+                st.surface,
+                [list(c) for c in st.chains],
+                {k: [_imported_to_list(i) for i in v] for k, v in st.imports.items()},
+                {k: [_imported_to_list(i) for i in v] for k, v in st.binds.items()},
+            ]
+            for st in facts.statements
+        ],
+        "b": {k: list(v) for k, v in facts.bound.items()},
+        "d": sorted(facts.defined),
+        "r": [_imported_to_list(i) for i in facts.stars],
+        "h": facts.header,
+        "e": sorted(facts.exported) if facts.exported is not None else None,
+        "m": {k: [_imported_to_list(i) for i in v] for k, v in facts.module_imports.items()},
+        "v": facts.volatile,
+    }
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _facts_from_json(raw: str) -> Facts | None:
+    try:
+        data: object = json.loads(raw)
+        if not isinstance(data, dict):
+            return None
+        stmts = tuple(
+            Statement(
+                str(row[0]),
+                tuple(tuple(str(x) for x in chain) for chain in row[1]),
+                {str(k): tuple(_imported_from_list(i) for i in v) for k, v in row[2].items()},
+                {str(k): tuple(_imported_from_list(i) for i in v) for k, v in row[3].items()},
+            )
+            for row in data["s"]
+        )
+        bound = {str(k): tuple(int(x) for x in v) for k, v in data["b"].items()}
+        defined = frozenset(str(x) for x in data["d"])
+        stars = tuple(_imported_from_list(i) for i in data["r"])
+        header = str(data["h"])
+        raw_exp = data["e"]
+        exported = frozenset(str(x) for x in raw_exp) if isinstance(raw_exp, list) else None
+        mod_imports = {str(k): tuple(_imported_from_list(i) for i in v) for k, v in data["m"].items()}
+        return Facts(stmts, bound, defined, stars, header, exported, mod_imports, bool(data["v"]))
+    except (ValueError, KeyError, TypeError, AssertionError, IndexError):
+        return None
+
+
+class _FactsCache:
+    """Persistent content-addressed SQLite WAL cache for module_facts(text) (~0.0002s/module vs ~0.02s AST parse)."""
+
+    def __init__(self, cache_dir: Path) -> None:
+        self._db_path = cache_dir / _FACTS_CACHE_FILE
+        self._mut_conn: sqlite3.Connection | None = None
+        self._mut_disabled = False
+        self._mut_pending: dict[str, str] = {}
+
+    def _open(self) -> sqlite3.Connection | None:
+        if self._mut_disabled:
+            return None
+        if self._mut_conn is not None:
+            return self._mut_conn
+        try:
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self._db_path), timeout=2.0)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("CREATE TABLE IF NOT EXISTS facts (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+            self._mut_conn = conn
+            return conn
+        except (sqlite3.Error, OSError):
+            self._mut_disabled = True
+            return None
+
+    def get(self, key: str) -> Facts | None:
+        if (pending := self._mut_pending.get(key)) is not None:
+            return _facts_from_json(pending)
+        conn = self._open()
+        if conn is None:
+            return None
+        try:
+            row = conn.execute("SELECT v FROM facts WHERE k = ?", (key,)).fetchone()
+        except sqlite3.Error:
+            return None
+        return _facts_from_json(row[0]) if row is not None and isinstance(row[0], str) else None
+
+    def put(self, key: str, facts: Facts) -> None:
+        if not self._mut_disabled and not facts.volatile:
+            self._mut_pending[key] = _facts_to_json(facts)
+
+    def flush(self) -> None:
+        if self._mut_pending and not self._mut_disabled:
+            conn = self._open()
+            if conn is not None:
+                try:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO facts (k, v) VALUES (?, ?)",
+                        list(self._mut_pending.items()),
+                    )
+                    conn.commit()
+                except sqlite3.Error:
+                    pass
+            self._mut_pending.clear()
+        if self._mut_conn is not None:
+            try:
+                self._mut_conn.close()
+            except sqlite3.Error:
+                pass
+            self._mut_conn = None
+
+
 class InputGraph:
     """Build the input digest per file (header comment "inputs"). root = the repo root; roots = import roots (the root and extraPaths); stub_dir = pyright's
     stubPath; environment = the environment fingerprint and search paths; staged = .hy under the root -> expanded Python (what pyright reads as `<name>.py`); failed =
@@ -1223,6 +1447,7 @@ class InputGraph:
         environment: Environment,
         staged: Mapping[Path, str],
         failed: Iterable[Path],
+        cache_dir: Path | None = None,
     ) -> None:
         self._root = str(root)
         self._environment = environment
@@ -1231,6 +1456,7 @@ class InputGraph:
         )
         self._staged = {str(path): text for path, text in staged.items()}
         self._failed = frozenset(str(path) for path in failed)
+        self._facts_cache = _FactsCache(cache_dir) if cache_dir is not None else None
         self._mut_entries: dict[str, dict[str, bool]] = {}
         self._mut_natives: dict[str, dict[str, tuple[str, ...]]] = {}
         self._mut_facts: dict[str, Facts] = {}
@@ -1240,6 +1466,11 @@ class InputGraph:
         self._mut_expanded: dict[_Node, _Expanded] = {}
         self._mut_deep: dict[_Node, str] = {}
         self._mut_markers: dict[str, str] = {}
+
+    def flush_cache(self) -> None:
+        """Persist any newly parsed module_facts entries to cache_dir and close the DB handle."""
+        if self._facts_cache is not None:
+            self._facts_cache.flush()
 
     # resolution ------------------------------------------------------------------------------------------------------------
 
@@ -1422,7 +1653,20 @@ class InputGraph:
                     text = opened.read()
             except (OSError, UnicodeDecodeError):
                 text = None
-        facts = _VOLATILE if text is None else module_facts(text)
+        if text is None:
+            facts = _VOLATILE
+        elif self._facts_cache is not None:
+            cache_key = hashlib.sha256(
+                f"v{CARRY_VERSION}.{_FACTS_CACHE_VERSION}\0{text}".encode("utf-8")
+            ).hexdigest()
+            cached = self._facts_cache.get(cache_key)
+            if cached is not None:
+                facts = cached
+            else:
+                facts = module_facts(text)
+                self._facts_cache.put(cache_key, facts)
+        else:
+            facts = module_facts(text)
         self._mut_facts[path] = facts
         return facts
 

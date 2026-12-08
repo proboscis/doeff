@@ -47,9 +47,12 @@ import json
 import multiprocessing
 import os
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -1278,6 +1281,66 @@ def thread_clamp_note(configured: str | None, declared: int | None) -> str | Non
     )
 
 
+class _DeadlineExceeded(RuntimeError):
+    """Raised when --deadline-monotonic is reached before pyright finishes."""
+
+
+def _pyright_command(pyright: str) -> list[str]:
+    """Use direct `node <pyright>/dist/index.js` for the default 'pyright' command to skip pyright-python wrapper overhead."""
+    if pyright == "pyright":
+        node = shutil.which("node")
+        if node is not None:
+            try:
+                import pyright as pyright_pkg
+
+                pkg_file = getattr(pyright_pkg, "__file__", None)
+                if isinstance(pkg_file, str):
+                    js = Path(pkg_file).parent / "dist" / "index.js"
+                    if js.is_file():
+                        return [node, str(js)]
+            except Exception:
+                pass
+    return [pyright]
+
+
+@dataclass(frozen=True)
+class _ProcessResult:
+    rc: int
+    stdout: str
+    stderr: str
+
+
+def _run_pyright_process(
+    cmd: list[str], stage: Path, deadline_monotonic: float | None
+) -> _ProcessResult:
+    """Execute pyright with an optional hard CLOCK_MONOTONIC deadline (killing its process group on timeout)."""
+    if deadline_monotonic is None:
+        completed = subprocess.run(cmd, capture_output=True, text=True, check=False, cwd=stage)
+        return _ProcessResult(completed.returncode, completed.stdout, completed.stderr)
+    remaining = deadline_monotonic - time.monotonic()
+    if remaining < 0.5:
+        raise _DeadlineExceeded("deadline reached before pyright launch")
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=stage,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=max(remaining, 0.5))
+    except subprocess.TimeoutExpired as error:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.communicate()
+        raise _DeadlineExceeded("pyright timed out before deadline") from error
+    return _ProcessResult(proc.returncode, stdout, stderr)
+
+
 def run_pyright(
     root: Path,
     settings: dict[str, object],
@@ -1286,6 +1349,7 @@ def run_pyright(
     pyright: str,
     python: str,
     threads: int = PYRIGHT_THREADS,
+    deadline_monotonic: float | None = None,
 ) -> Checked:
     notes: list[str] = []
     with tempfile.TemporaryDirectory(prefix="doeff-hy-check-") as temporary:
@@ -1309,19 +1373,17 @@ def run_pyright(
             return Checked([], notes)
         searched = python_without_bytecode(Path(temporary).resolve(), python)
         spread = ["--threads", str(threads)] if threads > 1 else []
-        completed = subprocess.run(
-            [pyright, "--outputjson", *spread, "-p", str(config), "--pythonpath", str(searched), *targets],
-            capture_output=True,
-            text=True,
-            check=False,
-            cwd=stage,
+        ran = _run_pyright_process(
+            [*_pyright_command(pyright), "--outputjson", *spread, "-p", str(config), "--pythonpath", str(searched), *targets],
+            stage,
+            deadline_monotonic,
         )
         try:
-            output: object = json.loads(completed.stdout)
+            output: object = json.loads(ran.stdout)
         except json.JSONDecodeError as error:
             raise RuntimeError(
-                f"cannot read pyright output (exit {completed.returncode}): "
-                f"{completed.stdout[:400]}{completed.stderr[:400]}"
+                f"cannot read pyright output (exit {ran.rc}): "
+                f"{ran.stdout[:400]}{ran.stderr[:400]}"
             ) from error
     diagnostics: list[Diagnostic] = []
     general = output.get("generalDiagnostics", []) if isinstance(output, dict) else []
@@ -1407,6 +1469,8 @@ def run_carried(
     carry: Path,
     refresh_runs: int,
     group_size: int = 0,
+    cache_dir: Path | None = None,
+    deadline_monotonic: float | None = None,
 ) -> Checked:
     """To run pyright under the carry (doeff_hy/_static_carry.py): a .hy whose inputs are unchanged since the previous run is not checked, and the previous run's diagnostics for that file are
     carried over. Replace the file with this run's carry (if it cannot be written, announce it and continue — the next run compares against the previous carry), and print the number checked and the number carried to stderr
@@ -1417,44 +1481,69 @@ def run_carried(
     except CarryUnreadableError as error:
         print(f"doeff-hy-check: {error} — checking everything", file=sys.stderr)
         previous = error
-    environment = probe_environment(settings, python, pyright, semantics_digest(CARRY_SEMANTICS), places_of(root))
+    environment = probe_environment(
+        settings, python, pyright, semantics_digest(CARRY_SEMANTICS), places_of(root), cache_dir=cache_dir
+    )
     stub_dir = _absolute(root / str(settings.get("stubPath", "typings")))
     staged = {source: projection.text for source, projection in closure.projections.items()}
-    graph = InputGraph(root, roots, stub_dir, environment, staged, [failure.source for failure in closure.failures])
-    targets = [source for source in report if source in closure.projections]
-    inputs = tuple(
-        FileInputs(
-            str(source.relative_to(root)),
-            graph.inputs_of(
-                source,
-                own_digest(
-                    source.read_text(encoding="utf-8"),
-                    closure.projections[source].text,
-                    closure.projections[source].spans,
-                ),
-            ),
-        )
-        for source in targets
+    graph = InputGraph(
+        root, roots, stub_dir, environment, staged, [failure.source for failure in closure.failures], cache_dir=cache_dir
     )
+    targets = [source for source in report if source in closure.projections]
+    try:
+        inputs = tuple(
+            FileInputs(
+                str(source.relative_to(root)),
+                graph.inputs_of(
+                    source,
+                    own_digest(
+                        source.read_text(encoding="utf-8"),
+                        closure.projections[source].text,
+                        closure.projections[source].spans,
+                    ),
+                ),
+            )
+            for source in targets
+        )
+    finally:
+        graph.flush_cache()
     plan = plan_carry(previous, environment.fingerprint, inputs, refresh_runs)
     chosen = plan.checked_paths
-    groups = carry_groups(
-        [source for source in targets if str(source.relative_to(root)) in chosen], group_size
-    )
+    to_check = [source for source in targets if str(source.relative_to(root)) in chosen]
     diagnostics: list[Diagnostic] = []
     notes: list[str] = []
     done: set[str] = set()
-    for index, group in enumerate(groups):
-        part = run_pyright(root, settings, closure.projections, group, pyright, python, threads)
-        diagnostics.extend(part.diagnostics)
-        notes.extend(note for note in part.notes if note not in notes)  # the note about a .py of the same name comes out identical for every group
-        done.update(str(source.relative_to(root)) for source in group)
-        if index < len(groups) - 1:
-            # The intermediate per-group document (head note "per-group rewriting" in _static_carry) — even if the user cuts it off by time, the groups already checked remain for the next run.
-            partial, partial_summary = next_record(
-                plan, environment.fingerprint, inputs, _rows_by_path(diagnostics), frozenset(done)
-            )
-            _keep_carry(carry, carry_text(partial, partial_summary))
+    if not to_check:
+        # Zero files to check — skip tempdir staging and pyright launch completely, emitting only same-name .py notes.
+        notes = [
+            f"{rel}: a .py with the same name exists, so {src.name} cannot be checked"
+            for src in closure.projections
+            for rel in (src.relative_to(root).with_suffix(".py"),)
+            if (root / rel).exists()
+        ]
+    else:
+        groups = carry_groups(to_check, group_size)
+        for index, group in enumerate(groups):
+            try:
+                part = run_pyright(
+                    root, settings, closure.projections, group, pyright, python, threads, deadline_monotonic
+                )
+            except _DeadlineExceeded:
+                if done or plan.carried:
+                    partial, partial_summary = next_record(
+                        plan, environment.fingerprint, inputs, _rows_by_path(diagnostics), frozenset(done)
+                    )
+                    _keep_carry(carry, carry_text(partial, partial_summary))
+                raise
+            diagnostics.extend(part.diagnostics)
+            notes.extend(note for note in part.notes if note not in notes)  # the note about a .py of the same name comes out identical for every group
+            done.update(str(source.relative_to(root)) for source in group)
+            if index < len(groups) - 1:
+                # The intermediate per-group document (head note "per-group rewriting" in _static_carry) — even if the user cuts it off by time, the groups already checked remain for the next run.
+                partial, partial_summary = next_record(
+                    plan, environment.fingerprint, inputs, _rows_by_path(diagnostics), frozenset(done)
+                )
+                _keep_carry(carry, carry_text(partial, partial_summary))
     checked = Checked(diagnostics, notes)
     record, summary = next_record(plan, environment.fingerprint, inputs, _rows_by_path(checked.diagnostics))
     _keep_carry(carry, carry_text(record, summary))
@@ -1475,11 +1564,15 @@ def _checked(
     report: list[Path],
     args: argparse.Namespace,
     threads: int,
+    cache_dir: Path | None = None,
 ) -> Checked:
     """To run pyright according to the entry arguments — under the carry if --carry is given (run_carried), otherwise over every named .hy (run_pyright)."""
     carry: Path | None = args.carry
+    deadline_monotonic: float | None = getattr(args, "deadline_monotonic", None)
     if carry is None:
-        return run_pyright(root, settings, closure.projections, report, args.pyright, args.python, threads)
+        return run_pyright(
+            root, settings, closure.projections, report, args.pyright, args.python, threads, deadline_monotonic
+        )
     return run_carried(
         root,
         roots,
@@ -1492,6 +1585,8 @@ def _checked(
         carry,
         args.carry_refresh_runs,
         args.carry_group,
+        cache_dir=cache_dir,
+        deadline_monotonic=deadline_monotonic,
     )
 
 
@@ -1637,6 +1732,12 @@ def main(argv: list[str] | None = None) -> int:
         default=0,
         help="split the .hy files to check into groups of this size, give them to pyright, and rewrite the carry file per group (the groups already checked remain even if cut off; 0 = do not split)",
     )
+    parser.add_argument(
+        "--deadline-monotonic",
+        type=float,
+        default=None,
+        help="optional hard CLOCK_MONOTONIC deadline; kills pyright cleanly and saves completed carry groups before returning exit 2",
+    )
     args = parser.parse_args(argv)
     try:
         baseline = read_baseline(args.baseline) if args.baseline else None
@@ -1673,7 +1774,7 @@ def main(argv: list[str] | None = None) -> int:
         if (clamped := thread_clamp_note(pyright_threads_setting(), slot.width)) is not None:
             print(f"doeff-hy-check: {clamped}", file=sys.stderr)
         closure = project_closure(root, roots, report, cache_dir, expander_limit(slot.width))
-        checked = _checked(root, roots, settings, closure, report, args, threads)
+        checked = _checked(root, roots, settings, closure, report, args, threads, cache_dir=cache_dir)
     except (OSError, RuntimeError, ValueError) as error:
         print(f"doeff-hy-check: could not run: {error}", file=sys.stderr)
         return 2

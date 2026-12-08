@@ -802,3 +802,82 @@ def test_carried_answers_match_a_full_check_when_a_missing_module_appears(
         2,
         3,
     )  # the added later, and user which now resolves (__init__, alone, and base are carried)
+
+
+def test_facts_disk_cache_matches_uncached_input_graph_and_persists(tree: _Tree, tmp_path: Path) -> None:
+    """SQLite WAL facts cache produces bit-for-bit identical InputGraph.inputs_of digests
+    and reuses cached module_facts on subsequent InputGraph instances without re-parsing."""
+    tree.write("pkg/__init__.py", "from .helper import bump\n__all__ = ['bump']\n")
+    tree.write("pkg/helper.py", "def bump(x: int) -> int:\n    return x + 1\n")
+    tree.write("app.hy", "")
+    staged = {tree.root / "app.hy": "from pkg import bump\nx = bump(1)\n"}
+    env = Environment("fingerprint", (), places_of(tree.root))
+    cache_dir = tmp_path / "facts-cache"
+    uncached = InputGraph(tree.root, [tree.root], tree.root / "typings", env, staged, ())
+    expected = uncached.inputs_of(tree.root / "app.hy", "own-1")
+
+    first = InputGraph(tree.root, [tree.root], tree.root / "typings", env, staged, (), cache_dir=cache_dir)
+    got1 = first.inputs_of(tree.root / "app.hy", "own-1")
+    first.flush_cache()
+    assert got1 == expected
+    assert (cache_dir / "carry-facts-v1.sqlite3").is_file()
+
+    second = InputGraph(tree.root, [tree.root], tree.root / "typings", env, staged, (), cache_dir=cache_dir)
+    got2 = second.inputs_of(tree.root / "app.hy", "own-1")
+    second.flush_cache()
+    assert got2 == expected
+
+
+def test_probe_environment_caches_python_path_probe_with_identical_fingerprint(tmp_path: Path) -> None:
+    """probe_environment with cache_dir caches the `-B -I` python path probe
+    and returns an identical Environment fingerprint on subsequent runs."""
+    from doeff_hy._static_carry import probe_environment
+
+    log = tmp_path / "pyright.log"
+    pyright = _fake_pyright(tmp_path, log)
+    cache_dir = tmp_path / "env-cache"
+    places = places_of(tmp_path)
+    e1 = probe_environment({"typeCheckingMode": "strict"}, sys.executable, str(pyright), "sem-1", places, cache_dir=cache_dir)
+    assert list(cache_dir.glob("env-probe-v1-*.json"))
+    e2 = probe_environment({"typeCheckingMode": "strict"}, sys.executable, str(pyright), "sem-1", places, cache_dir=cache_dir)
+    assert e2 == e1
+
+
+def test_deadline_monotonic_cuts_slow_pyright_and_saves_completed_groups(entry: Path, tmp_path: Path) -> None:
+    """--deadline-monotonic stops a slow pyright group cleanly and preserves
+    already-finished groups in the carry file."""
+    import time
+
+    log = tmp_path / "pyright.log"
+    fast_pyright = _fake_pyright(tmp_path, log)
+    slow_second = tmp_path / "slow-second-pyright"
+    slow_second.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" != "--version" ]; then\n'
+        f'  if [ -f {shlex.quote(str(tmp_path / "called"))} ]; then sleep 30; fi\n'
+        f'  touch {shlex.quote(str(tmp_path / "called"))}\n'
+        "fi\n"
+        f'exec {shlex.quote(str(fast_pyright))} "$@"\n',
+        encoding="utf-8",
+    )
+    slow_second.chmod(0o755)
+    carry = tmp_path / "carry.json"
+    t0 = time.monotonic()
+    code, _, err = _run(
+        entry,
+        "--pyright",
+        str(slow_second),
+        "--carry",
+        str(carry),
+        "--carry-refresh-runs",
+        "0",
+        "--carry-group",
+        "2",
+        "--deadline-monotonic",
+        f"{t0 + 4.0:.3f}",
+    )
+    elapsed = time.monotonic() - t0
+    assert code == 2, (code, err)
+    assert elapsed < 10.0, elapsed
+    saved = json.loads(carry.read_text(encoding="utf-8"))
+    assert len(saved["files"]) == 2, saved
