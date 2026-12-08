@@ -504,11 +504,12 @@ def _pyright_version(pyright: str) -> str:
     """Read pyright version directly from installed package.json when using the default 'pyright' command (~0.001s, no Node spawn); otherwise run `<pyright> --version`."""
     if pyright == "pyright":
         try:
-            import pyright as pyright_pkg
+            import importlib.util
 
-            pkg_file = getattr(pyright_pkg, "__file__", None)
-            if isinstance(pkg_file, str):
-                pkg_json = Path(pkg_file).parent / "dist" / "package.json"
+            spec = importlib.util.find_spec("pyright")
+            pkg_origin = spec.origin if spec is not None else None
+            if isinstance(pkg_origin, str):
+                pkg_json = Path(pkg_origin).parent / "dist" / "package.json"
                 if pkg_json.is_file():
                     data: object = json.loads(pkg_json.read_text(encoding="utf-8"))
                     if isinstance(data, dict):
@@ -1454,7 +1455,8 @@ class InputGraph:
         self._global_dirs = tuple(
             dict.fromkeys(str(d) for d in (*roots, stub_dir, *environment.searched))
         )
-        self._staged = {str(path): text for path, text in staged.items()}
+        self._staged_paths = {str(path): path for path in staged}
+        self._staged_source = staged
         self._failed = frozenset(str(path) for path in failed)
         self._facts_cache = _FactsCache(cache_dir) if cache_dir is not None else None
         self._mut_entries: dict[str, dict[str, bool]] = {}
@@ -1506,9 +1508,13 @@ class InputGraph:
             self._mut_markers[path] = _digest((_text_of(Path(path)),))
         return self._mut_markers[path]
 
+    def _staged_text(self, path: str) -> str | None:
+        staged_key = self._staged_paths.get(path)
+        return self._staged_source.get(staged_key) if staged_key is not None else None
+
     def _hy_kind(self, path: str) -> str:
         """The kind of a .hy under the root (expanded = hy; expansion failed = hy-failed; outside the expansion scope = hy-unstaged)."""
-        if path in self._staged:
+        if path in self._staged_paths:
             return "hy"
         return "hy-failed" if path in self._failed else "hy-unstaged"
 
@@ -1646,7 +1652,7 @@ class InputGraph:
         if known is not None:
             return known
         if kind == "hy":
-            text = self._staged.get(path)
+            text = self._staged_text(path)
         else:
             try:
                 with open(path, encoding="utf-8") as opened:
@@ -1857,7 +1863,7 @@ class InputGraph:
         """Build the input digest of one .hy under the root (own = the digest of the file itself: own_digest). If the expansion cannot be read, use a different digest on every run
         (checked every time). Walk the tree only once."""
         path = str(source)
-        text = self._staged.get(path)
+        text = self._staged_text(path)
         if text is None:
             return f"unstaged:{uuid.uuid4()}"
         try:

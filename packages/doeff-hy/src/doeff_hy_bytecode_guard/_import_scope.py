@@ -22,11 +22,13 @@ class ImportScope:
     """The memo for one outermost load — file path -> state (set by the owning check; a vanished file is None), and the digest
     memo verified inside it (key -> memo — the same memo is never verified twice). Holds the thread that set it and whether the setting context has closed."""
 
-    __slots__ = ("_mut_closed", "confirmed", "owner", "states")
+    __slots__ = ("_mut_closed", "confirmed", "current_records", "digest_cache", "owner", "states")
 
-    def __init__(self) -> None:
+    def __init__(self, digest_cache: object = None) -> None:
         self.states: dict[str, object] = {}
         self.confirmed: dict[object, object] = {}
+        self.current_records: dict[object, bool] = {}
+        self.digest_cache = digest_cache
         self.owner = get_ident()
         self._mut_closed = False
 
@@ -58,9 +60,10 @@ class SharedScope:
     the memo is not discarded per check, and file state is stat-ed only once within one run of the tool. Files are treated as unchanged during the run.
     If a memo already exists inside a load (nested), it is used as is."""
 
-    __slots__ = ("_mut_scope", "_mut_token")
+    __slots__ = ("_digest_cache", "_mut_scope", "_mut_token")
 
-    def __init__(self) -> None:
+    def __init__(self, digest_cache: object = None) -> None:
+        self._digest_cache = digest_cache
         self._mut_scope: ImportScope | None = None
         self._mut_token: Token[ImportScope | None] | None = None
 
@@ -68,7 +71,7 @@ class SharedScope:
         existing = current_scope()
         if existing is not None:
             return existing
-        scope = self._mut_scope = ImportScope()
+        scope = self._mut_scope = ImportScope(digest_cache=self._digest_cache)
         self._mut_token = IMPORT_SCOPE.set(scope)
         return scope
 
