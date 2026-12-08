@@ -54,7 +54,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from itertools import groupby
@@ -90,6 +90,7 @@ from doeff_hy._static_baseline import (
     split,
 )
 from doeff_hy._static_cache import (
+    BundleBodyReader,
     BundleLoad,
     BundleRow,
     CachedFinding,
@@ -97,14 +98,24 @@ from doeff_hy._static_cache import (
     CachedSpan,
     CacheMiss,
     FileStat,
+    LazyBundleBody,
+    LazyStagedTexts,
+    MacroDigestCache,
     PackedSpans,
     bundle_key,
     bundle_signature,
     default_cache_dir,
+    listing_str,
     load,
     load_bundle_state,
+    module_name_from_prefixes,
     place,
+    present_in_dir_str,
+    probe_cold_source,
     row_is_current,
+    search_dirs_str,
+    sorted_root_prefixes,
+    stage_projections,
     stat_of,
     store,
     store_bundle,
@@ -172,6 +183,38 @@ class Projection:
     findings: tuple[Diagnostic, ...] = ()
     # The record of a successful expansion (Hy version; the macro, helper and type-check post-processing files with their sha256 — used to validate the stored entry).
     used: "MacroRecord" = dataclasses.field(kw_only=True)
+
+
+class _LazyProjection(Projection):
+    """Bundle-loaded Projection subclass that reads text and spans from SQLite only on demand (keeps Projection unchanged for POST_PROCESSING digest stability)."""
+
+    def __init__(
+        self,
+        source: Path,
+        module: str,
+        findings: tuple[Diagnostic, ...],
+        *,
+        used: "MacroRecord",
+        lazy_body: LazyBundleBody,
+    ) -> None:
+        object.__setattr__(self, "source", source)
+        object.__setattr__(self, "module", module)
+        object.__setattr__(self, "findings", findings)
+        object.__setattr__(self, "used", used)
+        object.__setattr__(self, "_lazy_body", lazy_body)
+
+    @property
+    def lazy_body(self) -> LazyBundleBody:
+        body: LazyBundleBody = object.__getattribute__(self, "_lazy_body")
+        return body
+
+    @property  # type: ignore[override]
+    def text(self) -> str:
+        return self.lazy_body.text()
+
+    @property  # type: ignore[override]
+    def spans(self) -> Sequence[Span]:
+        return self.lazy_body.spans()
 
 
 @dataclass(frozen=True)
@@ -898,18 +941,14 @@ def imported_modules(projection: Projection) -> set[str]:
 
 
 def _from_cache(source: Path, module: str, cached: CachedProjection) -> Projection:
-    """Turn a stored expansion back into this run's Projection (to avoid expanding again)."""
-    return Projection(
-        source,
-        module,
-        cached.text,
-        cached.spans,
-        tuple(
-            Diagnostic(f.path, f.line, f.column, f.severity, f.rule, f.message)
-            for f in cached.findings
-        ),
-        used=cached.used,
+    """Turn a stored expansion back into this run's Projection (preserving lazy bundle bodies so text/spans are read only on demand)."""
+    findings = tuple(
+        Diagnostic(f.path, f.line, f.column, f.severity, f.rule, f.message)
+        for f in cached.findings
     )
+    if cached.lazy_body is not None:
+        return _LazyProjection(source, module, findings, used=cached.used, lazy_body=cached.lazy_body)
+    return Projection(source, module, cached.text, cached.spans, findings, used=cached.used)
 
 
 def _to_cache(projection: Projection) -> CachedProjection:
@@ -970,21 +1009,26 @@ def _looked_up(
     source: Path,
     cache_dir: Path | None,
     bundle: dict[str, BundleRow] | None = None,
+    *,
+    root_prefix: str = "",
+    root_prefixes: tuple[str, ...] = (),
+    lazy_spans: bool = False,
 ) -> _Hit | _Miss:
     """Look it up in the store (if not found, a _Miss holding the key under which to store after expansion). A line in the bundle is looked up without opening
     the source or the entry if the source's stat is the same as when it was written."""
     if cache_dir is None:
         return _Miss(source, None)
-    module = module_name(roots, source)
-    relative = str(source.relative_to(root))
-    stat = stat_of(source)  # taken before reading (even if it changes while reading, the next run reads it again as a mismatch)
+    source_str = str(source)
+    module = module_name_from_prefixes(root_prefixes, source_str) if root_prefixes else module_name(roots, source)
+    relative = source_str[len(root_prefix) :] if (root_prefix and source_str.startswith(root_prefix)) else str(source.relative_to(root))
+    stat = stat_of(source_str)  # taken before reading (even if it changes while reading, the next run reads it again as a mismatch)
     row = (bundle or {}).get(relative)
     if row is not None and row_is_current(row, module, stat):
         return _hit(source, relative, module, row.cached, row.place, stat)
     key = place(source.read_text(encoding="utf-8"), module, relative)
     if row is not None and row.place == key and row.module == module and record_is_current_here(row.cached.used):
         return _hit(source, relative, module, row.cached, key, stat)
-    match load(cache_dir, key):
+    match load(cache_dir, key, lazy_spans=lazy_spans):
         case CachedProjection() as cached:
             if cached.imports is None:
                 # An old entry that holds no import names — read it once and write them in, so later runs do not re-read the expansion text.
@@ -1075,6 +1119,79 @@ class _Expanders:
             ) from error
 
 
+def _lookup_wave(
+    root: Path,
+    roots: list[Path],
+    wave: list[Path],
+    cache_dir: Path | None,
+    bundle: dict[str, BundleRow],
+    root_prefix: str,
+    root_prefixes: tuple[str, ...],
+    target_set: frozenset[Path],
+    cold_pool: ThreadPoolExecutor | None,
+) -> dict[Path, _Hit | _Miss]:
+    """Look up one import wave: warm bundle hits stay on the main thread; large cold waves hash and read entry JSONs in parallel."""
+    if cache_dir is None:
+        return {source: _Miss(source, None) for source in wave}
+    looked: dict[Path, _Hit | _Miss] = {}
+    cold: list[tuple[Path, str, str, FileStat | None, BundleRow | None]] = []
+    for source in wave:
+        source_str = str(source)
+        module = module_name_from_prefixes(root_prefixes, source_str)
+        relative = source_str[len(root_prefix) :] if source_str.startswith(root_prefix) else str(source.relative_to(root))
+        stat = stat_of(source_str)
+        row = bundle.get(relative)
+        if row is not None and row_is_current(row, module, stat):
+            looked[source] = _hit(source, relative, module, row.cached, row.place, stat)
+        else:
+            cold.append((source, relative, module, stat, row))
+    if not cold:
+        return looked
+    if cold_pool is None or len(cold) < 16:
+        for source, _, _, _, _ in cold:
+            looked[source] = _looked_up(
+                root,
+                roots,
+                source,
+                cache_dir,
+                bundle,
+                root_prefix=root_prefix,
+                root_prefixes=root_prefixes,
+                lazy_spans=source not in target_set,
+            )
+        return looked
+    futures = [
+        (
+            row,
+            cold_pool.submit(probe_cold_source, source, relative, module, stat, cache_dir, source not in target_set),
+        )
+        for source, relative, module, stat, row in cold
+    ]
+    for row, future in futures:
+        probed = future.result()
+        if (
+            row is not None
+            and row.place == probed.key
+            and row.module == probed.module
+            and record_is_current_here(row.cached.used)
+        ):
+            looked[probed.source] = _hit(probed.source, probed.relative, probed.module, row.cached, probed.key, probed.stat)
+            continue
+        matched: CachedProjection | None = None
+        for candidate in probed.candidates:
+            if record_is_current_here(candidate.used):
+                matched = candidate
+                break
+        if matched is not None:
+            if matched.imports is None:
+                matched = _to_cache(_from_cache(probed.source, probed.module, matched))
+                store(cache_dir, probed.key, matched)
+            looked[probed.source] = _hit(probed.source, probed.relative, probed.module, matched, probed.key, probed.stat)
+        else:
+            looked[probed.source] = _Miss(probed.source, probed.key, probed.relative, probed.module, probed.stat)
+    return looked
+
+
 def project_closure(
     root: Path,
     roots: list[Path],
@@ -1090,43 +1207,67 @@ def project_closure(
     projections: dict[Path, Projection] = {}
     failures: list[CompileFailure] = []
     # Whether a candidate path exists is looked up once per dir, as something that does not change during a run (stat-ing per candidate came to 100,000 times when checking 10 files).
-    listing = functools.cache(_listing)
-    resolved = functools.cache(_present_candidates)
+    listing = functools.cache(listing_str)
+    resolved_in_dir = functools.cache(present_in_dir_str)
     seen: set[Path] = set(targets)
     wave = list(dict.fromkeys(targets))
+    target_set = frozenset(targets)
+    root_str = str(root)
+    root_prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
+    root_strs = tuple(str(r) for r in roots)
+    root_prefixes = sorted_root_prefixes(roots)
+    dirs_by_parent: dict[str, tuple[str, ...]] = {}
     # A store that bundles the whole closure into one SQLite file (a warm run reads just one bundle and updates only changed rows). Files that cannot be found via a bundle line are looked up the usual way.
     bundle_name = bundle_key(root, [str(t.relative_to(root)) for t in wave]) if cache_dir is not None else ""
     loaded_bundle = load_bundle_state(cache_dir, bundle_name) if cache_dir is not None else BundleLoad({})
     bundle = loaded_bundle.rows
     rows: dict[str, BundleRow] = {}
+    digest_cache = MacroDigestCache(cache_dir, hy.__version__) if cache_dir is not None else None
+    cold_workers = max(1, min(4, limit, (os.process_cpu_count() if sys.version_info >= (3, 13) else os.cpu_count()) or 1))
     # The expansion cache's check of "does it match the current environment" stats the state of files once per run (discarding the memo on every check
     # came to 100,000 stats and 10 seconds of CPU when checking 10 files).
-    with SharedScope(), _Expanders(limit) as expanders:
-        while wave:
-            looked = {source: _looked_up(root, roots, source, cache_dir, bundle) for source in wave}
-            misses = [miss for miss in looked.values() if isinstance(miss, _Miss)]
-            fresh = expanders.expanded(root, roots, [miss.source for miss in misses])
-            for miss in misses:
-                if (row := _kept(cache_dir, miss, fresh[miss.source])) is not None:
-                    rows[miss.relative] = row
-            found: list[Path] = []
-            for source, lookup in looked.items():
-                if isinstance(lookup, _Hit):
-                    rows[lookup.relative] = lookup.row
-                result = lookup.projection if isinstance(lookup, _Hit) else fresh[source]
-                imports = lookup.imports if isinstance(lookup, _Hit) else None
-                if isinstance(result, CompileFailure):
-                    failures.append(result)
-                    continue
-                projections[source] = result
-                # The import's .hy is searched for in the import roots and in the parents from the importing file's dir to the root (pyright's search — search_dirs).
-                dirs = tuple(search_dirs(root, roots, source))
-                for name in imports if imports is not None else imported_modules(result):
-                    for absolute in resolved(dirs, name, listing):
-                        if absolute not in seen:
-                            seen.add(absolute)
-                            found.append(absolute)
-            wave = found
+    cold_pool: ThreadPoolExecutor | None = None
+    try:
+        with SharedScope(digest_cache=digest_cache), _Expanders(limit) as expanders:
+            while wave:
+                if cold_pool is None and cache_dir is not None and cold_workers > 1 and len(wave) >= 16 and not bundle:
+                    cold_pool = ThreadPoolExecutor(max_workers=cold_workers)
+                looked = _lookup_wave(
+                    root, roots, wave, cache_dir, bundle, root_prefix, root_prefixes, target_set, cold_pool
+                )
+                misses = [miss for miss in looked.values() if isinstance(miss, _Miss)]
+                fresh = expanders.expanded(root, roots, [miss.source for miss in misses])
+                for miss in misses:
+                    if (row := _kept(cache_dir, miss, fresh[miss.source])) is not None:
+                        rows[miss.relative] = row
+                found: list[Path] = []
+                for source, lookup in looked.items():
+                    if isinstance(lookup, _Hit):
+                        rows[lookup.relative] = lookup.row
+                    result = lookup.projection if isinstance(lookup, _Hit) else fresh[source]
+                    imports = lookup.imports if isinstance(lookup, _Hit) else None
+                    if isinstance(result, CompileFailure):
+                        failures.append(result)
+                        continue
+                    projections[source] = result
+                    # The import's .hy is searched for in the import roots and in the parents from the importing file's dir to the root (pyright's search — search_dirs).
+                    parent_dir = os.path.dirname(str(source))
+                    dirs = dirs_by_parent.get(parent_dir)
+                    if dirs is None:
+                        dirs = search_dirs_str(root_str, root_strs, parent_dir)
+                        dirs_by_parent[parent_dir] = dirs
+                    for name in imports if imports is not None else imported_modules(result):
+                        for directory in dirs:
+                            for absolute in resolved_in_dir(directory, name, listing):
+                                if absolute not in seen:
+                                    seen.add(absolute)
+                                    found.append(absolute)
+                wave = found
+    finally:
+        if cold_pool is not None:
+            cold_pool.shutdown(wait=True)
+        if digest_cache is not None:
+            digest_cache.flush()
     if cache_dir is not None and not loaded_bundle.locked and bundle_signature(rows) != bundle_signature(bundle):
         store_bundle(
             cache_dir,
@@ -1139,10 +1280,18 @@ def project_closure(
 
 
 def _link_children(source: Path, target: Path) -> None:
-    target.mkdir()
-    for child in source.iterdir():
-        if child.name not in {".git", "__pycache__"}:
-            (target / child.name).symlink_to(child, target_is_directory=child.is_dir())
+    src_str, dst_str = str(source), str(target)
+    os.mkdir(dst_str)
+    is_nt = os.name == "nt"
+    sep = os.sep
+    with os.scandir(src_str) as entries:
+        for entry in entries:
+            name = entry.name
+            if name not in {".git", "__pycache__"}:
+                if is_nt:
+                    os.symlink(entry.path, f"{dst_str}{sep}{name}", target_is_directory=entry.is_dir())
+                else:
+                    os.symlink(entry.path, f"{dst_str}{sep}{name}")
 
 
 def _real_dir(root: Path, stage: Path, relative: Path) -> Path:
@@ -1291,11 +1440,12 @@ def _pyright_command(pyright: str) -> list[str]:
         node = shutil.which("node")
         if node is not None:
             try:
-                import pyright as pyright_pkg
+                import importlib.util
 
-                pkg_file = getattr(pyright_pkg, "__file__", None)
-                if isinstance(pkg_file, str):
-                    js = Path(pkg_file).parent / "dist" / "index.js"
+                spec = importlib.util.find_spec("pyright")
+                pkg_origin = spec.origin if spec is not None else None
+                if isinstance(pkg_origin, str):
+                    js = Path(pkg_origin).parent / "dist" / "index.js"
                     if js.is_file():
                         return [node, str(js)]
             except Exception:
@@ -1341,6 +1491,19 @@ def _run_pyright_process(
     return _ProcessResult(proc.returncode, stdout, stderr)
 
 
+def _preload_projection_texts(projections: dict[Path, Projection]) -> None:
+    """Batch-load raw expanded Python text from every distinct SQLite bundle backing these projections (one query per bundle)."""
+    seen: set[int] = set()
+    for projection in projections.values():
+        if not isinstance(projection, _LazyProjection):
+            continue
+        reader: BundleBodyReader = projection.lazy_body.reader
+        rid = id(reader)
+        if rid not in seen:
+            seen.add(rid)
+            reader.preload_texts()
+
+
 def run_pyright(
     root: Path,
     settings: dict[str, object],
@@ -1351,19 +1514,15 @@ def run_pyright(
     threads: int = PYRIGHT_THREADS,
     deadline_monotonic: float | None = None,
 ) -> Checked:
+    _preload_projection_texts(projections)
     notes: list[str] = []
     with tempfile.TemporaryDirectory(prefix="doeff-hy-check-") as temporary:
         stage = Path(temporary).resolve() / "repo"
-        _link_children(root, stage)
-        written: dict[Path, Projection] = {}
-        for source, projection in projections.items():
-            relative = source.relative_to(root).with_suffix(".py")
-            if (root / relative).exists():
-                notes.append(f"{relative}: a .py with the same name exists, so {source.name} cannot be checked")
-                continue
-            destination = _real_dir(root, stage, relative)
-            destination.write_text(projection.text, encoding="utf-8")
-            written[destination] = projection
+        staged = stage_projections(root, stage, dict(projections))
+        notes.extend(staged.notes)
+        written: dict[Path, Projection] = {
+            dest: proj for dest, proj in staged.written.items() if isinstance(proj, Projection)
+        }
         config = stage / "pyrightconfig.json"
         if config.is_symlink() or config.exists():
             config.unlink()
@@ -1485,7 +1644,7 @@ def run_carried(
         settings, python, pyright, semantics_digest(CARRY_SEMANTICS), places_of(root), cache_dir=cache_dir
     )
     stub_dir = _absolute(root / str(settings.get("stubPath", "typings")))
-    staged = {source: projection.text for source, projection in closure.projections.items()}
+    staged = LazyStagedTexts(closure.projections)
     graph = InputGraph(
         root, roots, stub_dir, environment, staged, [failure.source for failure in closure.failures], cache_dir=cache_dir
     )
@@ -1516,10 +1675,9 @@ def run_carried(
     if not to_check:
         # Zero files to check — skip tempdir staging and pyright launch completely, emitting only same-name .py notes.
         notes = [
-            f"{rel}: a .py with the same name exists, so {src.name} cannot be checked"
+            f"{src.relative_to(root).with_suffix('.py')}: a .py with the same name exists, so {src.name} cannot be checked"
             for src in closure.projections
-            for rel in (src.relative_to(root).with_suffix(".py"),)
-            if (root / rel).exists()
+            if os.path.exists(f"{str(src)[:-3]}.py")
         ]
     else:
         groups = carry_groups(to_check, group_size)

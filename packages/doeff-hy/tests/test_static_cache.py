@@ -1192,3 +1192,55 @@ def test_locked_bundle_and_write_failure_report_to_stderr_and_continue(
     assert "write failed" in err_ro[0]
 
 
+def test_macro_digest_cache_persists_across_instances_and_invalidates_on_file_change(tmp_path: Path) -> None:
+    """MacroDigestCache reuses verified digests across separate cache instances while all walked files match (mtime_ns, size), and misses when any file changes."""
+    from doeff_hy_bytecode_guard._macro_use import FileState
+
+    tracked = tmp_path / "macro_src.py"
+    tracked.write_text("X = 1\n", encoding="utf-8")
+    old_ns = time.time_ns() - static_cache.RACY_NS - 5_000_000_000
+    os.utime(tracked, ns=(old_ns, old_ns))
+    st = os.stat(tracked)
+    state = FileState(str(tracked), st.st_mtime_ns, st.st_size)
+
+    cache_dir = tmp_path / "cache"
+    writer = static_cache.MacroDigestCache(cache_dir, "1.0.0")
+    writer.save_macro("_hy_macros", "pkg.macros", "defk", "ff", "digest-abc", (state,))
+    writer.save_value("pkg.post", "project", "digest-val", (state,))
+    writer.flush()
+
+    def unchanged(s: FileState) -> bool:
+        try:
+            cur = os.stat(s.path)
+        except OSError:
+            return False
+        return cur.st_mtime_ns == s.mtime_ns and cur.st_size == s.size
+
+    reader = static_cache.MacroDigestCache(cache_dir, "1.0.0")
+    assert reader.lookup_macro("_hy_macros", "pkg.macros", "defk", "ff", unchanged) == "digest-abc"
+    assert reader.lookup_value("pkg.post", "project", unchanged) == "digest-val"
+
+    tracked.write_text("X = 222\n", encoding="utf-8")
+    reader2 = static_cache.MacroDigestCache(cache_dir, "1.0.0")
+    assert reader2.lookup_macro("_hy_macros", "pkg.macros", "defk", "ff", unchanged) is None
+    assert reader2.lookup_value("pkg.post", "project", unchanged) is None
+
+
+def test_v4_bundle_keeps_body_lazy_until_accessed_and_preloads_in_one_query(tree: Tree) -> None:
+    """A warm v4 bundle returns lazy projections whose text and spans are not loaded until accessed, and preload_texts loads all bodies in one query."""
+    _age(tree)
+    _closure(tree)
+    warm = _closure(tree)
+    lazy_projs = [p for p in warm.projections.values() if isinstance(p, static_check._LazyProjection)]
+    assert len(lazy_projs) == len(warm.projections) and len(lazy_projs) > 0
+    reader = lazy_projs[0].lazy_body.reader
+    assert reader._mut_texts == {}
+    assert reader._mut_spans == {}
+
+    static_check._preload_projection_texts(warm.projections)
+    assert len(reader._mut_texts) == len(warm.projections)
+    assert reader._mut_spans == {}
+    for proj in warm.projections.values():
+        assert isinstance(proj.text, str) and len(proj.text) > 0
+
+

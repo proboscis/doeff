@@ -103,6 +103,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from itertools import chain, pairwise
 from types import CodeType, FunctionType, ModuleType
+from typing import Protocol, cast
 
 from doeff_hy_bytecode_guard import _bound_source as bound_source
 from doeff_hy_bytecode_guard import _called_code as called_code
@@ -315,8 +316,13 @@ def record_is_current(record: MacroRecord, hy_version: str, sha256_of: Sha256Of)
     (not imported) are also compared."""
     if record.hy_version != hy_version:
         return False
-    if current_scope() is not None:
-        return _rows_are_current(record, sha256_of)  # inside the outermost load — file state is read only once inside it
+    if (scope := current_scope()) is not None:
+        cached_result = scope.current_records.get(record)
+        if cached_result is not None:
+            return cached_result
+        result = _rows_are_current(record, sha256_of)  # inside the outermost load — file state is read only once inside it
+        scope.current_records[record] = result
+        return result
     scope = ImportScope()  # outside a load (the tool verifies directly) — memory only for the duration of this verification
     token = IMPORT_SCOPE.set(scope)
     try:
@@ -363,21 +369,67 @@ class RowCheck(enum.Enum):
     BY_FILES = "by-files"
 
 
+class _DigestCache(Protocol):
+    """Cross-process digest cache interface attached to ImportScope during static-check cache lookups."""
+
+    def lookup_macro(
+        self, table: str, module: str, name: str, covered: str, unchanged: Callable[["FileState"], bool]
+    ) -> str | None: ...
+    def save_macro(
+        self, table: str, module: str, name: str, covered: str, digest: str, files: tuple["FileState", ...]
+    ) -> None: ...
+    def lookup_value(
+        self, module: str, name: str, unchanged: Callable[["FileState"], bool]
+    ) -> str | None: ...
+    def save_value(
+        self, module: str, name: str, digest: str, files: tuple["FileState", ...]
+    ) -> None: ...
+
+
 def _row_checks(record: MacroRecord, sha256_of: Sha256Of) -> Iterator[RowCheck]:
     """Verify the record's digest rows in order against the current environment (the caller stops at the first stale row — the remaining macros are not imported)."""
+    scope = current_scope()
+    digest_cache = cast(_DigestCache | None, scope.digest_cache if scope is not None else None)
     for used in record.macros:
+        if digest_cache is not None and used.digest is not None and used.digest != ENVIRONMENT_READ:
+            cached = digest_cache.lookup_macro(used.table, used.module, used.name, used.covered, _unchanged)
+            if cached is not None:
+                yield RowCheck.SAME if cached == used.digest else RowCheck.STALE
+                continue
         macro = _macro_now(used.table, used.module, used.name)
         key = UsedMacroKey(used.table, used.module, used.name)
         # Rebuild the current closure digest from the contents of the functions the record covered (and the functions the current walk does not narrow).
-        yield _row_check(
-            used.digest,
-            None
-            if macro is None
-            else macro_digest(key, macro, sha256_of).covering(int(used.covered, 16)),
-        )
+        now = None if macro is None else macro_digest(key, macro, sha256_of).covering(int(used.covered, 16))
+        if (
+            digest_cache is not None
+            and now is not None
+            and now.digest is not None
+            and now.digest != ENVIRONMENT_READ
+            and (remembered := _REMEMBERED.get(key)) is not None
+            and not remembered.has_unimportable
+            and remembered.files
+        ):
+            digest_cache.save_macro(used.table, used.module, used.name, used.covered, now.digest, remembered.files)
+        yield _row_check(used.digest, now)
     for value in record.values:
+        if digest_cache is not None and value.digest is not None and value.digest != ENVIRONMENT_READ:
+            cached = digest_cache.lookup_value(value.module, value.name, _unchanged)
+            if cached is not None:
+                yield RowCheck.SAME if cached == value.digest else RowCheck.STALE
+                continue
         reference = ValueReference(value.module, value.name)
-        yield _row_check(value.digest, value_digest(reference, sha256_of))
+        now = value_digest(reference, sha256_of)
+        if (
+            digest_cache is not None
+            and now is not None
+            and now.digest is not None
+            and now.digest != ENVIRONMENT_READ
+            and (remembered := _REMEMBERED.get(reference)) is not None
+            and not remembered.has_unimportable
+            and remembered.files
+        ):
+            digest_cache.save_value(value.module, value.name, now.digest, remembered.files)
+        yield _row_check(value.digest, now)
 
 
 def _row_check(recorded: str | None, now: "ClosureDigest | None") -> RowCheck:
@@ -690,6 +742,7 @@ class RememberedDigest:
     subject: object
     files: tuple[FileState, ...]
     closure: ClosureDigest
+    has_unimportable: bool = False
 
 
 #: In-process memory of digests (so that the closure of the same macro is not walked again at every verification).
@@ -752,7 +805,8 @@ def _remembered(
         for path in sorted({path for each in walkers for path in each.files.values()})
         if (state := _state_now(path)) is not None
     )
-    _REMEMBERED[key] = RememberedDigest(subject, states, closure)
+    has_unimportable = any(bool(each.unimportable) for each in walkers)
+    _REMEMBERED[key] = RememberedDigest(subject, states, closure, has_unimportable=has_unimportable)
     return closure
 
 
