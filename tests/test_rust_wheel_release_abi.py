@@ -67,3 +67,26 @@ def test_mismatched_abi_stops_before_uploading(monkeypatch: pytest.MonkeyPatch, 
     with pytest.raises(SystemExit) as stopped:
         tool.main(["--tag", "rust-wheels", "--python", "3.14", "packages/doeff-vm"])
     assert "not cp314" in str(stopped.value.code), stopped.value.code
+
+
+def _cargo_backend_packages() -> list[str]:
+    """Package dirs whose pyproject builds through doeff_cargo_backend (the backend that looks the wheel up in the store)."""
+    return sorted(
+        f"packages/{pyproject.parent.name}"
+        for pyproject in (REPO / "packages").glob("*/pyproject.toml")
+        if 'build-backend = "doeff_cargo_backend"' in pyproject.read_text(encoding="utf-8")
+    )
+
+
+def test_workflow_uploads_every_cargo_backend_package() -> None:
+    # Failure case (2026-12-08): doeff-watch built through the backend but was missing from this workflow, so its key was never in the
+    # store and every daily run of a consumer (moneta) built it again on an empty machine.
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    triggers = workflow.get("on", workflow.get(True, {}))
+    paths = triggers["push"]["paths"]
+    run = next(step["run"] for step in workflow["jobs"]["publish"]["steps"] if "rust_wheel_release.py" in str(step.get("run", "")))
+    built = run.split()
+    packages = _cargo_backend_packages()
+    assert "packages/doeff-watch" in packages, packages
+    assert [p for p in packages if p not in built] == [], run
+    assert [p for p in packages if f"{p}/**" not in paths] == [], paths

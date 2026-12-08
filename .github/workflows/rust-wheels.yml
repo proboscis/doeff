@@ -15,6 +15,7 @@ on:
       - "packages/doeff-linter/**"
       - "packages/doeff-indexer/**"
       - "packages/doeff-effect-analyzer/**"
+      - "packages/doeff-watch/**"
       - "tools/doeff_cargo_backend.py"
       - "tools/rust_wheel_release.py"
       - ".github/workflows/rust-wheels.yml"
@@ -48,4 +49,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: >-
           uv run --no-project --python ${{ matrix.python }} python tools/rust_wheel_release.py --tag rust-wheels --python ${{ matrix.python }}
-          packages/doeff-vm packages/doeff-linter packages/doeff-indexer packages/doeff-effect-analyzer
+          packages/doeff-vm packages/doeff-linter packages/doeff-indexer packages/doeff-effect-analyzer packages/doeff-watch
