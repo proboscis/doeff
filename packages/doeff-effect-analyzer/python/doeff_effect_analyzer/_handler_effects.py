@@ -570,8 +570,24 @@ def _nested_functions(parent: FunctionNode) -> Iterator[FunctionNode]:
             queue.extend(_children_of(node))
 
 
+# Per process, by the id of the def node (the node is kept beside the answer so a recycled id is not mistaken for it).
+_EFFECT_PARAMS: dict[int, tuple[FunctionNode, str | None]] = {}
+
+
 def _effect_param(node: FunctionNode) -> str | None:
-    """The parameter the body dispatches on (``isinstance(p, T)`` / ``match p``)."""
+    """The parameter the body dispatches on (``isinstance(p, T)`` / ``match p``).
+
+    Found once per def node: a nested def is asked again by the dispatch walk of every def enclosing it
+    (``_walk_clause_functions``) and once more by ``read_dispatch``, and the tree never changes."""
+    cached = _EFFECT_PARAMS.get(id(node))
+    if cached is not None and cached[0] is node:
+        return cached[1]
+    found = _effect_param_of(node)
+    _EFFECT_PARAMS[id(node)] = (node, found)
+    return found
+
+
+def _effect_param_of(node: FunctionNode) -> str | None:
     positional = [arg.arg for arg in (*node.args.posonlyargs, *node.args.args)]
     if len(positional) < 2:
         return None
