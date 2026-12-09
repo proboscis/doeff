@@ -59,6 +59,8 @@ def import_leaves_no_tree(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
         from doeff_hy_bytecode_guard import _expansion_trees as expansion_trees
 
         monkeypatch.setattr(expansion_trees, "add_import_tree", lambda *args, **kwargs: None)
+        # nor have the import side write one when the analysis finds none (a store the environment names is not these tests')
+        monkeypatch.setattr(expansion_trees, "tree_store", lambda: None)
 
 
 @pytest.fixture
@@ -1113,7 +1115,8 @@ def test_a_module_the_import_compiled_is_not_expanded_again(
 def test_a_changed_macro_after_the_import_expands_the_module_again(
     import_trees_on: Path, cache_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The tree the import left is read only while the macros it used are this environment's."""
+    """The tree the import left is read only while the macros it used are this environment's: after the macro changed it
+    is not read — the import side's compile writes the tree of the current macros beside it, and that is what is read."""
     seen = expansions(monkeypatch)
     package = f"imported_{uuid.uuid4().hex[:8]}"
     uses = f"(require {package}.a [answer])\n(setv value (answer))\n"
@@ -1123,8 +1126,14 @@ def test_a_changed_macro_after_the_import_expands_the_module_again(
     (path.parent / "a.hy").write_text("(defmacro answer [] 2)\n", encoding="utf-8")
     importlib.invalidate_caches()
     a_new_process()
-    pe._compile_hy(uses, str(path), f"{package}.m")
-    assert seen == [f"{package}.m"]
+    read = pe._compile_hy(uses, str(path), f"{package}.m")
+    assert seen == []
+    assert "value = 2" in ast.unparse(read.tree)
+    by_directory: dict[Path, int] = {}
+    for tree in import_trees_on.rglob("*.tree"):
+        by_directory[tree.parent] = by_directory.get(tree.parent, 0) + 1
+    # m's directory: the tree of the old macro and of the new; a's: of its old and its new source (the compile required it)
+    assert sorted(by_directory.values()) == [1, 1, 2]
 
 
 def test_a_module_compiled_by_a_process_without_the_analyzers_variable_is_not_expanded_again(
@@ -1190,6 +1199,143 @@ def test_a_patch_version_update_keeps_the_place_of_the_trees(monkeypatch: pytest
     assert place((3, 14, 3), "t") == place((3, 14, 7), "t")
     assert place((3, 14, 3), "t") != place((3, 15, 0), "t")
     assert place((3, 14, 3), "t") != place((3, 14, 3), "")
+
+
+def trees_in(store: Path, module_name: str, source: str = SOURCE) -> list[Path]:
+    """The import trees of ``source`` as ``module_name`` in a bytecode store — those in the directory of its code (an import
+    may compile other modules too, such as the macros it requires when they were not loaded yet)."""
+    from doeff_hy_bytecode_guard import _code_store as code_store
+    from doeff_hy_bytecode_guard._loader_hooks import hy_store_key
+
+    directory = Path(code_store.entry_path(str(store), hy_store_key(module_name, source.encode("utf-8")), ""))
+    return sorted(directory.glob("*.tree"))
+
+
+def a_module_whose_tree_fell_out(store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[str, Path]:
+    """A module the import compiled with the store named (its code and its tree are there), whose tree then fell out of
+    the store while its code stayed — the shape of the copy of the store a borrowed machine starts from."""
+    package = f"imported_{uuid.uuid4().hex[:8]}"
+    path = import_compiling(tmp_path, package, {"m.hy": SOURCE}, monkeypatch)
+    [tree] = trees_in(store, f"{package}.m")
+    assert list(tree.parent.glob("*.code")), "the tree lies next to the code of the same source"
+    tree.unlink()
+    a_new_process()
+    return f"{package}.m", path
+
+
+def test_a_tree_that_fell_out_of_the_store_is_written_by_the_import_side_and_read(
+    import_trees_on: Path, cache_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A code hit at import compiles nothing, so nothing wrote the tree again, and every cold analysis expanded the module
+    (19 modules of a closure test). Now the analysis has the import side's compile entry write it into the code's directory
+    and reads it from there — no expansion here, and a later analysis with another cache of its own reads the same tree."""
+    seen = expansions(monkeypatch)
+    name, path = a_module_whose_tree_fell_out(import_trees_on, tmp_path, monkeypatch)
+    read = pe._compile_hy(SOURCE, str(path), name)
+    assert seen == []
+    [tree] = trees_in(import_trees_on, name)
+    assert list(tree.parent.glob("*.code"))
+    assert expansion_entries(cache_dir) == [], "the analyzer keeps no copy of the import's tree"
+    assert ast.dump(read.tree) == ast.dump(hy_expansion._expand_hy(SOURCE, str(path), name).tree)
+    a_new_process()
+    monkeypatch.setenv("DOEFF_EFFECT_ANALYZER_CACHE", str(tmp_path / "another-cache"))
+    pe._compile_hy(SOURCE, str(path), name)
+    assert seen == [name]  # only the comparison above expanded
+    assert "no import tree" not in capsys.readouterr().err
+
+
+def test_the_analyzer_never_writes_the_import_tree_itself(
+    import_trees_on: Path, cache_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """When the import side cannot leave the tree (the store does not take it), the analysis names the module, its file and the
+    reason on stderr and expands by itself — keeping that tree in its own place, never in the import side's."""
+    from doeff_hy_bytecode_guard import _code_store as code_store
+
+    seen = expansions(monkeypatch)
+    name, path = a_module_whose_tree_fell_out(import_trees_on, tmp_path, monkeypatch)
+    monkeypatch.setattr(code_store, "add_tree", lambda *_: "cannot place it: read-only")
+    pe._compile_hy(SOURCE, str(path), name)
+    assert seen == [name]
+    assert trees_in(import_trees_on, name) == []
+    assert len(expansion_entries(cache_dir)) == 1
+    [line] = [line for line in capsys.readouterr().err.splitlines() if "no import tree" in line]
+    assert name in line
+    assert str(path) in line
+    assert "left no readable tree" in line
+
+
+def test_a_broken_tree_is_named_and_written_again(
+    import_trees_on: Path, cache_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A broken tree is named and removed, and the import side writes it again — the analysis does not expand."""
+    seen = expansions(monkeypatch)
+    package = f"imported_{uuid.uuid4().hex[:8]}"
+    path = import_compiling(tmp_path, package, {"m.hy": SOURCE}, monkeypatch)
+    [tree] = trees_in(import_trees_on, f"{package}.m")
+    tree.write_bytes(tree.read_bytes()[:-7])
+    a_new_process()
+    pe._compile_hy(SOURCE, str(path), f"{package}.m")
+    assert seen == []
+    assert "broken" in capsys.readouterr().err
+    assert len(trees_in(import_trees_on, f"{package}.m")) == 1
+
+
+def test_a_loaded_module_is_left_as_it_was_when_its_tree_is_written(
+    import_trees_on: Path, cache_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The analyzer reads the loaded module's values; the import side's compile for the tree runs in a scratch module, so the loaded
+    module's macro table and functions are the same objects after it."""
+    seen = expansions(monkeypatch)
+    package = f"imported_{uuid.uuid4().hex[:8]}"
+    directory = tmp_path / package
+    directory.mkdir()
+    (directory / "__init__.py").write_text("", encoding="utf-8")
+    text = "(defmacro twice [x] `(+ ~x ~x))\n(defn answer [] (twice 21))\n"
+    (directory / "m.hy").write_text(text, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.invalidate_caches()
+    loaded = importlib.import_module(f"{package}.m")
+    for name in [name for name in sys.modules if name == package or name.startswith(f"{package}.")]:
+        monkeypatch.setitem(sys.modules, name, sys.modules[name])  # removed again at the end of the test
+    for tree in trees_in(import_trees_on, f"{package}.m", text):
+        tree.unlink()
+    table, table_items, function = vars(loaded)["_hy_macros"], dict(vars(loaded)["_hy_macros"]), loaded.answer
+    a_new_process()
+    pe._compile_hy(text, str(directory / "m.hy"), f"{package}.m")
+    assert seen == []
+    assert vars(loaded)["_hy_macros"] is table
+    assert vars(loaded)["_hy_macros"] == table_items
+    assert loaded.answer is function
+    assert loaded.answer() == 42
+    assert sys.modules[f"{package}.m"] is loaded
+
+
+@pytest.mark.parametrize("why", ["store-unset", "store-empty", "store-off", "cache-off", "type-check"])
+def test_where_no_tree_is_asked_for_the_analysis_expands_and_writes_no_tree(
+    why: str, import_trees_on: Path, cache_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The analysis expands by itself, as before, and neither the import side nor it writes a tree (nor into the default
+    cache) — with no bytecode store named, with the analyzer's cache off, and for a type-checking expansion."""
+    from doeff_hy_bytecode_guard._expansion import TYPE_CHECK_EXPANSION
+
+    seen = expansions(monkeypatch)
+    name, path = a_module_whose_tree_fell_out(import_trees_on, tmp_path, monkeypatch)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    if why == "store-unset":
+        monkeypatch.delenv("DOEFF_HY_CODE_STORE")
+    elif why in ("store-empty", "store-off"):
+        monkeypatch.setenv("DOEFF_HY_CODE_STORE", "" if why == "store-empty" else "off")
+    elif why == "cache-off":
+        monkeypatch.setenv("DOEFF_EFFECT_ANALYZER_CACHE", "off")
+    token = TYPE_CHECK_EXPANSION.set(why == "type-check")
+    try:
+        pe._compile_hy(SOURCE, str(path), name)
+    finally:
+        TYPE_CHECK_EXPANSION.reset(token)
+    assert seen == [name]
+    assert trees_in(import_trees_on, name) == []
+    assert list((tmp_path / "xdg").rglob("*.tree")) == []
+    assert "no import tree" not in capsys.readouterr().err
 
 
 # --------------------------------------------------------------------------- chunks built when asked for

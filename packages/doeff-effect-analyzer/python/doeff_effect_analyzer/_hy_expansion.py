@@ -156,7 +156,7 @@ def _expansion(source: str, filename: str, module_name: str, directory: Path | N
     stored = _stored_expansion(place)
     if stored is not None:
         return stored
-    imported = _imported_expansion(source, module_name)
+    imported = _imported_expansion(source, filename, module_name)
     if imported is not None:
         return imported
     expanded = _expand_hy(source, filename, module_name)
@@ -164,20 +164,41 @@ def _expansion(source: str, filename: str, module_name: str, directory: Path | N
     return expanded
 
 
-def _imported_expansion(source: str, module_name: str) -> _Expanded | None:
-    """The tree the import side already expanded for this source (``doeff_hy_bytecode_guard._expansion_trees`` —
+def _imported_expansion(source: str, filename: str, module_name: str) -> _Expanded | None:
+    """The tree the import side expanded for this source (``doeff_hy_bytecode_guard._expansion_trees`` —
     a changed module is compiled by a process that imports it before it is analyzed, and both expand the same source
-    with the same compiler), with the record of the macros it used; None when no import left one
-    (the store of the bytecode, which holds the trees, is not named here, or the module was compiled before trees were
-    kept) or those macros are not this environment's. The trees lie in the bytecode store that the compiling process
-    names — ``DOEFF_HY_CODE_STORE``, shared by a worker's jobs — and not under this analyzer's own directory, whose
-    variable the compiling job may not have had. Read only — the import side is the one that writes
-    these trees, so this module's key (``_ExpansionKey``) stays what it decides."""
-    from doeff_hy_bytecode_guard._expansion_trees import read_import_tree
+    with the same compiler), with the record of the macros it used. The trees lie in the bytecode store that the compiling
+    process names — ``DOEFF_HY_CODE_STORE``, shared by a worker's jobs — next to the code of the same source, and not under
+    this analyzer's own directory, whose variable the compiling job may not have had.
+
+    When the store is named and holds no tree of this source for this environment's macros (the module's code hit at
+    import, so nothing compiled and nothing wrote one: the tree fell out of the store while its code stayed, or the import
+    ran where no store was named), the import side writes it now
+    (``import_tree_by_compiling`` — the expansion an import compile makes, in a scratch module that is not placed in ``sys.modules``, so the loaded one is left as it is)
+    and the tree is read from there; it then serves every later analysis on this store, as one an import left does.
+    None when no store is named (the expansion here neither writes there nor reads), or when the import side could not
+    leave a readable tree — that reason is named on stderr with the module and its file before this analyzer expands
+    by itself. This module never writes a tree into the import side's store: only doeff-hy's import side does, so
+    this module's key (``_ExpansionKey``) stays what it decides."""
+    from doeff_hy_bytecode_guard._expansion_trees import (
+        import_tree_by_compiling,
+        read_import_tree,
+        tree_store,
+    )
 
     imported = read_import_tree(module_name, source)
     if imported is None:
-        return None
+        if tree_store() is None:
+            return None
+        written = import_tree_by_compiling(module_name, filename, source)
+        if isinstance(written, str):
+            print(
+                f"doeff-effect-analyzer: no import tree of {module_name} ({filename}): {written} — expanding it here",
+                file=sys.stderr,
+                flush=True,
+            )
+            return None
+        imported = written
     return _Expanded(tree=imported.tree, macros=imported.macros)
 
 

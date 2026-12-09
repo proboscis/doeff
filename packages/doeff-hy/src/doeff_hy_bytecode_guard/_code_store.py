@@ -26,7 +26,7 @@ script puts the default at ``$WORK_DIR/state/doeff-hy-code-store`` (the same dir
 
 Layout: ``<dir>/<first 2 chars of key>/<rest of key><kind suffix>``. Kinds = ``.code`` (marshaled code object — the code of dataclass functions) and
 ``.imports`` (import names read by the closure walk of the worker tools — the shape is owned by the tools), ``.binding``, ``.facts`` and ``.digests`` (the source reading, the code reading
-and the per-marker closure digests for the .pyc record check — shapes owned by bound_source and macro_use), and ``.tree`` (the tree expanded by import-time compilation and the macro record — shape owned by expansion_trees).
+and the per-marker closure digests for the .pyc record check — shapes owned by bound_source and macro_use), and ``.tree`` (the tree expanded by import-time compilation and the macro record — shape owned by expansion_trees; it lies in the directory of the code key, below).
 The key is determined only by the sha256 of the source content and the things that change how the content is read (the fields of :func:`code_key`),
 and does not depend on path or version (commit). Only ``.pyc`` (the exact contents of the .pyc the worker tools place in a tree) is keyed by the sha256 of the content, and the tree's
 .pyc is a hardlink to this file (:func:`link_pyc`).
@@ -42,10 +42,13 @@ at the back of the order and is removed first when the cap is exceeded. So entri
 do not push out the entries of writers that keep using them. Even when more environments than the cap use the same key in turn, only the excess falls out (it is not a cliff where everything falls
 out).
 
-Trees (``.tree``) follow the same layout — a single-key directory holds an entry per macro environment (name = record fingerprint), an added entry goes to the back, and the cap is
-:data:`TREE_ENTRIES_PER_KEY`. A tree is several times the size of the code for the same source (measured 2026-10-21, modules compiled during imports of the screen job:
-634 expansion-tree pickles averaged about 196 KB, 1,306 code objects averaged about 30 KB), so the writer (expansion_trees) adds them compressed. The key is determined by the tree-side tag, the module name, and the source content, and lines up in a
-different directory from the code keys (the two do not share a directory).
+Trees (``.tree``) lie in the directory of the code key of the same source, next to its code: ``<dir>/<first 2 chars of key>/<rest of key>/<record fingerprint><format mark>.tree``
+(an entry per macro environment, an added entry goes to the back, and the cap is :data:`TREE_ENTRIES_PER_KEY`, counted over the trees of one format). A tree is several times the size of the code for the same source (measured 2026-10-21, modules compiled during imports of the screen job:
+634 expansion-tree pickles averaged about 196 KB, 1,306 code objects averaged about 30 KB), so the writer (expansion_trees) adds them compressed. They share the code's directory so that what keeps
+or removes a source's code reads its trees by the same measure: before (tree tag 2) a tree had a key directory of its own, the copy of the store saved for borrowed machines kept code
+read within 3 days (its access time advances at every import through the .pyc hardlink) and dropped other files unwritten for 7 days, and a tree is marked only when the analyzer reads it,
+so the trees of unchanged sources fell out of the copy after about a week while their code stayed, and a code hit compiles nothing, so no import wrote them again (2026-12, the patrol
+closure test expanded 19 modules again on every cold run).
 
 Used mark: a hit refreshes the entry's timestamp to now when it is older than :data:`TOUCH_AFTER_SECONDS` (for source code, only the entry that is checked and used, and always when another entry of the key is ahead of it). The worker's sweep (env_store's
 sweep-leftovers) removes entries unused for 7 days and directories whose contents have all been idle for 7 days — the same 7-day convention as the native wheel store (a .used mark
@@ -176,9 +179,15 @@ def code_key(path: str, source: bytes, module_name: str, hy_version: str, cache_
     """Code key for one source. A Hy source also includes the module name (to resolve relative requires) and the Hy version (expansion). Compiling a Python source
     depends on neither, so it uses only the content, the Python version tag (cache_tag), and the optimization level. Macro dependencies are not in the key; they are checked against the record of the entry that
     hit (dependencies are unknown before compiling)."""
-    hy = path.endswith(HY_SOURCE_SUFFIXES)
-    parts = (CODE_TAG, module_name if hy else "", hy_version if hy else "", cache_tag, str(optimize))
-    return content_key(parts, source)
+    if path.endswith(HY_SOURCE_SUFFIXES):
+        return hy_code_key(source, module_name, hy_version, cache_tag, optimize)
+    return content_key((CODE_TAG, "", "", cache_tag, str(optimize)), source)
+
+
+def hy_code_key(source: bytes, module_name: str, hy_version: str, cache_tag: str, optimize: int) -> str:
+    """Code key of a Hy source (the fields of :func:`code_key` for a Hy path) — also the directory of the trees its import-time compilation expanded
+    (doeff_hy_bytecode_guard._expansion_trees, which knows the module name and the source but not the path)."""
+    return content_key((CODE_TAG, module_name, hy_version, cache_tag, str(optimize)), source)
 
 
 def entry_path(store: str, key: str, suffix: str) -> str:
@@ -246,10 +255,12 @@ def code_entries(store: str, key: str) -> tuple[str, ...]:
     return tuple(path for _, path in _stamped_entries(store, key))
 
 
-def tree_entries(store: str, key: str) -> tuple[str, ...]:
-    """List of entry paths for the key key of a tree expanded by import-time compilation — the same order as :func:`code_entries` (used entries first, merely added entries
-    last). The tree key and the content shape are owned by doeff_hy_bytecode_guard._expansion_trees, and readers check the macro record in this order and use it."""
-    return tuple(path for _, path in _stamped_entries(store, key, TREE_SUFFIX))
+def tree_entries(store: str, key: str, mark: str) -> tuple[str, ...]:
+    """List of entry paths of the trees expanded by import-time compilation that lie in the directory of the source-code key key, in the entry format mark (the names end in
+    ``<mark>.tree``) — the same order as :func:`code_entries` (used entries first, merely added entries last). The key is the code key of the same source (the trees share the
+    directory of its code, so whatever keeps that directory keeps them too), and the format mark and the content shape are owned by doeff_hy_bytecode_guard._expansion_trees;
+    readers check the macro record in this order and use it."""
+    return tuple(path for _, path in _stamped_entries(store, key, mark + TREE_SUFFIX))
 
 
 def current_code(store: str, key: str, is_current: Callable[[CodeType], bool]) -> CodeType | None:
@@ -336,11 +347,12 @@ def keep_code(store: str, key: str, code: CodeType, data: bytes) -> str | None:
     return None
 
 
-def add_tree(store: str, key: str, name: str, data: bytes) -> str | None:
-    """Add a tree entry expanded by import-time compilation to key key (name = name — the fingerprint of the macro record the expansion depended on; an entry with the same name is rewritten).
-    How the added entry's time is placed and how the cap on the key's entry count (:data:`TREE_ENTRIES_PER_KEY`) is kept are the same as :func:`add_code`. Returns the reason it could not be
-    written (same as :func:`write_entry` — None if it was written)."""
-    return _add_entry(store, key, name, TREE_SUFFIX, TREE_ENTRIES_PER_KEY, data)
+def add_tree(store: str, key: str, name: str, mark: str, data: bytes) -> str | None:
+    """Add a tree entry expanded by import-time compilation to the directory of the source-code key key (file ``<name><mark>.tree`` — name = the fingerprint of the macro record
+    the expansion depended on, mark = the entry format; an entry with the same name and format is rewritten). How the added entry's time is placed and how the cap on the key's
+    entry count of that format (:data:`TREE_ENTRIES_PER_KEY` — the code entries of the directory are not counted) is kept are the same as :func:`add_code`. Returns the reason it
+    could not be written (same as :func:`write_entry` — None if it was written)."""
+    return _add_entry(store, key, name, mark + TREE_SUFFIX, TREE_ENTRIES_PER_KEY, data)
 
 
 def _add_entry(store: str, key: str, name: str, suffix: str, limit: int, data: bytes) -> str | None:

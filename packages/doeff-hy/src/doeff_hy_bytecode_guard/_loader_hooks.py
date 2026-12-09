@@ -627,6 +627,14 @@ def _store_key(fullname: str, path: str, source: bytes) -> str:
     )
 
 
+def hy_store_key(fullname: str, source: bytes) -> str:
+    """The code key of a Hy source as this process's import keys it (:func:`_store_key` for a Hy path) -- also the directory where the trees its compile expanded lie
+    (doeff_hy_bytecode_guard._expansion_trees)."""
+    from doeff_hy_bytecode_guard import _code_store as code_store  # load only when using the store
+
+    return code_store.hy_code_key(source, fullname, _hy_version(), sys.implementation.cache_tag or "", sys.flags.optimize)
+
+
 def _from_shared_store(
     self: importlib.machinery.SourceFileLoader, fullname: str, path: str, header: bytes | None
 ) -> CodeType | None:
