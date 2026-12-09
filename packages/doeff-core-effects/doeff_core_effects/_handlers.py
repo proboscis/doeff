@@ -22,7 +22,10 @@ A factory given the program (``state(prog())``) and a handler called with no pro
 
 import functools
 import threading as _threading
-from collections.abc import Mapping
+import time as _time
+import types as _types
+from collections.abc import Awaitable, Generator, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from doeff import do
@@ -605,6 +608,117 @@ def _bridged_error(error: BaseException) -> BaseException:
     return error
 
 
+@dataclass(frozen=True)
+class AwaitStepTally:
+    """What the bridge loop spent on the Awaits of one coroutine name while the tally was on.
+
+    ``awaits`` counts the finished Awaits, ``steps`` the times the loop resumed the
+    coroutine (each ``send`` or ``throw`` into it), ``cpu_seconds`` the thread CPU time
+    of the loop thread inside those steps.
+    """
+
+    name: str
+    awaits: int
+    steps: int
+    cpu_seconds: float
+
+
+# One book per process, like the bridge loop. Only the loop thread adds to it; the lock lets
+# ``take_await_step_tally`` read and empty it from any thread.
+_await_tally_lock = _threading.Lock()
+_await_tally_state: dict[str, bool] = {"enabled": False}
+_await_tally_book: dict[str, tuple[int, int, float]] = {}
+
+
+def set_await_step_tally(enabled: bool) -> None:
+    """Turn the per-name step tally of the Await bridge on or off (off by default).
+
+    While off, an Await takes the same path as without the tally: its coroutine is not
+    wrapped. The setting is read when each Await is answered; an Await already handed to the
+    loop keeps the setting it was answered with.
+    """
+    with _await_tally_lock:
+        _await_tally_state["enabled"] = bool(enabled)
+
+
+def take_await_step_tally() -> tuple[AwaitStepTally, ...]:
+    """Return what the tally gathered, most CPU seconds first, and empty the book."""
+    with _await_tally_lock:
+        rows = dict(_await_tally_book)
+        _await_tally_book.clear()
+    return tuple(
+        sorted(
+            (AwaitStepTally(name, awaits, steps, cpu) for name, (awaits, steps, cpu) in rows.items()),
+            key=lambda row: row.cpu_seconds,
+            reverse=True,
+        )
+    )
+
+
+def _await_step_tally_enabled() -> bool:
+    with _await_tally_lock:
+        return _await_tally_state["enabled"]
+
+
+def _add_await_step_tally(name: str, awaits: int, steps: int, cpu_seconds: float) -> None:
+    with _await_tally_lock:
+        old_awaits, old_steps, old_cpu = _await_tally_book.get(name, (0, 0, 0.0))
+        _await_tally_book[name] = (old_awaits + awaits, old_steps + steps, old_cpu + cpu_seconds)
+
+
+def _awaitable_name(awaitable: Awaitable[Any]) -> str:
+    if isinstance(awaitable, _types.CoroutineType | _types.GeneratorType):
+        return awaitable.__qualname__
+    return type(awaitable).__name__
+
+
+class _StepTimedAwaitable:
+    """Awaitable that runs ``awaitable`` unchanged and adds its steps and thread CPU time to the tally.
+
+    A step is one ``send`` or ``throw`` into the inner awaitable. The result and the
+    exceptions pass through as they are; ``GeneratorExit`` closes the inner awaitable and
+    is raised again.
+    """
+
+    __slots__ = ("_awaitable", "_name")
+
+    def __init__(self, awaitable: Awaitable[Any]) -> None:
+        self._awaitable = awaitable
+        self._name = _awaitable_name(awaitable)
+
+    def __await__(self) -> Generator[Any, Any, Any]:
+        inner = self._awaitable.__await__()
+        steps = 0
+        cpu_seconds = 0.0
+        sent: Any = None
+        thrown: BaseException | None = None
+        try:
+            while True:
+                started = _time.thread_time()
+                steps += 1
+                try:
+                    if thrown is None:
+                        yielded = inner.send(sent)
+                    else:
+                        error, thrown = thrown, None
+                        yielded = inner.throw(error)
+                except StopIteration as stop:
+                    return stop.value
+                finally:
+                    cpu_seconds += _time.thread_time() - started
+                try:
+                    sent = yield yielded
+                except GeneratorExit:
+                    if isinstance(inner, Generator):
+                        inner.close()
+                    raise
+                except BaseException as error:  # noqa: BLE001 - handed to the inner awaitable
+                    thrown = error
+                    sent = None
+        finally:
+            _add_await_step_tally(self._name, 1, steps, cpu_seconds)
+
+
 @do
 def _await_handler(effect: Await, k):
     """Await handler: runs async coroutines via a background thread with asyncio.
@@ -654,9 +768,12 @@ def _await_handler(effect: Await, k):
         ep = yield CreateExternalPromise(deadline=effect.deadline, source_alive=effect.source_alive)
         loop = _get_await_bridge_loop()
 
+        # Wrapped only when the tally is on; the cancel path below keeps the bare coroutine.
+        awaited = _StepTimedAwaitable(effect.coroutine) if _await_step_tally_enabled() else effect.coroutine
+
         async def run_coro():
             try:
-                result = await effect.coroutine
+                result = await awaited
             except BaseException as e:
                 # Resolve the promise on EVERY exit — a swallowed
                 # BaseException (e.g. asyncio.CancelledError) would
