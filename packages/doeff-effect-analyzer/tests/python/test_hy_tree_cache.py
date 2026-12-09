@@ -32,6 +32,7 @@ import pytest
 pytest.importorskip("hy")
 pytest.importorskip("doeff_hy")
 
+from doeff_effect_analyzer import _body_walk as body_walk  # noqa: E402
 from doeff_effect_analyzer import _handler_effects as handler_effects, _hy_expansion as hy_expansion  # noqa: E402
 from doeff_effect_analyzer import _derived_cache as derived_cache  # noqa: E402
 from doeff_effect_analyzer import _program_effects as pe  # noqa: E402
@@ -450,6 +451,7 @@ def a_new_process() -> None:
     pe._DEFINITION_INDEX.clear()
     pe._BODY_FACTS.clear()
     pe._BODY_NODES.clear()
+    body_walk._BODY_KINDS.clear()
     pe._NAMES_READ.clear()
     handler_effects._CLAUSE_FUNCTIONS.clear()
     handler_effects._DISPATCHES.clear()
