@@ -296,6 +296,7 @@ def test_no_reader_changes_its_answer_when_the_leaves_are_listed(monkeypatch: py
         pe._BODY_FACTS.clear()
         handler_effects._CLAUSE_FUNCTIONS.clear()
         handler_effects._DISPATCHES.clear()
+        handler_effects._EFFECT_PARAMS.clear()
         forget_kinds()
 
     lean = read()

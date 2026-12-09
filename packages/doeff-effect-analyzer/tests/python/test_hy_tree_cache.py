@@ -455,6 +455,7 @@ def a_new_process() -> None:
     pe._NAMES_READ.clear()
     handler_effects._CLAUSE_FUNCTIONS.clear()
     handler_effects._DISPATCHES.clear()
+    handler_effects._EFFECT_PARAMS.clear()
 
 
 def test_a_cached_tree_finds_the_same_def_with_its_body_facts_without_walking(
@@ -1408,3 +1409,78 @@ def test_every_way_the_entry_is_not_written_or_read_answers_the_same(
     if how in ("pickling-error", "recursion-error"):
         assert all(chunk_files(entry) == [] for entry in entries(cache_dir))
         assert not list(cache_dir.glob("*/*/*.tmp")), "a temporary file was left"
+
+
+def raising_when_asked_by(caller: str, real: Callable[..., object], hits: list[str]) -> Callable[..., object]:
+    """``real``, raising when ``caller`` calls it (and answering everyone else) — a def that cannot be read while
+    its chunk is built, but is read when followed."""
+
+    def maybe_raising(*args: object) -> object:
+        if sys._getframe(1).f_code.co_name == caller:
+            hits.append(caller)
+            raise ValueError(f"cannot be read by {caller}")
+        return real(*args)
+
+    return maybe_raising
+
+
+@pytest.mark.parametrize("how", ["facts-unreadable", "dispatch-unreadable", "chunk-unbuilt", "warm-not-walked"])
+def test_every_fallback_of_a_chunk_answers_what_the_whole_tree_answers(
+    how: str, cache_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fallbacks of building and reading a chunk: a def whose facts or dispatch reading
+    raise while its chunk is built is left out of the chunk and read when followed (``except Exception``); a chunk
+    that cannot be built (``RecursionError`` — ``_built`` gives None) makes ``find`` choose the def from the whole
+    tree (``_find_function``); a def read from a chunk (the warm read) is not walked again — what the readers
+    ask of its body is sorted from the list the chunk gave (``_body_kinds``). Each is taken here — counted, not assumed — and the analysis answers what it answers
+    with the cache off, the same effects in the same order."""
+    monkeypatch.setenv("DOEFF_HY_CODE_STORE", "off")
+    monkeypatch.setenv("DOEFF_EFFECT_ANALYZER_RESULT_CACHE", "off")
+    name = f"tree_fallback_{uuid.uuid4().hex[:8]}"
+    file = written_file(tmp_path / "checkout", f"{name}.hy", TWO_ASKS)
+    monkeypatch.setenv("DOEFF_EFFECT_ANALYZER_CACHE", "off")
+    whole = analyzed_from(file, monkeypatch)
+    assert [use.effect.__name__ for use in whole.effects] == ["Ask"]
+    monkeypatch.setenv("DOEFF_EFFECT_ANALYZER_CACHE", str(cache_dir))
+    hits: list[str] = []
+    if how == "facts-unreadable":
+        monkeypatch.setattr(pe, "_body_facts", raising_when_asked_by("_derive_chunk", pe._body_facts, hits))
+    elif how == "dispatch-unreadable":
+        monkeypatch.setattr(
+            handler_effects, "_clause_functions", raising_when_asked_by("read_dispatch", handler_effects._clause_functions, hits)
+        )
+    elif how == "chunk-unbuilt":
+
+        def unbuildable(root: ast.AST) -> pe._Chunk:
+            hits.append("derive")
+            raise RecursionError("too deep")
+
+        real_find = pe._find_function
+        monkeypatch.setattr(pe, "_derive_chunk", unbuildable)
+        monkeypatch.setattr(pe, "_find_function", lambda tree, function: hits.append("whole tree") or real_find(tree, function))
+    else:
+        assert the_answer(analyzed_from(file, monkeypatch)) == the_answer(whole)  # the cold run writes the entry
+        adopted: set[int] = set()
+        real_adopt, real_walk = pe._TreeReading.adopt, body_walk._walk_body
+
+        def adopting(reading: pe._TreeReading, chunk: pe._Chunk) -> None:
+            hits.append("adopted")
+            adopted.update(id(function) for function, _ in chunk.body_nodes)
+            real_adopt(reading, chunk)
+
+        monkeypatch.setattr(pe._TreeReading, "adopt", adopting)
+        monkeypatch.setattr(
+            body_walk, "_walk_body", lambda f: (id(f) in adopted and hits.append("walked again")) or real_walk(f)
+        )
+    answered = analyzed_from(file, monkeypatch)
+    assert the_answer(answered) == the_answer(whole)
+    assert [use.effect.__name__ for use in answered.effects] == [use.effect.__name__ for use in whole.effects]
+    expected = {
+        "facts-unreadable": {"_derive_chunk"},
+        "dispatch-unreadable": {"read_dispatch"},
+        "chunk-unbuilt": {"derive", "whole tree"},
+        "warm-not-walked": {"adopted"},
+    }[how]
+    assert set(hits) == expected, hits
+    if how in ("facts-unreadable", "dispatch-unreadable"):
+        assert any(chunk_files(entry) for entry in entries(cache_dir))  # the chunk without the def was written
