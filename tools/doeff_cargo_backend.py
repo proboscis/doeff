@@ -22,7 +22,7 @@ without python-source gets the stored wheel as is.
 
 key (_wheel_slot): a sha256 of everything that affects the build -- the contents and relative paths of the tool.uv.cache-keys files (DEFAULT_SOURCE_GLOBS if undeclared), the maturin
 version, the machine, the libc name and version (the wheels in the store are built with CI's glibc, so a machine with an older glibc must not take one and fail at import -- ADR-DOE-BUILD-001
-R4 addendum 2), the Python version and ABI used to build, environment variables that change the build (RUSTFLAGS, CARGO_PROFILE_*, etc. -- #2969), and the build settings. It does not depend on file mtimes or the working
+R4 addendum 2), the Python version and ABI used to build, environment variables that change the build (RUSTFLAGS, CARGO_PROFILE_*, etc. -- #2969; for a release build, not the dev/test/bench profile settings that no release build reads -- OFF_RELEASE_PROFILE_PREFIXES), and the build settings. It does not depend on file mtimes or the working
 tree path -- even if the pin is bumped and the working tree is recreated, the same contents give the same key. uv also looks at the tool.uv.cache-keys files and then calls the entry, so this
 declaration is the single definition of both "the set on which uv asks for a rebuild" and "the store key". The key is built without spawning child processes (ADR-DOE-BUILD-001 R4 addendum --
 the rustc version is not part of the key. The key is needed before the store lookup, so a design that spawned `rustc -V` made an environment without rustc on PATH fail at key creation even though the store
@@ -74,11 +74,13 @@ reported_built in shared/core/native_wheel.py; for an entry version that writes 
 cargo target: only when building, it is placed in a per-build temporary dir outside the package dir and deleted once the wheel is made (#1493). Why not one shared
 target: cargo judges freshness by source file mtimes and names products by their path relative to the workspace. When two working trees share one
 target, the earlier tree's sources look older than the later build's products, so another tree's build is silently reused (measured with cargo 1.96.1)
--- and once that wheel is placed under a key, every build with the same key fetches it. When the user passes CARGO_TARGET_DIR, the build happens there and it is not deleted -- the way for a
-session fixing Rust to use incremental builds (`CARGO_TARGET_DIR=<dir> uv sync`). In cargo,
+-- and once that wheel is placed under a key, every build with the same key fetches it. When the caller passes CARGO_TARGET_DIR (a session fixing Rust that wants incremental builds --
+`CARGO_TARGET_DIR=<dir> uv sync` -- or a Pod that points every cargo at one dir), the build happens in the sub dir `<dir>/tree-<hash of the tree root's real path>` (_tree_dir_name) and it is
+not deleted: the same tree keeps its incremental builds, and trees at different places never share a target (the daily verification of 2026-12-09 passed /cache/target, built doeff-linter
+from one tree, and the pinned tree's build then failed on DOEFF_LINTER_INPUT_KEY, which the other tree's build.rs never set). CARGO_BUILD_BUILD_DIR, when set, gets the same sub dir. In cargo,
 the env CARGO_TARGET_DIR beats the config's build.target-dir (and CARGO_BUILD_TARGET_DIR), so the entry's temporary dir also beats those settings.
 A build that uses the temporary dir also points the intermediate-artifact location CARGO_BUILD_BUILD_DIR at the same temporary dir. Even if the environment points that location at memory or similar (node-h's
-worker), one build's intermediates are not left behind. When the user passes CARGO_TARGET_DIR, the environment's value is left as is.
+worker), one build's intermediates are not left behind.
 The temporary dir's name includes the build process's pid (doeff-cargo-target-<pid>-<random chars>). A build stopped by SIGTERM or SIGKILL does no cleanup,
 so the next build, at the entry, removes dirs whose owner process is gone.
 
@@ -149,6 +151,11 @@ BUILD_ENV_PREFIXES = ("CARGO_PROFILE_", "CARGO_BUILD_", "MATURIN_", "PYO3_")
 # Names that match the prefixes above but only change where and how many jobs build, not the contents -- including them in the key would split the store per working tree or machine load
 # and defeat sharing.
 PLACE_ONLY_ENV_NAMES = frozenset({"CARGO_BUILD_TARGET_DIR", BUILD_DIR_ENV, "CARGO_BUILD_JOBS"})
+# Profile settings of the profiles a wheel build never uses (a wheel is built with the release profile unless the build is told otherwise -- _builds_release_profile). The daily Pod and the task Pods
+# set CARGO_PROFILE_DEV_DEBUG and CARGO_PROFILE_TEST_DEBUG (line-tables-only) for the compiles of tests; they change nothing in a release wheel, so they stay out of the key -- put in, they
+# made the key differ from the key CI built and uploaded the wheel under (2026-12-09: doeff-linter 681f291b -> cc956178, doeff-watch 0f1771ae -> 6dfa42a6, both then built on the Pod).
+# uv's own cache-keys list only the CARGO_PROFILE_RELEASE_* names for the same reason.
+OFF_RELEASE_PROFILE_PREFIXES = ("CARGO_PROFILE_DEV_", "CARGO_PROFILE_TEST_", "CARGO_PROFILE_BENCH_")
 # Table of the package's pyproject.toml where a package declares the env through which its build.rs embeds the doeff commit it was built from (key build-commit-env --
 # the build commit from the header note).
 BUILD_COMMIT_TABLE = "doeff-cargo-backend"
@@ -240,9 +247,22 @@ def _sweep_orphans(root: Path) -> None:
                 pass
 
 
+def _tree_dir_name(package: Path) -> str:
+    """The name of the sub dir that keeps one source tree's cargo output apart from every other tree's inside a target the caller gave: `tree-` and a hash of the real path
+    of the tree's root (the nearest parent holding `.git`, else the package dir itself -- an sdist unpacked in a temporary dir has no git). Packages of one tree share it
+    (their common crates compile once); trees at different places never do."""
+    real = package.resolve()
+    root = next((parent for parent in (real, *real.parents) if (parent / ".git").exists()), real)
+    return f"tree-{hashlib.sha256(str(root).encode('utf-8')).hexdigest()[:16]}"
+
+
 @contextmanager
-def cargo_target_dir() -> Iterator[Path]:
-    """This build's cargo target. Without a user setting, create a temporary dir, pass it via env, and delete it on exit."""
+def cargo_target_dir(package: Path | None = None) -> Iterator[Path]:
+    """This build's cargo target. Without a user setting, create a temporary dir, pass it via env, and delete it on exit. With a user setting (CARGO_TARGET_DIR -- a developer's
+    incremental builds, or a Pod that points every cargo at one dir), build in the sub dir of it that belongs to this package's tree (_tree_dir_name) and keep it: cargo judges
+    freshness by source mtimes and names its products by the path relative to the workspace, so two trees in one target silently hand the older tree the other's build
+    script output and compiled code (the header note's cargo target paragraph; a daily Pod built doeff-linter from an older tree in the target the pinned tree then used,
+    and the pinned tree's compile failed on DOEFF_LINTER_INPUT_KEY that the older build.rs never set). The package defaults to the current dir (the hooks run in the source tree)."""
     match os.environ.get(TARGET_ENV):
         case (None | "") as absent:
             root = Path(tempfile.gettempdir())
@@ -266,7 +286,19 @@ def cargo_target_dir() -> Iterator[Path]:
                         os.environ[BUILD_DIR_ENV] = build_dir
                 shutil.rmtree(made)
         case str() as given:
-            yield Path(given)
+            tree = _tree_dir_name(package or Path.cwd())
+            kept = Path(given) / tree
+            build_dir = os.environ.get(BUILD_DIR_ENV)
+            os.environ[TARGET_ENV] = str(kept)
+            # The intermediates (cargo's build dir) hold the build script output -- the very thing that must not be shared -- so it gets the same sub dir.
+            if build_dir:
+                os.environ[BUILD_DIR_ENV] = str(Path(build_dir) / tree)
+            try:
+                yield kept
+            finally:
+                os.environ[TARGET_ENV] = given
+                if build_dir:
+                    os.environ[BUILD_DIR_ENV] = build_dir
 
 
 def _maturin_wheel(target: Path, wheel_directory: str, config_settings: ConfigSettings | None) -> str:
@@ -291,6 +323,8 @@ def stored_wheel(package: Path, config_settings: ConfigSettings | None, compile_
             return _write_report(package, StoredWheel(path=fetched, source="remote"))
         case None:
             pass
+    names = ", ".join(name for name, _ in _key_environment(package, config_settings)) or "(none)"
+    print(f"doeff_cargo_backend: {slot.name} is in neither store -- env names in the key: {names}", file=sys.stderr)
     match _wheel_builder():
         case list() as builder:
             with _build_commit_env(claim):
@@ -300,7 +334,7 @@ def stored_wheel(package: Path, config_settings: ConfigSettings | None, compile_
             pass
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="doeff-wheel-out-") as out:
-        with cargo_target_dir() as target, _build_commit_env(claim):
+        with cargo_target_dir(package) as target, _build_commit_env(claim):
             name = compile_wheel(target, out, config_settings)
         stored = _store_wheel(slot, Path(out) / name)
     print(f"doeff_cargo_backend: wheel built ({time.monotonic() - started:.0f} s) -- {name} placed in {slot}", file=sys.stderr)
@@ -535,16 +569,35 @@ def _tool_versions() -> str:
     return f"maturin={importlib.metadata.version('maturin')}"
 
 
-def _build_environment() -> str:
-    """List the names and values of environment variables that change the build (names matching BUILD_ENV_NAMES and BUILD_ENV_PREFIXES, excluding place-only names)
-    (so that a default build never fetches a wheel built with different RUSTFLAGS, CARGO_PROFILE_RELEASE_STRIP, etc. for the same source).
-    Values go only into the key's hash and are never shown anywhere."""
-    chosen = sorted(
+def _builds_release_profile(package: Path, config_settings: ConfigSettings | None) -> bool:
+    """Whether the wheel is built with cargo's release profile -- maturin's default for a wheel. False when anything names another profile: the package's `[tool.maturin] profile`,
+    a `profile` or `--debug` in MATURIN_PEP517_ARGS or in a build setting (then every CARGO_PROFILE_* name stays in the key, as it can matter)."""
+    named = [os.environ.get("MATURIN_PEP517_ARGS", "")]
+    for value in (config_settings or {}).values():
+        named.extend([value] if isinstance(value, str) else value)
+    if any("profile" in text or "--debug" in text for text in named):
+        return False
+    return _maturin_config(package).get("profile", "release") == "release"
+
+
+def _key_environment(package: Path, config_settings: ConfigSettings | None) -> list[tuple[str, str]]:
+    """The environment variables that enter the key, as (name, value) sorted by name (names matching BUILD_ENV_NAMES and BUILD_ENV_PREFIXES, excluding place-only names and,
+    for a release build, the profile settings of the profiles it does not use -- OFF_RELEASE_PROFILE_PREFIXES)."""
+    release = _builds_release_profile(package, config_settings)
+    return sorted(
         (name, value)
         for name, value in os.environ.items()
-        if (name in BUILD_ENV_NAMES or name.startswith(BUILD_ENV_PREFIXES)) and name not in PLACE_ONLY_ENV_NAMES
+        if (name in BUILD_ENV_NAMES or name.startswith(BUILD_ENV_PREFIXES))
+        and name not in PLACE_ONLY_ENV_NAMES
+        and not (release and name.startswith(OFF_RELEASE_PROFILE_PREFIXES))
     )
-    return repr(chosen)
+
+
+def _build_environment(package: Path, config_settings: ConfigSettings | None) -> str:
+    """List the names and values of environment variables that change the build (_key_environment)
+    (so that a default build never fetches a wheel built with different RUSTFLAGS, CARGO_PROFILE_RELEASE_STRIP, etc. for the same source).
+    Values go only into the key's hash and are never shown anywhere -- only the names are (stored_wheel's line before a build)."""
+    return repr(_key_environment(package, config_settings))
 
 
 def _git(package: Path, args: list[str]) -> str | None:
@@ -661,7 +714,7 @@ def _wheel_slot(package: Path, config_settings: ConfigSettings | None, claim: Bu
     (the working tree's dir name differs per working tree so it is not used; same layout as the worker's wheel store -- header note)."""
     digest = hashlib.sha256()
     lines = (
-        _tool_versions(), sys.platform, platform.machine(), repr(platform.libc_ver()), _python_abi(), _build_environment(),
+        _tool_versions(), sys.platform, platform.machine(), repr(platform.libc_ver()), _python_abi(), _build_environment(package, config_settings),
         repr(sorted((config_settings or {}).items())),
         # Only a package that embeds a commit adds this line, so the other packages keep their keys (and their stored and remote wheels).
         *([] if claim is None else [repr(claim)]),

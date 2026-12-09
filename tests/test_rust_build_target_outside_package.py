@@ -163,11 +163,11 @@ def _leftovers(temp_root: Path) -> list[str]:
     return sorted(path.name for path in temp_root.iterdir() if path.name.startswith(TEMP_PREFIX))
 
 
-def test_a_shared_target_hands_the_older_checkout_the_other_checkouts_build(tmp_path: Path) -> None:
-    """Counterexample: if two working trees share one target, working tree B, cut earlier, silently receives A's build.
+def test_a_target_given_to_two_checkouts_still_builds_each_from_its_own_source(tmp_path: Path) -> None:
+    """If the caller points CARGO_TARGET_DIR at one dir for two working trees (the daily Pod does), working tree B, cut earlier, still gets its own build.
 
-    This is because cargo judges old versus new by the source's timestamp and names artifacts by the relative path within the workspace. This is why the entry point does not use a shared
-    target and uses a per-build temporary dir.
+    Cargo alone would hand B the build of A: it judges old versus new by the source's timestamp and names artifacts by the relative path within the workspace (the counterexample
+    that is why the entry point does not use a shared target). The entry point builds in a sub dir of the given target per tree.
     """
     checkouts = _two_checkouts(tmp_path)
     newer, older = checkouts.newer, checkouts.older
@@ -182,7 +182,43 @@ def test_a_shared_target_hands_the_older_checkout_the_other_checkouts_build(tmp_
         for package in (newer, older)
     ]
 
-    assert greetings == ["from-A", "from-A"]
+    assert greetings == ["from-A", "from-B"]
+
+
+def _write_stamped_checkout(root: Path, stamps: dict[str, str]) -> Path:
+    """A working tree whose build.rs embeds each stamp as an env (like doeff-linter's DOEFF_LINTER_COMMIT and DOEFF_LINTER_INPUT_KEY) and whose bin prints them all."""
+    _write_checkout(root, "unused")
+    (root / "build.rs").write_text(
+        "fn main() {\n" + "".join(f'    println!("cargo:rustc-env={name}={value}");\n' for name, value in stamps.items()) + "}\n"
+    )
+    prints = " ".join("{}" for _ in stamps)
+    reads = ", ".join(f'env!("{name}")' for name in stamps)
+    (root / "src" / "main.rs").write_text(f'fn main() {{ println!("{prints}", {reads}); }}\n')
+    return root
+
+
+@pytest.mark.parametrize("source_is_newer", [False, True])
+def test_a_given_target_does_not_hand_the_pinned_tree_an_older_trees_build_script_output(tmp_path: Path, source_is_newer: bool) -> None:
+    """Failure case (the daily verification of 2026-12-09, moneta: `environment variable DOEFF_LINTER_INPUT_KEY not defined at compile time`).
+
+    The Pod passed one CARGO_TARGET_DIR. A tree whose build.rs embeds only the commit was built first (the verifier's older doeff-linter); then the pinned tree, whose build.rs
+    also embeds the input key and whose files were cut earlier, was built in the same target. Cargo found its sources older than the first tree's products and ran no build script, so
+    the build used the first tree's output -- either failing to compile (the bin, rebuilt, reads the key that output lacks: source_is_newer) or silently carrying the old build (not source_is_newer).
+    """
+    temp_root = tmp_path / "tmp"
+    temp_root.mkdir()
+    env = _build_env(temp_root, tmp_path / "shared-target")
+    verifier = _write_stamped_checkout(tmp_path / "verifier", {"PROBE_COMMIT": "old-commit"})
+    pinned = _write_stamped_checkout(tmp_path / "pinned", {"PROBE_COMMIT": "pin-commit", "PROBE_KEY": "pin-key"})
+    _age(pinned, 3600)
+    if source_is_newer:
+        # The bin source is touched after the tree was cut (as a checkout that rewrites a file does), while build.rs and the manifest stay old.
+        os.utime(pinned / "src" / "main.rs")
+
+    _build(verifier, tmp_path / "wheels" / "verifier", env)
+    wheel = _build(pinned, tmp_path / "wheels" / "pinned", env)
+
+    assert _greeting(wheel, tmp_path / "x") == "pin-commit pin-key"
 
 
 @pytest.mark.parametrize("hook", ["build_wheel", "build_editable"])
@@ -271,7 +307,7 @@ def test_a_child_forked_while_the_probe_is_written_does_not_keep_it_from_running
 
 
 def test_a_given_target_dir_is_used_and_kept(tmp_path: Path) -> None:
-    """If the user passes CARGO_TARGET_DIR, the entry point builds there and does not remove it (an escape hatch for using incremental builds)."""
+    """If the user passes CARGO_TARGET_DIR, the entry point builds in the sub dir of it that belongs to the tree and does not remove it (an escape hatch for using incremental builds)."""
     newer = _two_checkouts(tmp_path).newer
     temp_root = tmp_path / "tmp"
     temp_root.mkdir()
@@ -279,7 +315,9 @@ def test_a_given_target_dir_is_used_and_kept(tmp_path: Path) -> None:
 
     _build(newer, tmp_path / "wheels", _build_env(temp_root, given))
 
-    assert (given / "release" / "probe").is_file()
+    (tree,) = [path for path in given.iterdir() if path.name.startswith("tree-")]
+    assert (tree / "release" / "probe").is_file()
+    assert list(given.iterdir()) == [tree]
     assert not (newer / "target").exists()
     assert _leftovers(temp_root) == []
 
@@ -456,6 +494,20 @@ def test_the_same_source_in_a_fresh_checkout_reuses_the_wheel(tmp_path: Path) ->
     assert again.wheel.name == built.wheel.name
     assert _greeting(again.wheel, tmp_path / "scratch") == "same"
     assert _leftovers(temp_root) == []
+
+
+def test_a_build_that_falls_back_to_compiling_says_so_before_it_starts_and_names_its_key(tmp_path: Path) -> None:
+    """A wheel in neither store is compiled here -- never silently: one line, before the compile, names the key looked for and the names (not the values) of the environment variables in it,
+    so a key that differs from the one CI uploaded the wheel under can be explained from the log alone."""
+    temp_root = tmp_path / "tmp"
+    temp_root.mkdir()
+    env = [*_build_env(temp_root, None), "CARGO_PROFILE_RELEASE_STRIP=false", "CARGO_PROFILE_DEV_DEBUG=line-tables-only"]
+    built = _build_logged(_write_checkout(tmp_path / "wt", "named"), tmp_path / "wheels", env)
+
+    (line,) = [line for line in built.log.splitlines() if "is in neither store" in line]
+    assert line.startswith("doeff_cargo_backend: probe-"), line
+    assert line.endswith("env names in the key: CARGO_PROFILE_RELEASE_STRIP"), line
+    assert built.log.index(line) < built.log.index("wheel built"), built.log
 
 
 def test_a_changed_source_builds_again(tmp_path: Path) -> None:

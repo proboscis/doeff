@@ -19,6 +19,8 @@ BACKEND = REPO / "tools" / "doeff_cargo_backend.py"
 
 # Names of environment variables that enter the key (each changes the output of a build from the same source).
 BUILD_ENV = ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_PROFILE_RELEASE_STRIP", "CARGO_PROFILE_RELEASE_DEBUG", "CARGO_BUILD_TARGET", "MATURIN_PEP517_ARGS", "PYO3_PYTHON")
+# Profile settings of the profiles a release wheel build never uses (the daily Pod and the task Pods set the first two to line-tables-only for their test compiles).
+OFF_RELEASE_PROFILE_ENV = ("CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG", "CARGO_PROFILE_BENCH_DEBUG", "CARGO_PROFILE_DEV_OPT_LEVEL")
 # Names of environment variables that do not enter the key (build location, parallelism, unrelated ones -- preserving the benefit of sharing wheels across working trees).
 PLACE_ENV = ("CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR", "CARGO_BUILD_JOBS", "PATH")
 
@@ -40,7 +42,7 @@ def backend(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ModuleType:
     module = _backend()
     monkeypatch.setattr(module, "_tool_versions", lambda: "maturin=fixed")
     monkeypatch.setenv("DOEFF_WHEEL_CACHE", str(tmp_path / "wheels"))
-    for name in (*BUILD_ENV, *PLACE_ENV):
+    for name in (*BUILD_ENV, *OFF_RELEASE_PROFILE_ENV, *PLACE_ENV):
         monkeypatch.delenv(name, raising=False)
     return module
 
@@ -113,3 +115,51 @@ def test_env_values_do_not_appear_in_the_slot_path(backend: ModuleType, package:
     monkeypatch.setenv("RUSTFLAGS", "-C secret-looking-flag")
     assert "secret-looking-flag" not in str(backend._wheel_slot(package, None, None))
     assert sys.platform  # one of the key ingredients (the machine) can be read
+
+
+@pytest.mark.parametrize("name", OFF_RELEASE_PROFILE_ENV)
+def test_a_profile_setting_a_release_build_never_reads_keeps_the_slot(
+    backend: ModuleType, package: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    # Failure case (the daily verification of 2026-12-09): the daily Pod sets CARGO_PROFILE_DEV_DEBUG and CARGO_PROFILE_TEST_DEBUG. They change nothing in a release wheel, but they
+    # moved the key away from the key CI built and uploaded the wheel under (doeff-linter 681f291b -> cc956178), so the Pod built the wheel itself instead of fetching it.
+    plain = backend._wheel_slot(package, None, None)
+    monkeypatch.setenv(name, "line-tables-only")
+    assert backend._wheel_slot(package, None, None) == plain
+
+
+@pytest.mark.parametrize("name", ["CARGO_PROFILE_RELEASE_DEBUG", "CARGO_PROFILE_RELEASE_OPT_LEVEL", "CARGO_PROFILE_RELEASE_LTO"])
+def test_a_release_profile_setting_still_splits_the_slot(backend: ModuleType, package: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    # The other side of the same rule: the profile a wheel is built with decides its contents, so its settings stay in the key.
+    plain = backend._wheel_slot(package, None, None)
+    monkeypatch.setenv(name, "1")
+    assert backend._wheel_slot(package, None, None) != plain
+
+
+@pytest.mark.parametrize("pep517_args", ["--profile dev", "--debug"])
+def test_a_build_told_to_use_another_profile_keeps_every_profile_setting_in_the_key(
+    backend: ModuleType, package: Path, monkeypatch: pytest.MonkeyPatch, pep517_args: str
+) -> None:
+    # When the build names another profile (MATURIN_PEP517_ARGS), the dev profile's settings may matter, so they stay in the key.
+    monkeypatch.setenv("MATURIN_PEP517_ARGS", pep517_args)
+    plain = backend._wheel_slot(package, None, None)
+    monkeypatch.setenv("CARGO_PROFILE_DEV_DEBUG", "line-tables-only")
+    assert backend._wheel_slot(package, None, None) != plain
+
+
+def test_a_package_that_names_another_profile_keeps_every_profile_setting_in_the_key(
+    backend: ModuleType, package: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (package / "pyproject.toml").write_text('[project]\nname = "probe"\nversion = "0.1.0"\n\n[tool.maturin]\nprofile = "dev"\n')
+    plain = backend._wheel_slot(package, None, None)
+    monkeypatch.setenv("CARGO_PROFILE_DEV_DEBUG", "line-tables-only")
+    assert backend._wheel_slot(package, None, None) != plain
+
+
+def test_the_names_in_the_key_are_listed_without_their_values(backend: ModuleType, package: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A build that falls back to compiling prints the names of the environment variables in the key (never their values) so a key that differs from CI's can be read off the log.
+    monkeypatch.setenv("RUSTFLAGS", "-C secret-looking-flag")
+    monkeypatch.setenv("CARGO_PROFILE_DEV_DEBUG", "line-tables-only")
+    monkeypatch.setenv("CARGO_TARGET_DIR", "/somewhere/else")
+    listed = backend._key_environment(package, None)
+    assert [name for name, _ in listed] == ["RUSTFLAGS"]
