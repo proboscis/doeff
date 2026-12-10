@@ -47,6 +47,7 @@ from doeff_core_effects import (
     Spawn,
     Task,
     TaskCancelledError,
+    TaskPriority,
     Wait,
     shielded,
 )
@@ -110,8 +111,16 @@ def _due(armed: dict[Hashable, _Arming], reached: datetime) -> tuple[tuple[Hasha
     return tuple((tag, arming) for tag, arming in _in_order(armed) if arming.at <= reached)
 
 
-def timer_handler() -> ProgramHandler:
-    """Create a timer handler: ``ArmTimer`` / ``DisarmTimer`` change one queue, one task fires its deadlines."""
+def timer_handler(priority: TaskPriority | int = TaskPriority.NORMAL) -> ProgramHandler:
+    """Create a timer handler: ``ArmTimer`` / ``DisarmTimer`` change one queue, one task fires its deadlines.
+
+    ``priority`` is the queue task's ``Spawn`` priority: the task fires its deadlines at it, and a program that moves
+    the earliest deadline goes on at it too. The wake (``CompletePromise``) yields to the woken task, and the
+    scheduler queues the completer at the lower of its own priority and the woken task's — so a ``HIGH`` program
+    re-arming under the default ``NORMAL`` task waited one round of every ``NORMAL`` task ready at that moment
+    (a host beside 20 running turns: 10 ms per re-arm). A program run at a priority
+    above ``NORMAL`` passes its own priority here.
+    """
 
     # The queue: the current arming of each armed tag (a handler-local cache — re-arming or disarming a tag replaces
     # or removes its entry). Arming order numbers come from ``orders``; the task's place is the frozen ``task``.
@@ -187,7 +196,7 @@ def timer_handler() -> ProgramHandler:
             # handler installed per call (a deadline a task waits for) left its task parked on its wake promise
             # for the life of the process, holding the handlers it was spawned under (agora-screen: ~10,500
             # tasks and ~2 million objects in five hours, each collection walking them).
-            handle = yield Spawn(run_queue(), daemon=True)
+            handle = yield Spawn(run_queue(), priority=priority, daemon=True)
             task = replace(task, handle=handle)
             return None
         wake = task.wake
