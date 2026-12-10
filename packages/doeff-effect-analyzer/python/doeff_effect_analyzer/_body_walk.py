@@ -31,7 +31,8 @@ _SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 # these classes and no others — and of a name, only one that is stored. Most nodes of a body (calls, attributes,
 # constants, names that are read) are none of them and are not asked at all — asking each one five questions was
 # two thirds of building the facts of a changed module. A test asks the helpers of the nodes of every
-# other class in real sources, so a rule added for another class cannot slip by.
+# other class in real sources, so a rule added for another class cannot slip by. An ``assert`` is read for the type
+# it checks a local holds (``assert isinstance(desk, AdoptDesk)`` — doeff-hy's typed bind writes it).
 _BINDING_NODES = frozenset(
     {
         ast.Name,
@@ -46,6 +47,7 @@ _BINDING_NODES = frozenset(
         ast.For,
         ast.AsyncFor,
         ast.MatchClass,
+        ast.Assert,
     }
 )
 

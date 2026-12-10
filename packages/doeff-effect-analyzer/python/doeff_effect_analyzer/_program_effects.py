@@ -2018,6 +2018,10 @@ class _Scope:
     # A parameter with a type annotation that the body does not rebind → the annotation (the
     # contract a ``defk`` writes from its ``:pre`` — ``answers: 'tuple[HttpRespond, ...]'``).
     local_declared: dict[str, ast.expr] = field(default_factory=dict)
+    # A local bound once whose value the body checks with ``assert isinstance(name, T)`` → ``T`` (the
+    # check doeff-hy's typed bind writes: ``(<- desk AdoptDesk (Ask AdoptDesk))``).  Read only for the
+    # type of the place a carried handler comes from (``declared_builders``).
+    local_asserted: dict[str, ast.expr] = field(default_factory=dict)
     # A name one ``case Cls(…)`` pattern captures and nothing else binds → the pattern's class
     # and the field it takes (a keyword, or a position in ``__match_args__``).
     local_patterns: dict[str, "_Captured"] = field(default_factory=dict)
@@ -2293,6 +2297,7 @@ class _Scope:
             local_unpacked=_unshadowed(self.local_unpacked, names),
             local_rows=_unshadowed(self.local_rows, names),
             local_declared=_unshadowed(self.local_declared, names),
+            local_asserted=_unshadowed(self.local_asserted, names),
             bound=self.bound.without(names),
         )
 
@@ -2671,6 +2676,7 @@ def _scope_of(
             local_unpacked=unpacked,
             local_rows=rows,
             local_declared=declared,
+            local_asserted=facts.asserted,
             local_patterns=facts.patterns,
             reads_built=reads_built,
             bound=own_bound,
@@ -2689,6 +2695,7 @@ def _scope_of(
         local_unpacked={**_unshadowed(parent.local_unpacked, shadowed), **unpacked},
         local_rows={**_unshadowed(parent.local_rows, shadowed), **rows},
         local_declared={**_unshadowed(parent.local_declared, shadowed), **declared},
+        local_asserted={**_unshadowed(parent.local_asserted, shadowed), **facts.asserted},
         local_patterns={**_unshadowed(parent.local_patterns, shadowed), **facts.patterns},
         reads_built=reads_built or parent.reads_built,
         bound=parent.bound.without(shadowed).plus(own_bound),
@@ -2712,6 +2719,7 @@ class _BodyFacts:
     unpacked: dict[str, _Unpacked]
     rows: dict[str, tuple[_Unpacked, ...]]
     declared: dict[str, ast.expr]
+    asserted: dict[str, ast.expr]
     rebound: frozenset[str]
     patterns: dict[str, _Captured]
 
@@ -2847,6 +2855,7 @@ def _read_body_facts(function: FunctionNode) -> _BodyFacts:
         declared={
             name: annotation for name, annotation in _annotations(function).items() if name not in rebound
         },
+        asserted=_asserted_types(_body_kinds(function).bindings, values),
         rebound=rebound,
         patterns=patterns,
     )
@@ -2866,6 +2875,30 @@ def _captured_names(pattern: ast.MatchClass) -> list[tuple[str, _Captured]]:
         if isinstance(sub, ast.MatchAs) and sub.pattern is None and sub.name is not None
     ]
     return [*positional, *keywords]
+
+
+def _asserted_types(
+    nodes: Sequence[ast.AST], values: Mapping[str, ast.expr]
+) -> dict[str, ast.expr]:
+    """The type each local bound once (``values``) is checked to hold by ``assert isinstance(name, T)``
+    among ``nodes`` (the binding nodes of the body — an ``assert`` binds nothing, but is listed with
+    them for this): the check doeff-hy's typed bind writes after the bind.  The bind writes the check
+    twice (the second in ``except TypeError`` with ``runtime_class(T)``): a ``T`` that is a call is
+    not read, and a name checked against two different types is not read."""
+    if not values:
+        return {}
+    checked: dict[str, set[str]] = {}
+    types_of: dict[str, ast.expr] = {}
+    for node in nodes:
+        match node:
+            case ast.Assert(
+                test=ast.Call(func=ast.Name(id="isinstance"), args=[ast.Name(id=name), cls], keywords=[])
+            ) if name in values and not isinstance(cls, ast.Call):
+                checked.setdefault(name, set()).add(ast.dump(cls))
+                types_of.setdefault(name, cls)
+            case _:
+                pass
+    return {name: types_of[name] for name, dumps in checked.items() if len(dumps) == 1}
 
 
 def _annotations(function: FunctionNode) -> dict[str, ast.expr]:
@@ -2919,10 +2952,16 @@ def declared_builders(expr: ast.expr, scope: "_Scope") -> tuple[Any, ...]:
     sequence of it): a parameter's annotation (``(: receivers (get tuple #(NoticeReceiver ...)))``), a
     field of a clause's received effect (``effect.handlers``), or a field of a record held by such a
     parameter (``lane.handlers`` with ``lane: TurnRecordsLane``); ``list(x)`` / ``tuple(x)`` are read
-    as ``x``.  () when the place has no such type — the value stays unread."""
+    as ``x``.  A call of such a place whose type is a callable returning a ``BuiltBy`` type
+    (``desk.queued(chat)`` with ``queued: Callable[[str], Receiver]``) reads as what the callable
+    returns — the handler is made where it is placed, by a callable carried as a value.  () when the
+    place has no such type — the value stays unread."""
     match expr:
         case ast.Call(func=func, args=[inner], keywords=[]) if scope.resolve(func) in (list, tuple):
             return declared_builders(inner, scope)
+        case ast.Call(func=func) if scope.resolve(func) is UNBOUND:
+            called = _declared_hint(func, scope)
+            return () if called is None else _builders_of_hint(_returned_hint(called))
         case ast.Name(id=name) if scope.resolve(expr) is UNBOUND and name in scope.local_choices:
             # A local assigned on several paths — doeff-hy's clauses of one handler bind a field of the
             # same name in each (``handlers = effect.handlers``): read when every path declares the same.
@@ -2940,6 +2979,8 @@ def _declared_hint(expr: ast.expr, scope: "_Scope") -> Any:
     match expr:
         case ast.Name(id=name) if name in scope.local_declared and value is UNBOUND:
             return _evaluated_annotation(scope.local_declared[name], scope.module)
+        case ast.Name(id=name) if name in scope.local_asserted and value is UNBOUND:
+            return _evaluated_annotation(scope.local_asserted[name], scope.module)
         case ast.Attribute(value=holder, attr=attr) if value is UNBOUND:
             held = _declared_hint(holder, scope)
             return _field_hint(held, attr) if isinstance(held, type) else None
@@ -2963,6 +3004,17 @@ def _field_hint(cls: type, attr: str) -> Any:
         return typing.get_type_hints(cls, include_extras=True).get(attr)
     except Exception:  # noqa: BLE001 — hints that do not resolve declare nothing the reader can use
         return None
+
+
+def _returned_hint(hint: Any) -> Any:
+    """The return type of a callable type ``hint`` (``Callable[[str], R]`` → ``R``; ``None`` when
+    ``hint`` declares no return type — ``Callable[..., object]`` returns ``object``)."""
+    if typing.get_origin(hint) is typing.Annotated:
+        hint = typing.get_args(hint)[0]
+    if typing.get_origin(hint) is not collections.abc.Callable:
+        return None
+    args = typing.get_args(hint)
+    return args[-1] if args else None
 
 
 def _builders_of_hint(hint: Any) -> tuple[Any, ...]:

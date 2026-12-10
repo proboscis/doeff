@@ -158,3 +158,90 @@ def test_a_field_bound_in_several_clauses_reads_as_the_factory(clauses_pkg: str)
     for clause in handler.clauses:
         assert clause.emits.residual.unknown_handlers == (), clause.handles
         assert {name.rsplit(".", 1)[-1] for name in clause.emits.effect_names} == {"Subscribe"}, clause.handles
+
+
+# A record field typed as a callable that returns a handler declared with ``BuiltBy`` — the handler is
+# made where it is placed, by calling the field (``(desk.queued chat)``) on a record the program asks for.
+# Regression target: agora-controllers' CLI host asks a setting for a record whose ``queued`` field makes
+# the subscriber list of one conversation, and places what the call answers (``(with-handlers [queued] …)``).
+DESK_HY = """\
+(require doeff-hy.macros [defk <- val])
+(require doeff-hy.record [defrecord])
+(import collections.abc [Callable])
+(import dataclasses [dataclass])
+(import typing [Annotated])
+(import doeff [Ask with-handlers])
+(import doeff.handler_values [BuiltBy])
+(import {pkg}.effects [Ping OpenA])
+(import {pkg}.factory [receiver])
+
+(setv Receiver (get Annotated #((get Callable #(... object)) (BuiltBy receiver))))
+
+(defrecord Desk
+  "A record whose field makes a receiver for a name."
+  (#^ (get Callable #([str] Receiver)) queued))
+
+(defrecord PlainDesk
+  "A record whose field makes a handler of a type that names no factory."
+  (#^ (get Callable #([str] (get Callable #(... object)))) queued))
+
+(defk under-made [chat]
+  {:pre [(: chat str)] :post [(: % "None")]}
+  (<- desk Desk (Ask Desk))
+  (val queued (desk.queued chat))
+  (<- answer (with-handlers [queued] (Ping)))
+  answer)
+
+(defk under-made-inline [chat]
+  {:pre [(: chat str)] :post [(: % "None")]}
+  (<- desk Desk (Ask Desk))
+  (<- answer (with-handlers [(desk.queued chat)] (Ping)))
+  answer)
+
+(defk under-made-unanswered [chat]
+  {:pre [(: chat str)] :post [(: % "None")]}
+  (<- desk Desk (Ask Desk))
+  (val queued (desk.queued chat))
+  (<- answer (with-handlers [queued] (OpenA :handlers #())))
+  answer)
+
+(defk under-plain-made [chat]
+  {:pre [(: chat str)] :post [(: % "None")]}
+  (<- desk PlainDesk (Ask PlainDesk))
+  (val queued (desk.queued chat))
+  (<- answer (with-handlers [queued] (Ping)))
+  answer)
+"""
+
+
+@pytest.fixture
+def desk_pkg(make_package) -> str:
+    return make_package({"effects.py": EFFECTS_PY, "factory.py": FACTORY_PY, "desk.hy": DESK_HY})
+
+
+def _effect_gaps(coverage) -> set[str]:
+    # The record itself is asked of an outer handler the program does not place (``Ask``).
+    return _gaps(coverage) - {"Ask"}
+
+
+@pytest.mark.parametrize("program", ["under_made", "under_made_inline"])
+def test_a_call_of_a_field_returning_built_by_reads_as_the_factory(desk_pkg: str, program: str) -> None:
+    coverage = check_coverage(analyze_program(f"{desk_pkg}.desk:{program}"), [])
+
+    assert coverage.unknown_handlers == ()
+    assert _effect_gaps(coverage) == {"Subscribe"}
+
+
+def test_an_effect_the_made_handler_does_not_answer_is_a_gap(desk_pkg: str) -> None:
+    # The counter-case: the factory answers Ping only, so OpenA in the body stays a gap (and no clause
+    # of the factory runs, so nothing it performs is counted).
+    coverage = check_coverage(analyze_program(f"{desk_pkg}.desk:under_made_unanswered"), [])
+
+    assert coverage.unknown_handlers == ()
+    assert _effect_gaps(coverage) == {"OpenA"}
+
+
+def test_a_call_of_a_field_returning_a_plain_callable_stays_unread(desk_pkg: str) -> None:
+    coverage = check_coverage(analyze_program(f"{desk_pkg}.desk:under_plain_made"), [])
+
+    assert coverage.unknown_handlers != ()

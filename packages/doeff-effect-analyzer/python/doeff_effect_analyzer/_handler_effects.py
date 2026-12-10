@@ -1090,10 +1090,22 @@ def element_of(
     head = element.func if isinstance(element, ast.Call) else element
     value = scope.resolve(head)
     if value is UNBOUND:
-        return _unread(text, Unresolved("handler is not a module-level name", text, location))
+        return _carried_element(element, scope, text, location)
     if isinstance(element, ast.Call) and value is _handler_wrapper_function() and element.args:
         return raw_handler_of(element.args[0], scope, filename, text)
     return _element_handler(element, value, scope, text)
+
+
+def _carried_element(
+    element: ast.expr, scope: _Scope, text: str, location: Location
+) -> HandlerEffects:
+    """An element that names no module-level handler: a handler carried as a value, or made by a
+    callable carried as one (``(desk.queued chat)``), whose type names the one factory that makes it
+    (doeff's ``BuiltBy``) is that factory's handler; anything else stays unread."""
+    builders = declared_builders(element, scope)
+    if len(builders) != 1:
+        return _unread(text, Unresolved("handler is not a module-level name", text, location))
+    return analyze_handler(builders[0], name=f"{_label_of(builders[0])}(…) ← {text}")
 
 
 def _element_handler(element: ast.expr, value: Any, scope: _Scope, text: str) -> HandlerEffects:
