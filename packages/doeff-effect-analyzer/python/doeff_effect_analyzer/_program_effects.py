@@ -3454,6 +3454,10 @@ _RETURNING: contextvars.ContextVar[frozenset[Any]] = contextvars.ContextVar(
     "_RETURNING", default=frozenset()
 )
 
+_PERFORMING: contextvars.ContextVar[frozenset[Any]] = contextvars.ContextVar(
+    "_PERFORMING", default=frozenset()
+)
+
 _MAX_PICK_DEPTH = 12
 
 
@@ -3463,9 +3467,17 @@ def _returned_values(function: types.FunctionType, call: ast.Call, scope: _Scope
     performs anything (a ``yield``), is read again through its own answer, or returns something
     the reader cannot read answers ``UNBOUND`` — never a value it did not read."""
     returning = _RETURNING.get()
-    if function in returning:
+    reading = (function, call)
+    if function in returning or reading in returning:
         return UNBOUND
-    located = _locate(function, _call_bindings(function, call, scope))
+    # The (function, call) is marked as visited before the call's arguments are read: reading an
+    # argument can reach this very call again (``a = pick(b)`` / ``b = pick(a)``), and the mark is
+    # what ends it (the visited set of a depth-first walk).
+    token = _RETURNING.set(returning | {reading})
+    try:
+        located = _locate(function, _call_bindings(function, call, scope))
+    finally:
+        _RETURNING.reset(token)
     if isinstance(located, Unresolved):
         return UNBOUND
     nodes = _body_nodes(located.node)
@@ -4079,8 +4091,16 @@ class _Reader:
         here, read where it was written — each element when the reader cannot tell which."""
         facts.performed_arguments[_identity(passed)] = passed
         for program in _programs_of(passed):
-            facts.performed_arguments[_identity(program)] = program
-            self._performed(program.expr, program.scope, program.filename, facts)
+            identity = _identity(program)
+            facts.performed_arguments[identity] = program
+            visiting = _PERFORMING.get()
+            if identity in visiting:
+                continue  # a Program reached again while it is being read: its facts are being collected
+            token = _PERFORMING.set(visiting | {identity})
+            try:
+                self._performed(program.expr, program.scope, program.filename, facts)
+            finally:
+                _PERFORMING.reset(token)
 
     def _performed_call(
         self, call: ast.Call, scope: _Scope, filename: str, facts: _Facts, location: Location
