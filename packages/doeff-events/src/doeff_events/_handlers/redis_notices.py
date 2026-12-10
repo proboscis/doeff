@@ -91,6 +91,16 @@ How it talks to Redis:
   subscriber's own wait had ended (a zero ``Delay`` is one ``Await`` too): an entry added during the reaction
   reached the bus one or two waits later (agora's turn-dispatcher, 2026-11-17: 4.0 to 5.7 s after its ``XADD``,
   with reactions of 1.4 to 3 s). Now the source puts everything that came before the wait on the bus within it.
+- The close of a subscription stops its reads in flight first — cancelled on the loop they run on, and waited for
+  until they have ended — and only then closes its Pub/Sub connection, which gives the connection back to the
+  client's pool. A subscription without kept channels holds its read as a task while a ``NextAnnouncement`` waits,
+  for the same reason. Before, the reads were cancelled from the scheduler's thread (``Task.cancel`` is not
+  thread-safe, and it does not wait) and the connection was closed and given back at once: a read still running
+  saw the connection closed under it, and redis-py's retry connected it again while the next subscription, which
+  had taken the same connection from the pool, connected it too — two reads of one socket (agora-screen,
+  2026-12-10: ``readuntil() called while another coroutine is already waiting for incoming data`` when four
+  subscriptions were closed and made again within 130 ms). A read still running a whole ``timeout_seconds`` after
+  its cancel keeps its connection: it is not given back (logged — ``CloseSubscription`` still never fails).
 - Words of clean ends are a counter under the key ``doeff-events:handover:<source>:<channel>`` (``@<holder>`` added
   when the wrapper names a ``hand_over_holder``): ``LeaveHandover`` is
   ``INCR`` and ``EXPIRE`` of ``handover_seconds`` in one ``MULTI``, ``TakeHandover`` one script that decrements the
@@ -386,17 +396,20 @@ class _Listening:
     between two ``NextAnnouncement``s of a subscription that reads kept channels — the Pub/Sub read and the kept
     streams' read ahead, with the entries it took and has not handed out (``mut_ahead`` — oldest first; the module's
     notes on the read ahead) — and the notices the last read took that are not handed out yet (``mut_taken`` — oldest
-    first). Matched by identity.
+    first). Matched by identity. A subscription without kept channels has one read in flight only while a
+    ``NextAnnouncement`` waits (``mut_pubsub_read`` too), so that its close can stop it.
 
     The reads run on the event loop of ``await_handler``'s bridge (another thread), and the handler hands out what
     they already hold on the scheduler's thread (``held_now``): the read ahead's store is changed under a lock, and
-    its events are set on the loop."""
+    its events are set on the loop. The reads are cancelled on that loop too, and only there (``Task.cancel`` is not
+    thread-safe — the module's notes on the close)."""
 
     __slots__ = (
         "_lock",
         "came",
         "drained",
         "mut_ahead",
+        "mut_closed",
         "mut_loop",
         "mut_pubsub_read",
         "mut_stream_read",
@@ -424,6 +437,8 @@ class _Listening:
         self.came: Final = asyncio.Event()
         self.drained: Final = asyncio.Event()
         self.mut_taken: tuple[Announcement, ...] = ()
+        # Set when the subscription is closed: no read of it starts any more.
+        self.mut_closed = False
 
     def took_ahead(self, entries: tuple[Announcement, ...]) -> None:
         """Keep the entries one ``XREAD`` of the read ahead took, with when they came (the read ahead's side)."""
@@ -490,17 +505,23 @@ class _Listening:
         first, self.mut_taken = notices[0], notices[1:]
         return first
 
-    def stop_reads(self) -> None:
-        """Cancel the reads in flight and drop what was taken and not handed out (the subscription is closed — its
-        connection goes with it)."""
-        for read in (self.mut_pubsub_read, self.mut_stream_read):
-            if read is not None:
-                read.cancel()
-        self.mut_pubsub_read = None
-        self.mut_stream_read = None
+    def dropped(self) -> None:
+        """Mark the subscription closed and drop what was taken and not handed out (on the scheduler's thread): a
+        read that has not started yet does not start (``_closed_read``). The reads in flight are stopped by
+        ``_subscription_closed`` on their own loop."""
+        self.mut_closed = True
         with self._lock:
             self.mut_ahead = ()
         self.mut_taken = ()
+
+    def detached_reads(self) -> "tuple[asyncio.Task[object], ...]":
+        """Mark the subscription closed and take the reads in flight from it (on the loop they run on — a read that
+        is started there afterwards sees the mark), to be cancelled and waited for."""
+        self.mut_closed = True
+        reads = tuple(read for read in (self.mut_pubsub_read, self.mut_stream_read) if read is not None)
+        self.mut_pubsub_read = None
+        self.mut_stream_read = None
+        return reads
 
 
 def _added_at(receipt: str) -> float:
@@ -708,18 +729,18 @@ class _Keeping:
     keeps are not released, the hold it writes, and the task on the bridge's loop that writes it again every
     ``SENDING_RENEW_SECONDS`` (ADR-DOE-EVENTS-002 R9) — with the failure that ended it, if any."""
 
-    __slots__ = ("count", "failure", "hold", "renewal")
+    __slots__ = ("count", "failure", "hold", "mut_renewal")
 
     def __init__(self, hold: HoldSending) -> None:
         """Start with one keep and no renewal yet."""
         self.count = 1
         self.hold = hold
-        self.renewal: asyncio.Task[None] | None = None
+        self.mut_renewal: asyncio.Task[None] | None = None
         self.failure: BrokerConnectionsExhausted | None = None
 
     def stop(self) -> None:
         """Stop the renewal (from the scheduler's thread — the cancel is handed to the loop)."""
-        renewal, self.renewal = self.renewal, None
+        renewal, self.mut_renewal = self.mut_renewal, None
         if renewal is not None and not renewal.done():
             renewal.get_loop().call_soon_threadsafe(renewal.cancel)
 
@@ -753,7 +774,7 @@ async def _kept(client: "Redis", keeping: _Keeping) -> None:
     try:
         await _sending_held(client, keeping.hold)
     finally:
-        keeping.renewal = asyncio.ensure_future(_renewed(client, keeping))
+        keeping.mut_renewal = asyncio.ensure_future(_renewed(client, keeping))
 
 
 async def _reached(client: "Redis") -> None:
@@ -1000,6 +1021,8 @@ async def _next_with_kept(
         raise LookupError(f"{listening.subscription!r} reads no kept channel")
     loop = asyncio.get_running_loop()
     while True:
+        if listening.mut_closed:
+            raise _closed_read()
         now = loop.time()
         due = reader.due(now, redeliver_seconds)
         if due is not None:
@@ -1018,6 +1041,9 @@ async def _next_with_kept(
                 )
             finally:
                 came.cancel()
+        if listening.mut_closed:
+            # Closed while this call waited: its reads were taken and stopped by the close.
+            raise _closed_read()
         if listening.mut_stream_read.done():
             # The read ahead ends only by failing: its lost connection is this call's (what it held is read again
             # by the next subscription — the positions did not move past it).
@@ -1033,6 +1059,92 @@ async def _next_with_kept(
             notices = (*notices, *reader.hand_all(entries, loop.time()))
         if notices:
             return notices
+
+
+def _closed_read() -> Exception:
+    """The failure of a read of a subscription that was closed — redis-py's ``ConnectionError``, so that a
+    ``NextAnnouncement`` still waiting on it (its task was not stopped first) is answered ``BrokerUnreachable``."""
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    return RedisConnectionError("the subscription was closed while its read waited")
+
+
+async def _next_alone(listening: _Listening, silence_seconds: float) -> tuple[Announcement, ...]:
+    """The next notices of a subscription without kept channels (``_next_notices``), read by a task the
+    subscription holds while it runs, so that its close can stop the read and wait for its end
+    (``_subscription_closed``). Cancelling this call cancels the read, as before; a read stopped by the close is
+    answered as a closed subscription."""
+    pubsub = listening.pubsub
+    if pubsub is None:
+        raise LookupError(f"{listening.subscription!r} reads no Pub/Sub channel")
+    if listening.mut_closed:
+        raise _closed_read()
+    listening.mut_loop = asyncio.get_running_loop()
+    read = asyncio.ensure_future(_next_notices(pubsub, silence_seconds))
+    listening.mut_pubsub_read = read
+    try:
+        return await read
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if listening.mut_closed and (current is None or current.cancelling() == 0):
+            raise _closed_read() from None
+        raise
+    finally:
+        if listening.mut_pubsub_read is read:
+            listening.mut_pubsub_read = None
+
+
+async def _reads_stopped(listening: _Listening) -> None:
+    """Take the subscription's reads in flight, cancel them and wait until each has ended (on the loop they run
+    on). A read that failed before the close is not told again (its failure is read here)."""
+    reads = listening.detached_reads()
+    for read in reads:
+        read.cancel()
+    if reads:
+        await asyncio.wait(reads)
+    for read in reads:
+        failure = None if read.cancelled() else read.exception()
+        if failure is not None:
+            _logger.info("a read of the closed subscription %r had failed: %r", listening.subscription, failure)
+
+
+async def _reads_ended(listening: _Listening, timeout_seconds: float) -> bool:
+    """Stop the subscription's reads on the loop they run on — this one, or another thread's, reached with
+    ``run_coroutine_threadsafe`` — and wait until they have ended, ``timeout_seconds`` at most: ``True`` once none
+    runs."""
+    loop = listening.mut_loop
+    here = asyncio.get_running_loop()
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            if loop is None or loop is here:
+                await _reads_stopped(listening)
+            elif loop.is_closed():
+                # Nothing runs on a closed loop any more.
+                listening.detached_reads()
+            else:
+                await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_reads_stopped(listening), loop))
+    except TimeoutError:
+        return False
+    return True
+
+
+async def _subscription_closed(listening: _Listening, timeout_seconds: float) -> None:
+    """Close one subscription: stop its reads and wait for their end, then close its Pub/Sub connection, which
+    gives the connection back to the pool — so a read that is still running never connects again a connection
+    the next subscription took (the module's notes on the close). A read that does not end within
+    ``timeout_seconds`` keeps the connection: it is not given back, and the close fails as unanswered."""
+    ended = await _reads_ended(listening, timeout_seconds)
+    pubsub = listening.pubsub
+    if not ended:
+        _logger.error(
+            "a read of the closed subscription %r did not end within %s s: its connection is not given back to "
+            "the pool",
+            listening.subscription,
+            timeout_seconds,
+        )
+        raise _unanswered(timeout_seconds, "the reads of a closed subscription")
+    if pubsub is not None:
+        await _within(timeout_seconds, "the close of a subscription", pubsub.aclose())
 
 
 async def _or_failed(call: "Awaitable[_T]") -> "_T | _Failed":
@@ -1165,7 +1277,7 @@ def _next_of(
     if known.reader is not None:
         read = yield Await(_attempt(partial(_next_with_kept, receiving, known, silence_seconds, redeliver_seconds)))
     elif known.pubsub is not None:
-        read = yield Await(_attempt(partial(_next_notices, known.pubsub, silence_seconds)))
+        read = yield Await(_attempt(partial(_next_alone, known, silence_seconds)))
     else:
         raise LookupError(f"{known.subscription!r} reads no channel")
     return read if isinstance(read, _Failed) else known.took(read)
@@ -1313,12 +1425,9 @@ def _broker_handler(
                 listening = tuple(entry for entry in listening if entry.subscription is not closing)
                 readers.detach(closing)
                 for entry in closed:
-                    entry.stop_reads()
-                    if entry.pubsub is not None:
-                        closing_pubsub = entry.pubsub
-                        yield Await(
-                            _attempt(lambda: _within(timeout_seconds, "the close of a subscription", closing_pubsub.aclose()))
-                        )
+                    entry.dropped()
+                    # Its reads end before its connection goes back to the pool (``_subscription_closed``).
+                    yield Await(_attempt(partial(_subscription_closed, entry, timeout_seconds)))
             case _:
                 yield Pass(effect, k)
                 return None
