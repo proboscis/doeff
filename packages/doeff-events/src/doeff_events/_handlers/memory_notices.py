@@ -25,10 +25,14 @@ are never forgotten here (the Redis handler forgets them after its ``handover_se
 would make every composition that sends through this broker place a clock, and an emulated world is short. A cut does
 not empty them; while the broker is cut both answer ``BrokerUnreachable``.
 
-Holds of sending processes (``HoldSending``): the one effect here that reads the clock (``GetTime``), only a
-composition whose starts wait for a word of a clean end (``MarkGap.hand_over_wait``) asks it, and such a composition
-places a clock for the wait already. A hold runs out by that clock; while the broker is cut it answers
-``BrokerUnreachable``.
+Holds of sending processes: a hold for some seconds (``HoldSending``) runs out by the clock (``GetTime``); a kept
+hold (``KeepSending``) lives as long as the process — the broker lives in it — and ends at its last ``ReleaseSending``
+or at a ``LeaveHandover`` that names its token. Only a composition whose starts wait for a word of a clean end
+(``MarkGap.hand_over_wait``) asks them, and such a composition places a clock for the wait already.
+
+The wait for a word (``AwaitHandover``) is one scheduler promise per waiting start, woken by what can decide it — a
+word left, a hold released, a cut — with one deadline: the end of its ``seconds``, or the time the earliest hold
+for some seconds it waits behind runs out. It never wakes on an interval (ADR-DOE-EVENTS-002 R3).
 """
 
 from dataclasses import dataclass
@@ -46,13 +50,17 @@ from doeff_events._effects.notices import (
     Announce,
     Announcement,
     AwaitBrokerBack,
+    AwaitHandover,
     BrokerUnreachable,
     ChannelSubscription,
     CloseSubscription,
+    HandoverStillHeld,
     HoldSending,
+    KeepSending,
     LeaveHandover,
     NextAnnouncement,
     ProbeBroker,
+    ReleaseSending,
     SubscribeChannels,
     TakeHandover,
 )
@@ -142,6 +150,32 @@ def _started_no_later(other_ms: int, own_ms: int) -> bool:
     return other_ms == 0 or own_ms == 0 or other_ms <= own_ms
 
 
+_HoldKey = tuple[str, str, str]
+
+
+@dataclass(frozen=True)
+class _Kept:
+    """A kept hold of one process token (``KeepSending``): how many keeps are not released yet, and when the process
+    started sending (the earliest start its keeps named that is known — 0 = unknown)."""
+
+    count: int
+    started_ms: int
+
+
+def _earliest(one: int, other: int) -> int:
+    """The earlier of two starts, where 0 (unknown) gives way to a known one."""
+    return min(one, other) if one and other else one or other
+
+
+@dataclass(frozen=True)
+class _HeldBefore:
+    """Whether a process that started no later than the asking one holds a channel, and when the earliest of those
+    holds for some seconds runs out (``None`` = none of them runs out by itself — kept holds only, or none)."""
+
+    held: bool
+    runs_out: datetime | None
+
+
 def _same_notice(one: Announcement, other: Announcement) -> bool:
     """Whether two notices are the same notice of a kept channel's log (its channel and its receipt)."""
     return one.channel == other.channel and one.receipt == other.receipt
@@ -155,8 +189,10 @@ class MemoryBroker:
     __slots__ = (
         "_mut_back_waiters",
         "_mut_down",
+        "_mut_handover_waiters",
         "_mut_handovers",
         "_mut_held",
+        "_mut_keeps",
         "_mut_listeners",
         "_mut_logs",
         "_mut_sending",
@@ -178,27 +214,97 @@ class MemoryBroker:
         self._mut_sending: dict[tuple[str, str, str], dict[str, datetime]] = {}
         # When each holding token started (``HoldSending.started_ms``) per (channel, source, holder).
         self._mut_sending_since: dict[tuple[str, str, str], dict[str, int]] = {}
+        # The kept holds per (channel, source, holder): token → its keeps (``KeepSending`` / ``ReleaseSending``).
+        self._mut_keeps: dict[_HoldKey, dict[str, _Kept]] = {}
+        # The starts waiting for a word per (channel, source, holder) (``AwaitHandover``): woken when a word is left
+        # or a hold released there.
+        self._mut_handover_waiters: dict[_HoldKey, tuple[Promise[object], ...]] = {}
+
+    def held_before(self, key: _HoldKey, token: str, started_ms: int, now: datetime) -> _HeldBefore:
+        """Whether another token than ``token`` that started no later than ``started_ms`` holds ``key`` at ``now`` —
+        by a hold for some seconds or a kept one — and when the earliest of those holds for some seconds runs out."""
+        since = self._mut_sending_since.get(key, {})
+        leases = tuple(
+            until
+            for other, until in self._mut_sending.get(key, {}).items()
+            if other != token and until > now and _started_no_later(since.get(other, 0), started_ms)
+        )
+        kept = any(
+            other != token and _started_no_later(held.started_ms, started_ms)
+            for other, held in self._mut_keeps.get(key, {}).items()
+        )
+        return _HeldBefore(kept or bool(leases), min(leases) if leases and not kept else None)
+
+    def keep_sending(self, effect: KeepSending) -> None:
+        """Add one keep of ``effect``'s token on its channel, source and holder."""
+        key = (effect.channel, effect.source, effect.holder)
+        keeps = self._mut_keeps.get(key, {})
+        known = keeps.get(effect.token)
+        kept = (
+            _Kept(1, effect.started_ms)
+            if known is None
+            else _Kept(known.count + 1, _earliest(known.started_ms, effect.started_ms))
+        )
+        self._mut_keeps = {**self._mut_keeps, key: {**keeps, effect.token: kept}}
+
+    def release_sending(self, key: _HoldKey, token: str) -> tuple[_Wake, ...]:
+        """End one keep of ``token`` on ``key``; the last one ends its hold (with any hold for some seconds it told)
+        and wakes the starts waiting there."""
+        keeps = self._mut_keeps.get(key, {})
+        known = keeps.get(token)
+        if known is None:
+            return ()
+        if known.count > 1:
+            self._mut_keeps = {**self._mut_keeps, key: {**keeps, token: _Kept(known.count - 1, known.started_ms)}}
+            return ()
+        self._mut_keeps = {**self._mut_keeps, key: {other: held for other, held in keeps.items() if other != token}}
+        self._mut_sending = {
+            **self._mut_sending,
+            key: {other: until for other, until in self._mut_sending.get(key, {}).items() if other != token},
+        }
+        return self._handover_woken(key)
+
+    def add_handover_waiter(self, key: _HoldKey, promise: Promise[object]) -> None:
+        """Register a start waiting in ``AwaitHandover`` on ``key``."""
+        self._mut_handover_waiters = {
+            **self._mut_handover_waiters,
+            key: (*self._mut_handover_waiters.get(key, ()), promise),
+        }
+
+    def remove_handover_waiter(self, key: _HoldKey, promise: Promise[object]) -> None:
+        """Forget a start that stopped waiting on ``key`` (answered or cancelled)."""
+        self._mut_handover_waiters = {
+            **self._mut_handover_waiters,
+            key: tuple(known for known in self._mut_handover_waiters.get(key, ()) if known is not promise),
+        }
+
+    def _handover_woken(self, key: _HoldKey) -> tuple[_Wake, ...]:
+        """Wake every start waiting on ``key`` (each looks again at the words and the holds)."""
+        waiting = self._mut_handover_waiters.get(key, ())
+        self._mut_handover_waiters = {**self._mut_handover_waiters, key: ()}
+        return tuple(_Wake(promise, None) for promise in waiting)
 
     def hold_sending(self, effect: HoldSending, now: datetime) -> bool:
         """Renew ``effect``'s hold until ``now`` + its seconds, forget the holds that ran out, and answer whether
         another token that started no later (``HoldSending.started_ms`` — 0 = unknown, counted both ways) still holds
         the same channel, source and holder."""
         key = (effect.channel, effect.source, effect.holder)
+        others = self.held_before(key, effect.token, effect.started_ms, now).held
         live = {token: until for token, until in self._mut_sending.get(key, {}).items() if until > now}
         since = {token: started for token, started in self._mut_sending_since.get(key, {}).items() if token in live}
-        others = any(
-            token != effect.token and _started_no_later(since.get(token, 0), effect.started_ms) for token in live
-        )
         live[effect.token] = now + timedelta(seconds=effect.seconds)
         since[effect.token] = effect.started_ms
         self._mut_sending = {**self._mut_sending, key: live}
         self._mut_sending_since = {**self._mut_sending_since, key: since}
         return others
 
-    def leave_handover(self, effect: LeaveHandover) -> None:
-        """Add one word of a clean end for ``effect``'s channel, source and holder."""
+    def leave_handover(self, effect: LeaveHandover) -> tuple[_Wake, ...]:
+        """Add one word of a clean end for ``effect``'s channel, source and holder, end one keep of its token (when
+        it names one), and wake the starts waiting there."""
         key = (effect.channel, effect.source, effect.holder)
         self._mut_handovers = {**self._mut_handovers, key: self._mut_handovers.get(key, 0) + 1}
+        released = self.release_sending(key, effect.token) if effect.token else ()
+        return (*released, *self._handover_woken(key))
 
     def take_handover(self, effect: TakeHandover) -> bool:
         """Take one word of a clean end for ``effect``'s channel, source and holder: ``True`` when one was held."""
@@ -303,6 +409,9 @@ class MemoryBroker:
         are answered ``BrokerUnreachable`` and notices not yet taken are gone."""
         down = BrokerUnreachable(detail)
         wakes = tuple(_Wake(known.waiter, down) for known in self._mut_listeners if known.waiter is not None)
+        handing = tuple(key for key, waiting in self._mut_handover_waiters.items() if waiting)
+        for key in handing:
+            wakes = (*wakes, *self._handover_woken(key))
         self._mut_down = down
         self._mut_listeners = ()
         return wakes
@@ -387,6 +496,40 @@ def _next_kept(
             return heard
 
 
+@do
+def _handover_awaited(broker: MemoryBroker, effect: AwaitHandover) -> "EffectGenerator[object]":
+    """The answer of one ``AwaitHandover``: look at the words and the holds, and while that decides nothing wait on one
+    promise that what can decide it wakes (a word left, a hold released, a cut), with one deadline — the end of the
+    wait's seconds or the time the earliest hold for some seconds it waits behind runs out (none: kept holds only)."""
+    key = (effect.channel, effect.source, effect.holder)
+    began: datetime = yield GetTime()
+    while True:
+        if broker.down is not None:
+            return broker.down
+        now: datetime = yield GetTime()
+        before = broker.held_before(key, effect.token, effect.started_ms, now)
+        if not before.held and broker.take_handover(TakeHandover(effect.channel, effect.source, effect.holder)):
+            return True
+        left = effect.seconds - (now - began).total_seconds()
+        if left <= 0 and not before.held:
+            return False
+        if left <= 0 and not effect.past_held:
+            return HandoverStillHeld()
+        deadlines = (
+            *((left,) if left > 0 else ()),
+            *((max(0.0, (before.runs_out - now).total_seconds()),) if before.runs_out is not None else ()),
+        )
+        woken: Promise[object] = yield CreatePromise()
+        broker.add_handover_waiter(key, woken)
+        try:
+            if deadlines:
+                yield WaitWithin(woken.future, min(deadlines))
+            else:
+                yield Wait(woken.future)
+        finally:
+            broker.remove_handover_waiter(key, woken)
+
+
 def memory_notice_handler(broker: MemoryBroker, redeliver_seconds: float = KEPT_REDELIVERY_SECONDS) -> "ProgramHandler":
     """Build the handler that answers the lower-layer notice effects from ``broker``.
 
@@ -411,7 +554,10 @@ def memory_notice_handler(broker: MemoryBroker, redeliver_seconds: float = KEPT_
         | ProbeBroker
         | LeaveHandover
         | TakeHandover
-        | HoldSending,
+        | HoldSending
+        | KeepSending
+        | ReleaseSending
+        | AwaitHandover,
         k: K,
     ) -> "EffectGenerator[object]":
         """Answer one broker operation; while the broker is cut, answer ``BrokerUnreachable`` to all but the wait
@@ -442,12 +588,21 @@ def memory_notice_handler(broker: MemoryBroker, redeliver_seconds: float = KEPT_
                 acking = readers.of(acked)
                 if acking is not None:
                     acking.acknowledged(notice)
+            case ReleaseSending():
+                # The hold lives in this process: it ends here while the broker is cut too.
+                wakes = broker.release_sending((effect.channel, effect.source, effect.holder), effect.token)
+            case KeepSending():
+                # Kept while the broker is cut too (the Redis handler writes it at its next renewal).
+                broker.keep_sending(effect)
+                answer = broker.down
+            case AwaitHandover():
+                answer = yield _handover_awaited(broker, effect)
             case Announce() | SubscribeChannels() | NextAnnouncement() | LeaveHandover() | TakeHandover() | HoldSending() if (
                 broker.down is not None
             ):
                 answer = broker.down
             case LeaveHandover():
-                broker.leave_handover(effect)
+                wakes = broker.leave_handover(effect)
             case TakeHandover():
                 answer = broker.take_handover(effect)
             case HoldSending():

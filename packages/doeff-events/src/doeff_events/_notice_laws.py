@@ -34,6 +34,13 @@ The law of the lower layer (the broker's operations — what the upper layer rel
 
 - ``law_notice_reaches_only_current_subscribers`` — a notice reaches whoever is subscribed when it is announced
   and the announcer learns how many that was; a notice announced before the subscription is never received.
+- ``law_a_wait_for_a_word_is_answered_by_what_changes`` — ``AwaitHandover`` takes a word at once when no process
+  that started before it holds, answers ``False`` when its seconds end with none, ``HandoverStillHeld`` when they end
+  while such a process holds, and — waiting past them — ``True`` when that process leaves its word and ``False`` when
+  it releases its hold without one.
+- ``law_keeps_of_one_process_make_one_hold`` — ``KeepSending`` is counted per process token: the hold ends at the
+  last ``ReleaseSending`` (or ``LeaveHandover`` naming the token), and a process that started later holds nothing
+  a start waits behind.
 
 What no law promises: a notice announced while a subscriber is not subscribed or not connected is not delivered
 later. The program that needs it catches up once from its records on ``SourceStarted`` and ``SourceResumed``.
@@ -51,6 +58,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
+from doeff_core_effects import Spawn, Wait
+
 from doeff import Program, do
 from doeff_events._effects.events import (
     Publish,
@@ -64,13 +73,23 @@ from doeff_events._effects.events import (
 from doeff_events._effects.notices import (
     Announce,
     Announcement,
+    AwaitHandover,
+    HandoverStillHeld,
     HoldSending,
+    KeepSending,
     LeaveHandover,
     NextAnnouncement,
+    ReleaseSending,
     SubscribeChannels,
     TakeHandover,
 )
-from doeff_events._handlers.notice_events import MarkGap, NoticeGapMarked, NoticeGapTold, NoticeRoute, NoticeSent
+from doeff_events._handlers.notice_events import (
+    MarkGap,
+    NoticeGapMarked,
+    NoticeGapTold,
+    NoticeRoute,
+    NoticeSent,
+)
 
 if TYPE_CHECKING:
     from doeff import EffectGenerator
@@ -278,6 +297,63 @@ def law_a_hold_counts_only_processes_started_before(prefix: str) -> "EffectGener
     _require(held == (False, False, False, True, True, True), law, held)
 
 
+# The waits of the handover laws: short, so the laws run on a real server's wall clock as well as on a virtual one.
+_SHORT_WAIT: Final = 0.2
+
+
+@do
+def law_a_wait_for_a_word_is_answered_by_what_changes(prefix: str) -> "EffectGenerator[None]":
+    """``AwaitHandover`` answers by the words and the holds of the processes that started no later: it takes a word
+    at once when none of them holds, answers ``False`` when its seconds end with no word, ``HandoverStillHeld`` when
+    they end while one of them holds, and, waiting past them (``past_held``), ``True`` once that process leaves its
+    word naming its token and ``False`` once it releases its hold without one."""
+    law = "a-wait-for-a-word-is-answered-by-what-changes"
+    channel = f"{prefix}:awaited"
+    source = f"{prefix}-sender"
+    none = yield AwaitHandover(channel, source, "new", _SHORT_WAIT, "", 2000)
+    _require(none is False, f"{law} (no word, no hold)", none)
+    yield LeaveHandover(channel, source)
+    at_once = yield AwaitHandover(channel, source, "new", _SHORT_WAIT, "", 2000)
+    _require(at_once is True, f"{law} (a word already left)", at_once)
+    kept = yield KeepSending(channel, source, "previous", "", 1000)
+    _require(kept is None, f"{law} (keeping the previous process's hold)", kept)
+    held = yield AwaitHandover(channel, source, "new", _SHORT_WAIT, "", 2000)
+    _require(isinstance(held, HandoverStillHeld), f"{law} (the previous process still holds)", held)
+    waiting = yield Spawn(AwaitHandover(channel, source, "new", 0.0, "", 2000, True))
+    yield LeaveHandover(channel, source, "", "previous")
+    left = yield Wait(waiting)
+    _require(left is True, f"{law} (the previous process left its word)", left)
+    yield KeepSending(channel, source, "previous", "", 1000)
+    waiting = yield Spawn(AwaitHandover(channel, source, "new", 0.0, "", 2000, True))
+    yield ReleaseSending(channel, source, "previous")
+    released = yield Wait(waiting)
+    _require(released is False, f"{law} (the previous process released its hold without a word)", released)
+
+
+@do
+def law_keeps_of_one_process_make_one_hold(prefix: str) -> "EffectGenerator[None]":
+    """Keeps of one process token are counted: its hold ends at its last ``ReleaseSending``; a hold of a process
+    that started after the waiting one (or of another holder) is not waited behind."""
+    law = "keeps-of-one-process-make-one-hold"
+    channel = f"{prefix}:kept"
+    source = f"{prefix}-sender"
+    yield KeepSending(channel, source, "previous", "", 1000)
+    yield KeepSending(channel, source, "previous", "", 1000)
+    yield ReleaseSending(channel, source, "previous")
+    still = yield AwaitHandover(channel, source, "new", 0.0, "", 2000)
+    _require(isinstance(still, HandoverStillHeld), f"{law} (one keep is left)", still)
+    yield ReleaseSending(channel, source, "previous")
+    ended = yield AwaitHandover(channel, source, "new", 0.0, "", 2000)
+    _require(ended is False, f"{law} (the last keep released)", ended)
+    yield KeepSending(channel, source, "later", "", 3000)
+    yield KeepSending(channel, source, "elsewhere", "another-holder", 1000)
+    yield LeaveHandover(channel, source)
+    taken = yield AwaitHandover(channel, source, "new", _SHORT_WAIT, "", 2000)
+    _require(taken is True, f"{law} (a later process and another holder are not waited behind)", taken)
+    yield ReleaseSending(channel, source, "later")
+    yield ReleaseSending(channel, source, "elsewhere", "another-holder")
+
+
 @dataclass(frozen=True)
 class GapLawHarness:
     """How a gap law reaches the system under test: the broker is taken from the sending side only, and the
@@ -468,5 +544,7 @@ BROKER_LAWS: Final = (
     law_clean_ends_are_taken_once_each,
     law_a_hold_tells_another_process_apart,
     law_a_hold_counts_only_processes_started_before,
+    law_a_wait_for_a_word_is_answered_by_what_changes,
+    law_keeps_of_one_process_make_one_hold,
 )
 """The lower-layer laws (each takes the prefix of the names it may use)."""

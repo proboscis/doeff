@@ -112,6 +112,7 @@ import logging
 import os
 import threading
 import time
+import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
@@ -125,17 +126,23 @@ from doeff import handler as _program_handler
 from doeff_events._effects.notices import (
     HANDOVER_SECONDS,
     KEPT_REDELIVERY_SECONDS,
+    SENDING_HOLD_SECONDS,
+    SENDING_RENEW_SECONDS,
     AckAnnouncement,
     Announce,
     Announcement,
     AwaitBrokerBack,
+    AwaitHandover,
     BrokerUnreachable,
     ChannelSubscription,
     CloseSubscription,
+    HandoverStillHeld,
     HoldSending,
+    KeepSending,
     LeaveHandover,
     NextAnnouncement,
     ProbeBroker,
+    ReleaseSending,
     SubscribeChannels,
     TakeHandover,
 )
@@ -209,6 +216,63 @@ _HOLD_SENDING_SCRIPT: Final = (
     "return others"
 )
 
+# The suffix of the set of the starts waiting for a word on one key of holds (``AwaitHandover``), and the prefix of
+# the list each waiting start blocks on (``BLPOP``) — what leaving a word or releasing a hold pushes to.
+_WAITERS_SUFFIX: Final = ":waiters"
+HANDOVER_WAKE_PREFIX: Final = "doeff-events:handover-wake:"
+# How long a wake pushed to a waiting start's list is kept when nobody pops it (the start ended meanwhile).
+_WAKE_KEEP_MS: Final = 60_000
+# Push one wake to every start waiting on a key (KEYS[n] = the set of waiters; ARGV[w] = the wake prefix,
+# ARGV[w + 1] = how long a wake is kept): the tail of the scripts that leave a word and that release a hold.
+_WAKE_WAITERS: Final = (
+    "local waiting = redis.call('SMEMBERS', KEYS[{waiters}]) "
+    "for i = 1, #waiting do "
+    "local list = ARGV[{prefix}] .. waiting[i] "
+    "redis.call('RPUSH', list, 1) redis.call('PEXPIRE', list, ARGV[{prefix} + 1]) end "
+)
+# Leave one word of a clean end, end the hold of the token that leaves it (when the handler's last keep of it ends —
+# ARGV[2] = the token, "" = none), and wake the starts waiting: KEYS[1] = the words, KEYS[2] = the holds, KEYS[3] =
+# their starts, KEYS[4] = the waiters; ARGV[1] = how long the words are kept (s), ARGV[3] / ARGV[4] = the wake's.
+_LEAVE_HANDOVER_SCRIPT: Final = (
+    "local held = redis.call('INCR', KEYS[1]) "
+    "redis.call('EXPIRE', KEYS[1], ARGV[1]) "
+    "if ARGV[2] ~= '' then redis.call('HDEL', KEYS[2], ARGV[2]) redis.call('HDEL', KEYS[3], ARGV[2]) end "
+    + _WAKE_WAITERS.format(waiters=4, prefix=3)
+    + "return held"
+)
+# End the hold of a token and wake the starts waiting: KEYS[1] = the holds, KEYS[2] = their starts, KEYS[3] = the
+# waiters; ARGV[1] = the token, ARGV[2] / ARGV[3] = the wake's.
+_RELEASE_SENDING_SCRIPT: Final = (
+    "redis.call('HDEL', KEYS[1], ARGV[1]) redis.call('HDEL', KEYS[2], ARGV[1]) "
+    + _WAKE_WAITERS.format(waiters=3, prefix=2)
+    + "return 1"
+)
+# One look of a waiting start: whether a token that started no later than ARGV[2] (another than ARGV[1]) holds, and
+# when the soonest of those holds runs out (ms from now, -1 = none); when none holds and a word is there, take it
+# ({1}); else register the waiter ARGV[3] in the set of waiters, kept at least ARGV[4] ms ({0, held, soonest}).
+# KEYS[1] = the words, KEYS[2] = the holds, KEYS[3] = their starts, KEYS[4] = the waiters.
+_LOOK_HANDOVER_SCRIPT: Final = (
+    "local t = redis.call('TIME') "
+    "local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000) "
+    "local own = tonumber(ARGV[2]) or 0 "
+    "local fields = redis.call('HGETALL', KEYS[2]) "
+    "local before = 0 "
+    "local soonest = -1 "
+    "for i = 1, #fields, 2 do "
+    "local until_ms = tonumber(fields[i + 1]) or 0 "
+    "if until_ms > now and fields[i] ~= ARGV[1] then "
+    "local started = tonumber(redis.call('HGET', KEYS[3], fields[i]) or '0') or 0 "
+    "if started == 0 or own == 0 or started <= own then "
+    "before = 1 "
+    "if soonest < 0 or until_ms - now < soonest then soonest = until_ms - now end end end end "
+    "if before == 0 then "
+    "local held = tonumber(redis.call('GET', KEYS[1]) or '0') "
+    "if held > 0 then redis.call('DECR', KEYS[1]) redis.call('SREM', KEYS[4], ARGV[3]) return {1, 0, -1} end end "
+    "redis.call('SADD', KEYS[4], ARGV[3]) "
+    "if redis.call('PTTL', KEYS[4]) < tonumber(ARGV[4]) then redis.call('PEXPIRE', KEYS[4], ARGV[4]) end "
+    "return {0, before, soonest}"
+)
+
 # Every lower-layer effect the Redis handler answers: the annotation of ``_broker_handler``'s clauses (the VM skips the
 # handler for any other effect) and the declaration of the factory ``redis_notice_handler`` read this one union.
 RedisNoticeAnswer: TypeAlias = (
@@ -221,6 +285,9 @@ RedisNoticeAnswer: TypeAlias = (
     | LeaveHandover
     | TakeHandover
     | HoldSending
+    | KeepSending
+    | ReleaseSending
+    | AwaitHandover
 )
 REDIS_NOTICE_ANSWERS: Final[tuple[type, ...]] = get_args(RedisNoticeAnswer)
 # Every effect the Redis handler performs: each answer is one ``Await`` of a redis-py coroutine, and closing the
@@ -478,7 +545,9 @@ async def _announce(client: "Redis", effect: Announce) -> int:
     return receivers
 
 
-_Handover = TypeVar("_Handover", LeaveHandover, TakeHandover, HoldSending)
+_Handover = TypeVar(
+    "_Handover", LeaveHandover, TakeHandover, HoldSending, KeepSending, ReleaseSending, AwaitHandover
+)
 
 
 def _held(effect: _Handover, holder: str) -> _Handover:
@@ -492,16 +561,31 @@ def _handover_key(channel: str, source: str, holder: str = "") -> str:
     return f"{HANDOVER_KEY_PREFIX}{source}:{channel}" + (f"@{holder}" if holder else "")
 
 
+def _waiters_key(channel: str, source: str, holder: str = "") -> str:
+    """The key of the set of the starts waiting for a word on ``channel`` (``AwaitHandover``)."""
+    return _sending_key(channel, source, holder) + _WAITERS_SUFFIX
+
+
 async def _handover_left(client: "Redis", effect: LeaveHandover, keep_seconds: float) -> None:
-    """``INCR`` the words of clean ends and keep them ``keep_seconds`` from now (``EXPIRE``), in one ``MULTI``."""
+    """Leave one word of a clean end kept ``keep_seconds`` from now, end the hold of ``effect.token`` (when it names
+    one) and wake the starts waiting there — one script (``_LEAVE_HANDOVER_SCRIPT``)."""
     key = _handover_key(effect.channel, effect.source, effect.holder)
-    async with client.pipeline(transaction=True) as pipe:
-        pipe.incr(key)
-        pipe.expire(key, max(1, round(keep_seconds)))
-        answers = await pipe.execute()
+    holds = _sending_key(effect.channel, effect.source, effect.holder)
+    held: object = await client.eval(
+        _LEAVE_HANDOVER_SCRIPT,
+        4,
+        key,
+        holds,
+        f"{holds}:since",
+        _waiters_key(effect.channel, effect.source, effect.holder),
+        max(1, round(keep_seconds)),
+        effect.token,
+        HANDOVER_WAKE_PREFIX,
+        _WAKE_KEEP_MS,
+    )
     # One line per clean end and channel (a process ends once): with the start's miss warning it tells whether a
     # start that found none followed an end that left none, or one whose word was left under another key or taken.
-    _logger.warning("left a clean end under %s (pid %d): %r words held now", key, os.getpid(), answers[0])
+    _logger.warning("left a clean end under %s (pid %d): %r words held now", key, os.getpid(), held)
 
 
 async def _handover_taken(client: "Redis", effect: TakeHandover) -> bool:
@@ -534,6 +618,142 @@ async def _sending_held(client: "Redis", effect: HoldSending) -> bool:
     if isinstance(others, bool) or others not in (0, 1):
         raise BrokerAnswerMalformed(f"the hold of a sending process must answer 0 or 1, got {others!r}")
     return others == 1
+
+
+async def _sending_released(client: "Redis", effect: ReleaseSending) -> None:
+    """End the hold of ``effect.token`` and wake the starts waiting behind it (``_RELEASE_SENDING_SCRIPT``)."""
+    holds = _sending_key(effect.channel, effect.source, effect.holder)
+    await client.eval(
+        _RELEASE_SENDING_SCRIPT,
+        3,
+        holds,
+        f"{holds}:since",
+        _waiters_key(effect.channel, effect.source, effect.holder),
+        effect.token,
+        HANDOVER_WAKE_PREFIX,
+        _WAKE_KEEP_MS,
+    )
+
+
+@dataclass(frozen=True)
+class _Look:
+    """One look of a waiting start (``_LOOK_HANDOVER_SCRIPT``): whether it took a word, whether a process that
+    started no later holds, and in how many seconds the soonest of those holds runs out (``None`` = none holds)."""
+
+    taken: bool
+    held: bool
+    runs_out: float | None
+
+
+def _look_of(answer: object) -> _Look:
+    """Read the script's answer ``{taken, held, soonest ms}``."""
+    if not isinstance(answer, list) or len(answer) != 3 or not all(isinstance(part, int) for part in answer):
+        raise BrokerAnswerMalformed(f"the look of a waiting start must answer three integers, got {answer!r}")
+    taken, held, soonest = answer
+    return _Look(taken == 1, held == 1, soonest / 1000 if soonest >= 0 else None)
+
+
+async def _handover_awaited(
+    sending: "Redis", receiving: "Redis", effect: AwaitHandover, timeout_seconds: float
+) -> "bool | HandoverStillHeld":
+    """Answer one ``AwaitHandover`` on the server: look (``_LOOK_HANDOVER_SCRIPT`` — it registers this start among the
+    waiters of the key before it reads, so a word left after the look wakes it), and while that decides nothing,
+    block on this start's own wake list (``BLPOP``) until a word is left or a hold released there, the wait's seconds
+    end, or the soonest hold it waits behind runs out — the times that can change the answer, and no other. The
+    ``BLPOP`` holds one connection of the subscriptions' client while it blocks; one that does not come back within
+    its timeout plus ``timeout_seconds`` counts as a lost connection."""
+    waiter = f"{effect.token}:{uuid.uuid4().hex}"
+    wake = f"{HANDOVER_WAKE_PREFIX}{waiter}"
+    words = _handover_key(effect.channel, effect.source, effect.holder)
+    holds = _sending_key(effect.channel, effect.source, effect.holder)
+    waiters = _waiters_key(effect.channel, effect.source, effect.holder)
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+    answer: bool | HandoverStillHeld | None = None
+    while answer is None:
+        left = effect.seconds - (loop.time() - began)
+        # The set of waiters outlives the longest block of this start (a hold runs out within its seconds).
+        keep_ms = round((max(left, 0.0) + SENDING_HOLD_SECONDS + _WAKE_KEEP_MS / 1000) * 1000)
+        look = _look_of(
+            await sending.eval(
+                _LOOK_HANDOVER_SCRIPT, 4, words, holds, f"{holds}:since", waiters,
+                effect.token, effect.started_ms, waiter, keep_ms,
+            )
+        )
+        if look.taken:
+            answer = True
+            continue
+        if left <= 0 and not look.held:
+            answer = False
+        elif left <= 0 and not effect.past_held:
+            answer = HandoverStillHeld()
+        else:
+            deadlines = (*((left,) if left > 0 else ()), *((look.runs_out,) if look.runs_out is not None else ()))
+            block = max(0.01, min(deadlines)) if deadlines else SENDING_HOLD_SECONDS
+            try:
+                async with asyncio.timeout(block + timeout_seconds):
+                    await receiving.blpop([wake], timeout=block)
+            except TimeoutError:
+                raise _unanswered(timeout_seconds, "the wait for a word of a clean end (BLPOP)") from None
+    async with sending.pipeline(transaction=True) as pipe:
+        pipe.srem(waiters, waiter)
+        pipe.delete(wake)
+        await pipe.execute()
+    return answer
+
+
+@final
+class _Keeping:
+    """The handler's side of the kept holds of one ``(channel, source, holder, token)`` (``KeepSending``): how many
+    keeps are not released, the hold it writes, and the task on the bridge's loop that writes it again every
+    ``SENDING_RENEW_SECONDS`` (ADR-DOE-EVENTS-002 R9) — with the failure that ended it, if any."""
+
+    __slots__ = ("count", "failure", "hold", "renewal")
+
+    def __init__(self, hold: HoldSending) -> None:
+        """Start with one keep and no renewal yet."""
+        self.count = 1
+        self.hold = hold
+        self.renewal: asyncio.Task[None] | None = None
+        self.failure: BrokerConnectionsExhausted | None = None
+
+    def stop(self) -> None:
+        """Stop the renewal (from the scheduler's thread — the cancel is handed to the loop)."""
+        renewal, self.renewal = self.renewal, None
+        if renewal is not None and not renewal.done():
+            renewal.get_loop().call_soon_threadsafe(renewal.cancel)
+
+
+async def _renewed(client: "Redis", keeping: _Keeping) -> None:
+    """Write ``keeping``'s hold again every ``SENDING_RENEW_SECONDS`` until stopped: the one interval of the holds,
+    a write of the process's own lease (its answer is not used — nothing is looked at). A server that cannot be
+    reached is written to at the next renewal (said once per outage); a full pool of connections ends the renewal
+    and is raised at the release (``BrokerConnectionsExhausted`` is never swallowed)."""
+    failing = False
+    while True:
+        await asyncio.sleep(SENDING_RENEW_SECONDS)
+        try:
+            written = await _or_failed(_sending_held(client, keeping.hold))
+        except BrokerConnectionsExhausted as error:
+            keeping.failure = error
+            _logger.error("the hold of %s (pid %d) is not renewed: %s", keeping.hold.channel, os.getpid(), error)
+            return
+        if isinstance(written, _Failed) and not failing:
+            _logger.warning(
+                "the hold of %s (pid %d) is not renewed now (%s): it is written again at the next renewal",
+                keeping.hold.channel,
+                os.getpid(),
+                written.detail,
+            )
+        failing = isinstance(written, _Failed)
+
+
+async def _kept(client: "Redis", keeping: _Keeping) -> None:
+    """Write ``keeping``'s hold now and start its renewal on this loop (the first keep of a process's hold)."""
+    try:
+        await _sending_held(client, keeping.hold)
+    finally:
+        keeping.renewal = asyncio.ensure_future(_renewed(client, keeping))
 
 
 async def _reached(client: "Redis") -> None:
@@ -951,9 +1171,70 @@ def _next_of(
     return read if isinstance(read, _Failed) else known.took(read)
 
 
+_KeepKey = tuple[str, str, str, str]
+
+
+def _keep_of(effect: "KeepSending | ReleaseSending | LeaveHandover") -> _KeepKey:
+    """The ``(channel, source, holder, token)`` whose keeps an effect counts."""
+    return (effect.channel, effect.source, effect.holder, effect.token)
+
+
+@final
+class _Keeps:
+    """The kept holds of this handler's process (``KeepSending``), counted per ``(channel, source, holder, token)``:
+    the wrappers of one process that send as one source share one hold and one renewal."""
+
+    __slots__ = ("_mut_kept",)
+
+    def __init__(self) -> None:
+        """Start with no hold kept."""
+        self._mut_kept: dict[_KeepKey, _Keeping] = {}
+
+    def kept(self, effect: KeepSending) -> _Keeping | None:
+        """Count one keep: the new hold to write and renew at the first keep (``None`` for a further one — its hold
+        is written already; an earlier start it names is written at the next renewal)."""
+        key = _keep_of(effect)
+        known = self._mut_kept.get(key)
+        if known is not None:
+            known.count += 1
+            earliest = _earliest_start(known.hold.started_ms, effect.started_ms)
+            known.hold = replace(known.hold, started_ms=earliest)
+            return None
+        keeping = _Keeping(
+            HoldSending(effect.channel, effect.source, effect.token, SENDING_HOLD_SECONDS, effect.holder, effect.started_ms)
+        )
+        self._mut_kept = {**self._mut_kept, key: keeping}
+        return keeping
+
+    def released(self, key: _KeepKey) -> _Keeping | None:
+        """Count one release: the hold that ends now (its renewal stopped) at the last keep, ``None`` before it or
+        for a hold this handler does not keep."""
+        known = self._mut_kept.get(key)
+        if known is None:
+            return None
+        known.count -= 1
+        if known.count > 0:
+            return None
+        self._mut_kept = {other: keeping for other, keeping in self._mut_kept.items() if other != key}
+        known.stop()
+        return known
+
+    def stop_all(self) -> None:
+        """Stop every renewal (the body ended: its holds run out on the server by themselves)."""
+        kept, self._mut_kept = self._mut_kept, {}
+        for keeping in kept.values():
+            keeping.stop()
+
+
+def _earliest_start(one: int, other: int) -> int:
+    """The earlier of two starts, where 0 (unknown) gives way to a known one."""
+    return min(one, other) if one and other else one or other
+
+
 def _broker_handler(
     sending: "Redis",
     receiving: "Redis",
+    keeps: "_Keeps",
     timeout_seconds: float,
     silence_seconds: float,
     redeliver_seconds: float,
@@ -983,11 +1264,33 @@ def _broker_handler(
                 answer = yield Await(_attempt(partial(_reached, sending)))
             case LeaveHandover():
                 leaving = _held(effect, handover_holder)
+                # The token's hold ends with the word only at the last keep of this process (a keep that is not
+                # the last one is released here, and the hold goes on for the other wrappers).
+                last = keeps.released(_keep_of(leaving)) if leaving.token else None
+                leaving = replace(leaving, token=leaving.token if last is not None else "")
                 answer = yield Await(_attempt(partial(_handover_left, sending, leaving, handover_seconds)))
+                if last is not None and last.failure is not None:
+                    raise last.failure
             case TakeHandover():
                 answer = yield Await(_attempt(partial(_handover_taken, sending, _held(effect, handover_holder))))
             case HoldSending():
                 answer = yield Await(_attempt(partial(_sending_held, sending, _held(effect, handover_holder))))
+            case KeepSending():
+                keeping = keeps.kept(_held(effect, handover_holder))
+                if keeping is not None:
+                    answer = yield Await(_attempt(partial(_kept, sending, keeping)))
+            case ReleaseSending():
+                releasing = _held(effect, handover_holder)
+                last = keeps.released(_keep_of(releasing))
+                if last is not None:
+                    yield Await(_attempt(partial(_sending_released, sending, releasing)))
+                    if last.failure is not None:
+                        raise last.failure
+            case AwaitHandover():
+                awaiting = _held(effect, handover_holder)
+                answer = yield Await(
+                    _attempt(partial(_handover_awaited, sending, receiving, awaiting, timeout_seconds))
+                )
             case SubscribeChannels():
                 made = yield _subscribed(receiving, effect, readers, timeout_seconds)
                 if isinstance(made, _Failed):
@@ -1045,15 +1348,18 @@ def _run(
     """Make the clients, run the body under the handler, and close the clients when the body ends."""
     sending = _client(url, 1, timeout_seconds, calls_end=True)
     receiving = _client(url, 0, timeout_seconds, calls_end=False)
+    keeps = _Keeps()
     # The close runs on an exception and on the normal end, not in ``finally``: yielding inside the GeneratorExit
     # of a discarded process is an error (the same reason as doeff-records' sources).
     try:
         answer = yield _broker_handler(
-            sending, receiving, timeout_seconds, silence_seconds, redeliver_seconds, handover_seconds, handover_holder
+            sending, receiving, keeps, timeout_seconds, silence_seconds, redeliver_seconds, handover_seconds, handover_holder
         )(body)
     except Exception:
+        keeps.stop_all()
         yield Await(_OnAwait(partial(_close, sending, receiving)))
         raise
+    keeps.stop_all()
     yield Await(_OnAwait(partial(_close, sending, receiving)))
     return answer
 

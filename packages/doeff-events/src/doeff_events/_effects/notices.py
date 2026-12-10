@@ -233,11 +233,15 @@ class LeaveHandover(EffectBase["None | BrokerUnreachable"]):
     # Who among the processes sending as ``source`` left it (``notice_events_handler``'s ``hand_over_holder``): words are
     # counted per ``(channel, source, holder)``, so only a start naming the same holder takes them. "" = no holder.
     holder: str = ""
+    # The process that leaves it (``KeepSending.token``): its hold on the channel ends in the same step as the word is
+    # left, so a start waiting behind it (``AwaitHandover``) goes on at once. "" = no hold is ended.
+    token: str = ""
 
     def __post_init__(self) -> None:
         _named(self.channel, "LeaveHandover.channel")
         _named(self.source, "LeaveHandover.source")
         _holder(self.holder, "LeaveHandover.holder")
+        _holder(self.token, "LeaveHandover.token")
 
 
 @dataclass(frozen=True)
@@ -300,8 +304,104 @@ class HoldSending(EffectBase["bool | BrokerUnreachable"]):
             raise ValueError(f"HoldSending.started_ms must be a non-negative int: {self.started_ms!r}")
 
 
-# How long one hold of a sending process lasts (``HoldSending``), and how often the process renews it: a process that
-# dies is taken for ended within the first, and a renewal can be missed once without the hold running out.
+def _started(value: int, what: str) -> None:
+    """Refuse a start that is not a non-negative int of ms since the epoch (0 = unknown)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{what} must be a non-negative int: {value!r}")
+
+
+@dataclass(frozen=True)
+class KeepSending(EffectBase["None | BrokerUnreachable"]):
+    """Tell the broker that the process ``token`` sends as ``source`` on ``channel`` from now until it says
+    ``ReleaseSending`` (or leaves its word with ``LeaveHandover(token=...)``): what ``HoldSending`` tells for a number
+    of seconds, kept by the broker for as long as the process lives instead of renewed by the caller.
+
+    Keeps of one process are counted per ``(channel, source, holder, token)``: the wrappers of one process that send
+    as the same source share one hold, which ends when the last of them releases it. The in-memory broker keeps the
+    hold until then (it lives in the process itself); the Redis handler keeps a hold of ``SENDING_HOLD_SECONDS`` on the
+    server and writes it again every ``SENDING_RENEW_SECONDS`` while it is kept — one renewal per hold of the process,
+    write only — so a process that dies stops holding ``SENDING_HOLD_SECONDS`` later (ADR-DOE-EVENTS-002 R9).
+
+    Asked by ``notice_events_handler`` when a body whose start waits for a word of a clean end
+    (``MarkGap.hand_over_wait``) starts: a successor that starts meanwhile waits for this process to end instead of
+    telling a gap. ``BrokerUnreachable`` = the hold is not on the server now (the Redis handler writes it at its next
+    renewal; nothing is waited for here)."""
+
+    channel: str
+    source: str
+    token: str
+    holder: str = ""
+    # When the holding process started sending (ms since the epoch — ``HoldSending.started_ms``); 0 = unknown.
+    started_ms: int = 0
+
+    def __post_init__(self) -> None:
+        _named(self.channel, "KeepSending.channel")
+        _named(self.source, "KeepSending.source")
+        _named(self.token, "KeepSending.token")
+        _holder(self.holder, "KeepSending.holder")
+        _started(self.started_ms, "KeepSending.started_ms")
+
+
+@dataclass(frozen=True)
+class ReleaseSending(EffectBase[None]):
+    """End one ``KeepSending`` of the process ``token`` (the last one ends the hold, and the starts waiting behind it
+    in ``AwaitHandover`` look again). Never fails: a hold the broker cannot be told about runs out by itself."""
+
+    channel: str
+    source: str
+    token: str
+    holder: str = ""
+
+    def __post_init__(self) -> None:
+        _named(self.channel, "ReleaseSending.channel")
+        _named(self.source, "ReleaseSending.source")
+        _named(self.token, "ReleaseSending.token")
+        _holder(self.holder, "ReleaseSending.holder")
+
+
+@dataclass(frozen=True)
+class HandoverStillHeld:
+    """The answer of ``AwaitHandover`` whose wait ran out while a process that started no later still holds the
+    channel (``KeepSending`` / ``HoldSending``): it has not ended yet, so there is no word to wait for in vain and no
+    gap to tell yet — the caller says so and waits again with ``past_held=True``."""
+
+
+@dataclass(frozen=True)
+class AwaitHandover(EffectBase["bool | HandoverStillHeld | BrokerUnreachable"]):
+    """Wait, in the broker, for one word of a clean end on ``channel`` (``LeaveHandover``) and take it — what a start
+    that found none does while the process before it may still be ending beside it.
+
+    The word is taken only while no other process (another ``token`` under the same ``(channel, source, holder)``)
+    that started no later than ``started_ms`` holds the channel: the words go to the starts in the order they started.
+    Answers ``True`` once a word is taken; ``False`` once ``seconds`` passed and no such process holds and no word is
+    there; ``HandoverStillHeld`` when ``seconds`` passed while such a process still holds (``past_held=False``) — with
+    ``past_held=True`` the wait goes on past ``seconds`` until that process leaves its word (``True``) or its hold
+    ends without one (``False``); ``BrokerUnreachable`` when the broker cannot be reached.
+
+    The broker answers when what decides it changes — a word left, a hold released, a hold that runs out, the end of
+    ``seconds`` — and at no other time: nothing is asked again on an interval (ADR-DOE-EVENTS-002 R3)."""
+
+    channel: str
+    source: str
+    token: str
+    seconds: float
+    holder: str = ""
+    started_ms: int = 0
+    past_held: bool = False
+
+    def __post_init__(self) -> None:
+        _named(self.channel, "AwaitHandover.channel")
+        _named(self.source, "AwaitHandover.source")
+        _named(self.token, "AwaitHandover.token")
+        _holder(self.holder, "AwaitHandover.holder")
+        _started(self.started_ms, "AwaitHandover.started_ms")
+        if isinstance(self.seconds, bool) or not isinstance(self.seconds, int | float) or self.seconds < 0:
+            raise ValueError(f"AwaitHandover.seconds must be a number >= 0: {self.seconds!r}")
+
+
+# How long one hold of a sending process lasts (``HoldSending`` and the Redis handler's hold of ``KeepSending``), and
+# how often the Redis handler writes a kept hold again: a process that dies is taken for ended within the first, and
+# a renewal can be missed once without the hold running out.
 SENDING_HOLD_SECONDS: Final = 30.0
 SENDING_RENEW_SECONDS: Final = 10.0
 

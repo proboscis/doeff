@@ -1039,3 +1039,134 @@ def test_a_crowd_that_came_is_handed_out_with_a_few_reads_on_redis(redis_url: st
     # One read per notice before (2 * CROWD Awaits); now the first read takes what came on both, a second at most
     # takes the side that had not answered yet.
     assert reads <= 3, reads
+
+
+# --- Holds kept by the Redis handler (KeepSending) and the wait for a word in the server (AwaitHandover) -------------
+# ADR-DOE-EVENTS-002 R3 and R9: the one interval is the renewal of a process's own kept hold; a waiting start blocks
+# on the server (BLPOP) and is woken by a word left or a hold released.
+
+
+@pytest.fixture
+def short_holds(monkeypatch: pytest.MonkeyPatch) -> tuple[float, float]:
+    """Holds of 0.6 s renewed every 0.15 s on the Redis handler, so the tests see a hold outlive its seconds."""
+    from doeff_events._handlers import redis_notices
+
+    monkeypatch.setattr(redis_notices, "SENDING_HOLD_SECONDS", 0.6)
+    monkeypatch.setattr(redis_notices, "SENDING_RENEW_SECONDS", 0.15)
+    return (0.6, 0.15)
+
+
+def test_a_kept_hold_outlives_its_seconds_until_it_is_released_on_redis(
+    redis_url: str, short_holds: tuple[float, float]
+) -> None:
+    from doeff_events import AwaitHandover, HandoverStillHeld, KeepSending, ReleaseSending
+
+    channel = f"{_prefix()}:kept"
+
+    @do
+    def previous(ready: Promise[object], done: Promise[object]) -> "EffectGenerator[object]":
+        yield KeepSending(channel, "sender", "previous", "", 1000)
+        yield CompletePromise(ready, None)
+        yield Wait(done.future)
+        yield ReleaseSending(channel, "sender", "previous")
+        return None
+
+    @do
+    def scene() -> "EffectGenerator[tuple[object, object]]":
+        ready = yield CreatePromise()
+        done = yield CreatePromise()
+        task = yield Spawn(redis_notice_handler(redis_url, TIMEOUT_SECONDS)(previous(ready, done)))
+        yield Wait(ready.future)
+        yield Delay(3 * short_holds[0])
+        held = yield redis_notice_handler(redis_url, TIMEOUT_SECONDS)(AwaitHandover(channel, "sender", "new", 0.0, "", 2000))
+        yield CompletePromise(done, None)
+        yield Wait(task)
+        after = yield redis_notice_handler(redis_url, TIMEOUT_SECONDS)(AwaitHandover(channel, "sender", "new", 0.0, "", 2000))
+        return (held, after)
+
+    held, after = _run_on_wall_clock(scene())
+    assert isinstance(held, HandoverStillHeld), held
+    assert after is False, after
+
+
+def test_a_start_waiting_behind_a_process_that_dies_goes_on_when_its_hold_runs_out_on_redis(
+    redis_url: str, short_holds: tuple[float, float]
+) -> None:
+    # The previous process's handler ends without releasing (its renewal stops — it died): the start waiting past its
+    # seconds is answered once the hold ran out, by the hold's own deadline (no word: False).
+    from doeff_events import AwaitHandover, KeepSending
+
+    channel = f"{_prefix()}:died"
+
+    @do
+    def scene() -> "EffectGenerator[tuple[object, float]]":
+        yield redis_notice_handler(redis_url, TIMEOUT_SECONDS)(KeepSending(channel, "sender", "previous", "", 1000))
+        began = time.monotonic()
+        answer = yield redis_notice_handler(redis_url, TIMEOUT_SECONDS)(
+            AwaitHandover(channel, "sender", "new", 0.0, "", 2000, True)
+        )
+        return (answer, time.monotonic() - began)
+
+    answer, waited = _run_on_wall_clock(scene())
+    assert answer is False, answer
+    assert waited <= short_holds[0] + 0.5, waited
+
+
+def test_a_word_left_wakes_the_waiting_start_at_once_on_redis(redis_url: str) -> None:
+    # A start that waits 30 s for the word is answered as soon as the previous process leaves it (BLPOP is woken).
+    from doeff_events import AwaitHandover, KeepSending, LeaveHandover
+
+    channel = f"{_prefix()}:woken"
+
+    @do
+    def previous() -> "EffectGenerator[None]":
+        yield KeepSending(channel, "sender", "previous", "", 1000)
+        yield Delay(0.5)
+        yield LeaveHandover(channel, "sender", "", "previous")
+
+    @do
+    def scene() -> "EffectGenerator[tuple[object, float]]":
+        task = yield Spawn(redis_notice_handler(redis_url, TIMEOUT_SECONDS)(previous()))
+        yield Delay(0.1)
+        began = time.monotonic()
+        answer = yield redis_notice_handler(redis_url, TIMEOUT_SECONDS)(
+            AwaitHandover(channel, "sender", "new", 30.0, "", 2000)
+        )
+        waited = time.monotonic() - began
+        yield Wait(task)
+        return (answer, waited)
+
+    answer, waited = _run_on_wall_clock(scene())
+    assert answer is True, answer
+    assert waited < 5.0, waited
+
+
+def test_a_renewal_refused_by_a_full_pool_is_raised_at_the_release_on_redis(
+    redis_url: str, short_holds: tuple[float, float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # BrokerConnectionsExhausted is never swallowed: a renewal that meets a full pool stops, logs it, and the release
+    # of the hold raises it.
+    from doeff_events import KeepSending, ReleaseSending
+    from doeff_events._handlers import redis_notices
+    from redis.exceptions import MaxConnectionsError
+
+    channel = f"{_prefix()}:full"
+    real = redis_notices._sending_held
+    calls = []
+
+    async def full_after_first(client: object, effect: object) -> bool:
+        calls.append(effect)
+        if len(calls) > 1:
+            raise MaxConnectionsError("Too many connections")
+        return await real(client, effect)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(redis_notices, "_sending_held", full_after_first)
+
+    @do
+    def scene() -> "EffectGenerator[None]":
+        yield KeepSending(channel, "sender", "previous", "", 1000)
+        yield Delay(3 * short_holds[1])
+        yield ReleaseSending(channel, "sender", "previous")
+
+    with pytest.raises(BrokerConnectionsExhausted):
+        _run_on_wall_clock(redis_notice_handler(redis_url, TIMEOUT_SECONDS)(scene()))

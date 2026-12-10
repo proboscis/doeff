@@ -38,7 +38,7 @@ from doeff_events import (
     WaitForEvents,
     subscribed_event_handler,
 )
-from doeff_events._handlers.redis_notices import _broker_handler
+from doeff_events._handlers.redis_notices import _broker_handler, _Keeps
 from doeff_time import Delay, async_time_handler
 from events_test_support import patient_notice_events
 
@@ -242,6 +242,7 @@ def test_an_entry_added_while_the_subscriber_reacts_is_taken_at_its_next_wait() 
     broker = _broker_handler(
         _FakeClient(),  # pyright: ignore[reportArgumentType] — the sending client is not used
         client,  # pyright: ignore[reportArgumentType] — the fake client
+        _Keeps(),
         TIMEOUT_SECONDS,
         SILENCE_SECONDS,
         REDELIVER_SECONDS,

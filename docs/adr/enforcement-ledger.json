@@ -305,6 +305,7 @@
     "ADR-DOE-ENFORCE-001 ledger-is-generated-from-the-tree",
     "ADR-DOE-ENFORCE-002 p0-rule-liveness",
     "ADR-DOE-EVENTS-001 loops-wait-for-events",
+    "ADR-DOE-EVENTS-002 a-start-waits-for-a-word-without-an-interval",
     "ADR-DOE-EVENTS-002 broker-return-is-tried-only-while-waited",
     "ADR-DOE-EVENTS-002 half-open-subscription-is-told-within-the-silence",
     "ADR-DOE-EVENTS-002 missed-notice-is-told-as-a-gap",
