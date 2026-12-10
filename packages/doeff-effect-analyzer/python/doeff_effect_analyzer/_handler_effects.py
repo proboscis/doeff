@@ -60,14 +60,22 @@ import contextvars
 import dataclasses
 import functools
 import importlib
-from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import FunctionType, MappingProxyType
 from typing import Any
 
-from doeff_effect_analyzer._body_walk import _body_kinds, _body_nodes, _children_of
+from doeff_effect_analyzer._body_walk import _body_nodes
+from doeff_effect_analyzer._chunk_build import (
+    _Branch,
+    _clause_functions,
+    _Dispatch,
+    _dispatch_of,
+    _region,
+    _yielded_call_on,
+)
 from doeff_effect_analyzer._program_effects import (
+    _NO_BINDINGS,
     UNBOUND,
     AllTest,
     AnyTest,
@@ -89,13 +97,13 @@ from doeff_effect_analyzer._program_effects import (
     UnknownTest,
     Unresolved,
     _bind_expression,
-    declared_builders,
     _Bound,
     _bound_operand,
     _call_bindings,
     _do_decorator,
     _Facts,
     _function_of,
+    _handler_probed,
     _handler_wrapper_function,
     _is_effect_class,
     _is_installer,
@@ -103,8 +111,6 @@ from doeff_effect_analyzer._program_effects import (
     _locate,
     _location_of,
     _no_carrier,
-    _NO_BINDINGS,
-    _handler_probed,
     _passed_arguments,
     _passes_declaration,
     _positional_params,
@@ -116,6 +122,7 @@ from doeff_effect_analyzer._program_effects import (
     _scope_of,
     _WrittenArgument,
     bindings_for,
+    declared_builders,
     pass_through,
     qualified_name,
     read_emits,
@@ -472,170 +479,6 @@ def _handler_function(obj: Any) -> Any:
     return _function_of(obj)
 
 
-_CLAUSE_FUNCTIONS: dict[
-    int, tuple[FunctionNode, tuple[tuple[FunctionNode, tuple[FunctionNode, ...]], ...]]
-] = {}
-
-
-def _clause_functions(
-    root: FunctionNode,
-) -> tuple[tuple[FunctionNode, tuple[FunctionNode, ...]], ...]:
-    """``root`` and the functions nested in it that dispatch on a parameter.
-
-    Found once per def node (as ``_body_nodes`` lists a body once): a handler is read again
-    for every Program that installs it, and the tree never changes."""
-    cached = _CLAUSE_FUNCTIONS.get(id(root))
-    if cached is not None and cached[0] is root:
-        return cached[1]
-    found = tuple(_walk_clause_functions(root))
-    _CLAUSE_FUNCTIONS[id(root)] = (root, found)
-    return found
-
-
-@dataclass(frozen=True)
-class DispatchReading:
-    """What the handler reader finds in one def alone — its dispatchers (``_clause_functions``) and, when it
-    dispatches on a parameter, its branches (``_dispatch_of``) — as a tree cache keeps it beside the def's
-    body facts. Both are functions of the def's nodes, so a reader that finds them in a cache entry reads
-    the same answer as one that walks the def."""
-
-    clause_functions: tuple[tuple[FunctionNode, tuple[tuple[FunctionNode, tuple[FunctionNode, ...]], ...]], ...]
-    dispatches: tuple[tuple[FunctionNode, "_Dispatch"], ...]
-
-
-def read_dispatch(functions: Iterable[FunctionNode]) -> DispatchReading:
-    """The dispatch reading of each def in ``functions`` (a def the reader cannot read is left out
-    and read on demand as before)."""
-    clause_functions: list[tuple[FunctionNode, tuple[tuple[FunctionNode, tuple[FunctionNode, ...]], ...]]] = []
-    dispatches: list[tuple[FunctionNode, _Dispatch]] = []
-    for function in functions:
-        try:
-            clause_functions.append((function, _clause_functions(function)))
-            if _effect_param(function) is not None:
-                dispatches.append((function, _dispatch_of(function)))
-        except Exception:  # noqa: BLE001 — read (and failing) when followed, as before
-            continue
-    return DispatchReading(tuple(clause_functions), tuple(dispatches))
-
-
-def adopt_dispatch(reading: DispatchReading) -> None:
-    """Keep a dispatch reading read from a cache entry where the reader looks for what it has found."""
-    for function, found in reading.clause_functions:
-        _CLAUSE_FUNCTIONS[id(function)] = (function, found)
-    for function, dispatch in reading.dispatches:
-        _DISPATCHES[id(function)] = (function, dispatch)
-
-
-def _walk_clause_functions(
-    root: FunctionNode,
-) -> Iterator[tuple[FunctionNode, tuple[FunctionNode, ...]]]:
-    """Walk the dispatchers under ``root`` for ``_clause_functions``, with the defs enclosing each
-    (their scopes are rebuilt when a clause is read)."""
-
-    def walk(
-        node: FunctionNode, enclosing: tuple[FunctionNode, ...]
-    ) -> Iterator[tuple[FunctionNode, tuple[FunctionNode, ...]]]:
-        if _effect_param(node) is not None:
-            yield node, enclosing
-        for child in _nested_functions(node):
-            yield from walk(child, (*enclosing, node))
-
-    yield from walk(root, ())
-
-
-def _nested_functions(parent: FunctionNode) -> Iterator[FunctionNode]:
-    """The defs and lambdas written directly in ``parent``'s body, in ``ast.walk`` order.
-
-    Breadth-first from the body like ``ast.walk``, but stopping at every def / class / lambda,
-    so each level reads its own body only — walking the whole subtree at every level read a
-    node once per function enclosing it. Leaving out the other fields
-    (arguments, decorators) and the subtrees below does not reorder the nodes kept.
-
-    The defs and lambdas are the ones the body's node list holds (``_body_nodes`` — listed for the facts anyway, and
-    stopping at the same scopes), in that list's depth-first order. That is the breadth-first order when there is
-    at most one, or when each is a statement of the body itself; any other layout is walked breadth-first as above
-    (building what a changed module's entry holds, this walk was the largest part of the dispatch
-    reading)."""
-    listed = [node for node in _body_kinds(parent).scopes if not isinstance(node, ast.ClassDef)]
-    statements = () if isinstance(parent, ast.Lambda) else {id(statement) for statement in parent.body}
-    if len(listed) < 2 or all(id(node) in statements for node in listed):
-        yield from listed
-        return
-    queue: deque[ast.AST] = deque([parent.body] if isinstance(parent, ast.Lambda) else parent.body)
-    while queue:
-        node = queue.popleft()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            yield node
-        elif not isinstance(node, ast.ClassDef):
-            queue.extend(_children_of(node))
-
-
-# Per process, by the id of the def node (the node is kept beside the answer so a recycled id is not mistaken for it).
-_EFFECT_PARAMS: dict[int, tuple[FunctionNode, str | None]] = {}
-
-
-def _effect_param(node: FunctionNode) -> str | None:
-    """The parameter the body dispatches on (``isinstance(p, T)`` / ``match p``).
-
-    Found once per def node: a nested def is asked again by the dispatch walk of every def enclosing it
-    (``_walk_clause_functions``) and once more by ``read_dispatch``, and the tree never changes."""
-    cached = _EFFECT_PARAMS.get(id(node))
-    if cached is not None and cached[0] is node:
-        return cached[1]
-    found = _effect_param_of(node)
-    _EFFECT_PARAMS[id(node)] = (node, found)
-    return found
-
-
-def _effect_param_of(node: FunctionNode) -> str | None:
-    positional = [arg.arg for arg in (*node.args.posonlyargs, *node.args.args)]
-    if len(positional) < 2:
-        return None
-    # The tests of the body's ifs and the subjects of its matches are listed once and asked of each parameter in
-    # turn: a def takes many parameters and has a long body, and asking the body for each of them was most of the
-    # dispatch reading of a changed module.
-    kinds = _body_kinds(node)
-    tests, subjects = kinds.tests, kinds.subjects
-    for param in positional:
-        if any(_isinstance_target(test, param) is not None for test in tests):
-            return param
-        if any(_is_name(subject, param) for subject in subjects):
-            return param
-    return None
-
-
-def _is_name(expr: ast.expr, name: str | None) -> bool:
-    return isinstance(expr, ast.Name) and expr.id == name
-
-
-@dataclass(frozen=True)
-class _IsInstance:
-    classes: ast.expr
-    negated: bool
-
-
-def _isinstance_target(test: ast.expr, param: str | None) -> _IsInstance | None:
-    """``isinstance(param, X)`` in ``test`` (possibly inside ``and`` / ``not``)."""
-    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
-        inner = _isinstance_target(test.operand, param)
-        return None if inner is None else _IsInstance(inner.classes, not inner.negated)
-    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
-        for value in test.values:
-            found = _isinstance_target(value, param)
-            if found is not None:
-                return found
-        return None
-    if (
-        isinstance(test, ast.Call)
-        and isinstance(test.func, ast.Name)
-        and test.func.id == "isinstance"
-        and len(test.args) == 2
-        and _is_name(test.args[0], param)
-    ):
-        return _IsInstance(test.args[1], negated=False)
-    return None
-
-
 @dataclass(frozen=True)
 class _NamedClasses:
     found: list[type]
@@ -680,91 +523,6 @@ def _clauses_in(
         clauses.extend(read.clauses)
         unresolved.extend(read.unresolved)
     return _ReadClauses(tuple(clauses), tuple(unresolved))
-
-
-@dataclass(frozen=True)
-class _Branch:
-    """A branch of a dispatcher, taken when the effect is of the classes ``classes`` names: the
-    node that tests it (``at``) and the nodes it runs (``region``).
-
-    ``guard`` = the ``if`` among the branch's own statements that may be its guard (``:when``) — it
-    does nothing but yield a call on the effect (``_guards_in``); None for a branch without one.
-    Whether the call is a ``Pass`` is decided where the names are known (``_sent_on_guards``)."""
-
-    at: ast.AST
-    classes: ast.expr
-    region: tuple[ast.AST, ...]
-    guard: ast.If | None = None
-
-
-@dataclass(frozen=True)
-class _Dispatch:
-    """What a dispatcher's def dispatches on: its effect parameter and its branches."""
-
-    param: str | None
-    branches: tuple[_Branch, ...]
-
-
-_DISPATCHES: dict[int, tuple[FunctionNode, _Dispatch]] = {}
-
-
-def _dispatch_of(node: FunctionNode) -> _Dispatch:
-    """The effect parameter and the branches of ``node``, found once per def node: a handler is
-    read again wherever it is installed, and the tree never changes — finding them at every read
-    ran ``_branches`` 544,643 times for 924 reads in five closure checks."""
-    cached = _DISPATCHES.get(id(node))
-    if cached is not None and cached[0] is node:
-        return cached[1]
-    param = _effect_param(node)
-    everything = list(_body_nodes(node))
-    guards = _guards_in(everything, param)
-    dispatch = _Dispatch(
-        param,
-        tuple(
-            _Branch(child, classes, tuple(region), guards.get(id(child)))
-            for child in everything
-            for classes, region in _branches(child, param, everything)
-        ),
-    )
-    _DISPATCHES[id(node)] = (node, dispatch)
-    return dispatch
-
-
-def _guards_in(everything: Iterable[ast.AST], param: str | None) -> dict[int, ast.If]:
-    """The ``if`` that may be the guard of each ``if isinstance(effect, T):`` branch, by the branch's
-    node.
-
-    A clause with ``:when`` is written by doeff-hy as ``if isinstance(effect, T): <fields>; <the
-    session values the guard reads, taken>; if not guard: yield Pass(effect, k) else: <clause>`` —
-    the guard is the ``if`` among the branch's own statements whose only act is to yield a call on
-    the effect; what stands ahead of it is run for the effect it sends on too (``_ahead_of``).
-    Whether that call is ``Pass`` is asked of the names (``_sent_on_guards``): the macro writes
-    ``Pass`` under an alias."""
-    found: dict[int, ast.If] = {}
-    for child in everything:
-        if not isinstance(child, ast.If):
-            continue
-        target = _isinstance_target(child.test, param)
-        if target is None or target.negated:
-            continue
-        for statement in child.body:
-            if isinstance(statement, ast.If) and _yielded_call_on(statement.body, param) is not None:
-                found[id(child)] = statement
-                break
-    return found
-
-
-def _yielded_call_on(statements: Sequence[ast.stmt], param: str | None) -> ast.Call | None:
-    """The call in ``statements`` when they are only ``yield <call>(<the effect>, …)`` (assigned,
-    returned or bare), else None."""
-    if len(statements) != 1:
-        return None
-    value = getattr(statements[0], "value", None)
-    if isinstance(value, ast.Yield):
-        value = value.value
-    if isinstance(value, ast.Call) and value.args and _is_name(value.args[0], param):
-        return value
-    return None
 
 
 def _pass_class() -> type:
@@ -915,71 +673,6 @@ def _received_in(scope: _Scope, param: str | None, cls: type) -> _Scope:
         return scope
     received = _Bound((Binding(param, ReceivedEffect(cls)),))
     return dataclasses.replace(scope, bound=scope.bound.plus(received))
-
-
-def _branches(
-    child: ast.AST, param: str | None, everything: list[ast.AST]
-) -> list[tuple[ast.expr, list[ast.AST]]]:
-    """(classes expression, nodes run when the effect is of those classes)."""
-    if isinstance(child, ast.If):
-        return _if_branches(child, param, everything)
-    if isinstance(child, ast.IfExp):
-        found = _isinstance_target(child.test, param)
-        if found is None:
-            return []
-        branch = child.orelse if found.negated else child.body
-        return [(found.classes, list(ast.walk(branch)))]
-    if isinstance(child, ast.Match) and _is_name(child.subject, param):
-        return [
-            (cls, _region(case.body))
-            for case in child.cases
-            for cls in _pattern_classes(case.pattern)
-        ]
-    return []
-
-
-def _pattern_classes(pattern: ast.pattern) -> list[ast.expr]:
-    """The class expressions a ``case`` pattern matches the effect by: a class pattern ``A(...)``, each
-    alternative of an or pattern ``A(...) | B(...)`` (every one runs the same body), and the pattern
-    under ``... as name``. Other patterns (``_``, values) name no class."""
-    if isinstance(pattern, ast.MatchClass):
-        return [pattern.cls]
-    if isinstance(pattern, ast.MatchOr):
-        return [cls for alternative in pattern.patterns for cls in _pattern_classes(alternative)]
-    if isinstance(pattern, ast.MatchAs) and pattern.pattern is not None:
-        return _pattern_classes(pattern.pattern)
-    return []
-
-
-def _if_branches(
-    child: ast.If, param: str | None, everything: list[ast.AST]
-) -> list[tuple[ast.expr, list[ast.AST]]]:
-    found = _isinstance_target(child.test, param)
-    if found is None:
-        return []
-    taken = _region(child.body)
-    if not found.negated:
-        return [(found.classes, taken)]
-    # `if not isinstance(effect, T): <pass it on>` — the rest of the body handles T.
-    skipped = {id(node) for node in taken}
-    return [(found.classes, [n for n in everything if id(n) not in skipped])]
-
-
-def _region(statements: Iterable[ast.stmt]) -> list[ast.AST]:
-    out: list[ast.AST] = []
-    for statement in statements:
-        out.append(statement)
-        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-        stack = list(ast.iter_child_nodes(statement))
-        while stack:
-            node = stack.pop()
-            out.append(node)
-            if not isinstance(
-                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-            ):
-                stack.extend(ast.iter_child_nodes(node))
-    return out
 
 
 # --------------------------------------------------------------------------- handler expressions

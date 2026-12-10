@@ -10,6 +10,7 @@ import ast
 from pathlib import Path
 
 import doeff_effect_analyzer
+from doeff_effect_analyzer import _chunk_build as chunk_build
 from doeff_effect_analyzer import _handler_effects as he
 from doeff_effect_analyzer._program_effects import _body_nodes
 
@@ -65,9 +66,9 @@ def every_function(tree: ast.AST) -> list[ast.AST]:
 def test_nested_functions_are_the_walked_ones_in_the_same_order() -> None:
     tree = ast.parse(NESTED)
     for function in every_function(tree):
-        assert list(he._nested_functions(function)) == walked(function)
+        assert list(chunk_build._nested_functions(function)) == walked(function)
     outer = tree.body[0]
-    names = [getattr(node, "name", "<lambda>") for node in he._nested_functions(outer)]
+    names = [getattr(node, "name", "<lambda>") for node in chunk_build._nested_functions(outer)]
     # Not the default's lambda, the decorator's lambda, the method, or anything deeper.
     assert names == ["first", "second", "<lambda>", "<lambda>"]
 
@@ -78,7 +79,7 @@ def test_nested_functions_match_the_walk_over_the_analyzer_sources() -> None:
     for source in sources:
         tree = ast.parse(source.read_text(encoding="utf-8"))
         for function in every_function(tree):
-            assert list(he._nested_functions(function)) == walked(function), (source, function.lineno)
+            assert list(chunk_build._nested_functions(function)) == walked(function), (source, function.lineno)
 
 
 def test_clause_functions_are_found_once_per_def(monkeypatch) -> None:
@@ -86,16 +87,16 @@ def test_clause_functions_are_found_once_per_def(monkeypatch) -> None:
     tree = ast.parse(DISPATCHERS)
     outer = tree.body[0]
     calls: list[ast.AST] = []
-    real = he._nested_functions
+    real = chunk_build._nested_functions
 
     def counting(parent: ast.AST):
         calls.append(parent)
         return real(parent)
 
-    monkeypatch.setattr(he, "_nested_functions", counting)
-    first = he._clause_functions(outer)
+    monkeypatch.setattr(chunk_build, "_nested_functions", counting)
+    first = chunk_build._clause_functions(outer)
     walked_once = len(calls)
-    again = he._clause_functions(outer)
+    again = chunk_build._clause_functions(outer)
     assert again == first
     assert walked_once > 0
     assert len(calls) == walked_once

@@ -432,7 +432,7 @@ def test_a_changed_reader_reads_every_function_again(
     check(pkg)
     assert reads["other.other"] == 0  # restored
 
-    monkeypatch.setattr(derived_cache, "_reader_digest", lambda: "reader=another")
+    monkeypatch.setattr(rs, "_analyzer_digest", lambda: "analyzer=another")
     forget_answers(cache_dir)
     reads.restart()
     check(pkg)

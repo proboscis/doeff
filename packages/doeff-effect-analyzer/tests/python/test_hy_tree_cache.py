@@ -33,9 +33,11 @@ pytest.importorskip("hy")
 pytest.importorskip("doeff_hy")
 
 from doeff_effect_analyzer import _body_walk as body_walk  # noqa: E402
+from doeff_effect_analyzer import _chunk_build as chunk_build  # noqa: E402
 from doeff_effect_analyzer import _handler_effects as handler_effects, _hy_expansion as hy_expansion  # noqa: E402
 from doeff_effect_analyzer import _derived_cache as derived_cache  # noqa: E402
 from doeff_effect_analyzer import _program_effects as pe  # noqa: E402
+from doeff_effect_analyzer import _read_summaries as rs  # noqa: E402
 
 SOURCE = """
 (require doeff-hy.macros [defk <-])
@@ -451,13 +453,13 @@ def a_new_process() -> None:
     """Forget everything derived in memory, as a new process starts."""
     pe._MODULE_CACHE.clear()
     pe._DEFINITION_INDEX.clear()
-    pe._BODY_FACTS.clear()
+    chunk_build._BODY_FACTS.clear()
     pe._BODY_NODES.clear()
     body_walk._BODY_KINDS.clear()
-    pe._NAMES_READ.clear()
-    handler_effects._CLAUSE_FUNCTIONS.clear()
-    handler_effects._DISPATCHES.clear()
-    handler_effects._EFFECT_PARAMS.clear()
+    chunk_build._NAMES_READ.clear()
+    chunk_build._CLAUSE_FUNCTIONS.clear()
+    chunk_build._DISPATCHES.clear()
+    chunk_build._EFFECT_PARAMS.clear()
 
 
 def test_a_cached_tree_finds_the_same_def_with_its_body_facts_without_walking(
@@ -476,21 +478,22 @@ def test_a_cached_tree_finds_the_same_def_with_its_body_facts_without_walking(
     asked = []
     for qualname, node in named:
         for line in (node.lineno, node.lineno + 1):
-            for params in (pe._definition_params(node), ("other",)):
+            for params in (chunk_build._definition_params(node), ("other",)):
                 function = function_at(qualname, line=line, params=params)
                 expected = pe._find_function(written, function)
                 assert expected is not None and first.find(function) is expected
-                facts = pe._body_facts(expected)
+                facts = chunk_build._body_facts(expected)
                 asked.append((function, ast.dump(expected), sorted(facts.names), sorted(facts.imports)))
     a_new_process()
     walked: list[str] = []
-    monkeypatch.setattr(pe, "_read_body_facts", lambda f: walked.append("facts") or (_ for _ in ()).throw(AssertionError("rebuilt")))
-    monkeypatch.setattr(pe, "_direct_definitions", lambda m: walked.append("index") or iter(()))
+    monkeypatch.setattr(chunk_build, "_read_body_facts", lambda f: walked.append("facts") or (_ for _ in ()).throw(AssertionError("rebuilt")))
+    for module in (pe, chunk_build):  # the reader's index of the tree, and the chunk's of a def
+        monkeypatch.setattr(module, "_direct_definitions", lambda m: walked.append("index") or iter(()))
     read = pe._compile_hy(DEFS, "/src/defs.hy", "defs")
     for function, node, names, imports in asked:
         found = read.find(function)
         assert found is not None and ast.dump(found) == node
-        facts = pe._body_facts(found)
+        facts = chunk_build._body_facts(found)
         assert (sorted(facts.names), sorted(facts.imports)) == (names, imports)
     assert walked == [], walked
     assert ast.dump(read.tree) == ast.dump(written)
@@ -516,15 +519,15 @@ def test_a_cached_tree_builds_only_the_definition_it_is_asked_for(cache_dir: Pat
     named = dict(functions_named(written))
     inside_name = nested_in(named, "second_one", "inside")
     inside, outer = named[inside_name], named["second_one"]
-    assert first.find(function_at(inside_name, line=inside.lineno, params=pe._definition_params(inside))) is inside
+    assert first.find(function_at(inside_name, line=inside.lineno, params=chunk_build._definition_params(inside))) is inside
     (entry,) = entries(cache_dir)
     assert chunk_files(entry) == ["1.pickle"]  # the first process wrote only the chunk it asked for
     a_new_process()
     read = pe._compile_hy(TWO, "/src/two.hy", "two")
-    found_inside = read.find(function_at(inside_name, line=inside.lineno, params=pe._definition_params(inside)))
+    found_inside = read.find(function_at(inside_name, line=inside.lineno, params=chunk_build._definition_params(inside)))
     assert found_inside is not None and ast.dump(found_inside) == ast.dump(inside)
     assert set(read._loaded) == {1}
-    found_outer = read.find(function_at("second_one", line=outer.lineno, params=pe._definition_params(outer)))
+    found_outer = read.find(function_at("second_one", line=outer.lineno, params=chunk_build._definition_params(outer)))
     assert found_outer is not None and any(node is found_inside for node in ast.walk(found_outer))
     assert set(read._loaded) == {1} and read._tree is None
 
@@ -549,13 +552,13 @@ def test_a_cached_tree_brings_what_the_handler_reader_finds_in_a_def(
     written = first.tree
     named = dict(functions_named(written))
     dispatch = named["dispatch"]
-    asked = function_at("dispatch", line=dispatch.lineno, params=pe._definition_params(dispatch))
+    asked = function_at("dispatch", line=dispatch.lineno, params=chunk_build._definition_params(dispatch))
     expected_clauses = [
         (ast.dump(clause), tuple(ast.dump(outer) for outer in enclosing))
-        for clause, enclosing in handler_effects._clause_functions(dispatch)
+        for clause, enclosing in chunk_build._clause_functions(dispatch)
     ]
     assert len(expected_clauses) == 2, expected_clauses
-    expected_branches = [(ast.dump(branch.at), ast.dump(branch.classes)) for branch in handler_effects._dispatch_of(dispatch).branches]
+    expected_branches = [(ast.dump(branch.at), ast.dump(branch.classes)) for branch in chunk_build._dispatch_of(dispatch).branches]
     assert expected_branches
     assert first.find(asked) is dispatch  # its chunk is written
     a_new_process()
@@ -566,13 +569,13 @@ def test_a_cached_tree_brings_what_the_handler_reader_finds_in_a_def(
     def walked(*_: object) -> None:
         raise AssertionError("walked the def again")
 
-    monkeypatch.setattr(handler_effects, "_walk_clause_functions", walked)
-    monkeypatch.setattr(handler_effects, "_branches", walked)
+    monkeypatch.setattr(chunk_build, "_walk_clause_functions", walked)
+    monkeypatch.setattr(chunk_build, "_branches", walked)
     assert [
         (ast.dump(clause), tuple(ast.dump(outer) for outer in enclosing))
-        for clause, enclosing in handler_effects._clause_functions(found)
+        for clause, enclosing in chunk_build._clause_functions(found)
     ] == expected_clauses
-    assert [(ast.dump(branch.at), ast.dump(branch.classes)) for branch in handler_effects._dispatch_of(found).branches] == expected_branches
+    assert [(ast.dump(branch.at), ast.dump(branch.classes)) for branch in chunk_build._dispatch_of(found).branches] == expected_branches
 
 
 def test_the_whole_tree_of_a_cached_entry_comes_from_the_expansions_store(
@@ -586,7 +589,7 @@ def test_the_whole_tree_of_a_cached_entry_comes_from_the_expansions_store(
     first = pe._compile_hy(TWO, "/src/two.hy", "two")
     written = first.tree
     for qualname, node in functions_named(written):
-        assert first.find(function_at(qualname, line=node.lineno, params=pe._definition_params(node))) is node
+        assert first.find(function_at(qualname, line=node.lineno, params=chunk_build._definition_params(node))) is node
     (entry,) = entries(cache_dir)
     with (entry / "index.pickle").open("rb") as handle:
         pickle.load(handle)  # the record of the macros
@@ -606,9 +609,9 @@ def test_the_whole_tree_of_a_cached_entry_comes_from_the_expansions_store(
 def derivations(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Count the chunks this process builds, by the name of their top-level definition."""
     built: list[str] = []
-    real = pe._derive_chunk
+    real = chunk_build._derive_chunk
 
-    def counting(root: ast.AST) -> pe._Chunk:
+    def counting(root: ast.AST) -> chunk_build._Chunk:
         built.append(pe._TREE_READING.name_of(root))
         return real(root)
 
@@ -619,7 +622,7 @@ def derivations(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 def asked_of(tree: ast.Module) -> dict[str, SimpleNamespace]:
     """The stand-in function of every def and lambda of ``tree``, by its qualname."""
     return {
-        qualname: function_at(qualname, line=node.lineno, params=pe._definition_params(node))
+        qualname: function_at(qualname, line=node.lineno, params=chunk_build._definition_params(node))
         for qualname, node in functions_named(tree)
     }
 
@@ -636,14 +639,14 @@ def test_a_chunk_file_cut_short_is_built_again_on_its_own(cache_dir: Path, monke
     broken = entry / "1.pickle"
     broken.write_bytes(broken.read_bytes()[:-10])
     a_new_process()
-    assert derived_cache._read_chunk(broken, pe._Chunk) is None
+    assert derived_cache._read_chunk(broken, chunk_build._Chunk) is None
     built = derivations(monkeypatch)
     read = pe._compile_hy(TWO, "/src/two.hy", "two")
     assert read.find(asked["first_one"]) is not None
     assert read.find(asked["second_one"]) is not None
     assert built == ["second_one"]
     assert seen == ["two"]
-    assert derived_cache._read_chunk(broken, pe._Chunk) is not None
+    assert derived_cache._read_chunk(broken, chunk_build._Chunk) is not None
 
 
 def test_an_index_cut_short_starts_the_entry_again_without_building_a_chunk(
@@ -692,9 +695,9 @@ def test_the_entry_written_last_is_tried_first(tmp_path: Path) -> None:
 
 def test_the_names_a_value_reads_are_those_of_a_walk() -> None:
     value = ast.parse("f(a.b, [c for c in d], lambda e: g)", mode="eval").body
-    assert pe._names_read(value) == {node.id for node in ast.walk(value) if isinstance(node, ast.Name)}
-    assert pe._reads_itself(value, "g") and not pe._reads_itself(value, "h")
-    assert pe._names_read(value) is pe._names_read(value)
+    assert chunk_build._names_read(value) == {node.id for node in ast.walk(value) if isinstance(node, ast.Name)}
+    assert chunk_build._reads_itself(value, "g") and not chunk_build._reads_itself(value, "h")
+    assert chunk_build._names_read(value) is chunk_build._names_read(value)
 
 
 REWRAPPED = """
@@ -721,13 +724,13 @@ def test_an_entry_written_by_another_reader_is_not_read(cache_dir: Path, monkeyp
     #2973 changed ``_BodyFacts.rewraps`` from one first value per local to a tuple of them and
     kept the key, so the newer reader read the older reader's entries and raised
     ``TypeError: 'Attribute' object is not iterable`` on ``prog = effect.program`` … ``prog =
-    wrap(prog)``. The key of what the reader derives names the reader's source, so an entry the
-    older reader wrote (the older shape, stored under its own digest) is not read: the tree is read
+    wrap(prog)``. The key of what the reader derives names the source of the code chunks are built
+    with (``_chunk_digest``), so an entry the older builder wrote (the older shape, stored under its own digest) is not read: the tree is read
     from the expansion's store (not expanded again) and its facts are this
     reader's."""
     seen = expansions(monkeypatch)
-    reader = derived_cache._reader_digest
-    monkeypatch.setattr(derived_cache, "_reader_digest", lambda: "reader=an older reader")
+    builder = derived_cache._chunk_digest
+    monkeypatch.setattr(derived_cache, "_chunk_digest", lambda: "chunks=an older builder")
     older = pe._compile_hy(REWRAPPED, "/src/r.hy", "r")
     asked = asked_of(older.tree)["clause"]
     assert older.find(asked) is not None
@@ -735,7 +738,7 @@ def test_an_entry_written_by_another_reader_is_not_read(cache_dir: Path, monkeyp
     for name in chunk_files(entry):
         (entry / name).write_bytes(as_the_older_reader_wrote((entry / name).read_bytes()))
     a_new_process()
-    monkeypatch.setattr(derived_cache, "_reader_digest", reader)
+    monkeypatch.setattr(derived_cache, "_chunk_digest", builder)
     read = pe._compile_hy(REWRAPPED, "/src/r.hy", "r")
     assert read.find(asked) is not None
     assert seen == ["r"]
@@ -768,7 +771,7 @@ def test_writing_the_cache_entry_is_inside_the_observed_miss(cache_dir: Path, mo
         finally:
             state["observing"] = False
 
-    real_derive, real_write = pe._derive_chunk, derived_cache._write_file
+    real_derive, real_write = chunk_build._derive_chunk, derived_cache._write_file
     monkeypatch.setattr(pe, "_derive_chunk", lambda root: inside.append(state["observing"]) or real_derive(root))
     monkeypatch.setattr(
         derived_cache, "_write_file", lambda *args: inside.append(state["observing"]) or real_write(*args)
@@ -785,8 +788,8 @@ def test_writing_the_cache_entry_is_inside_the_observed_miss(cache_dir: Path, mo
 @pytest.fixture
 def changed_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[ChangeFile]:
     """Make the analyzer read as the next commit would have it, for the digests of its own files a
-    cache key names (``_reader_digest`` — every file of the package, ``_expander_digest`` — the
-    expansion's file): the package's files are copied, ``changed`` (by default ``module``'s file; None
+    cache key names (``_chunk_digest`` — the chunk builder's closure, ``_analyzer_digest`` — every file
+    of the package, for the read summaries, ``_expander_digest`` — the expansion's file): the package's files are copied, ``changed`` (by default ``module``'s file; None
     = none) gets one more line, and ``module`` reads the copy as its file. Nothing else changes."""
 
     def change(module: ModuleType, changed: str | None = "") -> None:
@@ -805,7 +808,8 @@ def changed_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Ch
 
 def forget_digests() -> None:
     """Forget the digests of the analyzer's own files, so the next key reads them again."""
-    derived_cache._reader_digest.cache_clear()
+    derived_cache._chunk_digest.cache_clear()
+    rs._analyzer_digest.cache_clear()
     hy_expansion._expander_digest.cache_clear()
 
 
@@ -821,14 +825,14 @@ def test_a_changed_reader_expands_nothing_again_and_answers_the_same(
     naming the reader's source, so any change of program_effects.py expanded every Hy module again —
     the screen job's closure test took 257.3 s in the daily run after one (212 s of 244 s expansion
     when measured by hand). The tree does not depend on the reader: after a change of
-    program_effects.py alone, the first analysis expands nothing, builds what this reader derives,
-    and answers as before."""
+    the chunk builder (chunk_build.py) alone, the first analysis expands nothing, builds what this
+    reader derives, and answers as before."""
     monkeypatch.setenv("DOEFF_HY_CODE_STORE", "off")
     seen = expansions(monkeypatch)
     name = f"tree_reader_{uuid.uuid4().hex[:8]}"
     file = written_file(tmp_path / "checkout", f"{name}.hy", ASKING)
     before = analyzed_from(file, monkeypatch)
-    changed_file(derived_cache, "_program_effects.py")
+    changed_file(derived_cache, "_chunk_build.py")
     after = analyzed_from(file, monkeypatch)
     assert seen == [name], "a change of the reader expanded the module again"
     assert the_answer(after) == the_answer(before)
@@ -844,7 +848,7 @@ def test_building_what_a_changed_reader_derives_is_inside_the_observed_miss(
     are paid once per change, like an expansion: the budget subtracts them."""
     watching = mock.Mock(side_effect=contextlib.nullcontext)
     pe._compile_hy(SOURCE, "/src/m.hy", "m")
-    changed_file(derived_cache, "_program_effects.py")
+    changed_file(derived_cache, "_chunk_build.py")
     a_new_process()
     stop = pe.observe_expansions(watching)
     try:
@@ -869,21 +873,153 @@ def test_a_changed_expansion_is_expanded_again(
     assert len(expansion_entries(cache_dir)) == 2
 
 
-def test_a_changed_module_of_the_reader_builds_what_is_derived_again(
-    cache_dir: Path, monkeypatch: pytest.MonkeyPatch, changed_file: ChangeFile
+@pytest.mark.parametrize("changed", ["_chunk_build.py", "_body_walk.py"])
+def test_a_changed_module_of_the_chunk_builder_builds_what_is_derived_again(
+    changed: str, cache_dir: Path, monkeypatch: pytest.MonkeyPatch, changed_file: ChangeFile
 ) -> None:
     """The reader's digest named
     program_effects.py alone, so a helper of the body facts split into a module of its own and
     changed there read the facts the older rule had built (``rewraps`` empty where the new rule finds
-    ``prog``). Every file of the package is the reader: a change of another one builds what is
-    derived again — and still expands nothing."""
+    ``prog``). The chunks' key names the chunk builder and every module it imports (``_body_walk``):
+    a change of either builds what is derived again — and still expands nothing."""
     seen = expansions(monkeypatch)
-    pe._compile_hy(SOURCE, "/src/m.hy", "m")
-    changed_file(derived_cache, "_handler_effects.py")
+    built = derivations(monkeypatch)
+    read = pe._compile_hy(TWO, "/src/w.hy", "w")
+    assert read.find(asked_of(read.tree)["first_one"]) is not None
+    changed_file(derived_cache, changed)
     a_new_process()
-    pe._compile_hy(SOURCE, "/src/m.hy", "m")
-    assert seen == ["m"]
+    built.clear()
+    read = pe._compile_hy(TWO, "/src/w.hy", "w")
+    assert read.find(asked_of(read.tree)["first_one"]) is not None
+    assert seen == ["w"]
+    assert built == ["first_one"], built
     assert len(entries(cache_dir)) == 2
+
+
+@pytest.mark.parametrize(
+    "changed", ["_program_effects.py", "_handler_effects.py", "_read_summaries.py", "_result_cache.py", "_cli.py"]
+)
+def test_a_changed_module_outside_the_chunk_builder_reads_the_chunks_built_before(
+    changed: str, cache_dir: Path, monkeypatch: pytest.MonkeyPatch, changed_file: ChangeFile
+) -> None:
+    """Every file of the package was the key of the chunks (``_reader_digest``), so each of the 10 commits
+    of the analyzer from 11-24 missed all 586 entries (5,780 chunks) of the daily run, while 9 of them did
+    not change how a chunk is built. A change of a module outside the builder's closure keeps the entry:
+    the chunk built before is read, nothing is built or expanded again."""
+    seen = expansions(monkeypatch)
+    built = derivations(monkeypatch)
+    read = pe._compile_hy(TWO, "/src/w.hy", "w")
+    assert read.find(asked_of(read.tree)["first_one"]) is not None
+    assert built == ["first_one"]
+    changed_file(derived_cache, changed)
+    a_new_process()
+    built.clear()
+    read = pe._compile_hy(TWO, "/src/w.hy", "w")
+    assert isinstance(read, derived_cache._ChunkedTree)
+    assert read.find(asked_of(read.tree)["first_one"]) is not None
+    assert seen == ["w"]
+    assert built == [], built
+    assert len(entries(cache_dir)) == 1
+
+
+@pytest.mark.parametrize("changed", ["_read_summaries.py", "_result_cache.py", "_program_effects.py"])
+def test_a_changed_module_of_the_analyzer_names_another_store_of_read_summaries(
+    changed: str, cache_dir: Path, monkeypatch: pytest.MonkeyPatch, changed_file: ChangeFile
+) -> None:
+    """The read summaries are what the whole analysis answered, so their store is named by every file of the
+    package (``_analyzer_digest``) — narrowing the chunks' key leaves it as it was: a change of the summaries'
+    own module, of the result cache or of a reader names another store, while the chunks' place stays."""
+    monkeypatch.delenv("DOEFF_EFFECT_ANALYZER_READ_SUMMARIES", raising=False)
+    monkeypatch.delenv("DOEFF_EFFECT_ANALYZER_RESULT_CACHE", raising=False)
+    before = rs.open_session()
+    chunks_before = derived_cache._hy_cache_place(SOURCE, "m")
+    assert before is not None
+    changed_file(rs, changed)
+    after = rs.open_session()
+    assert after is not None
+    assert after.root != before.root
+    assert after.root.parent == before.root.parent
+    assert derived_cache._hy_cache_place(SOURCE, "m") == chunks_before
+
+
+def builder_package(root: Path, files: dict[str, str]) -> Path:
+    """A package directory named like this one under ``root`` holding ``files`` (name → source)."""
+    directory = root / PACKAGE
+    directory.mkdir(parents=True)
+    for name, text in files.items():
+        (directory / name).write_text(text, encoding="utf-8")
+    return directory
+
+
+def closure_names(directory: Path) -> list[str]:
+    return [file.name for file in derived_cache._builder_closure(directory, "_chunk_build")]
+
+
+def test_the_chunk_builder_closure_is_the_builder_its_walk_and_the_one_outside_module() -> None:
+    """The closure the chunks' key names, found from the imports of the real package: the builder, the
+    body walk it imports, and the record of the released binds it reads inside a function
+    (``_is_release`` — a local import of a module outside the package, named by its source)."""
+    assert closure_names(PACKAGE_DIR) == [
+        "_body_walk.py",
+        "_chunk_build.py",
+        "doeff_hy_bytecode_guard._records@outside",
+    ]
+
+
+def test_local_and_relative_imports_are_followed(tmp_path: Path) -> None:
+    """An import inside a function and a relative import are in the closure (not silently left out — the
+    walk of ``reached`` misses a local import), and the module reached through them is followed in turn."""
+    directory = builder_package(
+        tmp_path,
+        {
+            "__init__.py": "",
+            "_chunk_build.py": "def build():\n    from . import _a\n    from ._b import x\n    return _a, x\n",
+            "_a.py": f"def f():\n    from {PACKAGE} import _c\n    return _c\n",
+            "_b.py": "x = 1\n",
+            "_c.py": "import json\n",
+            "_unrelated.py": "y = 2\n",
+        },
+    )
+    assert closure_names(directory) == ["_a.py", "_b.py", "_c.py", "_chunk_build.py"]
+    before = derived_cache._builder_closure(directory, "_chunk_build")
+    (directory / "_unrelated.py").write_text("y = 3\n", encoding="utf-8")
+    assert derived_cache._builder_closure(directory, "_chunk_build") == before
+    (directory / "_c.py").write_text("import json  # changed\n", encoding="utf-8")
+    assert derived_cache._builder_closure(directory, "_chunk_build") != before
+
+
+@pytest.mark.parametrize(
+    ("how", "files", "message"),
+    [
+        ("unreadable", {"_chunk_build.py": "def f():\n    from ._missing_module_file import x\n"}, "cannot read"),
+        ("unparsable", {"_chunk_build.py": "from . import _a\n", "_a.py": "def (:\n"}, "cannot parse"),
+        ("dynamic", {"_chunk_build.py": "import importlib\nm = importlib.import_module('x')\n"}, "dynamic import"),
+        ("dunder", {"_chunk_build.py": "m = __import__('x')\n"}, "dynamic import"),
+        ("out-of-package", {"_chunk_build.py": "from .. import other\n"}, "out of the package"),
+        ("no-source", {"_chunk_build.py": "import no_such_module_anywhere_8c1f\n"}, "cannot be found|no source"),
+    ],
+)
+def test_a_closure_that_cannot_be_found_raises_and_does_not_fall_back(
+    how: str, files: dict[str, str], message: str, tmp_path: Path
+) -> None:
+    """When the closure cannot be found the digest raises (``ChunkDigestError``) — it does not fall back to
+    every file of the package nor to a narrower set, either of which would key the chunks on code other
+    than what builds them."""
+    directory = builder_package(tmp_path, {"__init__.py": "", **files})
+    with pytest.raises(derived_cache.ChunkDigestError, match=message):
+        derived_cache._builder_closure(directory, "_chunk_build")
+
+
+def test_a_failing_closure_stops_the_cache_rather_than_keying_it_otherwise(
+    cache_dir: Path, monkeypatch: pytest.MonkeyPatch, changed_file: ChangeFile
+) -> None:
+    """The place of a source is asked of the digest each time, so a closure that cannot be found stops the
+    reading with its error — no entry is written under another key."""
+    changed_file(derived_cache, None)
+    (Path(str(derived_cache.__file__)).parent / "_body_walk.py").unlink()
+    with pytest.raises(derived_cache.ChunkDigestError, match="cannot read"):
+        derived_cache._hy_cache_place(SOURCE, "m")
+    assert entries(cache_dir) == []
 
 
 def test_the_same_files_of_the_reader_elsewhere_read_the_same_entry(
@@ -900,6 +1036,7 @@ def test_the_same_files_of_the_reader_elsewhere_read_the_same_entry(
 
 
 PACKAGE = pe.__name__.split(".")[0]
+PACKAGE_DIR = Path(str(pe.__file__)).parent
 
 
 def code_names(code: types.CodeType) -> frozenset[str]:
@@ -984,11 +1121,18 @@ def foreign_uses(root: object) -> list[str]:
 
 
 def test_what_is_derived_is_built_by_code_of_this_package() -> None:
-    """Blind A: the derived values are keyed on the reader's digest — every file of this package —
-    so the code that builds them (``_derived`` and all it reaches) may lie in any module of the
-    package but nowhere else; a helper outside it could change and leave the entries as they were."""
-    assert len(reached(pe._derive_chunk)) > 20  # the walk reaches the reader's code (not a vacuous pass)
-    assert foreign_uses(pe._derive_chunk) == []
+    """Blind A: the derived values are keyed on the chunk builder's closure (``_chunk_digest``), so the code
+    that builds them (``_derive_chunk`` and all it reaches) may lie in a module of that closure but nowhere
+    else; a helper outside it could change and leave the entries as they were."""
+    assert len(reached(chunk_build._derive_chunk)) > 20  # the walk reaches the builder's code (not a vacuous pass)
+    assert foreign_uses(chunk_build._derive_chunk) == []
+    closure = {file.name for file in derived_cache._builder_closure(PACKAGE_DIR, "_chunk_build")}
+    outside_closure = sorted(
+        f"{name} → {module_of(value)}"
+        for name, value in reached(chunk_build._derive_chunk)
+        if from_package(value) and f"{str(module_of(value)).rpartition('.')[2]}.py" not in closure
+    )
+    assert outside_closure == []
 
 
 def a_helper_outside_the_package(node: ast.AST) -> tuple[int, ...]:
@@ -997,8 +1141,22 @@ def a_helper_outside_the_package(node: ast.AST) -> tuple[int, ...]:
 
 def test_a_helper_outside_the_package_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
     """The negative case of the walk above: a helper of ``_derived`` from another module is named."""
-    monkeypatch.setattr(pe, "_definition_lines", a_helper_outside_the_package)
-    assert foreign_uses(pe._derive_chunk) == [f"{pe.__name__}._definition_lines → {__name__}"]
+    monkeypatch.setattr(chunk_build, "_definition_lines", a_helper_outside_the_package)
+    assert foreign_uses(chunk_build._derive_chunk) == [f"{chunk_build.__name__}._definition_lines → {__name__}"]
+
+
+def test_a_reader_helper_reached_by_the_builder_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The negative case of the closure check: a helper of a reader module (outside the builder's closure)
+    reached from ``_derive_chunk`` is named, as it would change without the chunks' key changing."""
+    monkeypatch.setattr(chunk_build, "_definition_lines", pe._qualname_path)
+    closure = {file.name for file in derived_cache._builder_closure(PACKAGE_DIR, "_chunk_build")}
+    assert "_program_effects.py" not in closure
+    named = [
+        name
+        for name, value in reached(chunk_build._derive_chunk)
+        if from_package(value) and f"{str(module_of(value)).rpartition('.')[2]}.py" not in closure
+    ]
+    assert f"{chunk_build.__name__}._definition_lines" in named
 
 
 EXPANSION_STORE = frozenset({"_store_expansion", "_stored_expansion", "_read_expansion"})
@@ -1211,7 +1369,15 @@ def trees_in(store: Path, module_name: str, source: str = SOURCE) -> list[Path]:
     return sorted(directory.glob("*.tree"))
 
 
-def a_module_whose_tree_fell_out(store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[str, Path]:
+@dataclass(frozen=True)
+class FellOut:
+    """A module whose tree fell out of the store: its name and the directory it is imported from."""
+
+    name: str
+    path: Path
+
+
+def a_module_whose_tree_fell_out(store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FellOut:
     """A module the import compiled with the store named (its code and its tree are there), whose tree then fell out of
     the store while its code stayed — the shape of the copy of the store a borrowed machine starts from."""
     package = f"imported_{uuid.uuid4().hex[:8]}"
@@ -1220,7 +1386,7 @@ def a_module_whose_tree_fell_out(store: Path, tmp_path: Path, monkeypatch: pytes
     assert list(tree.parent.glob("*.code")), "the tree lies next to the code of the same source"
     tree.unlink()
     a_new_process()
-    return f"{package}.m", path
+    return FellOut(name=f"{package}.m", path=path)
 
 
 def test_a_tree_that_fell_out_of_the_store_is_written_by_the_import_side_and_read(
@@ -1230,7 +1396,8 @@ def test_a_tree_that_fell_out_of_the_store_is_written_by_the_import_side_and_rea
     (19 modules of a closure test). Now the analysis has the import side's compile entry write it into the code's directory
     and reads it from there — no expansion here, and a later analysis with another cache of its own reads the same tree."""
     seen = expansions(monkeypatch)
-    name, path = a_module_whose_tree_fell_out(import_trees_on, tmp_path, monkeypatch)
+    fell_out = a_module_whose_tree_fell_out(import_trees_on, tmp_path, monkeypatch)
+    name, path = fell_out.name, fell_out.path
     read = pe._compile_hy(SOURCE, str(path), name)
     assert seen == []
     [tree] = trees_in(import_trees_on, name)
@@ -1252,7 +1419,8 @@ def test_the_analyzer_never_writes_the_import_tree_itself(
     from doeff_hy_bytecode_guard import _code_store as code_store
 
     seen = expansions(monkeypatch)
-    name, path = a_module_whose_tree_fell_out(import_trees_on, tmp_path, monkeypatch)
+    fell_out = a_module_whose_tree_fell_out(import_trees_on, tmp_path, monkeypatch)
+    name, path = fell_out.name, fell_out.path
     monkeypatch.setattr(code_store, "add_tree", lambda *_: "cannot place it: read-only")
     pe._compile_hy(SOURCE, str(path), name)
     assert seen == [name]
@@ -1319,7 +1487,8 @@ def test_where_no_tree_is_asked_for_the_analysis_expands_and_writes_no_tree(
     from doeff_hy_bytecode_guard._expansion import TYPE_CHECK_EXPANSION
 
     seen = expansions(monkeypatch)
-    name, path = a_module_whose_tree_fell_out(import_trees_on, tmp_path, monkeypatch)
+    fell_out = a_module_whose_tree_fell_out(import_trees_on, tmp_path, monkeypatch)
+    name, path = fell_out.name, fell_out.path
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
     if why == "store-unset":
         monkeypatch.delenv("DOEFF_HY_CODE_STORE")
@@ -1365,7 +1534,7 @@ def facts_and_dispatch_read(monkeypatch: pytest.MonkeyPatch) -> Reads:
     """The defs whose body facts and dispatch reading this process builds (by name)."""
     facts: list[str] = []
     dispatched: list[list[str]] = []
-    real_facts, real_dispatch = pe._body_facts, handler_effects.read_dispatch
+    real_facts, real_dispatch = chunk_build._body_facts, chunk_build.read_dispatch
 
     def counting_facts(function: ast.AST) -> object:
         facts.append(node_name(function))
@@ -1376,8 +1545,9 @@ def facts_and_dispatch_read(monkeypatch: pytest.MonkeyPatch) -> Reads:
         dispatched.append([node_name(function) for function in functions])
         return real_dispatch(functions)
 
-    monkeypatch.setattr(pe, "_body_facts", counting_facts)
-    monkeypatch.setattr(handler_effects, "read_dispatch", counting_dispatch)
+    for module in (pe, chunk_build):  # the facts a chunk is built with, and those the reader asks for
+        monkeypatch.setattr(module, "_body_facts", counting_facts)
+    monkeypatch.setattr(chunk_build, "read_dispatch", counting_dispatch)
     return Reads(facts=facts, dispatched=dispatched)
 
 
@@ -1454,7 +1624,7 @@ def test_the_def_found_among_the_chunks_is_the_one_the_whole_tree_finds(
         function_at(qualname, line=line, params=params)
         for qualname, node in named
         for line in (node.lineno - 1, node.lineno, node.lineno + 1, node.lineno + 4)
-        for params in (pe._definition_params(node), ("other",))
+        for params in (chunk_build._definition_params(node), ("other",))
     ] + [function_at("nowhere", line=1, params=())]
     expected = [pe._find_function(whole, function) for function in asked]
     assert [first.find(function) for function in asked] == expected  # the very nodes of the tree, cold
@@ -1590,14 +1760,14 @@ def test_every_fallback_of_a_chunk_answers_what_the_whole_tree_answers(
     monkeypatch.setenv("DOEFF_EFFECT_ANALYZER_CACHE", str(cache_dir))
     hits: list[str] = []
     if how == "facts-unreadable":
-        monkeypatch.setattr(pe, "_body_facts", raising_when_asked_by("_derive_chunk", pe._body_facts, hits))
+        monkeypatch.setattr(chunk_build, "_body_facts", raising_when_asked_by("_derive_chunk", chunk_build._body_facts, hits))
     elif how == "dispatch-unreadable":
         monkeypatch.setattr(
-            handler_effects, "_clause_functions", raising_when_asked_by("read_dispatch", handler_effects._clause_functions, hits)
+            chunk_build, "_clause_functions", raising_when_asked_by("read_dispatch", chunk_build._clause_functions, hits)
         )
     elif how == "chunk-unbuilt":
 
-        def unbuildable(root: ast.AST) -> pe._Chunk:
+        def unbuildable(root: ast.AST) -> chunk_build._Chunk:
             hits.append("derive")
             raise RecursionError("too deep")
 
@@ -1609,7 +1779,7 @@ def test_every_fallback_of_a_chunk_answers_what_the_whole_tree_answers(
         adopted: set[int] = set()
         real_adopt, real_walk = pe._TreeReading.adopt, body_walk._walk_body
 
-        def adopting(reading: pe._TreeReading, chunk: pe._Chunk) -> None:
+        def adopting(reading: pe._TreeReading, chunk: chunk_build._Chunk) -> None:
             hits.append("adopted")
             adopted.update(id(function) for function, _ in chunk.body_nodes)
             real_adopt(reading, chunk)
