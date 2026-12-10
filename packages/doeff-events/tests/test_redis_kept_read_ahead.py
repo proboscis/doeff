@@ -22,7 +22,7 @@ from typing import Final
 
 import pytest
 from doeff_events._effects.notices import Announcement, ChannelSubscription
-from doeff_events._handlers.redis_notices import _KeptReader, _Listening, _next_with_kept
+from doeff_events._handlers.redis_notices import _KeptReader, _Listening, _next_with_kept, _reads_stopped
 
 CHANNEL: Final = "inbox"
 PUBSUB_CHANNEL: Final = "reports"
@@ -184,7 +184,7 @@ def test_an_entry_added_while_nobody_asks_is_handed_out_by_the_next_ask() -> Non
             await _turns(REACTION_TURNS)
             assert _receipts(await _ask(server, listening, pubsub)) == [third]
         finally:
-            listening.stop_reads()
+            await _reads_stopped(listening)
 
     asyncio.run(scenario())
 
@@ -203,7 +203,7 @@ def test_an_entry_handed_out_late_is_logged_with_where_the_time_went(caplog: pyt
             with caplog.at_level(logging.WARNING, logger="doeff_events._handlers.redis_notices"):
                 assert late in _receipts(await _ask(server, listening, pubsub))
         finally:
-            listening.stop_reads()
+            await _reads_stopped(listening)
         return late
 
     late = asyncio.run(scenario())
