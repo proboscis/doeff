@@ -121,7 +121,7 @@ def counting(monkeypatch: pytest.MonkeyPatch) -> Counts:
         return real_walk(function)
 
     monkeypatch.setattr(walker, walk_name, walking)
-    for module in (pe, handler_effects):
+    for module in (pe, handler_effects, chunk_build):
         monkeypatch.setattr(module, "_body_nodes", counted(counts.lists, module._body_nodes))
         if hasattr(module, "_body_kinds"):
             monkeypatch.setattr(module, "_body_kinds", counted(counts.sorts, module._body_kinds))
