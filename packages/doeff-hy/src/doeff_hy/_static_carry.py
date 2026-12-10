@@ -23,8 +23,15 @@ Inputs (digest per file: InputGraph.inputs_of):
   The digest changes when candidates appear or disappear (a new file hides a previous resolution, or an import that failed to resolve now resolves). The digest of a name declaration also includes the
   resolution of its module.
 - The environment fingerprint (Environment.fingerprint): the version of the carry format, the pyright version, the pyright configuration, the python version and search path, the names of the contents of the search-path
-  directories under the python prefix (site-packages, the standard library; dist-info names = distribution versions), the contents of .pth files, and the source of the functions that produce diagnostics (semantics:
-  it is a syntax tree, so comments and indentation are not included). Search paths whose contents are looked at per file (the root, extraPaths, typings, directories outside the prefix: the checkout of
+  directories under the python prefix that no installed distribution owns (the standard library, stray files in site-packages), the contents of .pth files, and the source of the functions that produce diagnostics (semantics:
+  it is a syntax tree, so comments and indentation are not included). The fingerprint is kept in named parts (Environment.parts, the field parts of the carry document), so a run that
+  checks everything because the fingerprint changed names the parts that changed.
+- Distributions (Environment.distributions): an installed distribution (a dist-info in a search path under the prefix) is an input of the files that reach its top-level modules, not of the
+  whole run. A module whose top-level name a distribution provides (its RECORD lists it, or a `-stubs` package of it) resolves to one more candidate, kind `dist:<digest>`, whose digest covers the
+  identity (name and version; editable: the name alone) of the distributions that own it and of everything they require (Requires-Dist, transitively: a distribution's types may come from the
+  ones it requires). Before, the names of every item in site-packages were in the fingerprint, so adding one dependency to the lock checked every .hy again (about 9,700 files in
+  agora-controllers' daily measurement); now it checks the files that reach the new or changed distributions and no other. A dist-info whose RECORD cannot be read owns nothing, and its
+  modules stay in the fingerprint (falling to the safe side). Refresh (below) watches for a type that comes from a distribution not declared as a requirement. Search paths whose contents are looked at per file (the root, extraPaths, typings, directories outside the prefix: the checkout of
   doeff installed as editable) are not put into the fingerprint (for an editable dist-info, only the name without the version): even when the pin or version of doeff goes up, only the .hy files that use
   a changed declaration are checked again.
 - Place marks (Places): a daily run puts the root under a per-task working directory and puts the checkout of the doeff pin next to the root (the path differs on every run).
@@ -42,6 +49,14 @@ Carry document (JSON, version CARRY_VERSION): {"version", "fingerprint", "run", 
 "rows": [[line, column, severity, rule, message], …]}}}. run = the run number (1 for a run without a carry); checked = the run number in which the file was given to pyright;
 rows = the pyright diagnostics of that run (.hy positions, in pyright's order, before tidying; the tidying (static_check.settle) is applied every time to the carried and the freshly checked ones together).
 summary is the field read by the user (scripts/hy_type_trend.hy of agora-controllers): run, checked, carried, reasons, refresh_mismatches, mismatched.
+
+The plan line (plan_line): before any file goes to pyright, the run prints how many files it checks and why. A run that checks everything -- no carry file (absent), an unreadable one
+(unreadable), a changed fingerprint (environment, with the changed parts) -- says so before it starts, so it is never silent even when it is cut off in its first group. The other
+runs print their counts per reason (new, changed, refresh) and the number carried.
+
+Groups (group_reach): each group is a separate pyright process, which resolves again the declarations of every module its files reach. Before the groups run, the run prints how many
+module resolutions the groups need, how many distinct modules they are, the difference (modules resolved again in another group), and the most repeated modules. Checking fewer files
+(the distributions above) is what lowers it.
 
 Per-group rewriting (--carry-group): the files to check are split into groups and given to pyright, and each time a group is finished,
 an interim document is written (next_record's done = the files already checked). The interim document holds only the current diagnostics of the checked files, the carried files, and the previous run's records of the
@@ -63,6 +78,7 @@ import subprocess
 import sys
 import textwrap
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import groupby
@@ -176,6 +192,8 @@ class CarryRecord:
     fingerprint: str
     run: int
     files: tuple[CarriedFile, ...]
+    #: The named parts of the fingerprint (Environment.parts) -- the next run names the parts that changed. Empty in a document written before the parts were kept.
+    parts: tuple[tuple[str, str], ...] = ()
 
 
 class CarryUnreadableError(ValueError):
@@ -205,6 +223,7 @@ def _record_of(loaded: object, path: Path) -> CarryRecord:
                 fingerprint,
                 run,
                 tuple(_file_of(str(key), value, path) for key, value in sorted(files.items())),
+                _parts_of(_parts_field(loaded), path),
             )
         case {"version": version} if version != CARRY_VERSION:
             raise CarryUnreadableError(
@@ -214,6 +233,26 @@ def _record_of(loaded: object, path: Path) -> CarryRecord:
             raise CarryUnreadableError(
                 f"the shape of carry file {path} differs (version, fingerprint, run, and files are required)"
             )
+
+
+def _parts_field(loaded: object) -> object:
+    """The optional field parts of the carry document's JSON (None when absent)."""
+    match loaded:
+        case {"parts": value}:
+            return value
+        case _:
+            return None
+
+
+def _parts_of(value: object, path: Path) -> tuple[tuple[str, str], ...]:
+    """Read the optional field parts of the carry document (None = absent: a document written before the parts were kept -- empty)."""
+    match value:
+        case None:
+            return ()
+        case dict(parts) if all(isinstance(k, str) and isinstance(v, str) for k, v in parts.items()):
+            return tuple((str(k), str(v)) for k, v in parts.items())
+        case other:
+            raise CarryUnreadableError(f"the field parts of carry file {path} is not an object of strings: {other!r}"[:400])
 
 
 def _file_of(key: str, value: object, path: Path) -> CarriedFile:
@@ -299,6 +338,7 @@ def carry_text(record: CarryRecord, summary: Summary) -> str:
         "fingerprint": record.fingerprint,
         "run": record.run,
         "summary": summary.as_json(),
+        **({"parts": dict(record.parts)} if record.parts else {}),
         "files": files,
     }
     return json.dumps(document, ensure_ascii=False, separators=(",", ":")) + "\n"
@@ -385,6 +425,7 @@ def next_record(  # noqa: DOEFF006 — a small internal grouped return
     inputs: Sequence[FileInputs],
     fresh: Sequence[FileRows],
     done: frozenset[str] | None = None,
+    parts: tuple[tuple[str, str], ...] = (),
 ) -> tuple[CarryRecord, Summary]:
     """Pure: build this run's carry document and counts (checked files get the current diagnostics `fresh` and the current number; carried files keep the previous run's record). done =
     the files finished in the interim document of a group run (None = everything finished); the previous run's records of refresh files not yet checked are kept as they are, and
@@ -424,7 +465,39 @@ def next_record(  # noqa: DOEFF006 — a small internal grouped return
         for reason in REASONS
     )
     summary = Summary(plan.run, len(finished), len(plan.carried), reasons, mismatched)
-    return CarryRecord(fingerprint, plan.run, files), summary
+    return CarryRecord(fingerprint, plan.run, files, parts), summary
+
+
+#: The reasons that check every file (no previous diagnostics can be carried).
+EVERYTHING_REASONS = ("absent", "unreadable", "environment")
+
+
+def plan_line(
+    plan: Plan,
+    total: int,
+    previous: "CarryRecord | CarryUnreadableError | None",
+    parts: Sequence[tuple[str, str]],
+) -> str:
+    """Pure: the one line, printed before any file is given to pyright, that says how many files this run checks and why (header comment "the plan line").
+    When everything is checked, the line names the reason -- no carry file, an unreadable one (with the error), or the fingerprint parts that changed -- so a run
+    that checks everything never does so silently, even when it is cut off before the first group ends."""
+    counts = Counter(checking.reason for checking in plan.checking)
+    everything = next((reason for reason in EVERYTHING_REASONS if counts.get(reason)), None)
+    head = f"carry plan (run {plan.run}): checking {len(plan.checking)} of {total} .hy files"
+    if everything is not None:
+        match previous:
+            case None:
+                why = "no carry file from a previous run"
+            case CarryUnreadableError() as error:
+                why = f"the carry file is unreadable: {str(error)[:200]}"
+            case CarryRecord(parts=()):
+                why = "the environment fingerprint changed (the previous carry does not name its parts)"
+            case CarryRecord(parts=before):
+                changed = changed_parts(before, parts)
+                why = f"the environment fingerprint changed in: {', '.join(changed) or 'an unnamed part'}"
+        return f"{head} -- everything, reason {everything}: {why}"
+    reasons = ", ".join(f"{reason} {counts[reason]}" for reason in REASONS if counts.get(reason)) or "none"
+    return f"{head} (reasons: {reasons}), carrying {len(plan.carried)}"
 
 
 # --- environment fingerprint ---------------------------------------------------------------------------------------------
@@ -480,6 +553,11 @@ class Environment:
     fingerprint: str
     searched: tuple[Path, ...]
     places: Places
+    #: Top-level module name in site-packages -> the digest of the distributions that decide its types (header comment "distributions"). A module of a
+    #: distribution resolves to a "dist" candidate carrying this digest, so the files that reach it are checked again when it changes.
+    distributions: tuple[tuple[str, str], ...] = ()
+    #: The named parts of the fingerprint (part name -> digest): when the fingerprint differs from the previous run, the run names the parts that changed.
+    parts: tuple[tuple[str, str], ...] = ()
 
 
 def semantics_digest(functions: Iterable[Callable[..., object]]) -> str:
@@ -630,38 +708,191 @@ def probe_environment(
     under_prefix = {
         entry: any(Path(entry).resolve().is_relative_to(f) for f in fixed) for entry in entries
     }
-    listings = [[entry, _listing(Path(entry))] for entry in entries if under_prefix[entry]]
+    installed = [_installed(Path(entry)) for entry in entries if under_prefix[entry]]
+    listings = [
+        [entry, _listing(Path(entry), found.owned)]
+        for entry, found in zip((e for e in entries if under_prefix[e]), installed, strict=True)
+    ]
     searched = tuple(
         dict.fromkeys(
             Path(os.path.normpath(Path(e).absolute())) for e in entries if not under_prefix[e]
         )
     )
-    fingerprint = _digest(
+    parts = (
+        ("carry-version", str(CARRY_VERSION)),
+        ("pyright", pyright_ver),
         (
-            str(CARRY_VERSION),
-            pyright_ver,
-            places.spell(
-                json.dumps(dict(settings), sort_keys=True, ensure_ascii=False, default=str)
-            ),
-            python_version,
-            places.spell(json.dumps(listed, ensure_ascii=False, default=str)),
-            places.spell(json.dumps(listings, ensure_ascii=False)),
-            semantics,
-        )
+            "settings",
+            places.spell(json.dumps(dict(settings), sort_keys=True, ensure_ascii=False, default=str)),
+        ),
+        ("python", python_version),
+        ("search-path", places.spell(json.dumps(listed, ensure_ascii=False, default=str))),
+        ("search-path-contents", places.spell(json.dumps(listings, ensure_ascii=False))),
+        ("semantics", semantics),
     )
-    return Environment(fingerprint, searched, places)
+    fingerprint = _digest(text for _, text in parts)
+    return Environment(
+        fingerprint,
+        searched,
+        places,
+        _distribution_digests(installed),
+        tuple((name, _digest((text,))) for name, text in parts),
+    )
 
 
-def _listing(place: Path) -> list[str]:
-    """Make the fingerprint material that covers the type of one search path under the prefix: the names of its contents (dist-info names = distribution versions) and the contents of .pth files. For the dist-info of
-    a distribution installed as editable, use the name without the version (the contents are covered by the per-file digests of the search path; on 2026-10-17 merely raising the doeff version
-    0.5.0 -> 0.6.0 -> 0.7.0 made every .hy be checked again twice)."""
+def changed_parts(
+    before: Sequence[tuple[str, str]], after: Sequence[tuple[str, str]]
+) -> tuple[str, ...]:
+    """Pure: the names of the fingerprint parts that differ between two runs (a part present on one side only counts as changed; an empty `before` -- a
+    carry written before the parts were kept -- names nothing, the caller says the parts are unknown)."""
+    if not before:
+        return ()
+    old = dict(before)
+    new = dict(after)
+    return tuple(name for name in dict.fromkeys((*old, *new)) if old.get(name) != new.get(name))
+
+
+def _listing(place: Path, owned: frozenset[str] = frozenset()) -> list[str]:
+    """Make the fingerprint material that covers the type of one search path under the prefix: the names of its contents and the contents of .pth files. Items owned
+    by an installed distribution (its dist-info and the top-level modules its RECORD lists: `owned`) are left out -- they are inputs of the files that reach them
+    (header comment "distributions"). For the dist-info of a distribution installed as editable, use the name without the version (the contents are covered by
+    the per-file digests of the search path; on 2026-10-17 merely raising the doeff version 0.5.0 -> 0.6.0 -> 0.7.0 made every .hy be checked again twice)."""
     return [
         piece
         for name in sorted(os.listdir(place))
-        if name != "__pycache__"
+        if name != "__pycache__" and (name.endswith(".pth") or _top_of(name) not in owned)
         for piece in _listed(place, name)
     ]
+
+
+@dataclass(frozen=True)
+class _Distribution:
+    """One installed distribution: key = the normalized name; identity = name and version (editable: the name alone); requires = normalized names of Requires-Dist;
+    tops = the top-level module names its RECORD lists."""
+
+    key: str
+    identity: str
+    requires: tuple[str, ...]
+    tops: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _Installed:
+    """The distributions of one search path under the prefix and the item names they own (their dist-info and top-level modules: left out of the fingerprint)."""
+
+    distributions: tuple[_Distribution, ...]
+    owned: frozenset[str]
+
+
+#: The head of a requirement (PEP 508 name) and the separators a normalized name folds (PEP 503).
+_REQUIREMENT_NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+_NAME_SEPARATORS = re.compile(r"[-_.]+")
+
+
+def _normalized(name: str) -> str:
+    """The normalized distribution name (PEP 503) -- Requires-Dist and the dist-info name spell the same distribution differently."""
+    return _NAME_SEPARATORS.sub("-", name).lower()
+
+
+def _top_of(name: str) -> str:
+    """The top-level module an item of a search path provides (`pkg`, `mod.py`, `mod.pyi`, `_x.cpython-312-x86_64-linux-gnu.so`, `pkg-stubs` -> its own name for
+    stubs), or the item name itself for anything else (dist-info, data files)."""
+    if name.endswith((".dist-info", ".egg-info", ".data", ".pth")):
+        return name
+    head = name.split(".", 1)[0]
+    return head if head else name
+
+
+def _installed(place: Path) -> _Installed:
+    """Read the distributions installed in one search path (dist-info METADATA for name, version, and Requires-Dist; RECORD for the top-level modules). A dist-info
+    without a readable RECORD owns only itself -- its modules stay in the fingerprint (falling to the safe side)."""
+    try:
+        names = sorted(os.listdir(place))
+    except OSError:
+        return _Installed((), frozenset())
+    found: list[_Distribution] = []
+    owned: set[str] = set()
+    for name in names:
+        if not name.endswith(".dist-info"):
+            continue
+        info = place / name
+        fields = _metadata_fields(_text_of(info / "METADATA"))
+        dist_name = (fields.get("Name") or (name.split("-", 1)[0],))[0]
+        version = (fields.get("Version") or (name[: -len(".dist-info")].split("-", 1)[-1],))[0]
+        requires = tuple(
+            sorted(
+                {
+                    _normalized(hit.group(1))
+                    for required in fields.get("Requires-Dist", ())
+                    if (hit := _REQUIREMENT_NAME.match(required)) is not None
+                }
+            )
+        )
+        identity = (
+            f"editable:{_normalized(dist_name)}"
+            if _editable(info)
+            else f"{_normalized(dist_name)}=={version}"
+        )
+        tops = _record_tops(info / "RECORD")
+        found.append(_Distribution(_normalized(dist_name), identity, requires, tops))
+        owned.add(name)
+        owned.update(tops)
+    return _Installed(tuple(found), frozenset(owned))
+
+
+def _metadata_fields(text: str) -> dict[str, tuple[str, ...]]:
+    """The header fields of a METADATA file (RFC 822 style: the body after the first blank line is the description and is not read)."""
+    pairs: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        if not line.strip():
+            break
+        if ":" in line and not line[0].isspace():
+            key, value = line.split(":", 1)
+            pairs.append((key.strip(), value.strip()))
+    return _grouped(pairs)
+
+
+def _record_tops(record: Path) -> tuple[str, ...]:
+    """The top-level module names a RECORD lists (the first component of each installed path, without .dist-info, .data, .pth, parent references, or __pycache__)."""
+    try:
+        text = record.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ()
+    tops = {
+        _top_of(first)
+        for line in text.splitlines()
+        if line and not line.startswith(("..", "/", '"'))
+        for first in (line.split(",", 1)[0].split("/", 1)[0],)
+        if first != "__pycache__" and not first.endswith((".dist-info", ".data", ".pth"))
+    }
+    return tuple(sorted(tops))
+
+
+def _distribution_digests(installed: Sequence[_Installed]) -> tuple[tuple[str, str], ...]:
+    """Pure: for each top-level module name of an installed distribution, the digest of the identities of the distributions that own it or its `-stubs`
+    package, together with the distributions they require (transitively -- the types of a distribution may come from the ones it requires). A requirement that
+    is not installed adds nothing (an extra, or a marker for another platform)."""
+    by_key = {dist.key: dist for found in installed for dist in found.distributions}
+    owners: dict[str, set[str]] = {}
+    for dist in by_key.values():
+        for top in dist.tops:
+            owners.setdefault(top.removesuffix("-stubs"), set()).add(dist.key)
+
+    def closure(keys: Iterable[str]) -> frozenset[str]:
+        seen: set[str] = set()
+        pending = list(keys)
+        while pending:
+            key = pending.pop()
+            if key in seen or key not in by_key:
+                continue
+            seen.add(key)  # noqa: DOEFF007 - the walk keeps its own visited set
+            pending.extend(by_key[key].requires)  # noqa: DOEFF007 - the walk keeps its own work list
+        return frozenset(seen)
+
+    return tuple(
+        (top, _digest(sorted(by_key[key].identity for key in closure(keys))))
+        for top, keys in sorted(owners.items())
+    )
 
 
 def _listed(place: Path, name: str) -> tuple[str, ...]:
@@ -1468,6 +1699,8 @@ class InputGraph:
         self._mut_expanded: dict[_Node, _Expanded] = {}
         self._mut_deep: dict[_Node, str] = {}
         self._mut_markers: dict[str, str] = {}
+        self._distributions = dict(environment.distributions)
+        self._mut_roots: dict[str, tuple[_Node, ...]] = {}
 
     def flush_cache(self) -> None:
         """Persist any newly parsed module_facts entries to cache_dir and close the DB handle."""
@@ -1626,9 +1859,12 @@ class InputGraph:
         if not target.module:
             return ()
         dirs = dict.fromkeys((*self._global_dirs, *self._local_dirs(directory)))
-        return tuple(
+        found = tuple(
             dict.fromkeys(c for d in dirs for c in self._in_dir(d, target.module, stubs=True))
         )
+        top = target.module.split(".", 1)[0]
+        installed = self._distributions.get(top)
+        return found if installed is None else (*found, Candidate(f"site:{top}", f"dist:{installed}"))
 
     def _submodule(self, resolution: Resolution, name: str) -> Resolution:
         """The resolution of a module (name) under a resolved package (under the package directory and the directory with __init__): where to look when a name is not in the module."""
@@ -1892,8 +2128,64 @@ class InputGraph:
                 for target in (*imported, *scan.stars)
             }
         )
-        deep = sorted({self._deep(node) for node in dict.fromkeys((*used, *named, *stars))})
+        roots = tuple(dict.fromkeys((*used, *named, *stars)))
+        self._mut_roots[path] = roots
+        deep = sorted({self._deep(node) for node in roots})
         return _digest(("target", self._environment.fingerprint, own, *resolutions, "→", *deep))
+
+    def modules_reached(self, sources: Iterable[Path]) -> frozenset[str]:
+        """The modules whose declarations pyright resolves to check the files `sources` together (the module files and installed distributions of every node
+        reachable from the files' used names -- header comment "groups"). Files whose inputs were not built in this run reach nothing. Spelled relative to
+        the root, or with the place marks outside it."""
+        pending = [node for source in sources for node in self._mut_roots.get(str(source), ())]
+        seen: set[_Node] = set()
+        modules: set[str] = set()
+        while pending:
+            node = pending.pop()
+            if node in seen:
+                continue
+            seen.add(node)  # noqa: DOEFF007 - the walk keeps its own visited set
+            modules.update(  # noqa: DOEFF007 - the walk collects into its own set
+                self._environment.places.spell(candidate.path).removeprefix("@root/")
+                for candidate in node.resolution
+                if candidate.kind in ("pyi", "py", "hy") or candidate.kind.startswith("dist:")
+            )
+            pending.extend(self._expand(node).successors)  # noqa: DOEFF007 - the walk keeps its own work list
+        return frozenset(modules)
+
+
+@dataclass(frozen=True)
+class GroupReach:
+    """How often one run resolves the same modules again: groups = the number of pyright processes; resolutions = the sum over groups of the modules each
+    resolves; distinct = the modules resolved at least once; repeated = the most repeated modules and the number of groups resolving each."""
+
+    groups: int
+    resolutions: int
+    distinct: int
+    repeated: tuple[tuple[str, int], ...]
+
+    def line(self, group_size: int) -> str:
+        """The one line for people (printed to standard error before the groups are checked)."""
+        shown = ", ".join(f"{module} ({count} groups)" for module, count in self.repeated) or "none"
+        return (
+            f"carry groups: {self.groups} groups of up to {group_size} .hy files; modules resolved {self.resolutions} times for {self.distinct}"
+            f" distinct modules -- resolved again in another group: {self.resolutions - self.distinct}; most repeated: {shown}"
+        )
+
+
+#: The number of most repeated modules a GroupReach names.
+REPEATED_SHOWN = 5
+
+
+def group_reach(reached: Sequence[frozenset[str]]) -> GroupReach:
+    """Pure: count the modules the groups of one run resolve (reached = the modules of each group: InputGraph.modules_reached)."""
+    counts = Counter(module for modules in reached for module in modules)
+    repeated = tuple(
+        (module, count)
+        for module, count in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))[:REPEATED_SHOWN]
+        if count > 1
+    )
+    return GroupReach(len(reached), sum(len(modules) for modules in reached), len(counts), repeated)
 
 
 def _ancestors(directory: str, stop: str) -> Iterator[str]:

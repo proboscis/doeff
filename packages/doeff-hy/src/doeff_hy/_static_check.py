@@ -129,10 +129,12 @@ from doeff_hy._static_carry import (
     FileRows,
     InputGraph,
     carry_text,
+    group_reach,
     next_record,
     own_digest,
     places_of,
     plan_carry,
+    plan_line,
     probe_environment,
     read_carry,
     semantics_digest,
@@ -1669,6 +1671,9 @@ def run_carried(
     plan = plan_carry(previous, environment.fingerprint, inputs, refresh_runs)
     chosen = plan.checked_paths
     to_check = [source for source in targets if str(source.relative_to(root)) in chosen]
+    # Before any file goes to pyright: how many and why (a run that checks everything names its reason even if it is cut off in the first group).
+    print(f"doeff-hy-check: {plan_line(plan, len(inputs), previous, environment.parts)}", file=sys.stderr, flush=True)
+    parts = environment.parts
     diagnostics: list[Diagnostic] = []
     notes: list[str] = []
     done: set[str] = set()
@@ -1681,6 +1686,8 @@ def run_carried(
         ]
     else:
         groups = carry_groups(to_check, group_size)
+        reach = group_reach([graph.modules_reached(group) for group in groups])
+        print(f"doeff-hy-check: {reach.line(group_size if len(groups) > 1 else len(to_check))}", file=sys.stderr, flush=True)
         for index, group in enumerate(groups):
             try:
                 part = run_pyright(
@@ -1689,7 +1696,7 @@ def run_carried(
             except _DeadlineExceeded:
                 if done or plan.carried:
                     partial, partial_summary = next_record(
-                        plan, environment.fingerprint, inputs, _rows_by_path(diagnostics), frozenset(done)
+                        plan, environment.fingerprint, inputs, _rows_by_path(diagnostics), frozenset(done), parts
                     )
                     _keep_carry(carry, carry_text(partial, partial_summary))
                 raise
@@ -1699,11 +1706,11 @@ def run_carried(
             if index < len(groups) - 1:
                 # The intermediate per-group document (head note "per-group rewriting" in _static_carry) — even if the user cuts it off by time, the groups already checked remain for the next run.
                 partial, partial_summary = next_record(
-                    plan, environment.fingerprint, inputs, _rows_by_path(diagnostics), frozenset(done)
+                    plan, environment.fingerprint, inputs, _rows_by_path(diagnostics), frozenset(done), parts
                 )
                 _keep_carry(carry, carry_text(partial, partial_summary))
     checked = Checked(diagnostics, notes)
-    record, summary = next_record(plan, environment.fingerprint, inputs, _rows_by_path(checked.diagnostics))
+    record, summary = next_record(plan, environment.fingerprint, inputs, _rows_by_path(checked.diagnostics), None, parts)
     _keep_carry(carry, carry_text(record, summary))
     print(f"doeff-hy-check: {summary.line()}", file=sys.stderr)
     carried = [

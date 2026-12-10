@@ -691,6 +691,77 @@ def test_an_unreadable_carry_file_checks_everything_and_is_replaced(
     assert read_carry(carry) is not None
 
 
+def _plan_lines(err: str) -> list[str]:
+    return [line for line in err.splitlines() if line.startswith("doeff-hy-check: carry plan")]
+
+
+def test_a_run_that_checks_everything_names_the_reason_and_count_before_pyright(
+    entry: Path, tmp_path: Path
+) -> None:
+    """Every way into checking everything -- no carry file, an unreadable one, a changed fingerprint -- prints the reason and the number of files before any file
+    goes to pyright (pyright fails here at once, and the line is still there). A run with a usable carry prints its counts by reason instead."""
+    log = tmp_path / "pyright.log"
+    pyright = _fake_pyright(tmp_path, log)
+    failing = tmp_path / "failing-pyright"
+    failing.write_text(
+        f'#!/bin/sh\n[ "$1" = --version ] && exec {shlex.quote(str(pyright))} "$@"\necho broken; exit 3\n', encoding="utf-8"
+    )
+    failing.chmod(0o755)
+    carry = tmp_path / "carry.json"
+    code, _, err = _run(entry, "--pyright", str(failing), "--carry", str(carry), "--carry-refresh-runs", "0")
+    assert code == 2
+    assert _plan_lines(err) == [
+        "doeff-hy-check: carry plan (run 1): checking 4 of 4 .hy files -- everything, reason absent: no carry file from a previous run"
+    ]
+    carry.write_text("{ broken", encoding="utf-8")
+    _, _, err = _run(entry, "--pyright", str(failing), "--carry", str(carry), "--carry-refresh-runs", "0")
+    (line,) = _plan_lines(err)
+    assert line.startswith(
+        "doeff-hy-check: carry plan (run 1): checking 4 of 4 .hy files -- everything, reason unreadable: the carry file is unreadable"
+    )
+    carry.unlink()
+    _run(entry, "--pyright", str(pyright), "--carry", str(carry), "--carry-refresh-runs", "0")
+    assert json.loads(carry.read_text(encoding="utf-8"))["parts"]["pyright"]
+    newer = tmp_path / "newer-pyright"
+    newer.write_text(
+        f'#!/bin/sh\nif [ "$1" = --version ]; then echo "pyright 1.1.999"; exit 0; fi\nexec {shlex.quote(str(failing))} "$@"\n',
+        encoding="utf-8",
+    )
+    newer.chmod(0o755)
+    code, _, err = _run(entry, "--pyright", str(newer), "--carry", str(carry), "--carry-refresh-runs", "0")
+    assert code == 2
+    assert _plan_lines(err) == [
+        "doeff-hy-check: carry plan (run 2): checking 4 of 4 .hy files -- everything, reason environment: the environment fingerprint changed in: pyright"
+    ]
+    base = entry / "pkg" / "base.hy"
+    base.write_text(base.read_text(encoding="utf-8").replace("(len text))", "(len (.strip text)))"), encoding="utf-8")
+    _, _, err = _run(entry, "--pyright", str(pyright), "--carry", str(carry), "--carry-refresh-runs", "0")
+    assert _plan_lines(err) == [
+        "doeff-hy-check: carry plan (run 2): checking 1 of 4 .hy files (reasons: changed 1), carrying 3"
+    ]
+
+
+def _resolved_again(err: str) -> int:
+    (line,) = [line for line in err.splitlines() if line.startswith("doeff-hy-check: carry groups")]
+    return int(line.split("resolved again in another group: ", 1)[1].split(";", 1)[0])
+
+
+def test_the_groups_line_counts_modules_resolved_again_across_groups(entry: Path, tmp_path: Path) -> None:
+    """Each group is a fresh pyright that resolves the modules its files reach again: the groups line counts those repeats before the groups run. Checking every
+    file one per group resolves the shared modules again in each group; checking only the changed file resolves nothing again."""
+    log = tmp_path / "pyright.log"
+    pyright = _fake_pyright(tmp_path, log)
+    carry = tmp_path / "carry.json"
+    common = ("--pyright", str(pyright), "--carry", str(carry), "--carry-refresh-runs", "0", "--carry-group", "1")
+    _, _, err = _run(entry, *common)
+    full = _resolved_again(err)
+    assert full >= 1, err
+    base = entry / "pkg" / "base.hy"
+    base.write_text(base.read_text(encoding="utf-8").replace("(len text))", "(len (.strip text)))"), encoding="utf-8")
+    _, _, err = _run(entry, *common)
+    assert _resolved_again(err) == 0 < full
+
+
 # --- Real pyright --------------------------------------------------------------------------------------------------------
 
 
