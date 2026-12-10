@@ -11,6 +11,7 @@ checkouts with other contents keep their answers side by side.
 """
 
 import contextlib
+import dataclasses
 import functools
 import importlib
 import importlib.metadata
@@ -558,10 +559,12 @@ def install(
     direct_url: str | None = None,
     listed: tuple[str, ...] | None = None,
     record: bool = True,
+    scripts: dict[str, str] | None = None,
 ) -> Path:
     """Install ``files`` into ``site`` as the distribution ``name`` would be: the files, a
     ``.dist-info`` with METADATA and (``record``) a RECORD listing ``listed`` (default: every file)
-    and itself, and ``direct_url.json`` when given. The RECORD's path."""
+    and itself, and ``direct_url.json`` when given. ``scripts`` (name → the hash its RECORD row
+    holds) are console scripts outside the site directory (``../../../bin/<name>``). The RECORD's path."""
     dist_info = site / f"{name}-{version}.dist-info"
     dist_info.mkdir()
     (dist_info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n", encoding="utf-8")
@@ -573,6 +576,7 @@ def install(
     if direct_url is not None:
         (dist_info / "direct_url.json").write_text(direct_url, encoding="utf-8")
         rows.append(f"{dist_info.name}/direct_url.json,,")
+    rows += [f"../../../bin/{script},sha256={digest},42" for script, digest in (scripts or {}).items()]
     rows += [f"{dist_info.name}/METADATA,,", f"{dist_info.name}/RECORD,,"]
     if record:
         (dist_info / "RECORD").write_text("\n".join(rows) + "\n", encoding="utf-8")
@@ -646,6 +650,7 @@ def test_a_rewritten_record_analyzes_again_and_an_unchanged_one_is_not_read(
     rc.cached_result(IDENTITY, analysis)
     with monkeypatch.context() as patched:
         patched.setattr(rc, "_digest", no_reading)
+        patched.setattr(rc, "_record_digest", no_reading)
         patched.setattr(rc, "_record_rows", no_record_reading)
         rc.cached_result(IDENTITY, analysis)
     assert analysis.runs == 1
@@ -753,6 +758,111 @@ def test_the_installs_of_a_site_directory_are_read_once_a_process(
     rc.cached_result(("test.second", *IDENTITY), Counting("result_key_job"))
     rc.cached_result(("test.second", *IDENTITY), Counting("result_key_job"))
     assert len(read) == 1
+
+
+# --- A RECORD's rows outside the site directory do not name the entry ---
+# A console script's row (``../../../bin/pytest,sha256=…``) hashes a file whose first line is the
+# venv's own path (``#!/<venv>/bin/python``): the same wheels in a venv at another path wrote another
+# RECORD, and an entry another Pod or conversation stored under the first path was never found.
+
+
+def record_of_another_venv(tmp_path: Path, venv: str, scripts: dict[str, str]) -> Path:
+    """The RECORD of the same wheel installed in the site directory of another venv (at another path)."""
+    other = tmp_path / venv / "site"
+    other.mkdir(parents=True)
+    return install(other, WHEEL_FILES, scripts=scripts)
+
+
+def entry_name_with(entry: rc._Entry[object], record: Path) -> str:
+    """The name ``entry`` would have if its wheel's RECORD were ``record`` (another venv's)."""
+    status = rc._stat_of(str(record))
+    assert status is not None
+    digest = rc._record_digest(status)
+    assert digest is not None
+    moved = tuple(
+        dataclasses.replace(each, sha256=digest, stat=status) if each.name == WHEEL else each
+        for each in entry.installed
+    )
+    return rc._entry_name(entry.material, moved)
+
+
+def test_venvs_that_differ_only_in_their_scripts_name_an_entry_alike(
+    cache_dir: Path, modules: Path, site: Path, tmp_path: Path
+) -> None:
+    install(site, WHEEL_FILES, scripts={"result_key_tool": "first-venv-shebang"})
+    job_using_the_wheel(modules)
+    importlib.import_module("result_key_job")
+    rc.cached_result(IDENTITY, Counting("result_key_job"))
+    entry = stored(cache_dir)
+    other = record_of_another_venv(tmp_path, "other_venv", {"result_key_tool": "second-venv-shebang"})
+    assert "second-venv-shebang" in other.read_text(encoding="utf-8")
+    assert entry_name_with(entry, other) == rc._entry_name(entry.material, entry.installed)
+
+
+def test_a_file_changed_inside_the_site_directory_names_another_entry(
+    cache_dir: Path, modules: Path, site: Path, tmp_path: Path
+) -> None:
+    install(site, WHEEL_FILES, scripts={"result_key_tool": "first-venv-shebang"})
+    job_using_the_wheel(modules)
+    importlib.import_module("result_key_job")
+    rc.cached_result(IDENTITY, Counting("result_key_job"))
+    entry = stored(cache_dir)
+    here = rc._entry_name(entry.material, entry.installed)
+    other = record_of_another_venv(tmp_path, "other_venv", {"result_key_tool": "first-venv-shebang"})
+    assert entry_name_with(entry, other) == here  # control: the same wheel names the same entry
+    text = other.read_text(encoding="utf-8")
+    other.write_text(text.replace(f"{WHEEL}/inner.py,sha256=x", f"{WHEEL}/inner.py,sha256=y"), encoding="utf-8")
+    assert entry_name_with(entry, other) != here
+
+
+def test_a_rewritten_script_row_reuses_the_answer_and_a_rewritten_module_row_does_not(
+    cache_dir: Path, modules: Path, site: Path
+) -> None:
+    record = install(site, WHEEL_FILES, scripts={"result_key_tool": "first-venv-shebang"})
+    job_using_the_wheel(modules)
+    importlib.import_module("result_key_job")
+    analysis = Counting("result_key_job")
+    rc.cached_result(IDENTITY, analysis)
+    text = record.read_text(encoding="utf-8")
+    record.write_text(text.replace("first-venv-shebang", "second-venv-shebang"), encoding="utf-8")
+    rc.cached_result(IDENTITY, analysis)
+    assert analysis.runs == 1
+    record.write_text(text.replace(f"{WHEEL}/inner.py,sha256=x", f"{WHEEL}/inner.py,sha256=y"), encoding="utf-8")
+    rc.cached_result(IDENTITY, analysis)
+    assert analysis.runs == 2
+
+
+def test_a_record_that_cannot_be_read_is_never_stored_under_another_venvs_answer(
+    cache_dir: Path, modules: Path, site: Path
+) -> None:
+    record = install(site, WHEEL_FILES)
+    job_using_the_wheel(modules)
+    importlib.import_module("result_key_job")
+    analysis = Counting("result_key_job")
+    rc.cached_result(IDENTITY, analysis)
+    assert analysis.runs == 1
+    record.write_bytes(b"\xff\xfe not utf-8\n")
+    rc.cached_result(IDENTITY, analysis)
+    rc.cached_result(IDENTITY, analysis)
+    assert analysis.runs == 3
+    assert rc._record_digest(rc._stat_of(str(record))) is None
+
+
+def test_a_record_of_rows_outside_the_site_directory_only_lists_no_module(
+    cache_dir: Path, modules: Path, site: Path
+) -> None:
+    """Nothing but ``../`` rows (and the RECORD itself) keeps the answer from pinning the wheel: its
+    modules are keyed one by one, and a changed byte of one analyzes again."""
+    install(site, WHEEL_FILES, listed=(), scripts={"result_key_tool": "x"})
+    job_using_the_wheel(modules)
+    importlib.import_module("result_key_job")
+    analysis = Counting("result_key_job")
+    rc.cached_result(IDENTITY, analysis)
+    assert f"{WHEEL}.inner" in keyed_modules(stored(cache_dir))
+    inner = site / WHEEL / "inner.py"
+    inner.write_text(inner.read_text(encoding="utf-8").replace("return 1", "return 2"), encoding="utf-8")
+    rc.cached_result(IDENTITY, analysis)
+    assert analysis.runs == 2
 
 
 def test_a_site_packages_inside_the_standard_library_is_not_the_standard_library() -> None:

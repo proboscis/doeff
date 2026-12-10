@@ -113,8 +113,10 @@ T = TypeVar("T")
 # v4: the files are those of the modules the answer depends on, not every loaded module.
 # v5: a module of an installed (not editable) distribution counts as its distribution's RECORD, and a
 #     standard module as the Python version; the following stops at them.
+# v6: a RECORD is digested without its rows outside the site directory (``../`` — console scripts,
+#     data; their shebang holds the venv's path), so the same wheels in another venv name the same entry.
 # Entries of an older shape have another key and are never read (nothing deletes them).
-_FORMAT = "v5"
+_FORMAT = "v6"
 
 # The answers one identity keeps — one per content its analysis was computed under (checkouts at
 # different commits running the same test).
@@ -685,9 +687,9 @@ def _installed(owned: Mapping[str, _Owned]) -> tuple[_Installed, ...] | None:
     )
     if len(found) != len(first):
         return None
-    _read_ahead(tuple(each.stat for each in found))
+    _read_ahead(tuple(each.stat for each in found), record=True)
     installed = tuple(
-        dataclasses.replace(each, sha256=digest) for each in found if (digest := _digest(each.stat)) is not None
+        dataclasses.replace(each, sha256=digest) for each in found if (digest := _record_digest(each.stat)) is not None
     )
     return tuple(sorted(installed, key=lambda each: each.record)) if len(installed) == len(found) else None
 
@@ -715,11 +717,13 @@ def _current_installed(installed: tuple[_Installed, ...]) -> tuple[_Installed, .
     statuses = tuple(status for status in found if status is not None)
     if len(statuses) != len(installed):
         return None
-    _read_ahead(tuple(status for stored, status in zip(installed, statuses, strict=True) if status != stored.stat))
+    _read_ahead(
+        tuple(status for stored, status in zip(installed, statuses, strict=True) if status != stored.stat), record=True
+    )
     current = tuple(
         stored if status == stored.stat else dataclasses.replace(stored, stat=status)
         for stored, status in zip(installed, statuses, strict=True)
-        if status == stored.stat or _digest(status) == stored.sha256
+        if status == stored.stat or _record_digest(status) == stored.sha256
     )
     return current if len(current) == len(installed) else None
 
@@ -1009,14 +1013,15 @@ _DIGESTS: dict[_Stat, str] = {}
 _READERS = 32
 
 
-def _read_ahead(statuses: tuple[_Stat, ...]) -> None:
+def _read_ahead(statuses: tuple[_Stat, ...], *, record: bool = False) -> None:
     """Read the files whose digest this process does not know yet side by side, so that ``_digest``
-    answers from its cache."""
-    unread = tuple(status for status in statuses if status not in _DIGESTS)
+    (``_record_digest`` for RECORDs) answers from its cache."""
+    known = _RECORD_DIGESTS if record else _DIGESTS
+    unread = tuple(status for status in statuses if status not in known)
     if not unread:
         return
     with ThreadPoolExecutor(max_workers=_READERS) as pool:
-        tuple(pool.map(_digest, unread))
+        tuple(pool.map(_record_digest if record else _digest, unread))
 
 
 def _digest(status: _Stat) -> str | None:
@@ -1030,6 +1035,31 @@ def _digest(status: _Stat) -> str | None:
     except OSError:
         return None
     _DIGESTS[status] = digest
+    return digest
+
+
+_RECORD_DIGESTS: dict[_Stat, str] = {}
+
+
+def _record_digest(status: _Stat) -> str | None:
+    """The sha256 of a RECORD's rows inside its site directory (None when it cannot be read or parsed).
+
+    A row that starts with ``../`` (or ``/``) names a file outside the site directory — a console
+    script, data — and an installer writes the venv's own path into such a script (its shebang), so
+    its hash differs between venvs holding the same wheels. No module the analysis reads is among
+    them (``_listed_files`` drops them too). The rows are compared as a set of fields, so a RECORD
+    another installer ordered or quoted differently digests alike."""
+    known = _RECORD_DIGESTS.get(status)
+    if known is not None:
+        return known
+    try:
+        with open(status.path, encoding="utf-8", newline="") as handle:
+            rows = [tuple(row) for row in csv.reader(handle) if row]
+    except (OSError, UnicodeDecodeError, csv.Error):
+        return None
+    inside = sorted(row for row in rows if not row[0].startswith(("../", "/")))
+    digest = hashlib.sha256(json.dumps(inside, separators=(",", ":")).encode("utf-8")).hexdigest()
+    _RECORD_DIGESTS[status] = digest
     return digest
 
 
