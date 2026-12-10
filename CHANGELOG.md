@@ -4,6 +4,13 @@
 
 ### Added
 
+- **doeff-core-effects:** `run_apart_scheduled()` makes a handler that runs a program on another thread under a
+  scheduler of its own. `run_apart` sends every effect back, so the tasks a program spawns run in the firing run; here
+  the program's tasks and everything its own handlers answer stay on the other thread, and only an effect that gets
+  past them is answered at the site where the handler is applied — each by a task of its own, so a long answer holds up
+  only the task that asked. Cancelling the firing task cancels the program and keeps answering until it has unwound.
+  The effect `RunOutside(program)` runs a program at that site on purpose (to wait for or complete a promise of the
+  firing run). `holds_virtual_clock=True` keeps a virtual clock still while the program can take a step.
 - **doeff-hy, doeff-hy-pytest:** test tiers. `deftest` takes `:tier` (`"small"`, `"medium"` or `"large"`) and marks the
   test `tier_<tier>`; any other value is refused at expansion. The plugin gives every test a tier: its own tier mark,
   else the tier its marks map to in the ini setting `doeff_tier_by_marker` (e.g. `real_world=medium`), else

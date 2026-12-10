@@ -123,7 +123,9 @@ if TYPE_CHECKING:
         aiohttp_ws_link_handler as aiohttp_ws_link_handler,
     )
     from doeff_core_effects._apart_call import ApartClosed as ApartClosed
+    from doeff_core_effects._apart_call import RunOutside as RunOutside
     from doeff_core_effects._apart_call import run_apart as run_apart
+    from doeff_core_effects._apart_call import run_apart_scheduled as run_apart_scheduled
     from doeff_core_effects._cache import cache as cache
     from doeff_core_effects._cache_effects import CacheDelete as CacheDelete
     from doeff_core_effects._cache_effects import CacheDeleteEffect as CacheDeleteEffect
@@ -597,7 +599,9 @@ _LAZY_EXPORTS = {
     "scripted_freeze_handler": "doeff_core_effects._scripted_freeze",
     "CollectAndFreeze": "doeff_core_effects._heap_effects",
     "ApartClosed": "doeff_core_effects._apart_call",
+    "RunOutside": "doeff_core_effects._apart_call",
     "run_apart": "doeff_core_effects._apart_call",
+    "run_apart_scheduled": "doeff_core_effects._apart_call",
     "inline_compute_handler": "doeff_core_effects._inline_compute",
     "Compute": "doeff_core_effects._compute_effects",
     "ComputeFailed": "doeff_core_effects._compute_effects",
