@@ -3,7 +3,7 @@
 The reader (``program_effects``) follows a few definitions of each module it reaches. What it derives from
 a definition — the defs nested in it, their body nodes, body facts and dispatch reading — is most of what an
 analysis pays once the tree is read (#1590), so it is kept on disk, one chunk per top-level definition
-(``program_effects._Chunk``). This module keeps them: where they lie, how they are written, read and checked,
+(``chunk_build._Chunk``). This module keeps them: where they lie, how they are written, read and checked,
 and when one is built. What a chunk holds is the reader's (``_ChunkReader``): this module imports no rule of
 reading.
 
@@ -12,8 +12,8 @@ when the module is reached: building every definition of every module reached wa
 analysis (``_derived`` 46.0 s and 83.6 s of the two closure tests' cold runs,
 while the analysis followed 50 % and 63 % of the chunks).
 
-An entry is a directory per set of macros used (``_entry_name``) in the place of the source and the reader
-(``_TreeKey``): ``index.pickle`` holds the record of the macros and the top-level index (``_TopLevelIndex``),
+An entry is a directory per set of macros used (``_entry_name``) in the place of the source and the code
+chunks are built with (``_TreeKey`` — ``_chunk_digest``): ``index.pickle`` holds the record of the macros and the top-level index (``_TopLevelIndex``),
 and ``<number>.pickle`` holds one chunk. Each file is written to a temporary file and renamed, so a reader
 sees a file whole or not at all; two processes that build the same chunk write the same value from the same
 inputs, so no lock is needed. An unreadable chunk file is built again on its own; an unreadable index is
@@ -25,12 +25,14 @@ import contextlib
 import functools
 import hashlib
 import os
+import importlib.util
 import pickle
+import sys
 import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from doeff_effect_analyzer import _env_places as env_places
 from doeff_effect_analyzer._hy_expansion import (
@@ -63,7 +65,9 @@ if TYPE_CHECKING:
 # blind A).
 # v11: an entry is a directory — the top-level index, and each chunk in a file of its own, built
 # when the reader first asks for it.
-_TREE_KEY_FORMAT = "v11"
+# v12: the key names the code chunks are built with (_chunk_digest — chunk_build and what it imports),
+# not every file of the package: a change of the reader that builds no chunk keeps them.
+_TREE_KEY_FORMAT = "v12"
 
 _INDEX = "index.pickle"
 
@@ -75,16 +79,16 @@ _UNREADABLE = (OSError, pickle.UnpicklingError, EOFError, AttributeError, Import
 @dataclass(frozen=True)
 class _TreeKey:
     """What the place of what this reader derives from an expanded tree is a function of: what the
-    tree is a function of (``_ExpansionKey`` — the source's content, never its path), and the
-    reader's source, which builds the derived values (``_reader_digest`` — #2973). The macros used
-    name the entry within the place (``_entry_name``), as in the expansion's place."""
+    tree is a function of (``_ExpansionKey`` — the source's content, never its path), and the code
+    that builds the chunks (``_chunk_digest`` — #2973). The macros used name the entry within the
+    place (``_entry_name``), as in the expansion's place."""
 
     expansion: _ExpansionKey
-    reader: str
+    chunks: str
 
     def place(self, directory: Path) -> Path:
         """The directory of this source's entries: the digest of every field, so any change misses."""
-        text = "\n".join([_TREE_KEY_FORMAT, self.expansion.text(), self.reader])
+        text = "\n".join([_TREE_KEY_FORMAT, self.expansion.text(), self.chunks])
         return directory / hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
@@ -102,7 +106,7 @@ def _hy_cache_dir() -> Path | None:
 def _tree_key(source: str, module_name: str) -> _TreeKey:
     """The key of the place of what this reader derives from the trees ``source`` expands to as
     ``module_name`` (see ``_TreeKey``)."""
-    return _TreeKey(expansion=_expansion_key(source, module_name), reader=_reader_digest())
+    return _TreeKey(expansion=_expansion_key(source, module_name), chunks=_chunk_digest())
 
 
 def _hy_cache_place(source: str, module_name: str) -> Path | None:
@@ -114,18 +118,139 @@ def _hy_cache_place(source: str, module_name: str) -> Path | None:
     return _tree_key(source, module_name).place(directory)
 
 
+# The module whose code builds the chunks (``chunk_build._derive_chunk``); the key names it and the modules it
+# imports, found from its source.
+_CHUNK_BUILDER = "_chunk_build"
+
+
+class ChunkDigestError(RuntimeError):
+    """The closure of the code chunks are built with cannot be found: a file of it cannot be read or parsed,
+    an import cannot be followed (a dynamic import, a relative import out of the package) or a module
+    outside the package has no source file. Raised rather than keying the chunks on something narrower or
+    wider: a key that misses a module of the closure would read chunks an older builder made."""
+
+
+@dataclass(frozen=True)
+class _ClosureFile:
+    """One file of the closure of the chunk builder: a module of this package by its file name, or a
+    module outside it (not of the standard library) by its module name — whose source is named but whose
+    own imports are not followed."""
+
+    name: str
+    sha256: str
+
+
 @functools.cache
-def _reader_digest() -> str:
-    """The digest of the reader's source: every Python file of this package, each by its name and
-    content. What is stored with a tree (the chunks — ``program_effects._derive_chunk``) is built by the
-    reader's code, so an entry written by another version of it — another shape of a fact — is never read
-    by this one; the tree itself is read again from the expansion's store (``hy_expansion``), which does
-    not name it. The whole package and not one file alone, so that code the chunks are built with may
-    move to another of its modules (a helper split into a module of its own and changed there read the
-    older facts); that it stays in this package is kept by a test."""
-    files = sorted(Path(__file__).parent.glob("*.py"))
-    text = "\n".join(f"{file.name}={hashlib.sha256(file.read_bytes()).hexdigest()}" for file in files)
-    return f"reader={hashlib.sha256(text.encode('utf-8')).hexdigest()}"
+def _chunk_digest() -> str:
+    """The digest of the code chunks are built with: ``chunk_build`` and every module of this package it
+    imports, at its top or inside a function, absolutely or relatively — followed — and each module
+    outside the package and the standard library one of them imports (by its source, not followed further).
+    Each file by its name and content, never its path, so another checkout of the same version reads the
+    same chunks. Raises ``ChunkDigestError`` when the closure cannot be found."""
+    files = _builder_closure(Path(__file__).parent, _CHUNK_BUILDER)
+    text = "\n".join(f"{file.name}={file.sha256}" for file in files)
+    return f"chunks={hashlib.sha256(text.encode('utf-8')).hexdigest()}"
+
+
+def _builder_closure(package_dir: Path, start: str) -> tuple[_ClosureFile, ...]:
+    """The files of ``start`` (a module of the package in ``package_dir``) and of what it imports, sorted
+    by name (``_chunk_digest``)."""
+    package = package_dir.name
+    found: dict[str, _ClosureFile] = {}
+    outside: set[str] = set()
+    pending = [start]
+    while pending:
+        module = pending.pop()
+        name = f"{module}.py"
+        if name in found:
+            continue
+        source = _read_source(package_dir / name)
+        found[name] = _ClosureFile(name=name, sha256=hashlib.sha256(source).hexdigest())
+        for found_import in _imports_of(source, name, package):
+            imported = found_import.module
+            match found_import.kind:
+                case "module":
+                    pending.append(imported)
+                case "member":  # ``from package import x``: the module ``x``, or a name of ``__init__``
+                    pending.append(imported if (package_dir / f"{imported}.py").is_file() else "__init__")
+                case "outside":
+                    outside.add(imported)
+    for external in sorted(outside):
+        found[f"{external}@outside"] = _ClosureFile(
+            name=f"{external}@outside", sha256=hashlib.sha256(_outside_source(external)).hexdigest()
+        )
+    return tuple(found[name] for name in sorted(found))
+
+
+def _read_source(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError as error:
+        raise ChunkDigestError(f"the chunk builder's closure cannot read {path}: {error}") from error
+
+
+_ImportKind = Literal["module", "member", "outside", "stdlib"]
+
+
+@dataclass(frozen=True)
+class _Import:
+    """How one module a source imports is followed (``_imports_of``)."""
+
+    kind: _ImportKind
+    module: str
+
+
+def _imports_of(source: bytes, name: str, package: str) -> list[_Import]:
+    """What the module ``name`` of ``package`` imports, anywhere in its source (at its top or inside a
+    function): kind ``module`` for a module of the package, ``member`` for a name imported from the package
+    itself (``from package import x`` / ``from . import x`` — the module ``x`` when it is one, else a name of
+    ``__init__``), ``outside`` for a module outside the package and the standard library. A dynamic import or a relative import out of the package cannot be followed and raises."""
+    try:
+        tree = ast.parse(source, filename=name)
+    except (SyntaxError, ValueError) as error:
+        raise ChunkDigestError(f"the chunk builder's closure cannot parse {name}: {error}") from error
+    found: list[_Import] = []
+    for node in ast.walk(tree):
+        match node:
+            case ast.Import(names=aliases):
+                found.extend(_classified(alias.name, package) for alias in aliases)
+            case ast.ImportFrom(level=0, module=module, names=aliases) if module == package:
+                found.extend(_Import("member", alias.name) for alias in aliases)
+            case ast.ImportFrom(level=0, module=str(module)):
+                found.append(_classified(module, package))
+            case ast.ImportFrom(level=1, module=None, names=aliases):
+                found.extend(_Import("member", alias.name) for alias in aliases)
+            case ast.ImportFrom(level=1, module=str(module)):
+                found.append(_Import("module", module.split(".")[0]))
+            case ast.ImportFrom():
+                raise ChunkDigestError(f"{name}:{node.lineno}: a relative import out of the package cannot be followed")
+            case ast.Name(id="__import__") | ast.Attribute(attr="import_module"):
+                raise ChunkDigestError(f"{name}:{node.lineno}: a dynamic import cannot be followed")
+            case _:
+                pass
+    return [imported for imported in found if imported.kind != "stdlib"]
+
+
+def _classified(module: str, package: str) -> _Import:
+    """How an absolute import of ``module`` is followed: a module of ``package`` by its name in the package,
+    a module outside it by its name, the standard library not at all (the key does not name it)."""
+    top, _, rest = module.partition(".")
+    if top == package:
+        return _Import("module", rest.split(".")[0] if rest else "__init__")
+    if top in sys.stdlib_module_names or top == "__future__":
+        return _Import("stdlib", module)
+    return _Import("outside", module)
+
+
+def _outside_source(module: str) -> bytes:
+    """The source of ``module``, a module outside the package the chunk builder imports."""
+    try:
+        spec = importlib.util.find_spec(module)
+    except (ImportError, ValueError) as error:
+        raise ChunkDigestError(f"the chunk builder imports {module}, which cannot be found: {error}") from error
+    if spec is None or spec.origin is None or not spec.has_location:
+        raise ChunkDigestError(f"the chunk builder imports {module}, which has no source file")
+    return _read_source(Path(spec.origin))
 
 
 class _ChunkReader(Protocol):

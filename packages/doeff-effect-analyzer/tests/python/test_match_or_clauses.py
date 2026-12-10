@@ -1,7 +1,7 @@
 """Test that when a handler's ``match`` has a ``case`` in or form (``case A(...) | B(...):``), the analyzer reads each of its classes as answered by the same body.
 
 In doeff 88834a040 (L1806), doeff-events' ``subscribed_event_handler`` came to answer ``WaitForEvent`` and ``WaitForEvents`` with a single
-``case WaitForEventEffect(...) | WaitForEventsEffect(...):``. The analyzer's ``handler_effects._branches`` read only the single-class
+``case WaitForEventEffect(...) | WaitForEventsEffect(...):``. The analyzer's ``chunk_build._branches`` read only the single-class
 form (``ast.MatchClass``) and skipped the or form (``ast.MatchOr``), so the fact that this handler answers ``WaitForEventEffect`` was invisible to the
 analysis, and agora's closure tests (test_delivery_closure and 4 others) went red on the gap "WaitForEventEffect with no responder" (T3 pin,
 2026-10-07). This is a gap in an analyzer that cannot read valid Python, so the analyzer side is fixed to read the or form.

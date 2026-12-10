@@ -1654,8 +1654,19 @@ def open_session() -> "Session | None":
     trees = derived_cache._hy_cache_dir()
     if trees is None:
         return None
-    key = "\n".join([_FORMAT, sys.version, derived_cache._reader_digest(), _installed_digest()])
+    key = "\n".join([_FORMAT, sys.version, _analyzer_digest(), _installed_digest()])
     return Session(trees / "reads" / hashlib.sha256(key.encode("utf-8")).hexdigest()[:32])
+
+
+@functools.cache
+def _analyzer_digest() -> str:
+    """The digest of the analyzer's source: every Python file of this package, each by its name and
+    content (never its path). A summary is what the whole analysis answered — the readers, this store and
+    the result cache's closure (``_result_cache``) — so any change of the package names another store.
+    Not the chunks' key (``derived_cache._chunk_digest`` names the code chunks are built with alone)."""
+    files = sorted(Path(__file__).parent.glob("*.py"))
+    text = "\n".join(f"{file.name}={hashlib.sha256(file.read_bytes()).hexdigest()}" for file in files)
+    return f"analyzer={hashlib.sha256(text.encode('utf-8')).hexdigest()}"
 
 
 @functools.cache

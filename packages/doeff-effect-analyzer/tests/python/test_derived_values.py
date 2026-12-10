@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 from doeff_effect_analyzer import _body_walk as body_walk
+from doeff_effect_analyzer import _chunk_build as chunk_build
 from doeff_effect_analyzer import _handler_effects as handler_effects
 from doeff_effect_analyzer import _derived_cache as derived_cache
 from doeff_effect_analyzer import _program_effects as pe
@@ -139,10 +140,10 @@ def test_the_nodes_the_facts_are_read_from_are_every_node_that_binds() -> None:
             if type(node) in body_walk._BINDING_NODES and not (isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Store)):
                 continue
             asked += 1
-            assert pe._bound_names(node) == set(), (name, node)
-            assert pe._import_bindings(node) == {}, (name, node)
-            assert pe._assignments(node) == (), (name, node)
-            assert pe._unpacked_places(node) == (), (name, node)
+            assert chunk_build._bound_names(node) == set(), (name, node)
+            assert chunk_build._import_bindings(node) == {}, (name, node)
+            assert chunk_build._assignments(node) == (), (name, node)
+            assert chunk_build._unpacked_places(node) == (), (name, node)
             assert not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.For, ast.AsyncFor)), (name, node)
     assert asked > 50_000  # the corpus has what to ask (not a vacuous pass)
 
@@ -155,10 +156,10 @@ def test_a_stored_name_binds_itself_and_nothing_else() -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
                 asked += 1
-                assert pe._bound_names(node) == {node.id}, (name, node.id)
-                assert pe._import_bindings(node) == {}, (name, node.id)
-                assert pe._assignments(node) == (), (name, node.id)
-                assert pe._unpacked_places(node) == (), (name, node.id)
+                assert chunk_build._bound_names(node) == {node.id}, (name, node.id)
+                assert chunk_build._import_bindings(node) == {}, (name, node.id)
+                assert chunk_build._assignments(node) == (), (name, node.id)
+                assert chunk_build._unpacked_places(node) == (), (name, node.id)
     assert asked > 1_000  # the corpus has what to ask (not a vacuous pass)
 
 
@@ -192,9 +193,9 @@ def test_the_facts_read_from_the_gated_nodes_are_those_read_from_every_node() ->
     """The facts of every def and lambda of the corpus are the same whether the helpers are asked of the nodes of
     the gate only or of all of them (the facts hold the very nodes of the tree, so they compare by identity)."""
     trees = list(corpus())
-    gated = [[pe._read_body_facts(function) for function in functions_of(tree)] for _, tree in trees]
+    gated = [[chunk_build._read_body_facts(function) for function in functions_of(tree)] for _, tree in trees]
     with binding_gate(every_node_class()):
-        everything = [[pe._read_body_facts(function) for function in functions_of(tree)] for _, tree in trees]
+        everything = [[chunk_build._read_body_facts(function) for function in functions_of(tree)] for _, tree in trees]
     assert gated == everything
     assert sum(len(facts) for facts in gated) > 800
 
@@ -293,10 +294,10 @@ def test_no_reader_changes_its_answer_when_the_leaves_are_listed(monkeypatch: py
         body_walk._NODE_FIELDS.clear()
         body_walk._REVERSED_FIELDS.clear()
         body_walk._BODY_NODES.clear()
-        pe._BODY_FACTS.clear()
-        handler_effects._CLAUSE_FUNCTIONS.clear()
-        handler_effects._DISPATCHES.clear()
-        handler_effects._EFFECT_PARAMS.clear()
+        chunk_build._BODY_FACTS.clear()
+        chunk_build._CLAUSE_FUNCTIONS.clear()
+        chunk_build._DISPATCHES.clear()
+        chunk_build._EFFECT_PARAMS.clear()
         forget_kinds()
 
     lean = read()
@@ -312,9 +313,9 @@ def test_no_reader_changes_its_answer_when_the_leaves_are_listed(monkeypatch: py
     assert len(lean) > 100
 
 
-def chunks_of(tree: ast.Module) -> list[pe._Chunk]:
+def chunks_of(tree: ast.Module) -> list[chunk_build._Chunk]:
     """The chunk of every top-level definition of ``tree``, in the order they are numbered."""
-    return [pe._derive_chunk(root) for root in pe._TREE_READING.roots(tree)]
+    return [chunk_build._derive_chunk(root) for root in pe._TREE_READING.roots(tree)]
 
 
 def test_the_defs_nested_in_a_def_are_those_the_walk_of_the_chunk_finds() -> None:
@@ -323,7 +324,7 @@ def test_the_defs_nested_in_a_def_are_those_the_walk_of_the_chunk_finds() -> Non
     the whole tree (``_definitions_by_path``): the same paths, the same defs in the same order, each at the
     place the chunk says."""
     for name, tree in corpus():
-        index: dict[tuple[str, ...], list[tuple[pe._Chunk, pe._Definition]]] = {}
+        index: dict[tuple[str, ...], list[tuple[chunk_build._Chunk, chunk_build._Definition]]] = {}
         for chunk in chunks_of(tree):
             for path, entry in chunk.paths:
                 index.setdefault(path, []).append((chunk, entry))
@@ -337,8 +338,8 @@ def test_the_defs_nested_in_a_def_are_those_the_walk_of_the_chunk_finds() -> Non
                 assert found is node, (name, path)
                 assert entry.is_class == isinstance(node, ast.ClassDef)
                 if not entry.is_class:
-                    assert entry.lines == pe._definition_lines(node)
-                    assert entry.params == pe._definition_params(node)
+                    assert entry.lines == chunk_build._definition_lines(node)
+                    assert entry.params == chunk_build._definition_params(node)
 
 
 def test_a_chunk_holds_the_facts_and_the_body_nodes_of_every_def_the_index_names() -> None:
@@ -400,7 +401,7 @@ def test_the_defs_nested_in_a_def_come_in_the_breadth_first_order() -> None:
     for name, tree in corpus():
         for function in functions_of(tree):
             expected = nested_functions_breadth_first(function)
-            found = list(handler_effects._nested_functions(function))
+            found = list(chunk_build._nested_functions(function))
             assert len(found) == len(expected), name
             assert all(a is b for a, b in zip(found, expected, strict=True)), name
             several += len(expected) > 1
@@ -414,9 +415,9 @@ def effect_param_one_parameter_at_a_time(node: ast.AST) -> str | None:
         return None
     for param in positional:
         tests = (c.test for c in pe._body_nodes(node) if isinstance(c, (ast.If, ast.IfExp)))
-        if any(handler_effects._isinstance_target(test, param) is not None for test in tests):
+        if any(chunk_build._isinstance_target(test, param) is not None for test in tests):
             return param
-        if any(isinstance(c, ast.Match) and handler_effects._is_name(c.subject, param) for c in pe._body_nodes(node)):
+        if any(isinstance(c, ast.Match) and chunk_build._is_name(c.subject, param) for c in pe._body_nodes(node)):
             return param
     return None
 
@@ -428,7 +429,7 @@ def test_the_parameter_a_def_dispatches_on_is_the_one_each_parameter_asking_find
     dispatching = 0
     for name, tree in corpus():
         for function in functions_of(tree):
-            found = handler_effects._effect_param(function)
+            found = chunk_build._effect_param(function)
             assert found == effect_param_one_parameter_at_a_time(function), name
             dispatching += found is not None
     assert dispatching > 5

@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from doeff_effect_analyzer import _chunk_build as chunk_build
 from doeff_effect_analyzer import _handler_effects as handler_effects
 from doeff_effect_analyzer import _program_effects as pe
 
@@ -72,9 +73,9 @@ def corpus() -> Iterator[tuple[str, ast.Module]]:
 def forget() -> None:
     """Forget every per-process memo of what was derived from a def, as a new process starts."""
     pe._BODY_NODES.clear()
-    pe._BODY_FACTS.clear()
-    handler_effects._CLAUSE_FUNCTIONS.clear()
-    handler_effects._DISPATCHES.clear()
+    chunk_build._BODY_FACTS.clear()
+    chunk_build._CLAUSE_FUNCTIONS.clear()
+    chunk_build._DISPATCHES.clear()
     for memo in ("_EFFECT_PARAMS",):
         getattr(handler_effects, memo, {}).clear()
     body_walk = sys.modules.get("doeff_effect_analyzer._body_walk")
@@ -136,7 +137,7 @@ def test_a_chunk_walks_each_def_once_and_no_reader_lists_its_body_again(monkeypa
     defs = 0
     for _, tree in corpus():
         for root in pe._TREE_READING.roots(tree):
-            chunk = pe._derive_chunk(root)
+            chunk = chunk_build._derive_chunk(root)
             defs += len(chunk.body_nodes)
     forget()
     assert defs > 1_000  # the corpus has what to count (not a vacuous pass)
@@ -154,7 +155,7 @@ def test_a_nested_def_is_asked_its_dispatch_parameter_once(monkeypatch: pytest.M
     counts = counting(monkeypatch)
     tree = ast.parse(NESTED)
     (root,) = pe._TREE_READING.roots(tree)
-    chunk = pe._derive_chunk(root)
+    chunk = chunk_build._derive_chunk(root)
     forget()
     named = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
     assert [function.name for function, _ in chunk.dispatch.dispatches] == ["outer", "middle", "inner", "innermost"]
@@ -174,7 +175,7 @@ def test_a_body_lists_no_context_and_no_operator() -> None:
     listed = 0
     for name, tree in corpus():
         for root in pe._TREE_READING.roots(tree):
-            chunk = pe._derive_chunk(root)
+            chunk = chunk_build._derive_chunk(root)
             for function, nodes in chunk.body_nodes:
                 assert not [node for node in nodes if isinstance(node, LEAVES)], (name, getattr(function, "name", "<lambda>"))
                 assert not [node for node in pe._body_nodes(function) if isinstance(node, LEAVES)], name
@@ -189,23 +190,23 @@ def test_a_def_read_from_a_chunk_is_sorted_once_and_not_walked(monkeypatch: pyte
     on the def the walk listed."""
     from doeff_effect_analyzer import _body_walk as body_walk
 
-    def answers(chunk: pe._Chunk) -> list[object]:
+    def answers(chunk: chunk_build._Chunk) -> list[object]:
         found = []
         for function, _ in chunk.body_nodes:
-            facts = pe._read_body_facts(function)
+            facts = chunk_build._read_body_facts(function)
             found.append(
                 (
-                    [ast.dump(node) for node in pe._members_of(function)],
+                    [ast.dump(node) for node in chunk_build._members_of(function)],
                     sorted(facts.names),
                     sorted(facts.imports),
-                    [ast.dump(node) for node in handler_effects._nested_functions(function)],
-                    handler_effects._effect_param(function),
+                    [ast.dump(node) for node in chunk_build._nested_functions(function)],
+                    chunk_build._effect_param(function),
                 )
             )
         return found
 
     forget()
-    built = [pe._derive_chunk(root) for _, tree in corpus() for root in pe._TREE_READING.roots(tree)]
+    built = [chunk_build._derive_chunk(root) for _, tree in corpus() for root in pe._TREE_READING.roots(tree)]
     fresh = [answers(chunk) for chunk in built]
     read = [pickle.loads(pickle.dumps(chunk, protocol=pickle.HIGHEST_PROTOCOL)) for chunk in built]
     forget()

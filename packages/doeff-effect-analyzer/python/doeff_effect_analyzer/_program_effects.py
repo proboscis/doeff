@@ -85,11 +85,26 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, TypeGuard, TypeVar
 
 from doeff_effect_analyzer import _derived_cache as derived_cache
-from doeff_effect_analyzer._body_walk import _BODY_NODES, _body_kinds, _body_nodes, _children_of
+from doeff_effect_analyzer._body_walk import _BODY_NODES, _body_nodes
+from doeff_effect_analyzer._chunk_build import (
+    _BODY_FACTS,
+    _Assignment,
+    _assignments,
+    _body_facts,
+    _Captured,
+    _Chunk,
+    _definition_lines,
+    _definition_params,
+    _derive_chunk,
+    _direct_definitions,
+    _reads_itself,
+    _Unpacked,
+    adopt_dispatch,
+)
 from doeff_effect_analyzer._hy_expansion import _expansion
 
 if TYPE_CHECKING:
-    from doeff_effect_analyzer import _handler_effects as handler_effects
+    pass
 
 
 @dataclass(frozen=True)
@@ -929,35 +944,9 @@ def observe_expansions(observer: ExpansionObserver) -> Callable[[], None]:
 # What the reader derives from an expanded tree (the definition index, the body nodes, the
 # body facts and the dispatch reading of each top-level definition — _Chunk) was most of what was
 # left of an analysis once the tree was read (#1590), so it is kept on disk beside the tree
-# (derived_cache — where it lies, how it is written and read, and when a chunk is built). This
-# module says what a chunk is and how it is read (_TreeReading).
-
-
-@dataclass(frozen=True)
-class _Definition:
-    """One def / class / lambda of a chunk: its place among the chunk's definitions, and what
-    ``_find_function`` compares — so a candidate is chosen without building any node."""
-
-    position: int
-    is_class: bool
-    lines: tuple[int, ...]
-    params: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class _Chunk:
-    """One top-level definition of a tree with what is derived from it alone: its
-    definitions (itself and the ones nested in it, in index order) with the name path of each
-    (``paths`` — the index ``find`` chooses from, in ``_definitions_by_path``'s order) and, for every
-    def and lambda in it, the body nodes, the body facts and what the handler reader finds in the def
-    alone (its dispatchers and branches). Pickled on its own, so its values point at
-    its own nodes; nothing in it points into another chunk (a def's facts are its own body's)."""
-
-    definitions: tuple[ast.AST, ...]
-    paths: tuple[tuple[tuple[str, ...], _Definition], ...]
-    body_nodes: tuple[tuple[FunctionNode, tuple[ast.AST, ...]], ...]
-    body_facts: tuple[tuple[FunctionNode, _BodyFacts], ...]
-    dispatch: "handler_effects.DispatchReading"
+# (derived_cache — where it lies, how it is written and read, and when a chunk is built). What a
+# chunk is and how it is built is _chunk_build's (its code alone names the chunks' key); this
+# module says how a chunk is read (_TreeReading).
 
 
 class _TreeReading:
@@ -986,9 +975,7 @@ class _TreeReading:
             _BODY_NODES[id(function)] = (function, nodes)
         for function, facts in chunk.body_facts:
             _BODY_FACTS[id(function)] = (function, facts)
-        from doeff_effect_analyzer import _handler_effects as handler_effects  # the handler reader imports this module
-
-        handler_effects.adopt_dispatch(chunk.dispatch)
+        adopt_dispatch(chunk.dispatch)
 
     def find(self, tree: "derived_cache._ChunkedTree", function: types.FunctionType) -> FunctionNode | None:
         """The def of ``function``: the candidates of its name path among the chunks of its top-level
@@ -1022,72 +1009,6 @@ class _TreeReading:
 
 
 _TREE_READING = _TreeReading()
-
-
-def _members_of(definition: ast.AST) -> list[ast.AST]:
-    """The defs, classes and lambdas written directly in the body of a def, a lambda or a class (not
-    in another one nested in it), in the order ``_direct_definitions`` finds them. A def's body is listed
-    for the chunk anyway (``_body_nodes`` — what the reader walks), so they are the ``scopes`` the walk of the
-    body sorted out, and the body is not read a second time."""
-    if isinstance(definition, ast.ClassDef):
-        return list(_direct_definitions(definition.body))
-    return list(_body_kinds(definition).scopes)
-
-
-def _definitions_under(definition: ast.AST, path: tuple[str, ...]) -> list[tuple[ast.AST, tuple[str, ...]]]:
-    """``definition`` and every def, class and lambda nested in it, each with its name path, depth-first in the
-    order ``_definitions_by_path`` lists them (``path`` is the name path of the scope ``definition`` is written in)."""
-    name = "<lambda>" if isinstance(definition, ast.Lambda) else definition.name
-    here = (*path, name)
-    placed = [(definition, here)]
-    for inner in _members_of(definition):
-        placed.extend(_definitions_under(inner, here))
-    return placed
-
-
-def _derive_chunk(root: ast.AST) -> _Chunk:
-    """The chunk of one top-level definition: its definitions with their name paths, and the body nodes,
-    body facts and dispatch reading of each def and lambda in it (a def the reader cannot read is left out
-    and read on demand as before). The paths keep ``_definitions_by_path``'s order, so ties in ``find``
-    resolve as they do on the whole tree.
-
-    The definitions of a chunk are found through the body nodes of its defs — the lists
-    that are kept for the chunk anyway — and not by walking the chunk again for them, and once more
-    for its defs (the changed modules of the screen job's closure took 17-19 s of 32 s
-    to build, and the walks were most of what was not the facts themselves). A lambda written in the
-    decorators or the defaults of a def is not one of the chunk's defs, and is read when followed,
-    as any def the reader finds elsewhere is."""
-    from doeff_effect_analyzer import _handler_effects as handler_effects  # the handler reader imports this module
-
-    placed = _definitions_under(root, ())
-    paths = []
-    for position, (definition, here) in enumerate(placed):
-        is_class = isinstance(definition, ast.ClassDef)
-        paths.append(
-            (
-                here,
-                _Definition(
-                    position=position,
-                    is_class=is_class,
-                    lines=() if is_class else _definition_lines(definition),
-                    params=() if is_class else _definition_params(definition),
-                ),
-            )
-        )
-    functions = [definition for definition, _ in placed if isinstance(definition, FunctionNode)]
-    facts: list[tuple[FunctionNode, _BodyFacts]] = []
-    for function in functions:
-        try:
-            facts.append((function, _body_facts(function)))
-        except Exception:  # noqa: BLE001 — a def the reader cannot read now is read (and fails) when followed, as before
-            continue
-    return _Chunk(
-        definitions=tuple(definition for definition, _ in placed),
-        paths=tuple(paths),
-        body_nodes=tuple((function, _body_nodes(function)) for function in functions),
-        body_facts=tuple(facts),
-        dispatch=handler_effects.read_dispatch(functions),
-    )
 
 
 def resolve_target(spec: str) -> Any:
@@ -1618,28 +1539,6 @@ class _WrittenArgument:
     def filename(self) -> str:
         """The file the expression was written in."""
         return _module_source(self.scope.module).filename
-
-
-@dataclass(frozen=True)
-class _Unpacked:
-    """A local bound by exactly one destructuring assignment (``[lower, adapter] = f()``,
-    Hy's ``(setv [lower adapter] (f))``) and nothing else: the element at ``index`` of what
-    ``value`` holds, unpacked into ``count`` names."""
-
-    name: str
-    value: ast.expr
-    index: int
-    count: int
-
-
-@dataclass(frozen=True)
-class _Captured:
-    """A name one ``case Cls(…)`` pattern captures and nothing else binds: the pattern's class
-    and the field it takes — a keyword (``Cls(program=name)``) or a position in ``Cls``'s
-    ``__match_args__`` (``Cls(_, name)``)."""
-
-    cls: ast.expr
-    field: str | int
 
 
 @dataclass(frozen=True, eq=False)
@@ -2432,37 +2331,6 @@ def _calls_its_own_def(wrapper: ast.FunctionDef, name: str) -> bool:
             return False
 
 
-_NAMES_READ: dict[int, tuple[ast.expr, frozenset[str]]] = {}
-
-
-def _names_read(value: ast.expr) -> frozenset[str]:
-    """The names ``value`` reads anywhere inside it, found once per node: the same bound values are asked
-    again at every call the reader follows through them, and the tree never changes."""
-    cached = _NAMES_READ.get(id(value))
-    if cached is not None and cached[0] is value:
-        return cached[1]
-    found: set[str] = set()
-    pending: list[ast.AST] = [value]
-    while pending:
-        node = pending.pop()
-        if isinstance(node, ast.Name):
-            found.add(node.id)
-        else:
-            pending.extend(_children_of(node))
-    names = frozenset(found)
-    _NAMES_READ[id(value)] = (value, names)
-    return names
-
-
-def _reads_itself(value: ast.expr, name: str) -> bool:
-    """Whether the call (or subscript) bound to ``name`` reads ``name`` anywhere — its
-    callee, its positional arguments or its keywords (``x = x.method()``,
-    ``state = replace(state, ...)``, ``ports = ports[1]``).  There the name inside is the
-    earlier value, not the bound one: a local bound that way is neither followed through
-    the value nor read as an instance of it."""
-    return name in _names_read(value)
-
-
 def _holds_an_answer(value: ast.expr) -> bool:
     """Whether ``value`` takes what a ``yield`` / ``await`` answered (``(yield f())``, doeff-hy's
     bind expression): a local bound to it holds an answer, not the Program it was asked with."""
@@ -2555,54 +2423,6 @@ def _assigned_in_init(instance: _Instance, attr: str) -> Imported:
                 case _:
                     continue
     return UNBOUND
-
-
-@dataclass(frozen=True)
-class _Assignment:
-    target: ast.expr
-    value: ast.expr
-
-
-def _element_wise(node: ast.AST) -> tuple[_Assignment, ...]:
-    """``(a, b) = (va, vb)`` read element by element: a tuple or list target from a tuple or
-    list literal of the same length, with no starred part on either side, binds each target
-    to its value exactly as plain assignments do.  doeff-hy binds every exit of a ``defk`` /
-    ``deff`` with a typed ``:post`` as ``(_contract_result,) = (value,)`` (a53309e37 — the
-    tuple target keeps Hy from moving the value's temporary name onto the declared name), so
-    an env builder's handler list reaches ``return`` through this shape.  () for any other
-    node."""
-    match node:
-        case ast.Assign(
-            targets=[ast.Tuple(elts=targets) | ast.List(elts=targets)],
-            value=ast.Tuple(elts=values) | ast.List(elts=values),
-        ) if len(targets) == len(values) and not any(
-            isinstance(part, ast.Starred) for part in (*targets, *values)
-        ):
-            return tuple(
-                _Assignment(target, value) for target, value in zip(targets, values, strict=True)
-            )
-        case _:
-            return ()
-
-
-def _assignments(node: ast.AST) -> tuple[_Assignment, ...]:
-    """What ``node`` binds, one target per value (what a name or attribute is bound to):
-    ``x = v`` / ``x: T = v`` / ``(x := v)`` with one target, and ``(a, b) = (va, vb)`` element
-    by element (``_element_wise``).  () for any other node, and for the release of a ``(! e)``
-    bind's name (``_is_release`` — the name stays bound once, to what the bind yields)."""
-    match node:
-        case ast.Assign() if element_wise := _element_wise(node):
-            return element_wise
-        case ast.Assign(targets=[target], value=value):
-            return (_Assignment(target, value),)
-        case ast.NamedExpr() if _is_release(node):
-            return ()
-        case ast.NamedExpr(target=target, value=value):
-            return (_Assignment(target, value),)
-        case ast.AnnAssign(target=target, value=ast.expr() as value):
-            return (_Assignment(target, value),)
-        case _:
-            return ()
 
 
 @dataclass(frozen=True)
@@ -2732,217 +2552,6 @@ def _scope_of(
     )
 
 
-@dataclass(frozen=True)
-class _BodyFacts:
-    """What one function body binds — independent of the caller's bindings and the enclosing
-    scope, so it is read once per def (``_scope_of`` runs for every call the reader follows).
-    The mappings are shared between scopes and never mutated."""
-
-    names: frozenset[str]
-    imports: dict[str, tuple[str, str | None]]
-    values: dict[str, ast.expr]
-    local_calls: dict[str, ast.Call]
-    local_functions: dict[str, FunctionNode]
-    elements: dict[str, ast.expr]
-    choices: dict[str, tuple[ast.expr, ...]]
-    rewraps: dict[str, tuple[ast.expr, ...]]
-    unpacked: dict[str, _Unpacked]
-    rows: dict[str, tuple[_Unpacked, ...]]
-    declared: dict[str, ast.expr]
-    asserted: dict[str, ast.expr]
-    rebound: frozenset[str]
-    patterns: dict[str, _Captured]
-
-
-_BODY_FACTS: dict[int, tuple[FunctionNode, _BodyFacts]] = {}
-
-
-def _body_facts(function: FunctionNode) -> _BodyFacts:
-    """The bindings of ``function``'s body, read once per def node (see ``_BodyFacts``)."""
-    cached = _BODY_FACTS.get(id(function))
-    if cached is not None and cached[0] is function:
-        return cached[1]
-    facts = _read_body_facts(function)
-    _BODY_FACTS[id(function)] = (function, facts)
-    return facts
-
-
-def _read_body_facts(function: FunctionNode) -> _BodyFacts:
-    """Walk the body once and collect what it binds (parameters, assignments, loops, defs)."""
-    arguments = function.args
-    names = {arg.arg for arg in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs)}
-    if arguments.vararg:
-        names.add(arguments.vararg.arg)
-    if arguments.kwarg:
-        names.add(arguments.kwarg.arg)
-    assigned: dict[str, list[ast.expr]] = {}
-    imports: dict[str, tuple[str, str | None]] = {}
-    functions: dict[str, list[FunctionNode]] = {}
-    loops: dict[str, list[ast.expr]] = {}
-    places: list[_Unpacked] = []
-    row_places: list[_Unpacked] = []
-    captures: list[tuple[str, _Captured]] = []
-    for node in _body_kinds(function).bindings:
-        kind = type(node)
-        if kind is ast.Name:  # a stored name binds itself and nothing else (the helpers below give nothing more)
-            names.add(node.id)
-            continue
-        if kind is ast.MatchClass:
-            captures.extend(_captured_names(node))
-            continue
-        names |= _bound_names(node)
-        imports.update(_import_bindings(node))
-        places.extend(_unpacked_places(node))
-        for assignment in _assignments(node):
-            match assignment:
-                case _Assignment(target=ast.Name(id=name), value=value):
-                    assigned.setdefault(name, []).append(value)
-                case _:
-                    pass
-        match node:
-            case ast.For(target=ast.Name(id=name), iter=walked) | ast.AsyncFor(
-                target=ast.Name(id=name), iter=walked
-            ):
-                loops.setdefault(name, []).append(walked)
-            case ast.For(
-                target=ast.Tuple(elts=targets) | ast.List(elts=targets), iter=walked
-            ) | ast.AsyncFor(target=ast.Tuple(elts=targets) | ast.List(elts=targets), iter=walked) if all(
-                isinstance(target, ast.Name) for target in targets
-            ):
-                row_places.extend(
-                    _Unpacked(target.id, walked, index, len(targets))
-                    for index, target in enumerate(targets)
-                    if isinstance(target, ast.Name)
-                )
-            case _:
-                pass
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            functions.setdefault(node.name, []).append(node)
-    # A local bound exactly once can be followed through what it was bound to.
-    values = {name: exprs[0] for name, exprs in assigned.items() if len(exprs) == 1}
-    # A call that reads the name it is bound to is not followed (``_reads_itself`` —
-    # following it would read the call as its own argument without end).
-    local_calls = {
-        name: value
-        for name, value in values.items()
-        if isinstance(value, ast.Call) and not _reads_itself(value, name)
-    }
-    local_functions = {name: nodes[0] for name, nodes in functions.items() if len(nodes) == 1}
-    # A loop variable bound by one loop and nothing else holds an element of what it walks.
-    elements = {
-        name: walked[0]
-        for name, walked in loops.items()
-        if len(walked) == 1 and name not in assigned
-    }
-    choices = {
-        name: tuple(exprs)
-        for name, exprs in assigned.items()
-        if len(exprs) > 1 and name not in loops and not any(_reads_itself(e, name) for e in exprs)
-    }
-    rewraps = {
-        name: seeds
-        for name, exprs in assigned.items()
-        if len(exprs) > 1 and (seeds := _rewrapped_seeds(exprs, name))
-    }
-    times = collections.Counter(place.name for place in places)
-    # A name unpacked once and bound nowhere else holds that element.
-    unpacked = {
-        place.name: place
-        for place in places
-        if times[place.name] == 1 and place.name not in assigned and place.name not in loops
-    }
-    row_times = collections.Counter(place.name for place in row_places)
-    rebound = frozenset(assigned) | frozenset(loops) | frozenset(times) | frozenset(row_times)
-    # A name loops unpack from each element they walk, and bound nowhere else, holds that place
-    # of an element of one of them (any element of any — the loops are not told apart).
-    rows = {
-        name: tuple(place for place in row_places if place.name == name)
-        for name in row_times
-        if name not in assigned and name not in loops and name not in times
-    }
-    # A name bound nowhere else, which every pattern capturing it takes out of the same field of the
-    # same class (``case Run(program=program, inline=True)`` and ``case Run(program=program)`` in
-    # two cases), holds that field.
-    taken: dict[str, set[tuple[str, str | int]]] = {}
-    for name, captured in captures:
-        taken.setdefault(name, set()).add((ast.dump(captured.cls), captured.field))
-    patterns = {
-        name: captured
-        for name, captured in captures
-        if len(taken[name]) == 1 and name not in names and name not in rebound
-    }
-    return _BodyFacts(
-        names=frozenset(names),
-        imports=imports,
-        values=values,
-        local_calls=local_calls,
-        local_functions=local_functions,
-        elements=elements,
-        choices=choices,
-        rewraps=rewraps,
-        unpacked=unpacked,
-        rows=rows,
-        declared={
-            name: annotation for name, annotation in _annotations(function).items() if name not in rebound
-        },
-        asserted=_asserted_types(_body_kinds(function).bindings, values),
-        rebound=rebound,
-        patterns=patterns,
-    )
-
-
-def _captured_names(pattern: ast.MatchClass) -> list[tuple[str, _Captured]]:
-    """The names ``case Cls(a, field=b)`` captures directly in its arguments, each with the
-    field it takes (a nested pattern binds what its own class takes, not a field of ``Cls``)."""
-    positional = [
-        (sub.name, _Captured(pattern.cls, index))
-        for index, sub in enumerate(pattern.patterns)
-        if isinstance(sub, ast.MatchAs) and sub.pattern is None and sub.name is not None
-    ]
-    keywords = [
-        (sub.name, _Captured(pattern.cls, attr))
-        for attr, sub in zip(pattern.kwd_attrs, pattern.kwd_patterns, strict=True)
-        if isinstance(sub, ast.MatchAs) and sub.pattern is None and sub.name is not None
-    ]
-    return [*positional, *keywords]
-
-
-def _asserted_types(
-    nodes: Sequence[ast.AST], values: Mapping[str, ast.expr]
-) -> dict[str, ast.expr]:
-    """The type each local bound once (``values``) is checked to hold by ``assert isinstance(name, T)``
-    among ``nodes`` (the binding nodes of the body — an ``assert`` binds nothing, but is listed with
-    them for this): the check doeff-hy's typed bind writes after the bind.  The bind writes the check
-    twice (the second in ``except TypeError`` with ``runtime_class(T)``): a ``T`` that is a call is
-    not read, and a name checked against two different types is not read."""
-    if not values:
-        return {}
-    checked: dict[str, set[str]] = {}
-    types_of: dict[str, ast.expr] = {}
-    for node in nodes:
-        match node:
-            case ast.Assert(
-                test=ast.Call(func=ast.Name(id="isinstance"), args=[ast.Name(id=name), cls], keywords=[])
-            ) if name in values and not isinstance(cls, ast.Call):
-                checked.setdefault(name, set()).add(ast.dump(cls))
-                types_of.setdefault(name, cls)
-            case _:
-                pass
-    return {name: types_of[name] for name, dumps in checked.items() if len(dumps) == 1}
-
-
-def _annotations(function: FunctionNode) -> dict[str, ast.expr]:
-    """The annotated parameters of ``function`` (a lambda has none)."""
-    if isinstance(function, ast.Lambda):
-        return {}
-    arguments = function.args
-    return {
-        arg.arg: arg.annotation
-        for arg in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs)
-        if arg.annotation is not None
-    }
-
-
 _SEQUENCE_ORIGINS = (tuple, list, collections.abc.Sequence, collections.abc.Iterable)
 
 
@@ -3061,49 +2670,6 @@ def _builders_of_hint(hint: Any) -> tuple[Any, ...]:
     )
 
 
-def _unpacked_places(node: ast.AST) -> tuple[_Unpacked, ...]:
-    """The names ``[a, b] = v`` / ``a, b = v`` binds, each with its place (only when every
-    target is a plain name — a starred or nested target is not followed).  A same-length
-    literal on the right is read element by element instead (``_element_wise``)."""
-    match node:
-        case ast.Assign(
-            targets=[ast.List(elts=targets) | ast.Tuple(elts=targets)], value=value
-        ) if all(isinstance(target, ast.Name) for target in targets) and not _element_wise(node):
-            return tuple(
-                _Unpacked(target.id, value, index, len(targets))
-                for index, target in enumerate(targets)
-                if isinstance(target, ast.Name)
-            )
-        case _:
-            return ()
-
-
-def _rewrapped_seeds(exprs: Sequence[ast.expr], name: str) -> tuple[ast.expr, ...]:
-    """The first values of a local every other assignment of which wraps it
-    (``prog = effect.program`` · ``prog = h(prog)`` · ``prog = try_handler(prog)``), or
-    ().  A wrapping call takes the local as its one argument and reads it nowhere else
-    (not in its callee).  A local first bound on several paths (one per branch — the
-    Traverse and Reduce clauses of doeff-traverse's ``sequential``) has a first value for
-    each."""
-    seeds = tuple(expr for expr in exprs if not _reads_itself(expr, name))
-    wraps = [expr for expr in exprs if _reads_itself(expr, name)]
-    if not seeds or not wraps or not all(_wraps(expr, name) for expr in wraps):
-        return ()
-    return seeds
-
-
-def _wraps(expr: ast.expr, name: str) -> bool:
-    """``f(name)`` / ``(f x)(name)`` with ``name`` read only as the one argument, or
-    ``f(g(name))`` — wraps put around a wrap (``prog = try_handler(install_self(prog))``)."""
-    match expr:
-        case ast.Call(args=[ast.Name(id=argument)], keywords=[], func=func):
-            return argument == name and not _reads_itself(func, name)
-        case ast.Call(args=[ast.Call() as inner], keywords=[], func=func):
-            return _wraps(inner, name) and not _reads_itself(func, name)
-        case _:
-            return False
-
-
 def _builds_carried(value: Imported) -> bool:
     """A field of the received effect holding a function its handler calls to build the
     Program it runs where the effect was performed — declared in ``__doeff_runs_carried__``
@@ -3170,30 +2736,6 @@ def _declared_builders(carrier: Imported, call: ast.Call) -> tuple[ast.expr, ...
 def _unshadowed(table: dict[str, Any], shadowed: frozenset[str]) -> dict[str, Any]:
     """The outer function's entries a nested function still sees (not rebound inside)."""
     return {name: value for name, value in table.items() if name not in shadowed}
-
-
-def _bound_names(node: ast.AST) -> set[str]:
-    """Names a body node binds locally (assignment targets, nested defs)."""
-    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-        return {node.id}
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-        return {node.name}
-    return set()
-
-
-def _import_bindings(node: ast.AST) -> dict[str, tuple[str, str | None]]:
-    """``import`` inside a body: local name → (module, attribute or None)."""
-    if isinstance(node, ast.Import):
-        return {
-            (alias.asname or alias.name.split(".")[0]): (
-                alias.name if alias.asname else alias.name.split(".")[0],
-                None,
-            )
-            for alias in node.names
-        }
-    if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-        return {(alias.asname or alias.name): (node.module, alias.name) for alias in node.names}
-    return {}
 
 
 def _import_binding(module_name: str, attr: str | None) -> Any:
@@ -3757,18 +3299,6 @@ def _released_name(expr: ast.expr) -> ast.Name | None:
             return name
         case _:
             return None
-
-
-def _is_release(node: ast.NamedExpr) -> bool:
-    """Whether ``node`` is the ``(b := None)`` of a released ``(! e)`` name (``_released_name``):
-    not a value ``b`` holds for the reader, so ``b`` stays bound once (to ``W``)."""
-    from doeff_hy_bytecode_guard._records import RELEASED_BIND_PREFIX
-
-    match node:
-        case ast.NamedExpr(target=ast.Name(id=name), value=ast.Constant(value=None)):
-            return name.startswith(RELEASED_BIND_PREFIX)
-        case _:
-            return False
 
 
 def _guard_globals_function() -> Any:
@@ -4734,18 +4264,6 @@ def _qualname_path(function: types.FunctionType) -> tuple[str, ...]:
     return tuple(part for part in function.__qualname__.split(".") if part != "<locals>")
 
 
-def _definition_lines(node: FunctionNode) -> tuple[int, ...]:
-    """The lines a def may be reported at — its own and its decorators' (a code object's
-    first line is the first decorator's)."""
-    decorators = [] if isinstance(node, ast.Lambda) else node.decorator_list
-    return (node.lineno, *(decorator.lineno for decorator in decorators))
-
-
-def _definition_params(node: FunctionNode) -> tuple[str, ...]:
-    """The positional parameter names a def declares (compared with the code object's)."""
-    return tuple(a.arg for a in (*node.args.posonlyargs, *node.args.args))
-
-
 def _closeness(lines: tuple[int, ...], params: tuple[str, ...], code: types.CodeType) -> "_Closeness":
     """How far a candidate def is from the code object (line first, then parameters) — the
     one measure both the whole tree and the cached index choose by."""
@@ -4787,19 +4305,6 @@ class _Closeness:
 
     lines: int
     params: int
-
-
-def _direct_definitions(
-    members: Iterable[ast.AST],
-) -> Iterator[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Lambda]:
-    """Defs, classes and lambdas in ``members`` that belong to this scope (not nested in another)."""
-    stack: list[ast.AST] = list(reversed(list(members)))
-    while stack:
-        node = stack.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            yield node
-            continue
-        stack.extend(reversed(_children_of(node)))
 
 
 # --------------------------------------------------------------------------- report
