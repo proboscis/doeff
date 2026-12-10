@@ -2301,6 +2301,36 @@ class _Scope:
             bound=self.bound.without(names),
         )
 
+    def reaching(self, name: str) -> tuple[ast.expr, ...]:
+        """The expressions the local ``name`` may hold when it is only a choice or an alias: the
+        values assigned on each path of a ``match`` / ``cond`` used as an expression
+        (``local_choices``), and what a name bound once to another such name stands for
+        (``ask`` in ``(val ask (match …))``) — followed through the whole chain of names until it
+        ends, each end once.  A name bound to anything else (one value that is no name) has none
+        to give here: ``()``, and the caller reads it as it reads any local (``local_values``).
+        The one place a handler's body, a yielded name and a name handed to an install read it
+        from, so a wrapper (``on-raise``, ``with-handlers``, ``absent-as``) needs no case of its own."""
+        def chain(local: str) -> bool:
+            return local in self.local_choices or isinstance(
+                self.local_values.get(local), ast.Name
+            )
+
+        def follow(local: str, seen: frozenset[str]) -> tuple[ast.expr, ...]:
+            if local in seen:
+                return ()
+            heads = self.local_choices.get(local) or (self.local_values[local],)
+            return tuple(
+                end
+                for head in heads
+                for end in (
+                    follow(head.id, seen | {local})
+                    if isinstance(head, ast.Name) and chain(head.id)
+                    else (head,)
+                )
+            )
+
+        return follow(name, frozenset()) if chain(name) else ()
+
     def aliases(self, name: str, param: str) -> bool:
         """Whether the local ``name`` is an alias of the parameter ``param``: every assignment of
         it in this body is ``param`` itself (``effect = _doeff_effect`` — what doeff-hy's ``handle`` /
@@ -3382,7 +3412,19 @@ def _is_program_expr(expr: ast.expr, scope: _Scope) -> bool:
             if isinstance(scope.resolve(expr), (_ProgramArg, _ProgramAnyOf, ReceivedField)):
                 return True
             call = scope.local_calls.get(name)
-            return call is not None and _is_program_expr(call, scope)
+            if call is not None:
+                return _is_program_expr(call, scope)
+            # A name bound to a ``match`` value (inline: Hy binds each branch to one anonymous local)
+            # or to such a name: a Program when every value it may hold is one — a value the reader
+            # cannot tell (a rebound alias of the received effect) leaves the name unread.  The
+            # ``None`` Hy puts first (``_hy_anon = None`` before the branches) holds nothing to run,
+            # as ``_performed`` reads it.
+            values = tuple(
+                value
+                for value in scope.reaching(name)
+                if not (isinstance(value, ast.Constant) and value.value is None)
+            )
+            return bool(values) and all(_is_program_expr(value, scope) for value in values)
         case ast.Call():
             call = _partial_applied(expr, scope)
             if _install_form(call, scope) is not None:
@@ -4008,11 +4050,12 @@ class _Reader:
                 # — what is yielded is the bind it named.
                 self._performed(opened, scope, filename, facts)
                 return
-            choices = scope.local_choices.get(expr.id)
-            if choices is not None:
-                # A local assigned on several paths (Hy's ``match`` as an expression): it
-                # holds whichever was assigned last — each is read, as both branches of a
-                # conditional are (an assigned ``None`` performs nothing).
+            choices = scope.reaching(expr.id)
+            if choices:
+                # A local assigned on several paths (Hy's ``match`` as an expression), or a name
+                # bound to one (``(val ask (match …))``): it holds whichever was assigned last —
+                # each is read, as both branches of a conditional are (an assigned ``None``
+                # performs nothing).
                 for value in choices:
                     self._performed(value, scope, filename, facts)
                 return

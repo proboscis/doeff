@@ -438,6 +438,33 @@ OUTCOMES_HY = """\
   {:pre [] :post [(: % int)] :tags {:context "analyzer-test" :role "program"}}
   (<- r ((outcomes.absent-as 0) (do! (<- (Ping)) (<- n (missing)) n)))
   r)
+
+;; on-raise handed a match: Hy binds the match's value to an anonymous local on each branch and
+;; hands that name to on_raise(case …)(name).
+(defk recovered-match [flag]
+  {:pre [(: flag bool)] :post [(: % str)] :tags {:context "analyzer-test" :role "program"}}
+  (<- r (on-raise (match flag True (looking) _ (looking-or-refused)) (Down d) d))
+  r)
+
+;; The same match bound to a name first (val ask (match …)) and the name handed on: a chain of
+;; aliases ending at the anonymous local the branches assign.
+(defk recovered-aliased [flag]
+  {:pre [(: flag bool)] :post [(: % str)] :tags {:context "analyzer-test" :role "program"}}
+  (val ask (match flag True (looking) _ (looking-or-refused)))
+  (<- r (on-raise ask (Down d) d))
+  r)
+
+;; Counter-examples: one branch performs a Tick nothing answers.  It must still leave the body.
+(defk recovered-match-ticking [flag]
+  {:pre [(: flag bool)] :post [(: % str)] :tags {:context "analyzer-test" :role "program"}}
+  (<- r (on-raise (match flag True (looking) _ (Tick)) (Down d) d))
+  r)
+
+(defk recovered-aliased-ticking [flag]
+  {:pre [(: flag bool)] :post [(: % str)] :tags {:context "analyzer-test" :role "program"}}
+  (val ask (match flag True (Tick) _ (looking)))
+  (<- r (on-raise ask (Down d) d))
+  r)
 """
 
 
@@ -874,3 +901,30 @@ def test_a_do_block_handed_to_on_raise_is_read(pkg: str) -> None:
 
     assert defaulted.residual.unresolved == ()
     assert _types(defaulted.effect_types) == {"Tick", "Ping"}
+
+
+def test_a_match_handed_to_on_raise_is_read_inline_and_through_an_alias(pkg: str) -> None:
+    # Hy's match as an expression binds its value to an anonymous local once per branch; the
+    # name is what on_raise(…)(name) is applied to, directly or through (val ask (match …)).
+    # The name used to be read as no Program, so the handler was not an install and the call
+    # yielded "a call whose target is not a module-level name: _doeff_on_raise(…)".
+    for name in ("recovered_match", "recovered_aliased"):
+        recovered = analyze_program(f"{pkg}.outcomes:{name}")
+
+        assert recovered.residual.unresolved == (), name
+        [scope] = recovered.handled
+        # Both branches are read, and the Raise the on-raise receives stays inside it.
+        assert {"Lookup", "Raise"} <= _types(scope.program.effect_types), name
+        assert "Raise" not in _types(recovered.effect_types), name
+
+
+def test_an_effect_without_answer_in_a_branch_handed_to_on_raise_is_a_gap(pkg: str) -> None:
+    # Counter-example: the branch performing Tick has no answer in the handlers, so the gap
+    # must show whichever form the match is handed in.
+    env = analyze_env(f"{pkg}.envs:production_handlers")
+    for name in ("recovered_match_ticking", "recovered_aliased_ticking"):
+        report = analyze_program(f"{pkg}.outcomes:{name}")
+
+        assert report.residual.unresolved == (), name
+        assert "Tick" in _types(report.effect_types), name
+        assert "Tick" in _types(gap.effect for gap in check_coverage(report, env).gaps), name
