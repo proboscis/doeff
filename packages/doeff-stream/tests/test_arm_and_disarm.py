@@ -5,6 +5,8 @@
 - A ``Disarm`` keeps its ``TimerFired`` from coming.
 - Two folds on one bus and one timer handler, arming the same tag: each gets its own deadline only.
 - Each of the three for a plain step and for a step that answers a Program.
+- A deadline the step took back (``Disarm``) or set again (``Arm`` of a tag still set) never reaches the step through
+  its old ``TimerFired``, even one that already sat in the fold's queue; the new deadline rings once, at its own instant.
 - The fold refuses an ``Arm`` without ``timers()`` among its sources, and disarms the deadlines still set when it ends.
 - The replay carries ``Arm`` / ``Disarm`` in its effects and tells the tags still set.
 """
@@ -23,7 +25,19 @@ from doeff_events import (
     subscribed_event_handler,
     timer_handler,
 )
-from doeff_stream import Arm, Disarm, Finish, Inputs, Next, merge, subscribe, timers
+from doeff_stream import (
+    Answered,
+    Arm,
+    Clocked,
+    Disarm,
+    Finish,
+    Inputs,
+    Next,
+    Run,
+    merge,
+    subscribe,
+    timers,
+)
 from doeff_time import Delay, GetTime
 from stream_test_support import T0, Kick, folded, on_bus, replay, run_on_sim, simulate_fold
 
@@ -178,6 +192,102 @@ def test_the_deadline_of_another_fold_does_not_reach_the_step(
         ((Kick(), TimerFired("end")), T0 + timedelta(minutes=5)),
         ((Kick(), TimerFired("end")), T0 + timedelta(minutes=10)),
     )
+
+
+@do
+def _sleeping():
+    """A program that takes two virtual minutes: the fold, running it inline, takes no input meanwhile, so a deadline
+    due inside it is fired onto the bus and waits in the fold's queue."""
+    yield Delay(120.0)
+
+
+@do
+def _poking():
+    """A program (a spawned run) that publishes one ``Kick`` ten seconds after it starts."""
+    yield Delay(10.0)
+    yield Publish(Kick())
+
+
+@SHAPES
+def test_a_deadline_that_fired_into_the_queue_does_not_reach_a_step_that_disarmed_it(
+    shaped: Callable[[Callable[[Seen, object], Next[Seen]]], Step],
+) -> None:
+    def step(seen: Seen, event: object) -> Next[Seen]:
+        seen = (*seen, event)
+        match event:
+            case Kick():
+                return Next(
+                    seen, (Arm("t", T0 + timedelta(minutes=1)), Run("sleep", _sleeping(), inline=True))
+                )
+            case Answered():  # the deadline "t" fired meanwhile: its TimerFired waits in the queue
+                return Next(seen, (Disarm("t"), Arm("end", T0 + timedelta(minutes=10))))
+            case TimerFired(tag="end"):
+                return Next(seen, (Finish(seen),))
+            case _:
+                return Next(seen)
+
+    assert simulate_fold(shaped(step), (), INPUTS, events=(Kick(),), start_time=T0) == (
+        Kick(),
+        Answered("sleep", None),
+        TimerFired("end"),
+    )
+
+
+@SHAPES
+def test_the_old_deadline_of_a_tag_set_again_does_not_reach_the_step(
+    shaped: Callable[[Callable[[Seen, object], Next[Seen]]], Step],
+) -> None:
+    def step(seen: Seen, event: object) -> Next[Seen]:
+        match event:
+            case Clocked(input=Kick()):
+                return Next(
+                    (*seen, event),
+                    (Arm("t", T0 + timedelta(minutes=1)), Run("sleep", _sleeping(), inline=True)),
+                )
+            case Clocked(input=Answered()):  # the first "t" fired meanwhile; set the tag again
+                return Next((*seen, event), (Arm("t", T0 + timedelta(minutes=10)),))
+            case Clocked(input=TimerFired(tag="t")):
+                return Next((*seen, event), (Arm("end", T0 + timedelta(minutes=20)),))
+            case Clocked(input=TimerFired(tag="end")):
+                return Next((*seen, event), (Finish((*seen, event)),))
+            case _:
+                return Next((*seen, event))
+
+    seen = simulate_fold(shaped(step), (), INPUTS, events=(Kick(),), start_time=T0, clocked=True)
+    assert isinstance(seen, tuple)
+    # The new deadline reaches the step once, at its own instant; the old one never.
+    assert [(e.at, e.input) for e in seen if isinstance(e, Clocked)] == [
+        (T0, Kick()),
+        (T0 + timedelta(minutes=2), Answered("sleep", None)),
+        (T0 + timedelta(minutes=10), TimerFired("t")),
+        (T0 + timedelta(minutes=20), TimerFired("end")),
+    ]
+
+
+@SHAPES
+def test_a_disarm_after_a_tag_was_set_again_keeps_the_new_deadline_from_ringing(
+    shaped: Callable[[Callable[[Seen, object], Next[Seen]]], Step],
+) -> None:
+    def step(seen: Seen, event: object) -> Next[Seen]:
+        seen = (*seen, event)
+        match event:
+            case Kick() if seen.count(Kick()) == 1:
+                return Next(
+                    seen, (Arm("t", T0 + timedelta(minutes=1)), Run("sleep", _sleeping(), inline=True))
+                )
+            case Answered(key="sleep"):  # the first "t" fired meanwhile; set the tag again, and get a second Kick
+                return Next(seen, (Arm("t", T0 + timedelta(minutes=10)), Run("poke", _poking())))
+            case Kick():  # after the old "t" sat in the queue: the step takes the new deadline back
+                return Next(seen, (Disarm("t"), Arm("end", T0 + timedelta(minutes=20))))
+            case TimerFired(tag="end"):
+                return Next(seen, (Finish(seen),))
+            case _:
+                return Next(seen)
+
+    seen = simulate_fold(shaped(step), (), INPUTS, events=(Kick(),), start_time=T0)
+    assert isinstance(seen, tuple)
+    assert not [event for event in seen if event == TimerFired("t")]
+    assert seen[-1] == TimerFired("end")
 
 
 def test_an_arm_without_timers_among_the_sources_is_refused() -> None:
