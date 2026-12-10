@@ -147,15 +147,15 @@ def _chunk_digest() -> str:
     outside the package and the standard library one of them imports (by its source, not followed further).
     Each file by its name and content, never its path, so another checkout of the same version reads the
     same chunks. Raises ``ChunkDigestError`` when the closure cannot be found."""
-    files = _builder_closure(Path(__file__).parent, _CHUNK_BUILDER)
+    files = _builder_closure(Path(__file__).parent, __name__.rpartition(".")[0], _CHUNK_BUILDER)
     text = "\n".join(f"{file.name}={file.sha256}" for file in files)
     return f"chunks={hashlib.sha256(text.encode('utf-8')).hexdigest()}"
 
 
-def _builder_closure(package_dir: Path, start: str) -> tuple[_ClosureFile, ...]:
-    """The files of ``start`` (a module of the package in ``package_dir``) and of what it imports, sorted
-    by name (``_chunk_digest``)."""
-    package = package_dir.name
+def _builder_closure(package_dir: Path, package: str, start: str) -> tuple[_ClosureFile, ...]:
+    """The files of ``start`` (a module of ``package``, whose files lie in ``package_dir``) and of what it
+    imports, sorted by name (``_chunk_digest``). The package is named by the module, not by the directory:
+    a copy of the package elsewhere is the same package."""
     found: dict[str, _ClosureFile] = {}
     outside: set[str] = set()
     pending = [start]

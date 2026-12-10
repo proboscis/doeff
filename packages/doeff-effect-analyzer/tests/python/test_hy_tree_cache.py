@@ -952,7 +952,7 @@ def builder_package(root: Path, files: dict[str, str]) -> Path:
 
 
 def closure_names(directory: Path) -> list[str]:
-    return [file.name for file in derived_cache._builder_closure(directory, "_chunk_build")]
+    return [file.name for file in derived_cache._builder_closure(directory, PACKAGE, "_chunk_build")]
 
 
 def test_the_chunk_builder_closure_is_the_builder_its_walk_and_the_one_outside_module() -> None:
@@ -981,11 +981,11 @@ def test_local_and_relative_imports_are_followed(tmp_path: Path) -> None:
         },
     )
     assert closure_names(directory) == ["_a.py", "_b.py", "_c.py", "_chunk_build.py"]
-    before = derived_cache._builder_closure(directory, "_chunk_build")
+    before = derived_cache._builder_closure(directory, PACKAGE, "_chunk_build")
     (directory / "_unrelated.py").write_text("y = 3\n", encoding="utf-8")
-    assert derived_cache._builder_closure(directory, "_chunk_build") == before
+    assert derived_cache._builder_closure(directory, PACKAGE, "_chunk_build") == before
     (directory / "_c.py").write_text("import json  # changed\n", encoding="utf-8")
-    assert derived_cache._builder_closure(directory, "_chunk_build") != before
+    assert derived_cache._builder_closure(directory, PACKAGE, "_chunk_build") != before
 
 
 @pytest.mark.parametrize(
@@ -1007,7 +1007,7 @@ def test_a_closure_that_cannot_be_found_raises_and_does_not_fall_back(
     than what builds them."""
     directory = builder_package(tmp_path, {"__init__.py": "", **files})
     with pytest.raises(derived_cache.ChunkDigestError, match=message):
-        derived_cache._builder_closure(directory, "_chunk_build")
+        derived_cache._builder_closure(directory, PACKAGE, "_chunk_build")
 
 
 def test_a_failing_closure_stops_the_cache_rather_than_keying_it_otherwise(
@@ -1126,7 +1126,7 @@ def test_what_is_derived_is_built_by_code_of_this_package() -> None:
     else; a helper outside it could change and leave the entries as they were."""
     assert len(reached(chunk_build._derive_chunk)) > 20  # the walk reaches the builder's code (not a vacuous pass)
     assert foreign_uses(chunk_build._derive_chunk) == []
-    closure = {file.name for file in derived_cache._builder_closure(PACKAGE_DIR, "_chunk_build")}
+    closure = {file.name for file in derived_cache._builder_closure(PACKAGE_DIR, PACKAGE, "_chunk_build")}
     outside_closure = sorted(
         f"{name} → {module_of(value)}"
         for name, value in reached(chunk_build._derive_chunk)
@@ -1149,7 +1149,7 @@ def test_a_reader_helper_reached_by_the_builder_is_named(monkeypatch: pytest.Mon
     """The negative case of the closure check: a helper of a reader module (outside the builder's closure)
     reached from ``_derive_chunk`` is named, as it would change without the chunks' key changing."""
     monkeypatch.setattr(chunk_build, "_definition_lines", pe._qualname_path)
-    closure = {file.name for file in derived_cache._builder_closure(PACKAGE_DIR, "_chunk_build")}
+    closure = {file.name for file in derived_cache._builder_closure(PACKAGE_DIR, PACKAGE, "_chunk_build")}
     assert "_program_effects.py" not in closure
     named = [
         name
