@@ -24,7 +24,10 @@ it on its own (a wait on another cancelled task) is ``Raised``.
 An ``Arm`` / ``Disarm`` starts no task: the fold performs ``ArmTimer`` / ``DisarmTimer`` itself, under a ``_FoldTimer``
 tag (the fold's ``origin`` and the step's tag). Its ``TimerFired`` reaches every subscriber of the bus; the fold takes
 those of its own origin, gives the step ``TimerFired(tag)``, and reads past the other folds' ones. A ``TimerFired``
-whose tag is not a ``_FoldTimer`` (a ``Run`` of ``ArmTimer``) reaches the step as it is.
+whose tag is not a ``_FoldTimer`` (a ``Run`` of ``ArmTimer``) reaches the step as it is. Each ``Arm`` carries a mark, as a
+run does: the fold gives the step only the ``TimerFired`` of the deadline now set, so a deadline the step took back
+(``Disarm``) or set again (``Arm`` of a tag still set) never reaches it through its old ``TimerFired``, even one already
+queued on the bus.
 
 A ``Fold(…, clocked=True)`` runs the same loop and reads the clock once (``GetTime``) right before each step: the step is
 given ``Clocked(at, input)`` for every input alike, and ``at`` never goes back. The clock is the caller's clock handler,
@@ -106,6 +109,7 @@ class _FoldTimer:
 
     origin: object
     tag: Hashable
+    mark: object
 
 
 @do
@@ -170,12 +174,13 @@ _FOREIGN = _Foreign()
 
 
 def _own_input(
-    event: object, origin: object, running: dict[Hashable, _Running], armed: set[Hashable]
+    event: object, origin: object, running: dict[Hashable, _Running], armed: dict[Hashable, object]
 ) -> object:
     """The input the step is given for the bus event ``event`` of the fold ``origin``, or ``_FOREIGN``.
 
     A run end or a deadline of this fold leaves the fold's tables (``running`` / ``armed``) here. The second end of a
-    cancelled run (its watcher's, after the runner's own) is read past like another fold's input.
+    cancelled run (its watcher's, after the runner's own) is read past like another fold's input, and so is the
+    ``TimerFired`` of a deadline the step took back or set again (its mark is not the tag's now).
     """
     match event:
         case RunEnded(origin=other) if other is not origin:
@@ -188,8 +193,10 @@ def _own_input(
             return _as_step_input(event, entry)
         case TimerFired(tag=_FoldTimer(origin=other)) if other is not origin:
             return _FOREIGN
-        case TimerFired(tag=_FoldTimer(tag=tag)):
-            armed.discard(tag)
+        case TimerFired(tag=_FoldTimer(tag=tag, mark=mark)):
+            if armed.get(tag) is not mark:
+                return _FOREIGN
+            del armed[tag]
             return TimerFired(tag)
         case _:
             # An event of a source, or a TimerFired of a Run: the step reads it as it is.
@@ -235,9 +242,11 @@ def _start_clock(inputs: Inputs) -> Generator[Any, Any, _StepClock]:
 
 @do
 def _set_deadline(
-    effect: Arm | Disarm, origin: object, inputs: Inputs, armed: set[Hashable]
+    effect: Arm | Disarm, origin: object, inputs: Inputs, armed: dict[Hashable, object]
 ) -> Generator[Any, Any, None]:
-    """Hand the step's ``Arm`` / ``Disarm`` to the timer handler under the fold's own tag, and keep ``armed``."""
+    """Hand the step's ``Arm`` / ``Disarm`` to the timer handler under the fold's own tag, and keep ``armed`` (the
+    tag's mark now). A tag still set is disarmed first, so its old deadline is gone from the handler's queue; one that
+    already fired is read past by its mark."""
     match effect:
         case Arm(tag=tag, at=at):
             if TimerFired not in inputs.event_types:
@@ -245,17 +254,21 @@ def _set_deadline(
                     f"Arm of the tag {tag!r} in a fold without timers() among its sources: "
                     "its TimerFired would never reach the step"
                 )
-            yield ArmTimer(_FoldTimer(origin, tag), at)
-            armed.add(tag)
+            if tag in armed:
+                yield DisarmTimer(_FoldTimer(origin, tag, armed[tag]))
+                del armed[tag]
+            mark = object()
+            yield ArmTimer(_FoldTimer(origin, tag, mark), at)
+            armed[tag] = mark
         case Disarm(tag=tag):
             if tag in armed:
-                yield DisarmTimer(_FoldTimer(origin, tag))
-                armed.discard(tag)
+                yield DisarmTimer(_FoldTimer(origin, tag, armed[tag]))
+                del armed[tag]
 
 
 @do
 def _close(
-    origin: object, running: dict[Hashable, _Running], armed: set[Hashable]
+    origin: object, running: dict[Hashable, _Running], armed: dict[Hashable, object]
 ) -> Generator[Any, Any, None]:
     """Disarm the deadlines still set, cancel every run still running and wait until each has ended (its runner, and
     the watcher of a run the step cancelled, published what they publish).
@@ -263,8 +276,8 @@ def _close(
     The wait has no deadline: the fold has no clock. A run that does not end once cancelled (it waits inside
     ``shielded``, or never waits) holds the fold here — a run that waits on the outside world bounds its own wait.
     """
-    for tag in armed:
-        yield DisarmTimer(_FoldTimer(origin, tag))
+    for tag, mark in armed.items():
+        yield DisarmTimer(_FoldTimer(origin, tag, mark))
     for entry in running.values():
         yield Cancel(entry.runner)
     for entry in running.values():
@@ -307,8 +320,9 @@ def fold(folded: "Fold[S, A]") -> Generator[Any, Any, A]:
     origin = object()
     # The fold's own table of the runs it started (key -> tasks): its loop state, never shared.
     running: dict[Hashable, _Running] = {}
-    # The tags of the step's deadlines set and not yet fired or disarmed: the fold disarms them when it ends.
-    armed: set[Hashable] = set()
+    # The tags of the step's deadlines set and not yet fired or disarmed, each with the mark of its ``Arm``: the fold
+    # disarms them when it ends.
+    armed: dict[Hashable, object] = {}
     # The ends of the inline runs carried out and not given to the step yet: they go before any input on the bus.
     inline_ends: list[RunEnd] = []
     state = folded.initial
@@ -356,7 +370,7 @@ def fold(folded: "Fold[S, A]") -> Generator[Any, Any, A]:
                         yield _set_deadline(effect, origin, folded.inputs, armed)
                     case Finish():
                         yield _close(origin, running, armed)
-                        running, armed, finish = {}, set(), effect
+                        running, armed, finish = {}, {}, effect
                         break
             if clock is not None:
                 yield FoldMeasured(clock.queued, len(running), step_seconds)
