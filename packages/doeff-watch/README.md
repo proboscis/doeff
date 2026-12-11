@@ -11,3 +11,18 @@ doeff-watch <grace seconds> [--stamp-lines] [--notice-env <name>] [--orphan-seco
 
 Only plain `http` collectors are shipped to (no TLS stack in this process); an `https` collector is refused with a reason line and the log file still
 gets every line.
+
+## `--fetch`: run a binary taken from a registry by its digest
+
+```
+doeff-watch <grace seconds> --fetch <registry>/<repo>@sha256:<digest> --binaries-dir <dir> [flags] -- [<argument>...]
+```
+
+The blob is taken from the plain-http OCI registry (`GET /v2/<repo>/blobs/sha256:<digest>`, at most 3 redirects), checked against the digest,
+and placed at `<dir>/<digest>` (executable, ELF or `#!`); the placed file is then the job's program and the words after `--` are its arguments.
+A file already at `<dir>/<digest>` that still has the digest is used without calling the registry. One fetch takes at most 120 seconds and
+accepts at most 256 MiB (`FETCH_SECONDS_LIMIT` and `FETCH_BYTES_LIMIT` in `src/fetch.rs`).
+
+There is no fallback: a failed fetch, a digest that does not match, a file that cannot be executed, a limit that was passed and a store that
+cannot be written each print one reason line and end with status 1 without starting a job (no older file, no other source). The partial file
+is removed; files of other digests in `<dir>` are left alone (the worker's own clean-up of old versions is a later card).

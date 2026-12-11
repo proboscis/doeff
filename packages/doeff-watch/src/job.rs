@@ -29,7 +29,7 @@ impl NoticeRelay {
 
     /// The variable's value: `<fd number>:<pipe inode>` (the reader uses the fd only when it is the same pipe).
     fn variable(&self) -> String {
-        let inode = sys::fstat(self.read_fd).map(|s| s.st_ino as u64).unwrap_or(0);
+        let inode = sys::fstat(self.read_fd).map(|s| s.st_ino).unwrap_or(0);
         format!("{}={}:{inode}", self.env_name, self.read_fd)
     }
 
@@ -48,7 +48,7 @@ fn environment(relay: Option<&NoticeRelay>) -> Vec<CString> {
             entry.extend(value.into_encoded_bytes());
             entry
         })
-        .filter(|entry| skip.as_ref().map_or(true, |prefix| !entry.starts_with(prefix.as_bytes())))
+        .filter(|entry| skip.as_ref().is_none_or(|prefix| !entry.starts_with(prefix.as_bytes())))
         .filter_map(|entry| CString::new(entry).ok())
         .collect();
     if let Some(relay) = relay {

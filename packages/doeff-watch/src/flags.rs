@@ -5,9 +5,16 @@
 //! [--relay-fd <fd>]` (no `--`). The forked child A of doeff-cluster's warm child (warm_child.py) forks the entry B, prepares the stamped
 //! output pipe and the notice pipe, and execs this form instead of the Python warm_watch: B is A's child, so the exec'd watcher waits for it.
 
+use crate::fetch::BlobRef;
+
 /// The flags between the grace and `--`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Flags {
+    /// Fetch this blob by its digest into `binaries_dir` and run the placed file as the job's program; the words after `--` are then only its
+    /// arguments (fetch.rs).
+    pub fetch: Option<BlobRef>,
+    /// Where fetched binaries are placed, as `<dir>/<sha256>` (the worker's state directory); needed with `--fetch` and only then.
+    pub binaries_dir: Option<String>,
     /// Put a wall-clock stamp at the head of every line of the job's output (and ship the lines when the environment names a collector).
     pub stamp_lines: bool,
     /// Name of the environment variable that tells the job the fd of the notice pipe (None = do not relay notices).
@@ -78,6 +85,8 @@ fn once<T>(slot: &mut Option<T>, value: T, flags: &[String], name: &str) -> Resu
 /// name — never silently fallen back to a default.
 pub fn parse_flags(flags: &[String]) -> Result<Flags, String> {
     let mut parsed = Flags {
+        fetch: None,
+        binaries_dir: None,
         stamp_lines: false,
         notice_env: None,
         orphan_seconds: None,
@@ -122,6 +131,19 @@ pub fn parse_flags(flags: &[String]) -> Result<Flags, String> {
                 }
                 rest = tail;
             }
+            [flag, reference, tail @ ..] if flag == "--fetch" && !reference.starts_with("--") => {
+                let blob = BlobRef::parse(reference).map_err(|e| e.to_string())?;
+                if parsed.fetch.replace(blob).is_some() {
+                    return Err(refused(flags, "旗 --fetch が 2 度ある"));
+                }
+                rest = tail;
+            }
+            [flag, path, tail @ ..] if flag == "--binaries-dir" && !path.starts_with("--") => {
+                if parsed.binaries_dir.replace(path.clone()).is_some() {
+                    return Err(refused(flags, "旗 --binaries-dir が 2 度ある"));
+                }
+                rest = tail;
+            }
             [flag, pid, tail @ ..] if flag == "--adopt" && number(pid).is_some_and(|p| p > 0) => {
                 once(&mut parsed.adopt, number(pid).unwrap_or(0), flags, "--adopt")?;
                 rest = tail;
@@ -137,7 +159,7 @@ pub fn parse_flags(flags: &[String]) -> Result<Flags, String> {
             _ => {
                 return Err(format!(
                     "shim: 知らない旗 {flags:?}(猶予の後に置けるのは --stamp-lines と --notice-env <名> と --orphan-seconds <正の秒> と \
-                     --owner-socket <path> と --exit-path <path>、引き取りの形の --adopt <pid> と --writer-fds <4 つの fd> と --relay-fd <fd> だけ)"
+                     --owner-socket <path> と --exit-path <path> と --fetch <registry>/<repo>@sha256:<digest> と --binaries-dir <path>、引き取りの形の --adopt <pid> と --writer-fds <4 つの fd> と --relay-fd <fd> だけ)"
                 ))
             }
         }
@@ -146,7 +168,7 @@ pub fn parse_flags(flags: &[String]) -> Result<Flags, String> {
 
 /// Reads the whole command line (argv without the program name).
 pub fn parse(args: &[String]) -> Result<Invocation, String> {
-    let usage = "usage: doeff-watch <猶予秒> [--stamp-lines] [--notice-env <名>] [--orphan-seconds <秒>] [--owner-socket <path>] [--exit-path <path>] -- <job の命令…>\n   or: doeff-watch <猶予秒> --adopt <pid> --writer-fds <s,t,r,w> [--relay-fd <fd>] [--orphan-seconds <秒>] [--owner-socket <path>] [--exit-path <path>]";
+    let usage = "usage: doeff-watch <猶予秒> [--stamp-lines] [--notice-env <名>] [--orphan-seconds <秒>] [--owner-socket <path>] [--exit-path <path>] [--fetch <registry>/<repo>@sha256:<digest> --binaries-dir <path>] -- <job の命令…>\n   or: doeff-watch <猶予秒> --adopt <pid> --writer-fds <s,t,r,w> [--relay-fd <fd>] [--orphan-seconds <秒>] [--owner-socket <path>] [--exit-path <path>]";
     let grace_word = args.first().ok_or_else(|| usage.to_string())?;
     let grace: f64 = grace_word.parse().map_err(|_| format!("shim: 猶予の秒 {grace_word:?} を数に読めない — {usage}"))?;
     let split = args.iter().position(|word| word == "--");
@@ -155,10 +177,17 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
     }
     let flags = parse_flags(&args[1..split.unwrap_or(args.len())])?;
     let adopting = flags.adopt.is_some() || flags.writer_fds.is_some() || flags.relay_fd.is_some();
+    if flags.fetch.is_some() != flags.binaries_dir.is_some() {
+        return Err(format!("shim: --fetch と --binaries-dir は組で使う — {usage}"));
+    }
+    if flags.fetch.is_some() && adopting {
+        return Err(format!("shim: --fetch は命令を起こす形だけで使える(引き取りの形では起こさないので取り寄せる物が無い) — {usage}"));
+    }
     match (split, flags.adopt) {
         (Some(split), None) if !adopting => {
             let command = args[split + 1..].to_vec();
-            if command.is_empty() {
+            // With --fetch the program is the placed file and the words after `--` are only its arguments (none is fine).
+            if command.is_empty() && flags.fetch.is_none() {
                 return Err(format!("shim: job の命令が無い — {usage}"));
             }
             Ok(Invocation { grace, flags, job: Job::Command(command) })
@@ -189,6 +218,8 @@ mod tests {
         assert_eq!(
             parsed.flags,
             Flags {
+                fetch: None,
+                binaries_dir: None,
                 stamp_lines: true,
                 notice_env: Some("N".into()),
                 orphan_seconds: Some(3.0),
@@ -224,6 +255,32 @@ mod tests {
         assert!(parse(&words("1 --writer-fds 3,4,5,6 -- job")).is_err());
         assert!(parse(&words("1 --relay-fd 7 -- job")).is_err());
         assert!(parse(&words("1 --stamp-lines")).is_err());
+    }
+
+    #[test]
+    fn fetch_and_its_directory_come_as_a_pair_and_the_command_is_then_only_arguments() {
+        let digest = "a".repeat(64);
+        let fetched = parse(&words(&format!("8 --fetch registry.example:5000/jobs@sha256:{digest} --binaries-dir /state/binaries -- --serve 1"))).unwrap();
+        assert_eq!(fetched.flags.fetch.as_ref().map(|b| b.sha256.as_str()), Some(digest.as_str()));
+        assert_eq!(fetched.flags.binaries_dir.as_deref(), Some("/state/binaries"));
+        assert_eq!(fetched.job, Job::Command(words("--serve 1")));
+        // no arguments at all is fine for a fetched binary
+        assert_eq!(
+            parse(&words(&format!("8 --fetch registry.example/jobs@sha256:{digest} --binaries-dir /b --"))).unwrap().job,
+            Job::Command(Vec::new())
+        );
+        for bad in [
+            format!("8 --fetch registry.example/jobs@sha256:{digest} -- job"),
+            "8 --binaries-dir /b -- job".to_string(),
+            format!("8 --fetch registry.example/jobs@sha256:{digest} --fetch registry.example/jobs@sha256:{digest} --binaries-dir /b -- job"),
+            format!("8 --fetch registry.example/jobs@sha256:{digest} --binaries-dir /b --binaries-dir /c -- job"),
+            "8 --fetch registry.example/jobs@sha256:nothex --binaries-dir /b -- job".to_string(),
+            format!("8 --fetch registry.example/jobs@sha256:{digest} --binaries-dir /b --adopt 42 --writer-fds 3,4,5,6"),
+        ] {
+            assert!(parse(&words(&bad)).is_err(), "{bad}");
+        }
+        // without --fetch an empty command is still refused
+        assert!(parse(&words("8 --binaries-dir /b --")).is_err());
     }
 
     #[test]
