@@ -296,6 +296,101 @@ fn an_impl_target_is_the_last_name_of_a_path_the_name_after_for_and_the_trait_of
     assert_eq!(inherent, vec!["T".to_string()]);
 }
 
+/// The k_fn of the function `name` of a Rust source.
+fn k_fn_of(source: &str, name: &str) -> usize {
+    let measured = entity_cohesion::analyze("src/f.rs", source).expect("a Rust source");
+    measured.functions.iter().find(|f| f.name == name).map(|f| f.k_fn).expect("the function is measured")
+}
+
+/// The shape of a one-line delegation: the helper is a method of another type, called through a field of `self`.
+const DELEGATION_THROUGH_A_FIELD: &str = r#"//! Counts the carried bytes.
+
+struct Tally {
+    count: u64,
+}
+
+impl Tally {
+    fn note(&mut self, carried: u64) {
+        self.count += carried;
+    }
+}
+
+pub struct Inner {
+    large_carry: Tally,
+}
+
+impl Inner {
+    pub fn note_large_discard(&mut self, carried: u64) {
+        self.large_carry.note(carried);
+    }
+}
+"#;
+
+/// The shape of a hook: the helper is a method of another type, called through a local of a closure.
+const CALL_THROUGH_A_CLOSURE_LOCAL: &str = r#"//! Builds the pool.
+
+struct Conn {
+    carry: u64,
+}
+
+impl Conn {
+    fn reset_carry(&mut self) {
+        self.carry = 0;
+    }
+}
+
+pub fn build_pool(url: &str) -> Pool {
+    let pool = Pool::new(url);
+    pool.on_connect(|conn: &mut Conn| {
+        conn.reset_carry();
+    });
+    pool
+}
+"#;
+
+#[test]
+fn a_helper_of_another_type_called_through_a_field_or_a_closure_local_does_not_split_the_caller() {
+    assert_eq!(k_fn_of(DELEGATION_THROUGH_A_FIELD, "note_large_discard"), 1);
+    assert_eq!(k_fn_of(CALL_THROUGH_A_CLOSURE_LOCAL, "build_pool"), 1);
+}
+
+#[test]
+fn a_helper_of_the_same_type_called_on_self_and_a_free_helper_are_still_folded() {
+    let on_self = r#"//! Reads the text.
+
+pub struct Reader {
+    pos: usize,
+    text: String,
+}
+
+impl Reader {
+    fn bump(&mut self) {
+        self.pos += 1;
+    }
+
+    pub fn next_len(&mut self) -> usize {
+        self.bump();
+        self.text.len()
+    }
+}
+"#;
+    let free = r#"//! Pushes the name.
+
+fn trimmed(raw: &str) -> String {
+    raw.trim().to_string()
+}
+
+pub fn run(raw: &str, out: &mut Vec<String>, n: usize) -> usize {
+    out.push(trimmed(raw));
+    n
+}
+"#;
+    // The folded effect of `bump` is the caller's own: it reads `self.pos`, which `self.text.len()` does not share.
+    assert_eq!(k_fn_of(on_self, "next_len"), 2);
+    // The folded `trimmed` reads `raw`, which the effect on `out` also reads; `n` is an output of its own.
+    assert_eq!(k_fn_of(free, "run"), 2);
+}
+
 #[test]
 fn the_rust_reader_spells_each_visibility() {
     let source = "pub fn a() {}\npub(crate) fn b() {}\npub(super) fn c() {}\npub(in crate::x) fn d() {}\npub(self) fn e() {}\nfn f() {}\n";
