@@ -4,8 +4,10 @@
 //! It carries [`job_spec::JobSpec`] (one job's declaration) with its fingerprint `spec_hash`, and the places a child's entry module can live. Built through
 //! `doeff_cargo_backend.py`, put in a wheel, and imported in the doeff-cluster worker's venv (free-threaded Python 3.14t).
 
+pub mod declaration;
 pub mod fingerprint;
 pub mod job_spec;
+pub mod pyjson;
 
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
@@ -28,6 +30,23 @@ fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(job_spec::spec_hash, m)?)?;
     m.add_function(wrap_pyfunction!(job_spec::set_default_handover, m)?)?;
+    m.add_function(wrap_pyfunction!(declaration::set_body_invalid, m)?)?;
+    m.add_function(wrap_pyfunction!(declaration::spec_of_declaration, m)?)?;
+    m.add_function(wrap_pyfunction!(declaration::program_row_refusal, m)?)?;
+    m.add_function(wrap_pyfunction!(declaration::binary_row_refusal, m)?)?;
+    m.add_function(wrap_pyfunction!(declaration::raw_entry_refusal, m)?)?;
+    m.add_function(wrap_pyfunction!(declaration::identity_hash, m)?)?;
+    m.add_function(wrap_pyfunction!(declaration::declared_runtime_env, m)?)?;
+    m.add_function(wrap_pyfunction!(declaration::optional_text_field, m)?)?;
+    m.add_function(wrap_pyfunction!(declaration::environ_refusal, m)?)?;
+    m.add_function(wrap_pyfunction!(declaration::task_environ_refusal, m)?)?;
+    m.add_function(wrap_pyfunction!(declaration::child_environ_refusal, m)?)?;
+    m.add_function(wrap_pyfunction!(declaration::env_var_name_problem, m)?)?;
+    m.add_function(wrap_pyfunction!(declaration::environ_pairs, m)?)?;
+    m.add_function(wrap_pyfunction!(declaration::content_refusal, m)?)?;
+    m.add_function(wrap_pyfunction!(declaration::is_text_map, m)?)?;
+    m.add_function(wrap_pyfunction!(declaration::retired_lifetime_ms, m)?)?;
+    m.add_function(wrap_pyfunction!(declaration::retired_limit_of, m)?)?;
     m.add_class::<job_spec::JobSpec>()?;
     m.add_class::<job_spec::BinarySpec>()?;
     m.add("CHILD_ENTRY_PLACES", PyTuple::new(m.py(), fingerprint::CHILD_ENTRY_PLACES)?)?;

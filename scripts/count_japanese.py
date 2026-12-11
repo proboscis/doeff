@@ -152,6 +152,10 @@ KEEP_FILES: dict[str, str] = {
         "copies of definitions from a downstream repository whose answer probabilities were measured as written;"
         " translating the sources would change what the calibration watch measures"
     ),
+    "packages/doeff-job/src/declaration.rs": (
+        "the reasons a declaration row is refused are the 400 messages the coordinator sends and the senders' tools and doeff-cluster's tests read in"
+        " Japanese; the Rust reading must spell them as the Hy reading it replaced did"
+    ),
     **{
         f"packages/doeff-watch/src/{name}.rs": (
             "the watcher's stderr lines and refusals are the same lines as the doeff-cluster Python shim's"
