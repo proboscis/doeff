@@ -537,7 +537,7 @@ def test_a_cached_tree_builds_only_the_definition_it_is_asked_for(cache_dir: Pat
     assert set(read._loaded) == {1}
     found_outer = read.find(function_at("second_one", line=outer.lineno, params=chunk_build._definition_params(outer)))
     assert found_outer is not None and any(node is found_inside for node in ast.walk(found_outer))
-    assert set(read._loaded) == {1} and read._tree is None
+    assert set(read._loaded) == {1} and read._definitions is None
 
 
 
@@ -609,7 +609,7 @@ def test_the_whole_tree_of_a_cached_entry_comes_from_the_expansions_store(
     assert chunk_files(entry) == ["0.pickle", "1.pickle"]
     a_new_process()
     read = pe._compile_hy(TWO, "/src/two.hy", "two")
-    assert isinstance(read, derived_cache._ChunkedTree) and read._tree is None
+    assert isinstance(read, derived_cache._ChunkedTree) and read._definitions is None
     assert ast.dump(read.tree) == ast.dump(written)
     assert seen == ["two"]
 
@@ -1489,6 +1489,174 @@ def test_a_broken_tree_is_named_and_written_again(
     assert seen == []
     assert "broken" in capsys.readouterr().err
     assert len(trees_in(import_trees_on, f"{package}.m")) == 1
+
+
+# --------------------------------------------------------------------------- a cold analysis decodes the definitions it follows
+
+# A module of one small def the analysis follows and others it does not; ``big`` holds most of the nodes.
+FOLLOWED = (
+    "(setv LIMIT 3)\n"
+    "(defn small [x] (+ x LIMIT))\n"
+    "(defn big [items]\n"
+    + "".join(f"  (setv v{n} (+ (len items) {n} (* {n} LIMIT) (max {n} 1 2 3)))\n" for n in range(60))
+    + "  v0)\n"
+    "(defn other [y] (- y 1))\n"
+    "(setv handler (fn [effect k] (+ effect k)))\n"
+)
+
+
+def _nodes_in(value: object) -> int:
+    """The syntax nodes in an unpickled value (a tree, a statement, or a list or tuple of them)."""
+    if isinstance(value, ast.AST):
+        return sum(1 for _ in ast.walk(value))
+    if isinstance(value, (list, tuple)):
+        return sum(_nodes_in(item) for item in value)
+    return 0
+
+
+def nodes_unpickled(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Count the syntax nodes the import side's reader unpickles (whatever the format: the whole tree, or a part of it)."""
+    from doeff_hy_bytecode_guard import _expansion_trees as expansion_trees
+
+    counted: list[int] = []
+    real = expansion_trees.pickle
+
+    def load(handle: typing.Any) -> object:
+        value = real.load(handle)
+        counted.append(_nodes_in(value))
+        return value
+
+    def loads(data: typing.Any) -> object:
+        value = real.loads(data)
+        counted.append(_nodes_in(value))
+        return value
+
+    monkeypatch.setattr(expansion_trees, "pickle", SimpleNamespace(**{**vars(real), "load": load, "loads": loads}))
+    return counted
+
+
+def test_a_cold_analysis_decodes_the_definitions_it_follows_and_not_the_rest_of_the_module(
+    import_trees_on: Path, cache_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reading the import trees was the largest part of a cold closure test (591 modules, about 4 million nodes unpickled
+    whole: 9.2 to 16.2 s of the patrol closure test), while about a quarter of the nodes lie in definitions the analysis never
+    follows. With an empty analyzer cache, finding one def decodes at most that definition and the module's prelude — not ``big``."""
+    seen = expansions(monkeypatch)
+    package = f"imported_{uuid.uuid4().hex[:8]}"
+    path = import_compiling(tmp_path, package, {"m.hy": FOLLOWED}, monkeypatch)
+    whole = hy_expansion._expand_hy(FOLLOWED, str(path), f"{package}.m").tree
+    seen.clear()
+    small = next(statement for statement in whole.body if isinstance(statement, ast.FunctionDef) and statement.name == "small")
+    prelude = [statement for statement in whole.body if not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    bound = _nodes_in(small) + _nodes_in(prelude)
+    total = _nodes_in(whole.body)
+    a_new_process()
+    counted = nodes_unpickled(monkeypatch)
+    read = pe._compile_hy(FOLLOWED, str(path), f"{package}.m")
+    found = read.find(function_at("small", line=small.lineno, params=chunk_build._definition_params(small)))
+    assert found is not None and ast.dump(found) == ast.dump(small)
+    assert seen == []
+    print(f"nodes unpickled: {sum(counted)} (bound {bound}: small {_nodes_in(small)} + prelude {_nodes_in(prelude)}; whole {total})")
+    assert sum(counted) <= bound < total // 2
+
+
+def test_a_cold_analysis_decodes_each_part_of_a_tree_once(
+    import_trees_on: Path, cache_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Following several definitions of one module, one found inside the prelude, and then asking for the whole tree
+    (``module_ast``), reads the module's table once and decodes each part at most once — the prelude is not decoded again
+    for each definition, and the whole tree is put together from the parts already decoded."""
+    from doeff_hy_bytecode_guard import _expansion_trees as expansion_trees
+
+    package = f"imported_{uuid.uuid4().hex[:8]}"
+    path = import_compiling(tmp_path, package, {"m.hy": FOLLOWED}, monkeypatch)
+    whole = hy_expansion._expand_hy(FOLLOWED, str(path), f"{package}.m").tree
+    a_new_process()
+    reads = expansion_trees.read_statistics()
+    modules, before = reads.modules, dict(reads.decoded)
+    read = pe._compile_hy(FOLLOWED, str(path), f"{package}.m")
+    for qualname, node in functions_named(whole):
+        if qualname in ("small", "other", "<lambda>"):
+            assert read.find(function_at(qualname, line=node.lineno, params=chunk_build._definition_params(node))) is not None
+    assert ast.dump(read.tree) == ast.dump(whole)
+    decoded = {part: count - before.get(part, 0) for part, count in reads.decoded.items() if count != before.get(part, 0)}
+    print(f"tables read {reads.modules - modules}, parts decoded {sum(decoded.values())}, distinct {len(decoded)}: {sorted(map(str, (p for _, p in decoded)))}")
+    assert reads.modules - modules == 1
+    assert sum(decoded.values()) / len(decoded) == 1.00
+    assert {part for _, part in decoded} == {"prelude", 0, 1, 2}
+
+
+def test_a_tree_of_the_previous_format_is_read_whole_named_and_not_expanded(
+    import_trees_on: Path, cache_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """While a machine holds only the trees an older import side wrote (tree tag 3 — the whole tree in one pickle), the
+    analysis neither expands the module nor has the import side compile it: the tree is read whole, one line names the
+    module, and the import side writes it again in the current format, which the next cold analysis decodes by definition."""
+    from doeff_hy_bytecode_guard import _code_store as code_store
+    from doeff_hy_bytecode_guard import _expansion_trees as expansion_trees
+
+    seen = expansions(monkeypatch)
+    package = f"imported_{uuid.uuid4().hex[:8]}"
+    name = f"{package}.m"
+    path = import_compiling(tmp_path, package, {"m.hy": FOLLOWED}, monkeypatch)
+    [current] = trees_in(import_trees_on, name, FOLLOWED)
+    with current.open("rb") as handle:
+        macros = pickle.load(handle)
+    whole = expansion_trees.read_import_tree(name, FOLLOWED)
+    assert whole is not None
+    previous = current.with_name(current.name.replace(expansion_trees._format_mark(), expansion_trees._previous_format_mark()))
+    previous.write_bytes(pickle.dumps(macros) + __import__("zlib").compress(pickle.dumps(whole.tree)))
+    current.unlink()
+    compiled = mock.patch.object(expansion_trees, "import_tree_by_compiling", side_effect=AssertionError("compiled again"))
+    a_new_process()
+    capsys.readouterr()
+    with compiled:
+        read = pe._compile_hy(FOLLOWED, str(path), name)
+        assert ast.dump(read.tree) == ast.dump(whole.tree)
+    assert seen == []
+    [line] = [line for line in capsys.readouterr().err.splitlines() if "previous format" in line]
+    assert name in line
+    assert len([tree for tree in trees_in(import_trees_on, name, FOLLOWED) if tree.name.endswith(expansion_trees._format_mark() + code_store.TREE_SUFFIX)]) == 1
+    a_new_process()
+    shutil.rmtree(cache_dir)
+    again = pe._compile_hy(FOLLOWED, str(path), name)
+    small = next(node for qualname, node in functions_named(whole.tree) if qualname == "small")
+    assert again.find(function_at("small", line=small.lineno, params=chunk_build._definition_params(small))) is not None
+    assert "previous format" not in capsys.readouterr().err
+
+
+def test_a_part_found_broken_while_a_chunk_is_built_is_named_and_read_again(
+    import_trees_on: Path, cache_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A part is decoded when its definition is first followed, after the entry was read: one found broken then is named and
+    removed, the import side writes the tree again, and the analysis goes on with it — it neither expands nor reads a wrong tree."""
+    from doeff_hy_bytecode_guard import _expansion_trees as expansion_trees
+
+    seen = expansions(monkeypatch)
+    package = f"imported_{uuid.uuid4().hex[:8]}"
+    name = f"{package}.m"
+    path = import_compiling(tmp_path, package, {"m.hy": FOLLOWED}, monkeypatch)
+    whole = hy_expansion._expand_hy(FOLLOWED, str(path), name).tree
+    seen.clear()
+    [entry] = trees_in(import_trees_on, name, FOLLOWED)
+    with entry.open("rb") as handle:
+        pickle.load(handle)
+        table = pickle.load(handle)
+        head = handle.tell()
+    raw = bytearray(entry.read_bytes())
+    start, length, _ = table.fragments[0]
+    raw[head + start + length // 2] ^= 0xFF
+    entry.write_bytes(bytes(raw))
+    a_new_process()
+    capsys.readouterr()
+    read = pe._compile_hy(FOLLOWED, str(path), name)
+    small = next(node for qualname, node in functions_named(whole) if qualname == "small")
+    found = read.find(function_at("small", line=small.lineno, params=chunk_build._definition_params(small)))
+    assert found is not None and ast.dump(found) == ast.dump(small)
+    assert seen == []
+    err = capsys.readouterr().err
+    assert "broken" in err and str(entry) in err
+    assert isinstance(expansion_trees.read_import_tree(name, FOLLOWED), expansion_trees.ImportTree)
 
 
 def test_a_loaded_module_is_left_as_it_was_when_its_tree_is_written(

@@ -104,7 +104,7 @@ from doeff_effect_analyzer._chunk_build import (
 from doeff_effect_analyzer._hy_expansion import _expansion
 
 if TYPE_CHECKING:
-    pass
+    from doeff_hy_bytecode_guard._definition_split import Definitions
 
 
 @dataclass(frozen=True)
@@ -905,10 +905,13 @@ def _compile_hy(source: str, filename: str, module_name: str) -> "_WholeTree | d
     expanded here. What is derived from a definition is built when the reader first asks for it
     (``derived_cache._ChunkedTree``), not here."""
     place = derived_cache._hy_cache_place(source, module_name)
+
+    def definitions() -> "Definitions":
+        """The tree's top-level definitions, read (or expanded) again — for a chunk to build or the whole tree."""
+        return _expansion(source, filename, module_name, derived_cache._hy_cache_dir()).definitions
+
     if place is not None:
-        cached = derived_cache._find_cached_tree(
-            place, _TREE_READING, lambda: _expansion(source, filename, module_name, derived_cache._hy_cache_dir()).tree
-        )
+        cached = derived_cache._find_cached_tree(place, _TREE_READING, definitions)
         if cached is not None:
             return cached
     # The whole miss is observed: the expansion (or reading the tree it stored) and writing the entry's index.
@@ -918,7 +921,7 @@ def _compile_hy(source: str, filename: str, module_name: str) -> "_WholeTree | d
         expanded = _expansion(source, filename, module_name, derived_cache._hy_cache_dir())
         if place is None:
             return _WholeTree(expanded.tree)
-        return derived_cache._start_entry(place, expanded, _TREE_READING)
+        return derived_cache._start_entry(place, expanded, _TREE_READING, definitions)
 
 
 # Who wants to know when an expansion missed the cache (the expansion and writing the
@@ -957,12 +960,17 @@ class _TreeReading:
     chunk_type = _Chunk
 
     def roots(self, tree: ast.Module) -> Sequence[ast.AST]:
-        """The top-level definitions of ``tree`` (what ``_definitions_by_path`` walks first)."""
-        return tuple(_direct_definitions(tree.body))
+        """The top-level definitions of ``tree`` in the order the chunks are numbered — the import side's
+        cut (``doeff_hy_bytecode_guard._definition_split``), which ``derived_cache`` numbers them by."""
+        from doeff_hy_bytecode_guard._definition_split import top_level_definitions
+
+        return tuple(top_level_definitions(tree.body))
 
     def name_of(self, root: ast.AST) -> str:
-        """The first part of the name path of every definition in ``root``."""
-        return "<lambda>" if isinstance(root, ast.Lambda) else typing.cast(Any, root).name
+        """The first part of the name path of every definition in ``root`` (the cut's name of a root)."""
+        from doeff_hy_bytecode_guard._definition_split import definition_name
+
+        return definition_name(root)
 
     def derive(self, root: ast.AST) -> _Chunk:
         """The chunk of ``root`` (``_derive_chunk``)."""

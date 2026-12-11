@@ -44,7 +44,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 
 from doeff_effect_analyzer import _env_places as env_places
 from doeff_effect_analyzer._hy_expansion import (
@@ -56,6 +56,7 @@ from doeff_effect_analyzer._hy_expansion import (
 )
 
 if TYPE_CHECKING:
+    from doeff_hy_bytecode_guard._definition_split import Definitions
     from doeff_hy_bytecode_guard._records import MacroRecord
 
 # The shape of the key; a new shape names other entries, and the old ones are never read.
@@ -79,7 +80,10 @@ if TYPE_CHECKING:
 # when the reader first asks for it.
 # v12: the key names the code chunks are built with (_chunk_digest — chunk_build and what it imports),
 # not every file of the package: a change of the reader that builds no chunk keeps them.
-_TREE_KEY_FORMAT = "v12"
+# v13: the top-level definitions (the chunks' numbers and names) are the cut of the import side
+# (doeff_hy_bytecode_guard._definition_split — named in _chunk_digest), and a chunk is built from its
+# definition alone, decoded from the import side's stored tree without the rest of the module.
+_TREE_KEY_FORMAT = "v13"
 
 _INDEX = "index.pickle"
 
@@ -133,6 +137,9 @@ def _hy_cache_place(source: str, module_name: str) -> Path | None:
 # The module whose code builds the chunks (``chunk_build._derive_chunk``); the key names it and the modules it
 # imports, found from its source.
 _CHUNK_BUILDER = "_chunk_build"
+# The module that cuts a tree into the top-level definitions the chunks are numbered by (the import side's —
+# it stores its trees by the same cut); the key names its source too.
+_DEFINITION_SPLIT = "doeff_hy_bytecode_guard._definition_split"
 
 
 class ChunkDigestError(RuntimeError):
@@ -158,8 +165,12 @@ def _chunk_digest() -> str:
     imports, at its top or inside a function, absolutely or relatively — followed — and each module
     outside the package and the standard library one of them imports (by its source, not followed further).
     Each file by its name and content, never its path, so another checkout of the same version reads the
-    same chunks. Raises ``ChunkDigestError`` when the closure cannot be found."""
-    files = _builder_closure(Path(__file__).parent, __name__.rpartition(".")[0], _CHUNK_BUILDER)
+    same chunks. The source of the cut the chunks are numbered by (``_DEFINITION_SPLIT``) is named too.
+    Raises ``ChunkDigestError`` when the closure cannot be found."""
+    files = (
+        *_builder_closure(Path(__file__).parent, __name__.rpartition(".")[0], _CHUNK_BUILDER),
+        _ClosureFile(name=f"{_DEFINITION_SPLIT}@outside", sha256=hashlib.sha256(_outside_source(_DEFINITION_SPLIT)).hexdigest()),
+    )
     text = "\n".join(f"{file.name}={file.sha256}" for file in files)
     return f"chunks={hashlib.sha256(text.encode('utf-8')).hexdigest()}"
 
@@ -266,18 +277,12 @@ def _outside_source(module: str) -> bytes:
 
 
 class _ChunkReader(Protocol):
-    """What this cache asks of the reader: the top-level definitions of a tree and their names, the
-    chunk of one of them, and how a chunk read back is put where the reader looks for what it derived."""
+    """What this cache asks of the reader: the chunk of a top-level definition, and how a chunk read back
+    is put where the reader looks for what it derived. The top-level definitions themselves — which they
+    are, their order (the chunks' numbers) and their names — are the cut of
+    ``doeff_hy_bytecode_guard._definition_split``, the one the import side stores its trees by."""
 
     chunk_type: type
-
-    def roots(self, tree: ast.Module) -> Sequence[ast.AST]:
-        """The top-level definitions of ``tree``, in the order the chunks are numbered."""
-        ...
-
-    def name_of(self, root: ast.AST) -> str:
-        """The name a top-level definition is indexed under (the first part of a qualname path)."""
-        ...
 
     def derive(self, root: ast.AST) -> Any:
         """The chunk of a top-level definition (raises ``RecursionError`` when it cannot be built)."""
@@ -305,36 +310,38 @@ class _TopLevelIndex:
     count: int
 
 
-def _top_level_index(reader: _ChunkReader, roots: Sequence[ast.AST]) -> _TopLevelIndex:
+def _top_level_index(definitions: Sequence[str]) -> _TopLevelIndex:
+    """The index of a tree whose top-level definitions are named ``definitions``, in order
+    (``Definitions.names``)."""
     names: dict[str, list[int]] = {}
-    for number, root in enumerate(roots):
-        names.setdefault(reader.name_of(root), []).append(number)
-    return _TopLevelIndex(names={name: tuple(numbers) for name, numbers in names.items()}, count=len(roots))
+    for number, name in enumerate(definitions):
+        names.setdefault(name, []).append(number)
+    return _TopLevelIndex(names={name: tuple(numbers) for name, numbers in names.items()}, count=len(definitions))
 
 
 class _ChunkedTree:
     """A module tree as the reader reads it through this cache: ``chunks_named`` hands it the chunks of a
-    top-level name, each read from its file or — when the file is absent or unreadable — built from the
-    whole tree and written; the whole tree is read only when a chunk is built or it is asked for
-    (``module_ast``). ``find`` is the reader's (``program_effects`` chooses the def among the chunks)."""
+    top-level name, each read from its file or — when the file is absent or unreadable — built from that
+    definition alone and written. The tree's definitions (``Definitions``) are asked for only when a chunk
+    is built or the whole tree is asked for (``module_ast``); a tree the import side stored decodes only
+    the definitions asked for, so a cold analysis decodes the definitions it follows and not the rest of the
+    module. ``find`` is the reader's (``program_effects`` chooses the def among the chunks)."""
 
     def __init__(
         self,
         reader: _ChunkReader,
         index: _TopLevelIndex,
         entry: Path,
-        whole: Callable[[], ast.Module],
+        definitions: "Callable[[], Definitions]",
         *,
-        tree: ast.Module | None = None,
-        roots: Sequence[ast.AST] | None = None,
+        held: "Definitions | None" = None,
     ) -> None:
         self._reader = reader
         self._index = index
         self._entry = entry
-        self._whole = whole
+        self._read_definitions = definitions
         self._loaded: dict[int, Any] = {}
-        self._tree: ast.Module | None = tree
-        self._mut_roots: Sequence[ast.AST] | None = roots
+        self._definitions: Definitions | None = held
 
     def find(self, function: Any) -> Any:
         """The def of ``function`` (the reader chooses it among ``chunks_named``)."""
@@ -342,10 +349,9 @@ class _ChunkedTree:
 
     @property
     def tree(self) -> ast.Module:
-        """The whole tree, taken from the expansion's store the first time it is asked for (``module_ast``)."""
-        if self._tree is None:
-            self._tree = self._whole()  # noqa: DOEFF002 — field for the lazily read tree
-        return self._tree
+        """The whole tree (``module_ast``): every definition of it decoded, each once, with the ones read
+        for chunks so far."""
+        return self._asking(lambda definitions: definitions.whole())
 
     def loaded(self) -> dict[int, Any]:
         """The chunks read or built so far, by their number in the tree (a copy)."""
@@ -373,24 +379,40 @@ class _ChunkedTree:
         return chunk
 
     def _built(self, number: int) -> Any:
-        """The chunk ``number`` built from the whole tree and written (None when the tree has not the
-        top-level definitions the index names, or the chunk cannot be built)."""
-        if self._mut_roots is None:
-            self._mut_roots = tuple(self._reader.roots(self.tree))
-        if len(self._mut_roots) != self._index.count:
+        """The chunk ``number`` built from that top-level definition and written (None when the tree has
+        not the top-level definitions the index names, or the chunk cannot be built)."""
+        root = self._asking(lambda definitions: definitions.root(number) if len(definitions.names) == self._index.count else None)
+        if root is None:
             return None
         try:
-            chunk = self._reader.derive(self._mut_roots[number])
+            chunk = self._reader.derive(root)
         except RecursionError:
             return None
         _write_later(self._entry, f"{number}.pickle", lambda out: pickle.dump(chunk, out, protocol=pickle.HIGHEST_PROTOCOL))
         return chunk
 
+    def _asking(self, ask: "Callable[[Definitions], _Asked]") -> "_Asked":
+        """``ask`` of the tree's definitions, read the first time. A stored tree found broken while a part of
+        it is decoded is named and removed by its reader (``BrokenTreeError``); the definitions are then read
+        once again — the import side writes the tree again, or the source is expanded here."""
+        from doeff_hy_bytecode_guard._expansion_trees import BrokenTreeError
+
+        if self._definitions is None:
+            self._definitions = self._read_definitions()  # noqa: DOEFF002 — field for the lazily read definitions
+        try:
+            return ask(self._definitions)
+        except BrokenTreeError:
+            self._definitions = self._read_definitions()  # noqa: DOEFF002 — read again after a broken part
+            return ask(self._definitions)
+
+
+_Asked = TypeVar("_Asked")
+
 
 def _find_cached_tree(
     place: Path,
     reader: _ChunkReader,
-    whole: Callable[[], ast.Module],
+    definitions: "Callable[[], Definitions]",
 ) -> "_ChunkedTree | None":
     """The tree of the entry in ``place`` whose macros are this environment's (None when no
     entry is — the caller reads the tree and starts one). The entry written last is tried first: the
@@ -401,7 +423,7 @@ def _find_cached_tree(
     for entry in _entries_newest_first(place):
         index = _read_index(entry)
         if index is not None:
-            return _ChunkedTree(reader, index, entry, whole)
+            return _ChunkedTree(reader, index, entry, definitions)
     return None
 
 
@@ -456,15 +478,17 @@ def _start_entry(
     place: Path,
     expanded: _Expanded,
     reader: _ChunkReader,
+    definitions: "Callable[[], Definitions]",
 ) -> "_ChunkedTree":
     """Write the index of the expanded tree as the entry of the macros the expansion used in ``place``,
-    and return the tree to read from in this process: it holds the tree, and builds (and writes) a chunk
-    when the reader asks for it."""
-    roots = tuple(reader.roots(expanded.tree))
-    index = _top_level_index(reader, roots)
+    and return the tree to read from in this process: it holds the expansion's definitions (a tree the
+    import side stored is not decoded for the index — its table names the definitions), and builds (and
+    writes) a chunk when the reader asks for it. ``definitions`` reads them again when a stored part is
+    found broken."""
+    index = _top_level_index(expanded.definitions.names)
     entry = place / _entry_name(expanded.macros).removesuffix(".pickle")
     _write_index(entry, expanded.macros, index)
-    return _ChunkedTree(reader, index, entry, lambda: expanded.tree, tree=expanded.tree, roots=roots)
+    return _ChunkedTree(reader, index, entry, definitions, held=expanded.definitions)
 
 
 def _write_index(entry: Path, macros: "MacroRecord", index: _TopLevelIndex) -> None:

@@ -28,7 +28,14 @@ test expanded 19 modules again on every cold run). A tree that is missing all th
 written again by the import side when the analyzer asks for it (:func:`import_tree_by_compiling` -- the expansion an import compile makes, stored as the compile hook stores
 it); the analyzer never writes here.
 
-Entry contents: the pickle of the macro record, followed by the pickle of the tree (``ast.Module``), compressed with zlib. A tree is several times the size of the code for the same source
+Entry contents (tree tag 4): the pickle of the macro record, then the pickle of the table of where each part of the tree lies (``TreeTable``), then the parts, each a
+pickle compressed with zlib on its own: the prelude (the statements of the body that are not a definition by themselves) and each def or class statement of the body (the cut
+is ``_definition_split``'s, which the analyzer numbers its chunks by). A reader decodes the record and the table, and then only the parts asked for
+(``StoredDefinitions``): the analyzer follows a few definitions of each module it reaches, and decoding every module's whole tree was the largest part of a cold analysis
+(the patrol closure test, 2026-12: 591 modules, about 4 million nodes, 9.2 to 16.2 s), while about a quarter of the nodes lie in definitions it never follows.
+The parts stay in one file per entry (one file per definition would multiply the files the store's copy saves and fetches one by one). An entry of the
+previous format (tag 3 — the whole tree in one compressed pickle) is read whole when it is the only one, named in one line, and written again in this format
+(:func:`read_import_tree`). A tree is several times the size of the code for the same source
 (about 196 KB on average; the pickle is a highly repetitive syntax tree and compresses to about 1/6 to 1/7), so it is stored compressed to keep the store at the same order of size as the bytecode
 (compression costs about 2 ms per module). The cap on the number of entries (``code_store.TREE_ENTRIES_PER_KEY``) and the worker's sweep that deletes entries unused for 7 days
 follow the ``code_store`` conventions: every hit refreshes the entry's timestamp to now.
@@ -41,13 +48,24 @@ This is not a module imported by the wrapper that is loaded at startup (it is lo
 """
 
 import ast
+import atexit
 import functools
 import pickle
 import sys
+import time
 import zlib
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import NoReturn
 
 from doeff_hy_bytecode_guard import _code_store as code_store
+from doeff_hy_bytecode_guard._definition_split import (
+    Definitions,
+    HeldDefinitions,
+    definition_name,
+    is_definition_statement,
+    top_level_definitions,
+)
 from doeff_hy_bytecode_guard._loader_hooks import (
     hy_store_key,
     macro_recording,
@@ -58,18 +76,169 @@ from doeff_hy_bytecode_guard._records import RECORD_TAG, MacroRecord
 
 #: Tag for the tree entry format (bump the trailing number when the format or location changes; old entries then stop being listed). 2 = the store lives inside the bytecode store and
 #: trees are stored compressed (1 = the version stored uncompressed under the analyzer's store). 3 = the trees lie in the directory of the code key of the same source.
-TREE_TAG = "doeff-hy/import-trees/3"
+#: 4 = the tree is stored one top-level definition at a time behind a table of where each part lies (``TreeTable``), so a reader decodes only the definitions it follows.
+TREE_TAG = "doeff-hy/import-trees/4"
+
+#: The tag of the format before (the whole tree in one compressed pickle). An entry of it is read whole only when no entry of this format is there, and
+#: is then written again in this format (``read_import_tree``) — so the change of format costs each machine one whole read per module, not a compile.
+PREVIOUS_TREE_TAG = "doeff-hy/import-trees/3"
 
 #: Compression level (zlib 1 = fastest: a syntax-tree pickle shrinks to about 1/6.5 even at level 1, and higher levels gain only about 10% — measured 2026-10-21).
 COMPRESSION_LEVEL = 1
 
 
 @dataclass(frozen=True)
-class ImportTree:
-    """The tree expanded by import-time compilation and the record of the macros that expansion depended on (the same two as the analyzer's ``_Expanded``)."""
+class TreeTable:
+    """Where the parts of a stored tree lie (the head of an entry, after the macro record). Each part is a separately compressed pickle in the data
+    that follows the table, named by ``(start, length, nodes)`` — its first byte counted from the start of the data, its length in bytes, and the number of
+    syntax nodes it holds (``ast.walk``, so a reader counts what it decoded without walking it).
 
-    tree: ast.Module
+    ``prelude`` is the part of the body's statements that are not a definition by themselves (with the module's ``type_ignores``); ``fragments`` are the
+    definition statements of the body, one part each (``_definition_split``). ``names`` and ``roots`` list the module's roots in order (the cut of
+    ``_definition_split``): a root's name, and where it is — the number of its fragment, or ``-1 - j`` for the ``j``-th root found inside the prelude.
+    ``body`` puts the whole tree back: for each statement of the body, the number of its fragment, or ``-1 - i`` for the ``i``-th prelude statement."""
+
+    names: tuple[str, ...]
+    roots: tuple[int, ...]
+    prelude: tuple[int, int, int]
+    fragments: tuple[tuple[int, int, int], ...]
+    body: tuple[int, ...]
+
+    def nodes(self) -> int:
+        """The number of syntax nodes of the whole tree (the module node itself not counted)."""
+        return self.prelude[2] + sum(nodes for _, _, nodes in self.fragments)
+
+    def size(self) -> int:
+        """The number of data bytes the parts take (the data after the table is exactly this long)."""
+        return max((start + length for start, length, _ in (self.prelude, *self.fragments)), default=0)
+
+
+@dataclass
+class TreeReads:
+    """What this process read of the stored trees (``read_statistics``): per module whose entry was read, its table (or, for an entry of the previous
+    format, the whole tree); each part decoded, counted per entry and part, so a part decoded twice shows; the syntax nodes those parts hold and the nodes
+    of every tree whose entry was read; and the seconds spent reading entries and decoding parts."""
+
+    modules: int = 0
+    read_whole: int = 0
+    decoded: Counter[tuple[str, int | str]] = field(default_factory=Counter)
+    nodes_read: int = 0
+    nodes_total: int = 0
+    seconds: float = 0.0
+
+    def decodes(self) -> int:
+        """How many parts were decoded (a part decoded twice counts twice)."""
+        return sum(self.decoded.values())
+
+    def line(self) -> str:
+        """The one line that names what was read."""
+        return (
+            f"doeff-hy: import trees read: {self.modules} modules ({self.read_whole} read whole: previous format), "
+            f"{self.nodes_read} of {self.nodes_total} syntax nodes in {self.decodes()} parts "
+            f"({len(self.decoded)} distinct), {self.seconds:.2f} s"
+        )
+
+
+_READS = TreeReads()
+
+
+def read_statistics() -> TreeReads:
+    """What this process read of the stored trees so far (the live record — the counts go on as more is read)."""
+    return _READS
+
+
+def _report_reads() -> None:
+    """Name what this process read of the stored trees on stderr when it read any (the exit of the process)."""
+    if _READS.modules:
+        print(_READS.line(), file=sys.stderr, flush=True)
+
+
+atexit.register(_report_reads)
+
+
+@dataclass(frozen=True)
+class ImportTree:
+    """The tree expanded by import-time compilation and the record of the macros that expansion depended on (the same two as the analyzer's ``_Expanded``).
+    The tree is held as its top-level definitions (``definitions``): an entry read from the store decodes a definition only when it is asked for."""
+
+    definitions: Definitions
     macros: MacroRecord
+
+    @property
+    def tree(self) -> ast.Module:
+        """The whole tree (every part of a stored entry decoded — each at most once)."""
+        return self.definitions.whole()
+
+
+class BrokenTreeError(Exception):
+    """A part of a stored tree cannot be decoded (the entry is named and removed when this is raised — ``StoredDefinitions``)."""
+
+
+class StoredDefinitions(Definitions):
+    """The top-level definitions of a tree read from an entry of the store: the table and the compressed parts are read with the entry, and each part is
+    decoded the first time it is asked for, once (the prelude with the first root found in it or with the whole tree). A part that cannot be decoded names
+    the entry, removes it (``code_store.discard_entry`` — the import side writes it again when the analyzer asks) and raises :class:`BrokenTreeError`."""
+
+    def __init__(self, entry: str, table: TreeTable, data: bytes) -> None:
+        self._entry = entry
+        self._table = table
+        self._data = memoryview(data)
+        self._fragments: dict[int, ast.stmt] = {}
+        self._prelude: tuple[list[ast.stmt], list[ast.TypeIgnore], tuple[ast.AST, ...]] | None = None
+        self._whole: ast.Module | None = None
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return self._table.names
+
+    def root(self, number: int) -> ast.AST:
+        where = self._table.roots[number]
+        if where >= 0:
+            return self._fragment(where)
+        return self._prelude_parts()[2][-1 - where]
+
+    def whole(self) -> ast.Module:
+        if self._whole is None:
+            statements, type_ignores, _ = self._prelude_parts()
+            body = [self._fragment(at) if at >= 0 else statements[-1 - at] for at in self._table.body]
+            self._whole = ast.Module(body=body, type_ignores=type_ignores)  # noqa: DOEFF002 — the whole tree, put together once
+        return self._whole
+
+    def _fragment(self, number: int) -> ast.stmt:
+        found = self._fragments.get(number)
+        if found is None:
+            statement = self._decoded(number, self._table.fragments[number])
+            if not isinstance(statement, ast.stmt) or not is_definition_statement(statement):
+                self._broken(f"fragment {number} is {type(statement).__name__}, not a definition")
+            found = statement
+            self._fragments[number] = found
+        return found
+
+    def _prelude_parts(self) -> tuple[list[ast.stmt], list[ast.TypeIgnore], tuple[ast.AST, ...]]:
+        if self._prelude is None:
+            decoded = self._decoded("prelude", self._table.prelude)
+            if not (isinstance(decoded, tuple) and len(decoded) == 2 and isinstance(decoded[0], list)):
+                self._broken(f"the prelude is {type(decoded).__name__}, not the prelude's statements")
+            statements, type_ignores = decoded
+            self._prelude = (statements, type_ignores, tuple(top_level_definitions(statements)))  # noqa: DOEFF002 — decoded once
+        return self._prelude
+
+    def _decoded(self, part: int | str, place: tuple[int, int, int]) -> object:
+        start, length, nodes = place
+        began = time.perf_counter()
+        try:
+            value = pickle.loads(zlib.decompress(self._data[start : start + length]))
+        except (pickle.UnpicklingError, EOFError, AttributeError, ImportError, IndexError, ValueError, zlib.error) as error:
+            self._broken(f"part {part}: {type(error).__name__}: {error}")
+        finally:
+            _READS.seconds += time.perf_counter() - began
+        _READS.decoded[(self._entry, part)] += 1
+        _READS.nodes_read += nodes
+        return value
+
+    def _broken(self, problem: str) -> NoReturn:
+        code_store.discard_entry(self._entry, f"unreadable import tree: {problem}")
+        raise BrokenTreeError(f"{self._entry}: {problem}")
 
 
 def tree_store() -> str | None:
@@ -86,31 +255,95 @@ def _key(module_name: str, source: str | bytes) -> str:
 @functools.cache
 def _format_mark() -> str:
     """The format part of an entry's name: a digest of the tree tag and the record shape (``.<12 hex>``), so a change of either is another name that is not listed."""
-    return "." + code_store.content_key((TREE_TAG, RECORD_TAG), b"")[:12]
+    return _mark_of(TREE_TAG)
+
+
+@functools.cache
+def _previous_format_mark() -> str:
+    """The format part of the name of an entry of the previous format (:data:`PREVIOUS_TREE_TAG`)."""
+    return _mark_of(PREVIOUS_TREE_TAG)
+
+
+def _mark_of(tag: str) -> str:
+    return "." + code_store.content_key((tag, RECORD_TAG), b"")[:12]
 
 
 def read_import_tree(module_name: str, source: str) -> ImportTree | None:
     """The tree and macro record that import-time compilation stored for this source (None if the store is not named or no entry can be used after checking against the current environment's macros).
-    A hit entry has its timestamp set to now to mark it used (only when older than an hour — code_store.mark_used)."""
+    A hit entry has its timestamp set to now to mark it used (only when older than an hour — code_store.mark_used). Only the record and the table of where each definition lies
+    are decoded here; a definition is decoded when it is asked for (``StoredDefinitions``).
+
+    When no entry of this format can be used but one of the previous format (the whole tree in one pickle) can, that one is read whole, one line names it, and the tree is
+    written again in this format (the import side's writer, :func:`add_import_tree`) — the next reader decodes only what it follows."""
     store = tree_store()
     if store is None:
         return None
-    for entry in code_store.tree_entries(store, _key(module_name, source), _format_mark()):
-        found = _read_entry(entry)
-        if found is not None:
-            code_store.mark_used(entry)
-            return found
-    return None
+    began = time.perf_counter()
+    try:
+        key = _key(module_name, source)
+        for entry in code_store.tree_entries(store, key, _format_mark()):
+            found = _read_entry(entry)
+            if found is not None:
+                code_store.mark_used(entry)
+                return found
+        for entry in code_store.tree_entries(store, key, _previous_format_mark()):
+            previous = _read_previous_entry(entry)
+            if previous is not None:
+                code_store.mark_used(entry)
+                print(
+                    f"doeff-hy: the import tree of {module_name} is only in the previous format (no table of its definitions) — "
+                    f"reading it whole from {entry} and writing it in the current format",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                add_import_tree(module_name, source, previous.macros, previous.tree)
+                return previous
+        return None
+    finally:
+        _READS.seconds += time.perf_counter() - began
 
 
 class _BrokenEntryError(Exception):
     """An entry whose content is not of the shape this module writes."""
 
 
+_UNREADABLE = (_BrokenEntryError, pickle.UnpicklingError, EOFError, AttributeError, ImportError, IndexError, ValueError, zlib.error)
+
+
 def _read_entry(entry: str) -> ImportTree | None:
-    """The tree and record of an entry (None for an entry whose record is not from the current environment's macros, or one that cannot be read). The macro record is at the start of the entry, so the tree of an entry whose record
-    does not match is never read. A broken entry is named in one line and removed (code_store.discard_entry — the import side writes it again when the analyzer asks); an entry that
-    cannot be read for another reason is named and left."""
+    """The record, the table and the compressed parts of an entry (None for an entry whose record is not from the current environment's macros, or one that cannot be read).
+    The macro record is at the start of the entry, so the rest of an entry whose record does not match is never read. An entry whose table is not of the shape written,
+    or whose data is not as long as the table says (cut short), is broken: it is named in one line and removed (code_store.discard_entry — the import side writes it again
+    when the analyzer asks); an entry that cannot be read for another reason is named and left."""
+    try:
+        with open(entry, "rb") as handle:
+            macros = pickle.load(handle)
+            if not isinstance(macros, MacroRecord):
+                raise _BrokenEntryError(f"the head is {type(macros).__name__}, not a macro record")
+            if not record_is_current_here(macros):
+                return None
+            table = pickle.load(handle)
+            if not isinstance(table, TreeTable):
+                raise _BrokenEntryError(f"the table is {type(table).__name__}, not a tree table")
+            data = handle.read()
+        if len(data) != table.size() or len(table.names) != len(table.roots):
+            raise _BrokenEntryError(f"the data is {len(data)} bytes where the table names {table.size()}")
+    except FileNotFoundError:
+        return None  # removed by the sweep or a concurrent writer after the listing
+    except OSError as error:
+        print(f"doeff-hy: cannot read an import tree in the bytecode store ({error}) — not using {entry}", file=sys.stderr, flush=True)
+        return None
+    except _UNREADABLE as error:
+        code_store.discard_entry(entry, f"unreadable import tree: {type(error).__name__}: {error}")
+        return None
+    _READS.modules += 1
+    _READS.nodes_total += table.nodes()
+    return ImportTree(definitions=StoredDefinitions(entry, table, data), macros=macros)
+
+
+def _read_previous_entry(entry: str) -> ImportTree | None:
+    """The tree and record of an entry of the previous format — the whole tree in one compressed pickle after the record (None when the record is not the
+    current environment's, or the entry cannot be read; a broken one is named and removed, as :func:`_read_entry` does)."""
     try:
         with open(entry, "rb") as handle:
             macros = pickle.load(handle)
@@ -122,14 +355,62 @@ def _read_entry(entry: str) -> ImportTree | None:
         if not isinstance(tree, ast.Module):
             raise _BrokenEntryError(f"the tree is {type(tree).__name__}, not a module")
     except FileNotFoundError:
-        return None  # removed by the sweep or a concurrent writer after the listing
+        return None
     except OSError as error:
         print(f"doeff-hy: cannot read an import tree in the bytecode store ({error}) — not using {entry}", file=sys.stderr, flush=True)
         return None
-    except (_BrokenEntryError, pickle.UnpicklingError, EOFError, AttributeError, ImportError, IndexError, zlib.error) as error:
+    except _UNREADABLE as error:
         code_store.discard_entry(entry, f"unreadable import tree: {type(error).__name__}: {error}")
         return None
-    return ImportTree(tree=tree, macros=macros)
+    nodes = sum(1 for _ in ast.walk(tree)) - 1
+    _READS.modules += 1
+    _READS.read_whole += 1
+    _READS.nodes_read += nodes
+    _READS.nodes_total += nodes
+    _READS.decoded[(entry, "whole")] += 1
+    return ImportTree(definitions=HeldDefinitions(tree), macros=macros)
+
+
+def _nodes(node: ast.AST) -> int:
+    return sum(1 for _ in ast.walk(node))
+
+
+def stored_form(tree: ast.Module) -> tuple[TreeTable, bytes]:
+    """The table and the data of a tree in this format: the prelude and each definition statement of the body pickled and compressed on their own
+    (``TreeTable``; the cut is ``_definition_split``'s)."""
+    prelude: list[ast.stmt] = []
+    fragments: list[ast.stmt] = []
+    body: list[int] = []
+    for statement in tree.body:
+        if is_definition_statement(statement):
+            body.append(len(fragments))
+            fragments.append(statement)
+        else:
+            body.append(-1 - len(prelude))
+            prelude.append(statement)
+    in_prelude = {id(root): at for at, root in enumerate(top_level_definitions(prelude))}
+    numbers = {id(statement): at for at, statement in enumerate(fragments)}
+    roots = tuple(top_level_definitions(tree.body))
+    places = tuple(numbers[id(root)] if id(root) in numbers else -1 - in_prelude[id(root)] for root in roots)
+    parts: list[bytes] = []
+    spans: list[tuple[int, int, int]] = []
+    at = 0
+    for value, nodes in [
+        ((prelude, list(tree.type_ignores)), sum(_nodes(statement) for statement in prelude) + len(tree.type_ignores)),
+        *((statement, _nodes(statement)) for statement in fragments),
+    ]:
+        part = zlib.compress(pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL), COMPRESSION_LEVEL)
+        parts.append(part)
+        spans.append((at, len(part), nodes))
+        at += len(part)
+    table = TreeTable(
+        names=tuple(definition_name(root) for root in roots),
+        roots=places,
+        prelude=spans[0],
+        fragments=tuple(spans[1:]),
+        body=tuple(body),
+    )
+    return table, b"".join(parts)
 
 
 def add_import_tree(module_name: str, source: str | bytes, macros: MacroRecord, tree: object) -> None:
@@ -140,9 +421,8 @@ def add_import_tree(module_name: str, source: str | bytes, macros: MacroRecord, 
     if store is None or not isinstance(tree, ast.Module):
         return
     try:
-        data = pickle.dumps(macros, protocol=pickle.HIGHEST_PROTOCOL) + zlib.compress(
-            pickle.dumps(tree, protocol=pickle.HIGHEST_PROTOCOL), COMPRESSION_LEVEL
-        )
+        table, parts = stored_form(tree)
+        data = pickle.dumps(macros, protocol=pickle.HIGHEST_PROTOCOL) + pickle.dumps(table, protocol=pickle.HIGHEST_PROTOCOL) + parts
     except (pickle.PicklingError, RecursionError):
         return
     code_store.add_tree(store, _key(module_name, source), record_fingerprint(macros), _format_mark(), data)

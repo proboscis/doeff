@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     # Read at run time only where a Hy module is expanded or its stored tree read.
+    from doeff_hy_bytecode_guard._definition_split import Definitions
     from doeff_hy_bytecode_guard._records import MacroRecord
 
 
@@ -42,10 +43,27 @@ class _Expanded:
     """A Hy module expanded in this process, and the record of what the expansion used: the Hy
     version and every macro the expansion called, each with the digest of its code's closure (the
     helpers it calls, the values it reads, the modules it imports) — ``macro_recording``, the record
-    the import side puts on the module's bytecode."""
+    the import side puts on the module's bytecode.
 
-    tree: ast.Module
+    The tree is held as its top-level definitions (``definitions`` — the cut of
+    ``doeff_hy_bytecode_guard._definition_split``): a tree read from the import side's store decodes a
+    definition only when it is asked for, so a reader that follows a few definitions of a module does not
+    decode the rest; ``tree`` is the whole tree."""
+
+    definitions: "Definitions"
     macros: "MacroRecord"
+
+    @property
+    def tree(self) -> ast.Module:
+        """The whole tree."""
+        return self.definitions.whole()
+
+
+def _held(tree: ast.Module, macros: "MacroRecord") -> _Expanded:
+    """An expansion whose whole tree is in memory (expanded here, or read whole from this module's store)."""
+    from doeff_hy_bytecode_guard._definition_split import HeldDefinitions
+
+    return _Expanded(definitions=HeldDefinitions(tree), macros=macros)
 
 
 def _expand_hy(source: str, filename: str, module_name: str) -> _Expanded:
@@ -64,7 +82,7 @@ def _expand_hy(source: str, filename: str, module_name: str) -> _Expanded:
         )
     if not isinstance(compiled, ast.Module):
         raise TypeError(f"{filename}: Hy compiled to {type(compiled)!r}, expected a module")
-    return _Expanded(tree=compiled, macros=recording.record(source))
+    return _held(compiled, recording.record(source))
 
 
 # Which macros an expansion uses is known only after it (a macro expands to calls of
@@ -199,7 +217,7 @@ def _imported_expansion(source: str, filename: str, module_name: str) -> _Expand
             )
             return None
         imported = written
-    return _Expanded(tree=imported.tree, macros=imported.macros)
+    return _Expanded(definitions=imported.definitions, macros=imported.macros)
 
 
 def _type_check_expansion() -> bool:
@@ -238,7 +256,7 @@ def _read_expansion(path: Path) -> _Expanded | None:
         return None
     if not isinstance(tree, ast.Module):
         return None
-    return _Expanded(tree=tree, macros=macros)
+    return _held(tree, macros)
 
 
 def _store_expansion(place: Path, expanded: _Expanded) -> None:
