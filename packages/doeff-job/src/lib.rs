@@ -1,11 +1,12 @@
 //! The native module that doeff-cluster's Python calls (`import doeff_job`).
 //!
 //! It exists so the job's types and the decisions that start a job can live in Rust and be removed from Hy (rule rust-port-moves-the-blocker-to-rust).
-//! It carries [`job_spec::JobSpec`] (one job's declaration) with its fingerprint `spec_hash`, and the places a child's entry module can live. Built through
+//! It carries [`job_spec::JobSpec`] (one job's declaration) with its fingerprint `spec_hash`, its wire form ([`wire`]: the heartbeat reply's job row both ways) and the places a child's entry module can live. Built through
 //! `doeff_cargo_backend.py`, put in a wheel, and imported in the doeff-cluster worker's venv (free-threaded Python 3.14t).
 
 pub mod fingerprint;
 pub mod job_spec;
+pub mod wire;
 
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
@@ -28,6 +29,11 @@ fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(job_spec::spec_hash, m)?)?;
     m.add_function(wrap_pyfunction!(job_spec::set_default_handover, m)?)?;
+    m.add_function(wrap_pyfunction!(wire::spec_json, m)?)?;
+    m.add_function(wrap_pyfunction!(wire::declared_job_spec, m)?)?;
+    m.add_function(wrap_pyfunction!(wire::cpu_share_refusal, m)?)?;
+    m.add_function(wrap_pyfunction!(wire::warm_floor_refusal, m)?)?;
+    m.add("DeclaredReplyMalformed", m.py().get_type::<wire::DeclaredReplyMalformed>())?;
     m.add_class::<job_spec::JobSpec>()?;
     m.add_class::<job_spec::BinarySpec>()?;
     m.add("CHILD_ENTRY_PLACES", PyTuple::new(m.py(), fingerprint::CHILD_ENTRY_PLACES)?)?;
