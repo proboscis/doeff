@@ -11,8 +11,17 @@ repository = "https://github.com/proboscis/doeff"
 name = "doeff_job"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# The Python module (`import doeff_job`). The context reader (`context`) and the sample binary need no Python: build them with `--no-default-features`.
+default = ["python"]
+python = ["dep:pyo3"]
+
+[[bin]]
+name = "doeff-job-sample"
+path = "src/bin/sample.rs"
+
 [dependencies]
-pyo3 = "0.29"
+pyo3 = { version = "0.29", optional = true }
 # The fingerprint of a job declaration: the sha256 and the JSON spelling of the materials (the same bytes the Hy JobSpec made with hashlib and json).
 sha2 = "0.10"
 serde_json = "1"

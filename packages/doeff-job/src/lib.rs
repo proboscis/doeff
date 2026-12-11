@@ -4,15 +4,25 @@
 //! It carries [`job_spec::JobSpec`] (one job's declaration) with its fingerprint `spec_hash`, its wire form ([`wire`]: the heartbeat reply's job row both ways) and the places a child's entry module can live. Built through
 //! `doeff_cargo_backend.py`, put in a wheel, and imported in the doeff-cluster worker's venv (free-threaded Python 3.14t).
 
-pub mod declaration;
+pub mod context;
 pub mod fingerprint;
-pub mod job_spec;
-pub mod launch;
-pub mod wire;
-pub mod pyjson;
-pub mod service_build;
 
+#[cfg(feature = "python")]
+pub mod declaration;
+#[cfg(feature = "python")]
+pub mod job_spec;
+#[cfg(feature = "python")]
+pub mod launch;
+#[cfg(feature = "python")]
+pub mod pyjson;
+#[cfg(feature = "python")]
+pub mod service_build;
+#[cfg(feature = "python")]
+pub mod wire;
+
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyTuple;
 
 /// The version of this crate, from Cargo.toml (the same string the wheel carries).
@@ -21,6 +31,7 @@ pub fn crate_version() -> &'static str {
 }
 
 /// Return the version string of the native module.
+#[cfg(feature = "python")]
 #[pyfunction]
 fn version() -> &'static str {
     crate_version()
@@ -28,6 +39,7 @@ fn version() -> &'static str {
 
 // gil_used = false: the classes hold only immutable data (the fingerprint is set once), so a free-threaded interpreter keeps running without the GIL
 // after this import.
+#[cfg(feature = "python")]
 #[pymodule(gil_used = false)]
 fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
@@ -70,6 +82,7 @@ fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(launch::outlives_worker, m)?)?;
     m.add_function(wrap_pyfunction!(launch::orphan_seconds_of, m)?)?;
     m.add_function(wrap_pyfunction!(launch::process_context_environ, m)?)?;
+    m.add_function(wrap_pyfunction!(launch::worker_context_of_environ, m)?)?;
     m.add_function(wrap_pyfunction!(launch::shim_argv, m)?)?;
     m.add_function(wrap_pyfunction!(launch::job_launch, m)?)?;
     m.add_class::<launch::JobLaunch>()?;

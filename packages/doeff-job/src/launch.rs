@@ -38,7 +38,7 @@ pub const CHILD_ENV_PREFIXES: [&str; 1] = ["LC_"];
 /// Names that reach no job's child, whichever layer they come from (the worker's environment, `--pass-env`, the declaration, what the worker builds).
 pub const WITHHELD_ENV_NAMES: [&str; 1] = ["CLAUDE_PROJECT_DIR"];
 /// The variable that carries a task's declared memory to its child.
-pub const TASK_MEMORY_MIB_VAR: &str = "DOEFF_WORKER_TASK_MEMORY_MIB";
+pub const TASK_MEMORY_MIB_VAR: &str = crate::context::var::TASK_MEMORY_MIB;
 /// The directory of a root's venv, relative to the root's project.
 const ROOT_VENV: &str = ".venv";
 
@@ -303,18 +303,19 @@ pub fn orphan_seconds_of(spec: &Bound<'_, JobSpec>) -> Option<f64> {
 pub fn process_context_environ<'py>(py: Python<'py>, spec: &Bound<'py, JobSpec>, instance: &str, attempt: i64) -> PyResult<Bound<'py, PyDict>> {
     let s = spec.get();
     let out = PyDict::new(py);
-    out.set_item("DOEFF_WORKER_JOB", &s.name)?;
-    out.set_item("DOEFF_WORKER_REVISION", &s.revision)?;
-    out.set_item("DOEFF_WORKER_ATTEMPT", attempt.to_string())?;
-    out.set_item("DOEFF_WORKER_INSTANCE", instance)?;
-    out.set_item("DOEFF_WORKER_SPEC_HASH", s.compute_fingerprint()?)?;
-    out.set_item("DOEFF_WORKER_PLACEMENT", s.placement.map(|placement| placement.to_string()).unwrap_or_default())?;
-    if s.runtime_env.as_deref().is_some_and(|text| !text.is_empty()) {
-        out.set_item("DOEFF_RUNTIME_ENV", s.runtime_env.as_deref())?;
-        out.set_item("DOEFF_RUNTIME_ENV_KEY", s.env_key.as_deref().unwrap_or(""))?;
-    }
-    if let Some(memory) = s.memory_mib {
-        out.set_item(TASK_MEMORY_MIB_VAR, memory.to_string())?;
+    let vars = crate::context::job_vars(crate::context::JobFacts {
+        job: &s.name,
+        revision: &s.revision,
+        attempt,
+        instance,
+        spec_hash: s.compute_fingerprint()?,
+        placement: s.placement,
+        runtime_env: s.runtime_env.as_deref(),
+        env_key: s.env_key.as_deref(),
+        task_memory_mib: s.memory_mib,
+    });
+    for (name, value) in vars {
+        out.set_item(name, value)?;
     }
     Ok(out)
 }
@@ -531,7 +532,7 @@ pub fn job_launch<'py>(
     let s = spec.get();
     let context: Env = process_context_environ(py, spec, instance, attempt)?.extract()?;
     let mut worker_env = context;
-    worker_env.insert("DOEFF_WORKER_PID".to_string(), worker_pid.to_string());
+    worker_env.insert(crate::context::var::PID.to_string(), worker_pid.to_string());
     if let Some(path) = program_path.filter(|path| !path.is_empty()) {
         worker_env.insert(program_env.to_string(), path.to_string());
     }
@@ -625,6 +626,29 @@ pub fn job_launch<'py>(
         entry_args: entry_args.into_any().unbind(),
         entry_env: PyTuple::empty(py).into_any().unbind(),
     })
+}
+
+/// What a child of a worker reads from its environment, as the typed reader reads it ([`crate::context::WorkerContext`]), as a dict. A variable that
+/// is missing or has the wrong type raises `ValueError` naming every such variable; nothing is defaulted.
+#[pyfunction]
+pub fn worker_context_of_environ<'py>(py: Python<'py>, environ: BTreeMap<String, String>) -> PyResult<Bound<'py, PyDict>> {
+    let context = crate::context::WorkerContext::from_lookup(&|name| environ.get(name).cloned())
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let out = PyDict::new(py);
+    out.set_item("coordinator", context.coordinator)?;
+    out.set_item("worker", context.worker)?;
+    out.set_item("job", context.job)?;
+    out.set_item("revision", context.revision)?;
+    out.set_item("attempt", context.attempt)?;
+    out.set_item("instance", context.instance)?;
+    out.set_item("spec_hash", context.spec_hash)?;
+    out.set_item("placement", context.placement)?;
+    out.set_item("worker_pid", context.worker_pid)?;
+    out.set_item("program", context.program)?;
+    out.set_item("runtime_env", context.runtime_env.as_ref().map(|env| env.declaration.as_str()))?;
+    out.set_item("runtime_env_key", context.runtime_env.as_ref().and_then(|env| env.key.as_deref()))?;
+    out.set_item("task_memory_mib", context.task_memory_mib)?;
+    Ok(out)
 }
 
 /// The constants the worker reads, as Python values (a frozenset of the allowed names, the prefixes as a tuple).

@@ -223,3 +223,39 @@ def test_a_launch_is_compared_by_what_it_holds() -> None:
 
     assert one() == one() and one() != one(("b",))
     assert (one().entry_args, one().entry_env) == ((), ())
+
+
+# ---- the context a child reads: what job_launch writes is what the typed reader reads ------------------------------------------------------------------
+
+
+def test_what_a_job_launch_writes_is_what_the_typed_reader_reads() -> None:
+    job = spec(placement=2, memory_mib=64, runtime_env='{"k":1}', env_key="k1")
+    plan = launch(
+        job, extra_env={"DOEFF_WORKER_NAME": "w1", "DOEFF_WORKER_COORDINATOR": "http://c:8080"},
+        program_path="/state/programs/ab/cd.json", program_env="DOEFF_WORKER_PROGRAM", venv="/roots/k/.venv",
+    )
+    context = doeff_job.worker_context_of_environ(env_of(plan))
+    assert context == {
+        "coordinator": "http://c:8080", "worker": "w1", "job": "svc", "revision": "rev1", "attempt": 1, "instance": "1-abc",
+        "spec_hash": doeff_job.spec_hash(job), "placement": 2, "worker_pid": 42, "program": "/state/programs/ab/cd.json",
+        "runtime_env": '{"k":1}', "runtime_env_key": "k1", "task_memory_mib": 64,
+    }
+
+
+def test_a_plain_job_has_no_optional_part_in_its_context_and_no_placement_means_none() -> None:
+    plan = launch(spec(), extra_env={"DOEFF_WORKER_NAME": "w1", "DOEFF_WORKER_COORDINATOR": "http://c:8080"})
+    context = doeff_job.worker_context_of_environ(env_of(plan))
+    assert (context["placement"], context["program"], context["runtime_env"], context["runtime_env_key"], context["task_memory_mib"]) == (None,) * 5
+
+
+def test_a_context_that_cannot_be_read_raises_with_every_name_and_never_a_default() -> None:
+    with pytest.raises(ValueError) as missing:
+        doeff_job.worker_context_of_environ({})
+    for name in ("COORDINATOR", "NAME", "JOB", "REVISION", "ATTEMPT", "INSTANCE", "SPEC_HASH", "PLACEMENT", "PID"):
+        assert f"DOEFF_WORKER_{name}" in str(missing.value)
+    plan = launch(spec())  # the coordinator is not in extra_env
+    with pytest.raises(ValueError, match="DOEFF_WORKER_COORDINATOR"):
+        doeff_job.worker_context_of_environ(env_of(plan))
+    wrong = env_of(launch(spec(), extra_env={"DOEFF_WORKER_NAME": "w1", "DOEFF_WORKER_COORDINATOR": "c"})) | {"DOEFF_WORKER_ATTEMPT": "three"}
+    with pytest.raises(ValueError, match="DOEFF_WORKER_ATTEMPT.*three"):
+        doeff_job.worker_context_of_environ(wrong)

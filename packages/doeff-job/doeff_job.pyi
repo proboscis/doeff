@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import Field
-from typing import Any, ClassVar, Final, Protocol
+from typing import Any, ClassVar, Final, Protocol, TypedDict
 
 CHILD_ENTRY_PLACES: Final[tuple[str, ...]]
 LEGACY_ENTRY_PLACE: Final[str]
@@ -250,6 +250,25 @@ def spec_program_file(program_dir: Any, spec: JobSpec) -> Any: ...
 def outlives_worker(spec: JobSpec) -> bool: ...
 def orphan_seconds_of(spec: JobSpec) -> float | None: ...
 def process_context_environ(spec: JobSpec, instance: str, attempt: int) -> dict[str, str]: ...
+
+class WorkerContextDict(TypedDict):
+    """What a child of a worker reads from its environment (the typed reader of `DOEFF_WORKER_*`)."""
+
+    coordinator: str
+    worker: str
+    job: str
+    revision: str
+    attempt: int
+    instance: str
+    spec_hash: str
+    placement: int | None
+    worker_pid: int
+    program: str | None
+    runtime_env: str | None
+    runtime_env_key: str | None
+    task_memory_mib: int | None
+
+def worker_context_of_environ(environ: Mapping[str, str]) -> WorkerContextDict: ...
 def shim_argv(
     python: str,
     grace_ms: int,
