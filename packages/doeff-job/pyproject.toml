@@ -33,4 +33,6 @@ cache-keys = [
     { file = "Cargo.toml" },
     { file = "Cargo.lock" },
     { file = "src/**/*.rs" },
+    { file = "doeff_job.pyi" },
+    { file = "py.typed" },
 ]
