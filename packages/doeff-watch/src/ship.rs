@@ -115,7 +115,7 @@ pub fn job_log_plan(environ: &HashMap<String, String>) -> JobLogPlan {
         Err(reason) => return JobLogPlan::Refused(reason),
     };
     let context = [WORKER_NAME_VAR, WORKER_JOB_VAR, WORKER_ATTEMPT_VAR, WORKER_INSTANCE_VAR];
-    let missing: Vec<&str> = context.iter().copied().filter(|name| environ.get(*name).map_or(true, |v| v.is_empty())).collect();
+    let missing: Vec<&str> = context.iter().copied().filter(|name| environ.get(*name).is_none_or(|v| v.is_empty())).collect();
     if !missing.is_empty() {
         return JobLogPlan::Refused(format!("job の文脈の環境変数が無い: {}", missing.join(",")));
     }

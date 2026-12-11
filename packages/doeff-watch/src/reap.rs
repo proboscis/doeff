@@ -38,7 +38,7 @@ fn poke() {
     let fd = WAKE_WRITE.load(Ordering::Relaxed);
     if fd >= 0 {
         // SAFETY: write is async-signal-safe; the pipe is non-blocking so a full pipe never blocks the handler.
-        unsafe { libc::write(fd, b"\0".as_ptr().cast(), 1) };
+        unsafe { libc::write(fd, c"".as_ptr().cast(), 1) };
     }
 }
 

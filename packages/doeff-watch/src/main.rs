@@ -15,10 +15,13 @@
 //! named by --writer-fds and --relay-fd (the forked child of the warm child execs this form — flags.rs).
 
 mod feed;
+mod fetch;
 mod flags;
 mod job;
 mod owner;
 mod reap;
+mod registry;
+mod sha256;
 mod ship;
 mod stamp;
 mod sys;
@@ -83,17 +86,33 @@ fn watched(invocation: &flags::Invocation, lines: &mut OutputLines) -> Result<i3
     reap::settled(job, code, adopting, leads_group)
 }
 
+/// With `--fetch`: places the binary (fetch.rs) and makes it the job's program, its path first and the words after `--` as its arguments.
+fn fetched(invocation: &mut flags::Invocation) -> Result<(), fetch::FetchError> {
+    let (Some(blob), Some(dir)) = (&invocation.flags.fetch, &invocation.flags.binaries_dir) else { return Ok(()) };
+    let path = fetch::placed(std::path::Path::new(dir), blob, &mut registry::HttpRegistry, fetch::LIMITS)?;
+    if let flags::Job::Command(command) = &mut invocation.job {
+        command.insert(0, path.to_string_lossy().into_owned());
+    }
+    Ok(())
+}
+
 fn main() {
     // SAFETY: tzset reads the zone once before any thread stamps a line.
     unsafe { tzset() };
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let invocation = match flags::parse(&args) {
+    let mut invocation = match flags::parse(&args) {
         Ok(invocation) => invocation,
         Err(message) => {
             eprintln!("{message}");
             std::process::exit(2);
         }
     };
+    if let Err(message) = fetched(&mut invocation) {
+        // Nothing was started: the reason line goes to this process's stderr (the job's log) and the watcher ends with a status the worker reads
+        // as "the watcher failed", never as the job's own exit.
+        eprintln!("{message}");
+        std::process::exit(1);
+    }
     let shipping = || Shipping::of(job_log_plan(&named_environ()), SHIP_LIMITS);
     let mut lines = match (invocation.flags.writer_fds, invocation.flags.stamp_lines) {
         (Some(fds), _) => OutputLines::stamped(WriterEnds::given(fds), shipping()),
