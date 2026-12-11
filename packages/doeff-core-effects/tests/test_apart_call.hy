@@ -444,3 +444,61 @@
   (val loose [])
   (<- (with_handlers [(sim-time-handler :clock (SimClock SIM-START))] (under-virtual-clock (run-apart-scheduled) loose)))
   (assert (!= loose [1.0 2.0 3.0]) loose))
+
+
+;; The answer of a crossing effect comes back to the program as a value: the <- that emitted it opens it by the declaration (ADR-DOE-CORE-EFFECTS-003 R4), not
+;; the task that answers it at the firing place. Counterexample: the bridge opened the answer at the firing place, so an absence there became an Absent with no
+;; receiver (UnhandledEffect) instead of the program's own maybe giving Nothing.
+(require doeff-hy.macros [defeffect])
+(import doeff [run])
+(import doeff_core_effects [maybe result scheduled])
+
+(defclass [(dataclass :frozen True)] Row []
+  "A row that could be read (the success answer)."
+  #^ str text)
+
+(defclass [(dataclass :frozen True)] Missing []
+  "No row (the declared absence)."
+  #^ str key)
+
+(defclass [(dataclass :frozen True)] Unreachable []
+  "The store cannot be reached (the declared failure)."
+  #^ str key)
+
+(defeffect ReadRow
+  "A read whose absence and failure are declared."
+  {:fields [(: key str)]
+   :answer (| Row Missing Unreachable)
+   :absent [Missing]
+   :failure [Unreachable]
+   :tags {:context "apart-test" :role "intent"}})
+
+(defhandler rows
+  ;; The store at the firing place: "gone" is unreachable, any other key is missing.
+  (ReadRow [key] (resume (if (= key "gone") (Unreachable key) (Missing key)))))
+
+(defk row-read [key]
+  {:pre [(: key str)] :post [(: % Row)]}
+  "One read opened by the program's own <-."
+  (<- row Row (ReadRow key))
+  row)
+
+(defk absent-folded []
+  {:pre [] :post [(: % "Nothing (the absence folded by maybe)")]}
+  "A missing read under the program's own maybe."
+  (<- found (maybe (row-read "k")))
+  found)
+
+(defk failure-folded []
+  {:pre [] :post [(: % "Err (the failure folded by result)")]}
+  "An unreachable read under the program's own result."
+  (<- found (result (row-read "gone")))
+  found)
+
+(deftest test-a-crossing-answer-is-opened-by-the-program
+  ;; Err has no value equality, so the answers are compared by repr.
+  (for [#(folded expected) [#(absent-folded "Nothing") #(failure-folded "Err(Unreachable(key='gone'))")]]
+    (assert (= (repr (run (scheduled (with_handlers [rows] (folded))))) expected))
+    (for [apart [(run-apart-scheduled) run-apart]]
+      (val there (run (scheduled (with_handlers [rows] (apart (folded))))))
+      (assert (= (repr there) expected) #(folded apart there)))))

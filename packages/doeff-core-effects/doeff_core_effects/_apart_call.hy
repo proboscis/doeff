@@ -15,6 +15,8 @@
 ;;;     another thread, only that thread waits). The firing task hangs an externally completed promise on the lane and waits (Wait - the other tasks of the scheduler
 ;;;     keep running), fires the delivered effect itself (all handlers at the firing site answer - store, SQL, meters, clock, and scheduler effects too),
 ;;;     and returns the answer or the exception. The program's answer is the answer of run-apart, and the program's exception is the exception of run-apart.
+;;;   - The answer goes back as the value the handler gave (both bridges - raw-asked): the firing site performs the effect without opening the answer by its declaration, and the <- that
+;;;     emitted it in the program opens it (ADR-DOE-CORE-EFFECTS-003 R4), so a declared absence or failure reaches the program's own maybe / result as it does without the bridge.
 ;;;   - The effects of one program come one at a time (the next is not emitted while the VM waits for an answer), so the firing task answers them one at a time in the order they arrive.
 ;;;   - The computation runs on another thread, and on free-threaded Python it runs in parallel with the scheduler thread of the firing run. An effect round trip is slower by one thread handoff
 ;;;     (the externally completed promise and the Future) - use it for heavy computations with few effects (not for short per-request programs).
@@ -59,7 +61,7 @@
 (import functools [partial])
 (import concurrent.futures [Future])
 (import doeff [Program Transfer TransferThrow with-handlers])
-(import doeff.program [ProgramHandler handler :as raw-handler])
+(import doeff.program [Perform ProgramHandler handler :as raw-handler])
 (import doeff [PyVM])
 (import collections.abc [Callable])
 (import collections [deque])
@@ -170,12 +172,19 @@
       None)))
 
 
+(defn raw-asked [asked]
+  "What the answering side binds for a crossing effect or program: an effect is performed as is, so its answer comes back as a value and the <- that emitted it on the
+   other side opens it by the declaration (ADR-DOE-CORE-EFFECTS-003 R4). Binding the effect itself with <- here would open the answer at the firing place, and an absence
+   would become an Absent with no receiver there instead of reaching the program's own maybe / result. A program (RunOutside) runs as is."
+  (if (isinstance asked EffectBase) (Perform asked) asked))
+
+
 (defk answered-here [asked]
   {:pre [(: asked ApartAsked)] :post [(: % None)] :tags {:context "scheduler" :role "foundation"}}
   "To answer an effect emitted by the program on the other thread with the firing task's handlers, and return the answer or exception to the Future. Cancellation of the firing task
    is raised (a Future with no answer yet is finished with ApartClosed by the lane close of run-apart)."
   (try
-    (<- value asked.effect)
+    (<- value (raw-asked asked.effect))
     (except [error TaskCancelledError]
       (raise))
     (except [error Exception]
@@ -532,7 +541,7 @@
   (try
     (when asked.cancelled
       (<- (cancelled-here own)))
-    (<- value asked.effect)
+    (<- value (raw-asked asked.effect))
     (except [error Exception]
       (.settle lane asked (OutletError :error error)))
     (else
