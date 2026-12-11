@@ -47,7 +47,7 @@ pub fn set_body_invalid(class: Bound<'_, PyAny>) {
     *BODY_INVALID.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(class.unbind());
 }
 
-fn invalid(py: Python<'_>, message: String) -> PyErr {
+pub(crate) fn invalid(py: Python<'_>, message: String) -> PyErr {
     let class = BODY_INVALID.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref().map(|c| c.clone_ref(py));
     match class {
         Some(class) => match class.bind(py).call1((message,)) {
@@ -60,25 +60,25 @@ fn invalid(py: Python<'_>, message: String) -> PyErr {
 
 // ----- reading a row -------------------------------------------------------------------------------------------------------------------------------
 
-fn repr_of(obj: &Bound<'_, PyAny>) -> PyResult<String> {
+pub(crate) fn repr_of(obj: &Bound<'_, PyAny>) -> PyResult<String> {
     Ok(obj.repr()?.to_string())
 }
 
 /// `row.get(key)`; an absent key and a `null` value both read as `None`.
-fn get<'py>(row: &Bound<'py, PyAny>, key: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
+pub(crate) fn get<'py>(row: &Bound<'py, PyAny>, key: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
     let value = row.call_method1("get", (key,))?;
     Ok(if value.is_none() { None } else { Some(value) })
 }
 
-fn is_dict(obj: &Bound<'_, PyAny>) -> bool {
+pub(crate) fn is_dict(obj: &Bound<'_, PyAny>) -> bool {
     obj.is_instance_of::<PyDict>()
 }
 
-fn is_list(obj: &Bound<'_, PyAny>) -> bool {
+pub(crate) fn is_list(obj: &Bound<'_, PyAny>) -> bool {
     obj.is_instance_of::<PyList>()
 }
 
-fn as_text(obj: &Bound<'_, PyAny>) -> Option<String> {
+pub(crate) fn as_text(obj: &Bound<'_, PyAny>) -> Option<String> {
     if obj.is_instance_of::<PyString>() {
         obj.extract::<String>().ok()
     } else {
@@ -87,15 +87,15 @@ fn as_text(obj: &Bound<'_, PyAny>) -> Option<String> {
 }
 
 /// A non-empty string.
-fn as_name(obj: &Option<Bound<'_, PyAny>>) -> Option<String> {
+pub(crate) fn as_name(obj: &Option<Bound<'_, PyAny>>) -> Option<String> {
     obj.as_ref().and_then(as_text).filter(|text| !text.is_empty())
 }
 
-fn is_sha256_hex(text: &str) -> bool {
+pub(crate) fn is_sha256_hex(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn text_of(value: &Option<Bound<'_, PyAny>>) -> PyResult<String> {
+pub(crate) fn text_of(value: &Option<Bound<'_, PyAny>>) -> PyResult<String> {
     match value {
         Some(value) => repr_of(value),
         None => Ok("None".to_string()),

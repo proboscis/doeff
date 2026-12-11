@@ -156,6 +156,13 @@ KEEP_FILES: dict[str, str] = {
         "the reasons a declaration row is refused are the 400 messages the coordinator sends and the senders' tools and doeff-cluster's tests read in"
         " Japanese; the Rust reading must spell them as the Hy reading it replaced did"
     ),
+    "packages/doeff-job/src/service_build.rs": (
+        "the reasons a job written in a system is refused are the messages the declaration tool prints and doeff-cluster's tests read in Japanese;"
+        " the Rust checks must spell them as the Hy ones they replaced did"
+    ),
+    "packages/doeff-job/tests/fixtures/service_build_rules_golden.json": (
+        "what the Hy rules answered before they moved to Rust, the refusal texts whole; the replay compares them character for character"
+    ),
     **{
         f"packages/doeff-watch/src/{name}.rs": (
             "the watcher's stderr lines and refusals are the same lines as the doeff-cluster Python shim's"
