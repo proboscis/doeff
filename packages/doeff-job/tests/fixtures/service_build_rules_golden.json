@@ -1,0 +1,1837 @@
+[
+{
+"fn": "memory-refusal",
+"args": [
+200,
+100
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "memory-refusal",
+"args": [
+100,
+100
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "memory-refusal",
+"args": [
+100,
+200
+],
+"result": {
+"ok": "settleMiB 200 が peakMiB 100 を越える — 落ち着いた値は起動の山以下",
+"type": "str"
+}
+},
+{
+"fn": "memory-refusal",
+"args": [
+-1,
+0
+],
+"result": {
+"ok": "peakMiB は 0 以上の整数(MiB)で必ず書く: peakMiB -1・settleMiB 0",
+"type": "str"
+}
+},
+{
+"fn": "memory-refusal",
+"args": [
+0,
+-1
+],
+"result": {
+"ok": "settleMiB は 0 以上の整数(MiB)で必ず書く: peakMiB 0・settleMiB -1",
+"type": "str"
+}
+},
+{
+"fn": "memory-refusal",
+"args": [
+true,
+0
+],
+"result": {
+"ok": "peakMiB は 0 以上の整数(MiB)で必ず書く: peakMiB True・settleMiB 0",
+"type": "str"
+}
+},
+{
+"fn": "memory-refusal",
+"args": [
+0,
+false
+],
+"result": {
+"ok": "settleMiB は 0 以上の整数(MiB)で必ず書く: peakMiB 0・settleMiB False",
+"type": "str"
+}
+},
+{
+"fn": "memory-refusal",
+"args": [
+"1",
+0
+],
+"result": {
+"ok": "peakMiB は 0 以上の整数(MiB)で必ず書く: peakMiB '1'・settleMiB 0",
+"type": "str"
+}
+},
+{
+"fn": "memory-refusal",
+"args": [
+1.5,
+1
+],
+"result": {
+"ok": "peakMiB は 0 以上の整数(MiB)で必ず書く: peakMiB 1.5・settleMiB 1",
+"type": "str"
+}
+},
+{
+"fn": "memory-refusal",
+"args": [
+0,
+0
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "memory-refusal",
+"args": [
+1000000000000000000000000000000,
+1
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "memory-refusal",
+"args": [
+null,
+1
+],
+"result": {
+"ok": "peakMiB は 0 以上の整数(MiB)で必ず書く: peakMiB None・settleMiB 1",
+"type": "str"
+}
+},
+{
+"fn": "memory-refusal",
+"args": [
+1,
+null
+],
+"result": {
+"ok": "settleMiB は 0 以上の整数(MiB)で必ず書く: peakMiB 1・settleMiB None",
+"type": "str"
+}
+},
+{
+"fn": "single-host-refusal",
+"args": [
+null
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "single-host-refusal",
+"args": [
+"web"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "single-host-refusal",
+"args": [
+" "
+],
+"result": {
+"ok": "singleHost は 1 台に縛る訳の空でない文字列か null: ' '",
+"type": "str"
+}
+},
+{
+"fn": "single-host-refusal",
+"args": [
+""
+],
+"result": {
+"ok": "singleHost は 1 台に縛る訳の空でない文字列か null: ''",
+"type": "str"
+}
+},
+{
+"fn": "single-host-refusal",
+"args": [
+"  x "
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "single-host-refusal",
+"args": [
+5
+],
+"result": {
+"ok": "singleHost は 1 台に縛る訳の空でない文字列か null: 5",
+"type": "str"
+}
+},
+{
+"fn": "single-host-refusal",
+"args": [
+[
+"a"
+]
+],
+"result": {
+"ok": "singleHost は 1 台に縛る訳の空でない文字列か null: ['a']",
+"type": "str"
+}
+},
+{
+"fn": "single-host-refusal",
+"args": [
+true
+],
+"result": {
+"ok": "singleHost は 1 台に縛る訳の空でない文字列か null: True",
+"type": "str"
+}
+},
+{
+"fn": "idle-budget-refusal",
+"args": [
+{
+"cpuCores": 0.5,
+"pssMB": 100,
+"fromCpuCores": 0.25,
+"fromPssMB": 50
+}
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "idle-budget-refusal",
+"args": [
+{
+"cpuCores": 1,
+"pssMB": 100,
+"fromCpuCores": 0.25,
+"fromPssMB": 50
+}
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "idle-budget-refusal",
+"args": [
+{
+"cpuCores": 0.5,
+"pssMB": 100,
+"fromCpuCores": 0.75,
+"fromPssMB": 50
+}
+],
+"result": {
+"ok": "idleBudget の fromCpuCores 0.75 が cpuCores 0.5 を越える — 元の暇な時の値は上限以下",
+"type": "str"
+}
+},
+{
+"fn": "idle-budget-refusal",
+"args": [
+{
+"cpuCores": 0.5,
+"pssMB": 100,
+"fromCpuCores": 0.25,
+"fromPssMB": 101
+}
+],
+"result": {
+"ok": "idleBudget の fromPssMB 101 が pssMB 100 を越える — 元の暇な時の値は上限以下",
+"type": "str"
+}
+},
+{
+"fn": "idle-budget-refusal",
+"args": [
+{
+"cpuCores": 0.5,
+"pssMB": 1.5,
+"fromCpuCores": 0.25,
+"fromPssMB": 50
+}
+],
+"result": {
+"ok": "idleBudget の pssMB は 0 以上の数(cpu は core の数・pss は MB の整数): {'cpuCores': 0.5, 'pssMB': 1.5, 'fromCpuCores': 0.25, 'fromPssMB': 50}",
+"type": "str"
+}
+},
+{
+"fn": "idle-budget-refusal",
+"args": [
+{
+"cpuCores": 0.5,
+"pssMB": true,
+"fromCpuCores": 0.25,
+"fromPssMB": 50
+}
+],
+"result": {
+"ok": "idleBudget の pssMB は 0 以上の数(cpu は core の数・pss は MB の整数): {'cpuCores': 0.5, 'pssMB': True, 'fromCpuCores': 0.25, 'fromPssMB': 50}",
+"type": "str"
+}
+},
+{
+"fn": "idle-budget-refusal",
+"args": [
+{
+"cpuCores": -1,
+"pssMB": 100,
+"fromCpuCores": 0.25,
+"fromPssMB": 50
+}
+],
+"result": {
+"ok": "idleBudget の cpuCores は 0 以上の数(cpu は core の数・pss は MB の整数): {'cpuCores': -1, 'pssMB': 100, 'fromCpuCores': 0.25, 'fromPssMB': 50}",
+"type": "str"
+}
+},
+{
+"fn": "idle-budget-refusal",
+"args": [
+{
+"cpuCores": {
+"float": "inf"
+},
+"pssMB": 100,
+"fromCpuCores": 0.25,
+"fromPssMB": 50
+}
+],
+"result": {
+"ok": "idleBudget の cpuCores は 0 以上の数(cpu は core の数・pss は MB の整数): {'cpuCores': inf, 'pssMB': 100, 'fromCpuCores': 0.25, 'fromPssMB': 50}",
+"type": "str"
+}
+},
+{
+"fn": "idle-budget-refusal",
+"args": [
+{
+"cpuCores": {
+"float": "nan"
+},
+"pssMB": 100,
+"fromCpuCores": 0.25,
+"fromPssMB": 50
+}
+],
+"result": {
+"ok": "idleBudget の cpuCores は 0 以上の数(cpu は core の数・pss は MB の整数): {'cpuCores': nan, 'pssMB': 100, 'fromCpuCores': 0.25, 'fromPssMB': 50}",
+"type": "str"
+}
+},
+{
+"fn": "idle-budget-refusal",
+"args": [
+{
+"cpuCores": "1",
+"pssMB": 100,
+"fromCpuCores": 0.25,
+"fromPssMB": 50
+}
+],
+"result": {
+"ok": "idleBudget の cpuCores は 0 以上の数(cpu は core の数・pss は MB の整数): {'cpuCores': '1', 'pssMB': 100, 'fromCpuCores': 0.25, 'fromPssMB': 50}",
+"type": "str"
+}
+},
+{
+"fn": "idle-budget-refusal",
+"args": [
+{
+"cpuCores": 1
+}
+],
+"result": {
+"ok": "idleBudget は鍵 cpuCores・pssMB・fromCpuCores・fromPssMB の object か null: {'cpuCores': 1}",
+"type": "str"
+}
+},
+{
+"fn": "idle-budget-refusal",
+"args": [
+{
+"cpuCores": 0.5,
+"pssMB": 100,
+"fromCpuCores": 0.25,
+"fromPssMB": 50,
+"extra": 1
+}
+],
+"result": {
+"ok": "idleBudget は鍵 cpuCores・pssMB・fromCpuCores・fromPssMB の object か null: {'cpuCores': 0.5, 'pssMB': 100, 'fromCpuCores': 0.25, 'fromPssMB': 50, 'extra': 1}",
+"type": "str"
+}
+},
+{
+"fn": "idle-budget-refusal",
+"args": [
+"x"
+],
+"result": {
+"ok": "idleBudget は鍵 cpuCores・pssMB・fromCpuCores・fromPssMB の object か null: 'x'",
+"type": "str"
+}
+},
+{
+"fn": "idle-budget-refusal",
+"args": [
+[]
+],
+"result": {
+"ok": "idleBudget は鍵 cpuCores・pssMB・fromCpuCores・fromPssMB の object か null: []",
+"type": "str"
+}
+},
+{
+"fn": "idle-budget-refusal",
+"args": [
+{
+"cpuCores": 1,
+"pssMB": 1,
+"fromCpuCores": 2,
+"fromPssMB": "x"
+}
+],
+"result": {
+"ok": "idleBudget の fromPssMB は 0 以上の数(cpu は core の数・pss は MB の整数): {'cpuCores': 1, 'pssMB': 1, 'fromCpuCores': 2, 'fromPssMB': 'x'}",
+"type": "str"
+}
+},
+{
+"fn": "idle-budget-refusal",
+"args": [
+{
+"cpuCores": 0,
+"pssMB": 100,
+"fromCpuCores": 0,
+"fromPssMB": 50
+}
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "idle-budget-refusal",
+"args": [
+{
+"cpuCores": 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,
+"pssMB": 100,
+"fromCpuCores": 0.25,
+"fromPssMB": 50
+}
+],
+"result": {
+"raised": [
+"OverflowError",
+"int too large to convert to float"
+]
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"1"
+],
+"result": {
+"ok": 1,
+"type": "int"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"-1"
+],
+"result": {
+"ok": -1,
+"type": "int"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"0"
+],
+"result": {
+"ok": 0,
+"type": "int"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"01"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"1.5"
+],
+"result": {
+"ok": 1.5,
+"type": "float"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"1e3"
+],
+"result": {
+"ok": 1000.0,
+"type": "float"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"1E+3"
+],
+"result": {
+"ok": 1000.0,
+"type": "float"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"1e-3"
+],
+"result": {
+"ok": 0.001,
+"type": "float"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"1e999"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+""
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"abc"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+" 1"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"1 "
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"-0"
+],
+"result": {
+"ok": 0,
+"type": "int"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"0.0"
+],
+"result": {
+"ok": 0.0,
+"type": "float"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"1."
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+".5"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"-"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"1e"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"NaN"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"Infinity"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"-Infinity"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"٣"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"1_0"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"+1"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"00"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"0e0"
+],
+"result": {
+"ok": 0.0,
+"type": "float"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"1.5e"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"12345678901234567890"
+],
+"result": {
+"ok": 12345678901234567890,
+"type": "int"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+"0.10"
+],
+"result": {
+"ok": 0.1,
+"type": "float"
+}
+},
+{
+"fn": "environ-number",
+"args": [
+5
+],
+"result": {
+"raised": [
+"TypeError",
+"expected string or bytes-like object, got 'int'"
+]
+}
+},
+{
+"fn": "readiness-environ-refusal",
+"args": [
+{
+"windowSeconds": "W"
+},
+{
+"W": "30"
+}
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "readiness-from-environ",
+"args": [
+{
+"windowSeconds": "W"
+},
+{
+"W": "30"
+}
+],
+"result": {
+"ok": {
+"windowSeconds": 30
+},
+"type": "dict"
+}
+},
+{
+"fn": "readiness-environ-refusal",
+"args": [
+{
+"windowSeconds": "W"
+},
+{}
+],
+"result": {
+"ok": "readiness の windowSeconds が名指す W は job の :environ に無い(在るのは [])",
+"type": "str"
+}
+},
+{
+"fn": "readiness-from-environ",
+"args": [
+{
+"windowSeconds": "W"
+},
+{}
+],
+"result": {
+"raised": [
+"KeyError",
+"'W'"
+]
+}
+},
+{
+"fn": "readiness-environ-refusal",
+"args": [
+{
+"windowSeconds": "W"
+},
+{
+"W": "x"
+}
+],
+"result": {
+"ok": "readiness の windowSeconds が名指す environ W の値は JSON の数の綴り: 'x'",
+"type": "str"
+}
+},
+{
+"fn": "readiness-from-environ",
+"args": [
+{
+"windowSeconds": "W"
+},
+{
+"W": "x"
+}
+],
+"result": {
+"ok": {
+"windowSeconds": null
+},
+"type": "dict"
+}
+},
+{
+"fn": "readiness-environ-refusal",
+"args": [
+{
+"windowSeconds": "W",
+"retiredSeconds": "R"
+},
+{
+"W": "30",
+"R": "1e2"
+}
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "readiness-from-environ",
+"args": [
+{
+"windowSeconds": "W",
+"retiredSeconds": "R"
+},
+{
+"W": "30",
+"R": "1e2"
+}
+],
+"result": {
+"ok": {
+"windowSeconds": 30,
+"retiredSeconds": 100.0
+},
+"type": "dict"
+}
+},
+{
+"fn": "readiness-environ-refusal",
+"args": [
+{
+"windowSeconds": 30
+},
+{
+"W": "1"
+}
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "readiness-from-environ",
+"args": [
+{
+"windowSeconds": 30
+},
+{
+"W": "1"
+}
+],
+"result": {
+"ok": {
+"windowSeconds": 30
+},
+"type": "dict"
+}
+},
+{
+"fn": "readiness-environ-refusal",
+"args": [
+null,
+{}
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "readiness-from-environ",
+"args": [
+null,
+{}
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "readiness-environ-refusal",
+"args": [
+"x",
+{}
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "readiness-from-environ",
+"args": [
+"x",
+{}
+],
+"result": {
+"ok": "x",
+"type": "str"
+}
+},
+{
+"fn": "readiness-environ-refusal",
+"args": [
+{
+"windowSeconds": "W"
+},
+{
+"W": "1e999"
+}
+],
+"result": {
+"ok": "readiness の windowSeconds が名指す environ W の値は JSON の数の綴り: '1e999'",
+"type": "str"
+}
+},
+{
+"fn": "readiness-from-environ",
+"args": [
+{
+"windowSeconds": "W"
+},
+{
+"W": "1e999"
+}
+],
+"result": {
+"ok": {
+"windowSeconds": null
+},
+"type": "dict"
+}
+},
+{
+"fn": "readiness-environ-refusal",
+"args": [
+{
+"windowSeconds": "W"
+},
+{
+"A": "1",
+"W": "2",
+"B": "3"
+}
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "readiness-from-environ",
+"args": [
+{
+"windowSeconds": "W"
+},
+{
+"A": "1",
+"W": "2",
+"B": "3"
+}
+],
+"result": {
+"ok": {
+"windowSeconds": 2
+},
+"type": "dict"
+}
+},
+{
+"fn": "readiness-environ-refusal",
+"args": [
+{
+"windowSeconds": "W",
+"k": "M"
+},
+{
+"W": "1"
+}
+],
+"result": {
+"ok": "readiness の k が名指す M は job の :environ に無い(在るのは ['W'])",
+"type": "str"
+}
+},
+{
+"fn": "readiness-from-environ",
+"args": [
+{
+"windowSeconds": "W",
+"k": "M"
+},
+{
+"W": "1"
+}
+],
+"result": {
+"raised": [
+"KeyError",
+"'M'"
+]
+}
+},
+{
+"fn": "readiness-from-environ",
+"args": [
+{
+"windowSeconds": "W",
+"retiredLimit": "L"
+},
+{
+"W": "30",
+"L": "3"
+}
+],
+"result": {
+"ok": {
+"windowSeconds": 30,
+"retiredLimit": 3
+},
+"type": "dict"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+null,
+"recreate"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 30
+},
+"recreate"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 30
+},
+"handoff"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+"x",
+"recreate"
+],
+"result": {
+"ok": "readiness は dict: 'x'",
+"type": "str"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{},
+"recreate"
+],
+"result": {
+"ok": "readiness は windowSeconds(正の数)を持つ dict: {}",
+"type": "str"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 0
+},
+"recreate"
+],
+"result": {
+"ok": "readiness は windowSeconds(正の数)を持つ dict: {'windowSeconds': 0}",
+"type": "str"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": -1
+},
+"recreate"
+],
+"result": {
+"ok": "readiness は windowSeconds(正の数)を持つ dict: {'windowSeconds': -1}",
+"type": "str"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": true
+},
+"recreate"
+],
+"result": {
+"ok": "readiness は windowSeconds(正の数)を持つ dict: {'windowSeconds': True}",
+"type": "str"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": "30"
+},
+"recreate"
+],
+"result": {
+"ok": "readiness は windowSeconds(正の数)を持つ dict: {'windowSeconds': '30'}",
+"type": "str"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 1.5
+},
+"recreate"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 30,
+"bogus": 1
+},
+"recreate"
+],
+"result": {
+"ok": "readiness の知らない欄: ['bogus'](書ける欄 = ['windowSeconds', 'handoffTimeoutSeconds', 'retiredSeconds', 'retiredLimit'])",
+"type": "str"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 30,
+"b": 1,
+"a": 2
+},
+"handoff"
+],
+"result": {
+"ok": "readiness の知らない欄: ['a', 'b'](書ける欄 = ['windowSeconds', 'handoffTimeoutSeconds', 'retiredSeconds', 'retiredLimit'])",
+"type": "str"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 30,
+"handoffTimeoutSeconds": 10
+},
+"handoff"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 30,
+"handoffTimeoutSeconds": 10
+},
+"recreate"
+],
+"result": {
+"ok": "handoffTimeoutSeconds は update = handoff の Service だけが持つ(いまの update = 'recreate')",
+"type": "str"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 30,
+"handoffTimeoutSeconds": 0
+},
+"handoff"
+],
+"result": {
+"ok": "readiness の handoffTimeoutSeconds は正の数: 0",
+"type": "str"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 30,
+"handoffTimeoutSeconds": "x"
+},
+"recreate"
+],
+"result": {
+"ok": "readiness の handoffTimeoutSeconds は正の数: 'x'",
+"type": "str"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 30,
+"retiredSeconds": 60
+},
+"handoff"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 30,
+"retiredSeconds": 60
+},
+"recreate"
+],
+"result": {
+"ok": "retiredSeconds は update = handoff の Service だけが持つ(いまの update = 'recreate')",
+"type": "str"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 30,
+"retiredSeconds": -2
+},
+"handoff"
+],
+"result": {
+"ok": "readiness の retiredSeconds は正の数: -2",
+"type": "str"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 30,
+"retiredLimit": 3
+},
+"handoff"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 30,
+"retiredLimit": 3
+},
+"recreate"
+],
+"result": {
+"ok": "retiredLimit は update = handoff の Service だけが持つ(いまの update = 'recreate')",
+"type": "str"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 30,
+"retiredLimit": 1.5
+},
+"handoff"
+],
+"result": {
+"ok": "readiness の retiredLimit は正の整数: 1.5",
+"type": "str"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 30,
+"retiredLimit": true
+},
+"handoff"
+],
+"result": {
+"ok": "readiness の retiredLimit は正の整数: True",
+"type": "str"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 30,
+"retiredLimit": 0
+},
+"handoff"
+],
+"result": {
+"ok": "readiness の retiredLimit は正の整数: 0",
+"type": "str"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 30,
+"retiredLimit": 2,
+"retiredSeconds": 1,
+"handoffTimeoutSeconds": 3
+},
+"handoff"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 30
+},
+5
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "readiness-refusal",
+"args": [
+{
+"windowSeconds": 5,
+"3": 1
+},
+"recreate"
+],
+"result": {
+"ok": "readiness の知らない欄: ['3'](書ける欄 = ['windowSeconds', 'handoffTimeoutSeconds', 'retiredSeconds', 'retiredLimit'])",
+"type": "str"
+}
+},
+{
+"fn": "capability-refusal",
+"args": [
+"net"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "capability-refusal",
+"args": [
+"k=v"
+],
+"result": {
+"ok": "能力の名 'k=v' は label の形(鍵=値)— 置き場所ではなく要る能力の名を書く(ADR-DOE-CLUSTER-001 R4b)",
+"type": "str"
+}
+},
+{
+"fn": "capability-refusal",
+"args": [
+"kind=k3s"
+],
+"result": {
+"ok": "能力の名 'kind=k3s' は label の形(鍵=値)— 置き場所ではなく要る能力の名を書く(ADR-DOE-CLUSTER-001 R4b)",
+"type": "str"
+}
+},
+{
+"fn": "capability-refusal",
+"args": [
+"Net"
+],
+"result": {
+"ok": "能力の名 'Net' は小文字・数字・`.`・`-` だけで書く",
+"type": "str"
+}
+},
+{
+"fn": "capability-refusal",
+"args": [
+"net.x-1"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "capability-refusal",
+"args": [
+"-net"
+],
+"result": {
+"ok": "能力の名 '-net' は小文字・数字・`.`・`-` だけで書く",
+"type": "str"
+}
+},
+{
+"fn": "capability-refusal",
+"args": [
+".net"
+],
+"result": {
+"ok": "能力の名 '.net' は小文字・数字・`.`・`-` だけで書く",
+"type": "str"
+}
+},
+{
+"fn": "capability-refusal",
+"args": [
+""
+],
+"result": {
+"ok": "能力の名 '' は小文字・数字・`.`・`-` だけで書く",
+"type": "str"
+}
+},
+{
+"fn": "capability-refusal",
+"args": [
+"a b"
+],
+"result": {
+"ok": "能力の名 'a b' は小文字・数字・`.`・`-` だけで書く",
+"type": "str"
+}
+},
+{
+"fn": "capability-refusal",
+"args": [
+"é"
+],
+"result": {
+"ok": "能力の名 'é' は小文字・数字・`.`・`-` だけで書く",
+"type": "str"
+}
+},
+{
+"fn": "capability-refusal",
+"args": [
+"a_b"
+],
+"result": {
+"ok": "能力の名 'a_b' は小文字・数字・`.`・`-` だけで書く",
+"type": "str"
+}
+},
+{
+"fn": "capability-refusal",
+"args": [
+"9z"
+],
+"result": {
+"ok": null,
+"type": "NoneType"
+}
+},
+{
+"fn": "capabilities-of",
+"args": [
+[
+"b",
+"a"
+],
+"needs"
+],
+"result": {
+"ok": {
+"type": "tuple",
+"items": [
+"a",
+"b"
+]
+},
+"type": "tuple"
+}
+},
+{
+"fn": "capabilities-of",
+"args": [
+[
+"a",
+"a"
+],
+"needs"
+],
+"result": {
+"ok": {
+"type": "tuple",
+"items": [
+"a"
+]
+},
+"type": "tuple"
+}
+},
+{
+"fn": "capabilities-of",
+"args": [
+[],
+"needs"
+],
+"result": {
+"ok": {
+"type": "tuple",
+"items": []
+},
+"type": "tuple"
+}
+},
+{
+"fn": "capabilities-of",
+"args": [
+{
+"type": "tuple",
+"items": [
+"z",
+"y"
+]
+},
+"needs"
+],
+"result": {
+"ok": {
+"type": "tuple",
+"items": [
+"y",
+"z"
+]
+},
+"type": "tuple"
+}
+},
+{
+"fn": "capabilities-of",
+"args": [
+{
+"type": "set",
+"items": [
+"q"
+]
+},
+"needs"
+],
+"result": {
+"ok": {
+"type": "tuple",
+"items": [
+"q"
+]
+},
+"type": "tuple"
+}
+},
+{
+"fn": "capabilities-of",
+"args": [
+{
+"type": "frozenset",
+"items": [
+"f",
+"e"
+]
+},
+"needs"
+],
+"result": {
+"ok": {
+"type": "tuple",
+"items": [
+"e",
+"f"
+]
+},
+"type": "tuple"
+}
+},
+{
+"fn": "capabilities-of",
+"args": [
+{
+"kind": "k3s"
+},
+"needs"
+],
+"result": {
+"raised": [
+"BodyInvalid",
+"needs が label の object {'kind': 'k3s'} — 旧い requires / labels の形は受け付けない。能力の名の列で書く(ADR-DOE-CLUSTER-001 R4b)"
+]
+}
+},
+{
+"fn": "capabilities-of",
+"args": [
+"net",
+"needs"
+],
+"result": {
+"raised": [
+"BodyInvalid",
+"needs は能力の名の列: 'net'"
+]
+}
+},
+{
+"fn": "capabilities-of",
+"args": [
+5,
+"needs"
+],
+"result": {
+"raised": [
+"BodyInvalid",
+"needs は能力の名の列: 5"
+]
+}
+},
+{
+"fn": "capabilities-of",
+"args": [
+null,
+"needs"
+],
+"result": {
+"raised": [
+"BodyInvalid",
+"needs は能力の名の列: None"
+]
+}
+},
+{
+"fn": "capabilities-of",
+"args": [
+[
+"net",
+3
+],
+"needs"
+],
+"result": {
+"raised": [
+"BodyInvalid",
+"needs: 能力の名は文字列: 3"
+]
+}
+},
+{
+"fn": "capabilities-of",
+"args": [
+[
+"net",
+"Bad"
+],
+"needs"
+],
+"result": {
+"raised": [
+"BodyInvalid",
+"needs: 能力の名 'Bad' は小文字・数字・`.`・`-` だけで書く"
+]
+}
+},
+{
+"fn": "capabilities-of",
+"args": [
+[
+"k=v"
+],
+"needs"
+],
+"result": {
+"raised": [
+"BodyInvalid",
+"needs: 能力の名 'k=v' は label の形(鍵=値)— 置き場所ではなく要る能力の名を書く(ADR-DOE-CLUSTER-001 R4b)"
+]
+}
+},
+{
+"fn": "capabilities-of",
+"args": [
+[
+[
+"x"
+]
+],
+"needs"
+],
+"result": {
+"raised": [
+"BodyInvalid",
+"needs: 能力の名は文字列: ['x']"
+]
+}
+}
+]

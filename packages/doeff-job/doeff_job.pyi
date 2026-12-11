@@ -193,3 +193,62 @@ def content_refusal(value: object) -> str | None: ...
 def is_text_map(value: object) -> bool: ...
 def retired_lifetime_ms(readiness: Mapping[str, object] | None) -> int | None: ...
 def retired_limit_of(readiness: Mapping[str, object] | None) -> int | None: ...
+
+# How a job written in a system is checked and turned into a row (src/service_build.rs).
+REPLICAS_VALUES: tuple[int, ...]
+UPDATE_FORMS: tuple[str, ...]
+READINESS_KEYS: tuple[str, ...]
+def memory_refusal(peak: object, settle: object) -> str | None: ...
+def single_host_refusal(value: object) -> str | None: ...
+def idle_budget_refusal(value: object) -> str | None: ...
+def environ_number(text: str) -> int | float | None: ...
+def readiness_environ_refusal(readiness: object, environ: Mapping[str, str]) -> str | None: ...
+def readiness_from_environ(readiness: object, environ: Mapping[str, str]) -> object: ...
+def readiness_refusal(readiness: object, update: object) -> str | None: ...
+def capability_refusal(name: str) -> str | None: ...
+def capabilities_of(value: object, what: str) -> tuple[str, ...]: ...
+def job_check(
+    name: str,
+    replicas: object,
+    update: object,
+    peak_mib: object,
+    settle_mib: object,
+    single_host: object,
+    idle_budget: object,
+    cpu_share: object,
+    cold_start: object,
+    warm_floor: object,
+    schedule_problem: str | None,
+    needs: object,
+    environ: object,
+    filled: object,
+    readiness: object,
+) -> tuple[tuple[str, ...], dict[str, str], frozenset[str]]: ...
+def declaration_rows(
+    system_name: str,
+    jobs: Sequence[Mapping[str, object]],
+    revision: object,
+    versions: Mapping[str, str],
+    overlay: Mapping[str, Mapping[str, str]],
+    contents: Mapping[str, str],
+    runtime_env: str | None,
+    declared_vars: Sequence[str],
+) -> list[dict[str, object]]: ...
+def binary_declaration_row(
+    name: str,
+    revision: object,
+    needs: Sequence[str],
+    replicas: int,
+    reference: str | None,
+    sha256: str | None,
+    args: Sequence[str] | None,
+    environ: Mapping[str, str],
+    peak_mib: int,
+    settle_mib: int,
+    single_host: str | None = None,
+    update: str | None = None,
+    readiness: Mapping[str, object] | None = None,
+    cpu_share: str | None = None,
+    cold_start: bool = False,
+    warm_floor: Sequence[str] | None = None,
+) -> dict[str, object]: ...

@@ -9,6 +9,7 @@ import json
 
 import doeff_job
 import pytest
+from _stand_ins import BodyInvalid
 from doeff_job import (
     BinarySpec,
     JobSpec,
@@ -21,16 +22,6 @@ from doeff_job import (
 )
 
 
-class BodyInvalid(ValueError):
-    """Stands in for doeff_cluster's BodyInvalid."""
-
-
-class Handover:
-    """Stands in for doeff_cluster's JobHandover."""
-
-
-doeff_job.set_default_handover(Handover())
-doeff_job.set_body_invalid(BodyInvalid)
 
 SHA = "a" * 64
 BIN_SHA = "b" * 64

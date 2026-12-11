@@ -1,4 +1,4 @@
-"""Stand-ins for the two Hy types doeff_job reads off a job's handover (doeff_cluster's HandoverState and JobHandover), registered once per process."""
+"""Stand-ins for the Hy types doeff_job reads (doeff_cluster's HandoverState and JobHandover, and the BodyInvalid a refused row raises), registered once per process."""
 import enum
 from dataclasses import dataclass
 
@@ -20,3 +20,10 @@ class JobHandover:
 
 DEFAULT = JobHandover()
 doeff_job.set_default_handover(DEFAULT)
+
+
+class BodyInvalid(ValueError):
+    """Stands in for doeff_cluster's BodyInvalid."""
+
+
+doeff_job.set_body_invalid(BodyInvalid)
