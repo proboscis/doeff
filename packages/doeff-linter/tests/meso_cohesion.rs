@@ -386,10 +386,10 @@ pub fn run(raw: &str, out: &mut Vec<String>, n: usize) -> usize {
     n
 }
 "#;
-    // The folded effect of `bump` is the caller's own: it reads `self.pos`, which `self.text.len()` does not share.
-    assert_eq!(k_fn_of(on_self, "next_len"), 2);
-    // The count of a free helper's fold on main before the receiver was read (the effect on `out`, the folded `trimmed(raw)`, and `n`).
-    assert_eq!(k_fn_of(free, "run"), 3);
+    // The counts of both folds as measured on main before the receiver was read: the folded effect of `bump` reads `self.pos` (the caller's own field), and
+    // the folded `trimmed(raw)` of a free function reads its argument (a call with no receiver).
+    assert_eq!(k_fn_of(on_self, "next_len"), 3);
+    assert_eq!(k_fn_of(free, "run"), 2);
 }
 
 #[test]
