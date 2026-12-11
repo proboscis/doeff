@@ -296,10 +296,11 @@ fn an_impl_target_is_the_last_name_of_a_path_the_name_after_for_and_the_trait_of
     assert_eq!(inherent, vec!["T".to_string()]);
 }
 
-/// The k_fn of the function `name` of a Rust source.
+/// The k_fn of the function (or method) `name` of a Rust source.
 fn k_fn_of(source: &str, name: &str) -> usize {
     let measured = entity_cohesion::analyze("src/f.rs", source).expect("a Rust source");
-    measured.functions.iter().find(|f| f.name == name).map(|f| f.k_fn).expect("the function is measured")
+    // A method is named `Type.method`.
+    measured.functions.iter().find(|f| f.name == name || f.name.ends_with(&format!(".{name}"))).map(|f| f.k_fn).expect("the function is measured")
 }
 
 /// The shape of a one-line delegation: the helper is a method of another type, called through a field of `self`.
