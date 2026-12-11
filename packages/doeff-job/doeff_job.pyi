@@ -200,6 +200,10 @@ CHILD_ENV_PREFIXES: Final[tuple[str, ...]]
 WITHHELD_ENV_NAMES: Final[frozenset[str]]
 WORKER_ENTRY_PLACE: Final[str]
 TASK_MEMORY_MIB_VAR: Final[str]
+NOTICE_ENV: Final[str]
+RETIREMENT_HOLD: Final[str]
+RETIREMENT_HOLD_PERMITS: Final[int]
+STOP_GRACE_MS: Final[int]
 
 class JobLaunch:
     """How a job's child process is started: the command, the working directory and the child's environment as `StartProcess` takes them."""

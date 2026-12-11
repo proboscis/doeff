@@ -6,6 +6,9 @@
 
 pub mod context;
 pub mod fingerprint;
+pub mod lease;
+pub mod notice;
+pub mod stop;
 
 #[cfg(feature = "python")]
 pub mod declaration;
@@ -87,6 +90,10 @@ fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(launch::job_launch, m)?)?;
     m.add_class::<launch::JobLaunch>()?;
     launch::add_constants(m)?;
+    m.add("NOTICE_ENV", notice::NOTICE_ENV)?;
+    m.add("RETIREMENT_HOLD", lease::RETIREMENT_HOLD)?;
+    m.add("RETIREMENT_HOLD_PERMITS", lease::RETIREMENT_HOLD_PERMITS)?;
+    m.add("STOP_GRACE_MS", stop::STOP_GRACE_MS)?;
     m.add_function(wrap_pyfunction!(service_build::memory_refusal, m)?)?;
     m.add_function(wrap_pyfunction!(service_build::single_host_refusal, m)?)?;
     m.add_function(wrap_pyfunction!(service_build::idle_budget_refusal, m)?)?;

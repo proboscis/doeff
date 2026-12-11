@@ -1,31 +1,60 @@
-//! A sample of a job that is a Rust binary: it reads the context its worker gave it, with types, and says what it read.
+//! A sample of a job that is a Rust binary: it reads the context its worker gave it, with types, and shows what the worker's rules ask of such a job.
 //!
 //! It needs no Python (`cargo build --no-default-features --bin doeff-job-sample`). A job that declares a `binary` is started by `doeff-watch --fetch`, which
 //! puts the worker's variables (`DOEFF_WORKER_*`) in the environment; this binary is what a contract test of such a job starts.
 //!
 //! - It prints one line of JSON on stdout (the context it read) and ends with 0.
 //! - A variable that is missing or has the wrong type is never defaulted: the error names every one of them on stderr and the exit code is 2.
-//! - `--exit <code>` ends with that code after reading the context; `--stay <seconds>` waits that long first (the job stays running).
+//! - `--exit <code>` ends with that code in the end.
+//! - `--stay <seconds>` / `--serve` stay running (for that long / until stopped). While it stays it prints one JSON line for each retirement notice it
+//!   reads from the notice pipe (`{"notice":"retired"}`), and on SIGTERM it prints `{"stop":"term","after_ms":N}` and ends with 0 within the stop grace.
+//! - `--hold-on-retire <seconds>` takes the retirement lease when the notice `retired` comes, keeps it that many seconds (or until it is stopped), releases
+//!   it and ends (`{"hold":"claimed"}`, `{"hold":"released"}`). It needs `--stay` or `--serve`.
 //!
-//! It does not handle SIGTERM and does not read the retirement notice (the notice's fd is a later card).
+//! Exit codes: 2 the context cannot be used · 3 the notice pipe or the stop signal cannot be used · 4 the retirement lease was refused or lost · 64 the
+//! arguments cannot be used.
 
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use doeff_job::context::WorkerContext;
+use doeff_job::lease::{holder, LeaseClient, RetirementHold, DEFAULT_TTL};
+use doeff_job::notice::{Notices, Retirement};
+use doeff_job::stop::StopSignal;
 
 /// The exit code when the context cannot be used.
 const CONTEXT_REFUSED: u8 = 2;
+/// The exit code when the notice pipe or the stop signal cannot be used.
+const SIGNALS_REFUSED: u8 = 3;
+/// The exit code when the retirement lease was refused or lost.
+const LEASE_FAILED: u8 = 4;
 /// The exit code when the arguments cannot be used.
 const ARGUMENTS_REFUSED: u8 = 64;
+/// How often the loop looks at the stop signal and the notices.
+const TICK: Duration = Duration::from_millis(25);
+
+enum Stay {
+    No,
+    For(Duration),
+    Forever,
+}
 
 struct Options {
     exit: u8,
-    stay: Duration,
+    stay: Stay,
+    hold_on_retire: Option<Duration>,
+}
+
+fn seconds(flag: &str, text: &str) -> Result<Duration, String> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+        .ok_or_else(|| format!("{flag} {text:?} is not a number of seconds"))
 }
 
 fn options(args: &[String]) -> Result<Options, String> {
-    let mut options = Options { exit: 0, stay: Duration::ZERO };
+    let mut options = Options { exit: 0, stay: Stay::No, hold_on_retire: None };
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         let mut value = |what: &str| rest.next().ok_or_else(|| format!("{flag} needs {what}"));
@@ -34,17 +63,14 @@ fn options(args: &[String]) -> Result<Options, String> {
                 let text = value("an exit code")?;
                 options.exit = text.parse().map_err(|_| format!("--exit {text:?} is not an exit code (0..255)"))?;
             }
-            "--stay" => {
-                let text = value("seconds")?;
-                options.stay = text
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-                    .map(Duration::from_secs_f64)
-                    .ok_or_else(|| format!("--stay {text:?} is not a number of seconds"))?;
-            }
+            "--stay" => options.stay = Stay::For(seconds("--stay", value("seconds")?)?),
+            "--serve" => options.stay = Stay::Forever,
+            "--hold-on-retire" => options.hold_on_retire = Some(seconds("--hold-on-retire", value("seconds")?)?),
             other => return Err(format!("unknown argument {other:?}")),
         }
+    }
+    if options.hold_on_retire.is_some() && matches!(options.stay, Stay::No) {
+        return Err("--hold-on-retire needs --stay or --serve".to_string());
     }
     Ok(options)
 }
@@ -81,6 +107,69 @@ fn line(context: &WorkerContext) -> String {
     )
 }
 
+/// What the job does while it stays: reads the notices, holds the lease when asked, and ends on TERM, on its own time, or when the hold is over.
+fn stay(options: &Options, context: &WorkerContext, stop: &StopSignal, notices: &Notices) -> ExitCode {
+    let until = match options.stay {
+        Stay::For(time) => Some(Instant::now() + time),
+        Stay::Forever | Stay::No => None,
+    };
+    // The hold and when it ends.
+    let mut hold: Option<(RetirementHold, Instant)> = None;
+    loop {
+        if stop.is_set() {
+            let after_ms = stop.since_signal().map_or(0, |since| since.as_millis());
+            println!("{}", serde_json::json!({"stop": "term", "after_ms": after_ms}));
+            return ExitCode::from(0); // a hold that is dropped here is released
+        }
+        if until.is_some_and(|until| Instant::now() >= until) {
+            return ExitCode::from(options.exit);
+        }
+        if let Some((held, ends)) = hold.take() {
+            if !held.is_held() {
+                eprintln!("doeff-job-sample: the retirement lease was lost");
+                return ExitCode::from(LEASE_FAILED);
+            }
+            if Instant::now() >= ends {
+                return match held.release() {
+                    Ok(()) => {
+                        println!("{}", serde_json::json!({"hold": "released"}));
+                        ExitCode::from(options.exit)
+                    }
+                    Err(error) => {
+                        eprintln!("doeff-job-sample: {error}");
+                        ExitCode::from(LEASE_FAILED)
+                    }
+                };
+            }
+            hold = Some((held, ends));
+        }
+        match notices.recv_timeout(TICK) {
+            None => {}
+            Some(Err(error)) => {
+                eprintln!("doeff-job-sample: {error}");
+                return ExitCode::from(SIGNALS_REFUSED);
+            }
+            Some(Ok(notice)) => {
+                println!("{}", serde_json::json!({"notice": notice.word()}));
+                if let (Retirement::Retired, Some(keep), None) = (notice, options.hold_on_retire, &hold) {
+                    let taken = LeaseClient::new(&context.coordinator)
+                        .and_then(|client| RetirementHold::acquire(client, &holder(&context.job, &context.instance), DEFAULT_TTL));
+                    match taken {
+                        Ok(held) => {
+                            println!("{}", serde_json::json!({"hold": "claimed"}));
+                            hold = Some((held, Instant::now() + keep));
+                        }
+                        Err(error) => {
+                            eprintln!("doeff-job-sample: {error}");
+                            return ExitCode::from(LEASE_FAILED);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let options = match options(&args) {
@@ -97,9 +186,25 @@ fn main() -> ExitCode {
             return ExitCode::from(CONTEXT_REFUSED);
         }
     };
-    println!("{}", line(&context));
-    if !options.stay.is_zero() {
-        std::thread::sleep(options.stay);
+    if matches!(options.stay, Stay::No) {
+        println!("{}", line(&context));
+        return ExitCode::from(options.exit);
     }
-    ExitCode::from(options.exit)
+    // The stop signal is handled before the first line is printed: a caller that waits for the line may send TERM at once.
+    let stop = match StopSignal::install() {
+        Ok(stop) => stop,
+        Err(error) => {
+            eprintln!("doeff-job-sample: {error}");
+            return ExitCode::from(SIGNALS_REFUSED);
+        }
+    };
+    let notices = match Notices::from_process() {
+        Ok(notices) => notices,
+        Err(error) => {
+            eprintln!("doeff-job-sample: {error}");
+            return ExitCode::from(SIGNALS_REFUSED);
+        }
+    };
+    println!("{}", line(&context));
+    stay(&options, &context, &stop, &notices)
 }

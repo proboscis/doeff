@@ -38,6 +38,9 @@ pub mod var {
     pub const RUNTIME_ENV_KEY: &str = "DOEFF_RUNTIME_ENV_KEY";
     /// The memory a task declared, in MiB (decimal; only a task that declared one).
     pub const TASK_MEMORY_MIB: &str = "DOEFF_WORKER_TASK_MEMORY_MIB";
+    /// The notice pipe's `<fd>:<inode>` (only a job whose watcher was started with `--notice-env`; read by [`crate::notice`], not part of
+    /// [`super::WorkerContext`] because a job nobody retires has none).
+    pub const NOTICE_FD: &str = "DOEFF_WORKER_NOTICE_FD";
 }
 
 /// The context of one started process.
