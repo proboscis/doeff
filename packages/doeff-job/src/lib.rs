@@ -10,6 +10,7 @@ pub mod job_spec;
 pub mod launch;
 pub mod wire;
 pub mod pyjson;
+pub mod runtime_env;
 pub mod service_build;
 
 use pyo3::prelude::*;
@@ -89,6 +90,7 @@ fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("REPLICAS_VALUES", PyTuple::new(m.py(), service_build::REPLICAS_VALUES)?)?;
     m.add("UPDATE_FORMS", PyTuple::new(m.py(), service_build::UPDATE_FORMS)?)?;
     m.add("READINESS_KEYS", PyTuple::new(m.py(), service_build::READINESS_KEYS)?)?;
+    runtime_env::add_to(m)?;
     m.add_class::<job_spec::JobSpec>()?;
     m.add_class::<job_spec::BinarySpec>()?;
     m.add("CHILD_ENTRY_PLACES", PyTuple::new(m.py(), fingerprint::CHILD_ENTRY_PLACES)?)?;

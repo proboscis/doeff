@@ -152,6 +152,13 @@ KEEP_FILES: dict[str, str] = {
         "copies of definitions from a downstream repository whose answer probabilities were measured as written;"
         " translating the sources would change what the calibration watch measures"
     ),
+    "packages/doeff-job/src/runtime_env.rs": (
+        "the reasons a runtime env is refused are the 400 messages the coordinator sends and the senders' tools and doeff-cluster's tests read in Japanese;"
+        " the Rust checks must spell them as the Hy checks they replaced did"
+    ),
+    "packages/doeff-job/tests/fixtures/runtime_env_golden.json": (
+        "what the Hy runtime env types and rules answered, recorded before they moved; the refusal texts are compared whole"
+    ),
     "packages/doeff-job/src/declaration.rs": (
         "the reasons a declaration row is refused are the 400 messages the coordinator sends and the senders' tools and doeff-cluster's tests read in"
         " Japanese; the Rust reading must spell them as the Hy reading it replaced did"
