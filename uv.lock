@@ -26,6 +26,7 @@ members = [
     "doeff-image",
     "doeff-indexer",
     "doeff-jev",
+    "doeff-job",
     "doeff-linter",
     "doeff-llm",
     "doeff-ml-nexus",
@@ -1071,6 +1072,11 @@ requires-dist = [
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.21.0" },
 ]
 provides-extras = ["dev"]
+
+[[package]]
+name = "doeff-job"
+version = "0.1.0"
+source = { editable = "packages/doeff-job" }
 
 [[package]]
 name = "doeff-linter"

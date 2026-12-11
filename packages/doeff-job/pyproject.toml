@@ -1,0 +1,36 @@
+[build-system]
+requires = ["maturin>=1.9.3,<2"]
+# Wraps maturin and puts cargo's target in a temporary dir outside the working tree (tools/doeff_cargo_backend.py — ADR-DOE-BUILD-001).
+build-backend = "doeff_cargo_backend"
+backend-path = ["."]
+
+[project]
+name = "doeff-job"
+version = "0.1.0"
+description = "Native module the doeff-cluster Python code calls (a PyO3 extension): the job's types and the decisions that start it"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [
+    {name = "Proboscis", email = "3684241+proboscis@users.noreply.github.com"}
+]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Operating System :: POSIX",
+]
+
+[tool.maturin]
+# A pure extension module with no Python source: the wheel holds only doeff_job.<abi>.so.
+features = ["pyo3/extension-module"]
+module-name = "doeff_job"
+include = [{ path = "doeff_cargo_backend.py", format = "sdist" }]
+
+# Every input of the extension, so a change to any .rs rebuilds it (the same reason as doeff-watch's list). This set is also the key of the wheel's storage location.
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "Cargo.lock" },
+    { file = "src/**/*.rs" },
+]
