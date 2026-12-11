@@ -23,6 +23,7 @@ jobs:
   check-versions-unpublished:
     name: Fail if a release version is already on PyPI
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -69,6 +70,7 @@ jobs:
     name: Publish doeff-vm to PyPI
     needs: [check-versions-unpublished, build-doeff-vm, build-python-release-dists]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish)
     environment: pypi
     permissions:
@@ -93,6 +95,7 @@ jobs:
 
   build-python-release-dists:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -136,6 +139,7 @@ jobs:
     name: Publish doeff-hy-pytest to PyPI
     needs: [check-versions-unpublished, build-python-release-dists, publish-doeff-vm]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish)
     environment: pypi
     permissions:
@@ -161,6 +165,7 @@ jobs:
     name: Publish doeff-hy to PyPI
     needs: [check-versions-unpublished, build-python-release-dists, publish-doeff-hy-pytest]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish)
     environment: pypi
     permissions:
@@ -186,6 +191,7 @@ jobs:
     name: Publish doeff-core-effects to PyPI
     needs: [check-versions-unpublished, build-python-release-dists, publish-doeff-hy]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish)
     environment: pypi
     permissions:
@@ -211,6 +217,7 @@ jobs:
     name: Publish doeff to PyPI
     needs: [check-versions-unpublished, build-python-release-dists, publish-doeff-core-effects]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish)
     environment: pypi
     permissions:

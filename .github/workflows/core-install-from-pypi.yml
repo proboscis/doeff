@@ -32,6 +32,7 @@ jobs:
   core-install-from-pypi:
     name: core install from PyPI (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     # Runners differ in the Python version and build they ship, so use only the uv-managed Python (same as the other core checks).
     env:
       UV_PYTHON_PREFERENCE: only-managed

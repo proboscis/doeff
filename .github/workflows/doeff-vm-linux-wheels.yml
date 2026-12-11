@@ -28,6 +28,7 @@ jobs:
   build:
     name: build ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -71,6 +72,7 @@ jobs:
     name: pip install and doeff demo (${{ matrix.platform }}, ${{ matrix.image }})
     needs: build
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:

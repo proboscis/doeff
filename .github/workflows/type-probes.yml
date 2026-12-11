@@ -20,6 +20,7 @@ jobs:
   type-probes:
     name: type probes (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # Like the core-only install check (core-only-install in python-compatibility.yml), use only the uv-managed Python.
     env:
       UV_PYTHON_PREFERENCE: only-managed

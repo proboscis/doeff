@@ -22,6 +22,7 @@ jobs:
   core-install:
     name: core install (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     # Like the same check on Linux (core-only-install in python-compatibility.yml), use only the uv-managed Python — runners differ
     # in the Python version and build they ship.
     env:
