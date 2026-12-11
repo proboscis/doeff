@@ -11,6 +11,7 @@
 (import platform)
 (import sys)
 (import threading)
+(import concurrent.futures [Executor])
 (import pathlib [Path])
 (import pytest)
 (import doeff [Program with_handlers])
@@ -149,7 +150,7 @@
 
 
 (defk io-class-in-thread [pool]
-  {:pre [(: pool ThreadPerCall)] :post [(: % int)] :tags {:context "file-test" :role "program"}}
+  {:pre [(: pool Executor)] :post [(: % int)] :tags {:context "file-test" :role "program"}}
   "To read the IO priority class with the ioprio_get syscall from inside a pool thread."
   (val libc (ctypes.CDLL None :use-errno True))
   (val get-syscall {"x86_64" 252 "aarch64" 31})

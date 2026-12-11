@@ -19,7 +19,7 @@
 ;;;     closes (clickhouse-abandon). Only when it cannot be read does it leave with SqlUnreachable. A request that could not connect had nothing run on the server,
 ;;;     so it is SqlUnreachable as is.
 ;;;   - Does not block the scheduler: HTTP round trips (queries, inserts, the DDL sequence of table declarations) are not fired on the scheduler's thread but run in a new VM with one thread per call
-;;;     (ThreadPerCall of offloaded_call.hy), and only the task that fired waits on a promise completed from outside (the same convention as postgres-sql-handler).
+;;;     (ReusedThreads of offloaded_call.hy), and only the task that fired waits on a promise completed from outside (the same convention as postgres-sql-handler).
 ;;;     Even during a slow query, the other tasks of the same run (statements to another store, the listener's /healthz, clock ticks) keep running. scheduled is needed
 ;;;     outside. It holds neither connections nor leases, so no cleanup is needed for an answer that did not reach a cancelled wait (keep-nothing).
 ;;;   - A read (SqlQuery) whose waiter is cancelled stops the server's query (cancellable-read): the round trip is not left by closing its connection (that is the crash above),
@@ -59,7 +59,7 @@
                                         SqlSchemaApplied SqlColumnType SqlParam SqlTable SqlText SqlPlaceholder split-statement checked-params
                                         param-value
                                         checked-identifier checked-identifiers checked-rows normalized-rows])
-(import doeff_core_effects._offloaded_call [ThreadPerCall offloaded run-detached keep-nothing])
+(import doeff_core_effects._offloaded_call [ReusedThreads offloaded run-detached keep-nothing])
 
 ;; Python type of a value -> ClickHouse type of an argument (a closed table; bool is looked up before int). None is Nullable(String) since its type is unknown.
 (val CLICKHOUSE-TYPES #(#(bool "Bool") #(int "Int64") #(float "Float64") #(str "String") #(bytes "String") #((type None) "Nullable(String)")))
@@ -88,7 +88,7 @@
 ;; The SQLSTATE for refusing features ClickHouse lacks (transactions, unique indexes) (feature_not_supported).
 (val NOT-SUPPORTED-SQLSTATE "0A000")
 ;; The Executor that runs HTTP round trips (header comment -- one thread per call).
-(val CLICKHOUSE-THREADS (ThreadPerCall))
+(val CLICKHOUSE-THREADS (ReusedThreads))
 ;; Bytes to escape in the escaped form of an argument value (the same as ClickHouse's TabSeparated).
 (val ESCAPES #(#(b"\\" b"\\\\") #(b"\t" b"\\t") #(b"\n" b"\\n") #(b"\r" b"\\r")))
 

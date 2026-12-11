@@ -167,10 +167,12 @@
   "An Executor that hands a call to the idle daemon thread that went idle last and starts one thread only when none is idle (header comment). It is a resource handler, so not a value type.
    waiters = the inboxes of the idle threads, the one that went idle last at the end. idle = the number of idle threads not yet assigned a call. started = the number of threads started (read by tests)."
 
-  (deff __init__ [self [idle-seconds _IDLE-SECONDS]]  ; cannot be a defk: initialization of a resource class
-    {:pre [(: self ReusedThreads) (: idle-seconds float)] :post [(: % "None")]}
-    "To hold the seconds an idle thread waits for the next call, and start the idle threads and the counts empty."
-    (setv self.idle-seconds idle-seconds
+  (deff __init__ [self [idle-seconds _IDLE-SECONDS] [on-start None]]  ; cannot be a defk: initialization of a resource class
+    {:pre [(: self ReusedThreads) (: idle-seconds float) (: on-start (| None (get Callable #([] None))))] :post [(: % "None")]}
+    "To hold the seconds an idle thread waits for the next call, a hand (on-start - lowering the thread's IO priority, etc.) called once on each new thread before its first call (None = do nothing;
+     a reused thread keeps what on-start set, so it is not called again per call), and start the idle threads and the counts empty."
+    (setv self.on-start on-start
+          self.idle-seconds idle-seconds
           self.idle-lock (threading.Lock)
           self.waiters []
           self.idle 0
@@ -202,7 +204,8 @@
     "To run the calls handed to this thread's inbox one at a time (the first is already there when the thread starts), and end if idle-seconds pass while idle. When the wait times out, look under the lock whether this
      thread is still idle - if submit took it at the same moment it timed out, the call is on its way to the inbox and is not dropped. It is counted as idle before writing the answer to the
      Future - so that even if the caller that received the answer immediately issues the next call, this thread takes it and a new thread is not started."
-    (setv job (.get-nowait inbox))
+    (setv job (.get-nowait inbox)
+          primed False)
     (while True
       (setv #(future call args) job
             job None
@@ -212,6 +215,9 @@
             ran (.set-running-or-notify-cancel future))
       (when ran
         (try
+          (when (and (not primed) (is-not self.on-start None))
+            (.on-start self))
+          (setv primed True)
           (setv value (call #* args))
           (except [raised BaseException]
             (setv error raised))))
