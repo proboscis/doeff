@@ -270,10 +270,13 @@ test-hy-floor:
 # python is not installed system-wide — without it the binaries die with "libpython3.14t.so: cannot
 # open shared object file", 2026-09-24 node-h). doeff-vm-core additionally runs its invariant-checks
 # conformance oracle (test-vm-invariants) because dev builds always enable it (ADR-DOE-ENFORCE-001 R4).
-# Each crate has its own Cargo.lock, so when the caller points CARGO_BUILD_BUILD_DIR at one shared dir
-# each crate gets its own sub-dir: in one shared dir cargo reused a path dependency (doeff-indexer)
-# built under another crate's lock, and the crate failed with two serde versions in one graph
-# (daily run 2026-11-30, doeff-linter E0277 — reproduced on the second run over a warm shared dir).
+# Each crate has its own Cargo.lock, so when the caller points CARGO_BUILD_BUILD_DIR or CARGO_TARGET_DIR at
+# one shared dir each crate gets its own sub-dir: in one shared dir cargo reused a path dependency
+# (doeff-indexer) built under another crate's lock, and the crate failed with two serde versions in one
+# graph (daily run 2026-11-30, doeff-linter E0277 — reproduced on the second run over a warm shared dir;
+# again on 2026-12-11 and 12-12, once the daily run passed its CARGO_TARGET_DIR=/cache/target through).
+RUST_TEST_CRATE_DIRS = if [ -n "$$CARGO_BUILD_BUILD_DIR" ]; then export CARGO_BUILD_BUILD_DIR="$$CARGO_BUILD_BUILD_DIR/$$crate"; fi; \
+	if [ -n "$$CARGO_TARGET_DIR" ]; then export CARGO_TARGET_DIR="$$CARGO_TARGET_DIR/$$crate"; fi
 RUST_TEST_PYTHON = $$(uv run --no-sync python -c 'import sys; print(sys.executable)')
 RUST_TEST_LIBDIR = $$(uv run --no-sync python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
 test-rust:
@@ -282,14 +285,14 @@ test-rust:
 		dir=$$(dirname "$$manifest"); \
 		echo ""; \
 		echo "=== cargo test $$(basename $$dir) ==="; \
-		(if [ -n "$$CARGO_BUILD_BUILD_DIR" ]; then export CARGO_BUILD_BUILD_DIR="$$CARGO_BUILD_BUILD_DIR/$$(basename $$dir)"; fi; \
+		(crate=$$(basename $$dir); $(RUST_TEST_CRATE_DIRS); \
 		cd "$$dir" && PYO3_PYTHON="$$py" LD_LIBRARY_PATH="$$libdir$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" \
 			DYLD_FALLBACK_LIBRARY_PATH="$$libdir$${DYLD_FALLBACK_LIBRARY_PATH:+:$$DYLD_FALLBACK_LIBRARY_PATH}" \
 			cargo test) || failed="$$failed $$(basename $$dir)"; \
 	done; \
 	echo ""; \
 	echo "=== cargo test doeff-vm-core --features invariant-checks python_bridge ==="; \
-	(if [ -n "$$CARGO_BUILD_BUILD_DIR" ]; then export CARGO_BUILD_BUILD_DIR="$$CARGO_BUILD_BUILD_DIR/doeff-vm-core"; fi; \
+	(crate=doeff-vm-core; $(RUST_TEST_CRATE_DIRS); \
 	cd packages/doeff-vm-core && PYO3_PYTHON="$$py" LD_LIBRARY_PATH="$$libdir$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" \
 		DYLD_FALLBACK_LIBRARY_PATH="$$libdir$${DYLD_FALLBACK_LIBRARY_PATH:+:$$DYLD_FALLBACK_LIBRARY_PATH}" \
 		cargo test --features "invariant-checks python_bridge") || failed="$$failed doeff-vm-core[invariant-checks]"; \
