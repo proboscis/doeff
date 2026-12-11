@@ -254,6 +254,48 @@ impl<F> Visit for F where F: for<'a> Fn(&'a str) {}
     assert!(read[0].meso.inherent_impls.is_empty(), "{:?}", read[0].meso.inherent_impls);
 }
 
+/// The type an `impl` is for, read through the methods' `owner` and the inherent impls: the owner of each method of `source`, by method name.
+fn impl_owners(source: &str) -> (Vec<(String, Option<String>)>, Vec<String>) {
+    let ir = entity_cohesion::read("src/i.rs", source).expect("a Rust source");
+    let owners = ir.defs.iter().filter(|d| d.owner.is_some()).map(|d| (d.name.clone(), d.owner.clone())).collect();
+    (owners, ir.meso.inherent_impls.iter().cloned().collect())
+}
+
+#[test]
+fn an_impl_for_a_type_with_a_path_in_its_where_clause_is_for_the_type_not_the_path() {
+    let source = r#"impl<S, B> Service<Request<B>> for Spanned<S> where S::Future: Send {
+    fn call(&self) {}
+}
+
+impl<S> Spanned<S> where S::Output: Clone, for<'a> S: Fn(&'a str) {
+    fn run(&self) {}
+}
+
+impl<S> Service for Spanned<S>
+where
+    S: Inner,
+    S::Error: Into<BoxError>,
+{
+    fn poll(&self) {}
+}
+"#;
+    let (owners, inherent) = impl_owners(source);
+    let owner = |name: &str| owners.iter().find(|(n, _)| n == name).and_then(|(_, o)| o.clone());
+    assert_eq!(owner("call").as_deref(), Some("Spanned"), "{:?}", owners);
+    assert_eq!(owner("run").as_deref(), Some("Spanned"), "{:?}", owners);
+    assert_eq!(owner("poll").as_deref(), Some("Spanned"), "{:?}", owners);
+    assert_eq!(inherent, vec!["Spanned".to_string()]);
+}
+
+#[test]
+fn an_impl_target_is_the_last_name_of_a_path_the_name_after_for_and_the_trait_of_a_dyn() {
+    let source = "impl a::b::T {\n    fn m(&self) {}\n}\n\nimpl Trait for U {\n    fn n(&self) {}\n}\n\nimpl<T> Trait for dyn Other {\n    fn o(&self) {}\n}\n";
+    let (owners, inherent) = impl_owners(source);
+    let spelled: Vec<(&str, Option<&str>)> = owners.iter().map(|(n, o)| (n.as_str(), o.as_deref())).collect();
+    assert_eq!(spelled, vec![("m", Some("T")), ("n", Some("U")), ("o", Some("Other"))]);
+    assert_eq!(inherent, vec!["T".to_string()]);
+}
+
 #[test]
 fn the_rust_reader_spells_each_visibility() {
     let source = "pub fn a() {}\npub(crate) fn b() {}\npub(super) fn c() {}\npub(in crate::x) fn d() {}\npub(self) fn e() {}\nfn f() {}\n";
