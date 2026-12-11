@@ -189,7 +189,7 @@ pub struct JobSpec {
 }
 
 impl JobSpec {
-    fn compute_fingerprint(&self) -> PyResult<&str> {
+    pub(crate) fn compute_fingerprint(&self) -> PyResult<&str> {
         if let Some(known) = self.fingerprint.get() {
             return Ok(known);
         }

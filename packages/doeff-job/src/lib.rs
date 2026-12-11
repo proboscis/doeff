@@ -7,6 +7,7 @@
 pub mod declaration;
 pub mod fingerprint;
 pub mod job_spec;
+pub mod launch;
 pub mod wire;
 pub mod pyjson;
 
@@ -53,6 +54,25 @@ fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(declaration::is_text_map, m)?)?;
     m.add_function(wrap_pyfunction!(declaration::retired_lifetime_ms, m)?)?;
     m.add_function(wrap_pyfunction!(declaration::retired_limit_of, m)?)?;
+    m.add_function(wrap_pyfunction!(launch::entry_place_of_marker, m)?)?;
+    m.add_function(wrap_pyfunction!(launch::child_entry_place, m)?)?;
+    m.add_function(wrap_pyfunction!(launch::env_project_dir, m)?)?;
+    m.add_function(wrap_pyfunction!(launch::venv_of_marker, m)?)?;
+    m.add_function(wrap_pyfunction!(launch::project_hy, m)?)?;
+    m.add_function(wrap_pyfunction!(launch::uv_run_environ, m)?)?;
+    m.add_function(wrap_pyfunction!(launch::child_environment, m)?)?;
+    m.add_function(wrap_pyfunction!(launch::child_environ_names, m)?)?;
+    m.add_function(wrap_pyfunction!(launch::program_file, m)?)?;
+    m.add_function(wrap_pyfunction!(launch::program_file_text, m)?)?;
+    m.add_function(wrap_pyfunction!(launch::spec_program_name, m)?)?;
+    m.add_function(wrap_pyfunction!(launch::spec_program_file, m)?)?;
+    m.add_function(wrap_pyfunction!(launch::outlives_worker, m)?)?;
+    m.add_function(wrap_pyfunction!(launch::orphan_seconds_of, m)?)?;
+    m.add_function(wrap_pyfunction!(launch::process_context_environ, m)?)?;
+    m.add_function(wrap_pyfunction!(launch::shim_argv, m)?)?;
+    m.add_function(wrap_pyfunction!(launch::job_launch, m)?)?;
+    m.add_class::<launch::JobLaunch>()?;
+    launch::add_constants(m)?;
     m.add_class::<job_spec::JobSpec>()?;
     m.add_class::<job_spec::BinarySpec>()?;
     m.add("CHILD_ENTRY_PLACES", PyTuple::new(m.py(), fingerprint::CHILD_ENTRY_PLACES)?)?;
