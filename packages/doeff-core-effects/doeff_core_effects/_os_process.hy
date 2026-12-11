@@ -5,7 +5,7 @@
 ;;;
 ;;; Only calls that use process-group or stream-output start the child with Popen and wait while reading stdout and stderr line by line with
 ;;; 2 threads (run-watched). Calls that use neither go through the same wait as subprocess.run (Popen communicate - run-communicated).
-;;; offloaded-subprocess-handler runs the same implementation with 1 thread per call (ThreadPerCall in offloaded_call.hy) - other scheduler
+;;; offloaded-subprocess-handler runs the same implementation with 1 thread per call (ReusedThreads in offloaded_call.hy) - other scheduler
 ;;; tasks keep running while the child is awaited. It needs scheduled outside.
 ;;;
 ;;; When the waiting task is cancelled: the answer is dropped (keep-nothing) and the running child is stopped. The stopping is done by the offloaded
@@ -53,7 +53,7 @@
 (import doeff_core_effects._process_stat [ProcStat ENDED-STATES])
 (import doeff_core_effects._os_warm_process [proc-stat-of WarmProcUnavailable PROC-ROOT])
 (import doeff_core_effects._darwin_proc [darwin-group-has-live-member])
-(import doeff_core_effects._offloaded_call [ThreadPerCall offloaded run-detached keep-nothing])
+(import doeff_core_effects._offloaded_call [ReusedThreads offloaded run-detached keep-nothing])
 (import doeff_lifeline._watch [Lifeline])
 (import doeff_core_effects._process_effects [ChildLifetime EnvEntry EnvMode ProcessOutcome RunProcess ExecutableAt ReadEnvironment WorkingDirectory
                                             ProcessAlive StartProcess PollProcess StopProcess ProcessStarted ProcessNotStarted
@@ -63,7 +63,7 @@
                                             timed-out-outcome not-started-outcome executable-file-answer environment-answer])
 
 ;; Threads of offloaded-subprocess-handler (1 per call - the cap on concurrency is the number of calls the caller lines up).
-(val PROCESS-THREADS (ThreadPerCall))
+(val PROCESS-THREADS (ReusedThreads))
 
 ;; Names of the counters that count children stopped by cancellation (header note): the number stopped by SIGTERM, and the number that needed SIGKILL after the grace period. Do not append _total to the names -
 ;; the renderers (meter_prometheus, the /metrics of doeff-cluster's coordinator) append _total to counter names (#2938).

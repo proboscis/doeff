@@ -126,3 +126,12 @@ def test_threads_left_from_a_burst_end_while_calls_keep_coming_one_at_a_time() -
     alive = [thread for thread in burst if thread.is_alive()]
     assert len(alive) <= 2, f"{len(alive)} of the burst's {calls} threads still alive"
     assert pool.started == calls
+
+
+def test_on_start_runs_once_per_thread_before_its_first_call() -> None:
+    started_on: list[int] = []
+    pool = ReusedThreads(on_start=lambda: started_on.append(threading.get_ident()))
+
+    idents = {pool.submit(threading.get_ident).result(SETTLE_SECONDS) for _ in range(20)}
+
+    assert started_on == list(idents), (started_on, idents)

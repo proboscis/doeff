@@ -6,7 +6,7 @@
 ;;; Acquiring a lock (AcquireLock) waits until it can be taken (fcntl.flock). os-file-handler waits in the calling thread, so in a process where tasks are lined up on one scheduler,
 ;;; if another task comes for the same lock while the lock-holding task has moved on to a wait (child process, HTTP), the thread of the scheduler itself
 ;;; is blocked, and the lock-holding task cannot return to release the lock (found when making the entry of the landing service a Program of one scheduler).
-;;; offloaded-lock-handler calls only the lock acquisition and waits with one thread per call (ThreadPerCall in offloaded_call.hy), keeping other tasks running --
+;;; offloaded-lock-handler calls only the lock acquisition and waits with one thread per call (ReusedThreads in offloaded_call.hy), keeping other tasks running --
 ;;; it sits inside os-file-handler and needs scheduled outside. A lock acquired after the waiting task was cancelled is released on the spot (no ownerless lock is left).
 ;;; offloaded-tree-handler likewise calls the tree measuring (MeasureTree), removal (RemoveTree), stat-carrying walk (StatTree), and many-file hard linking (LinkFiles)
 ;;; and waits with one thread per call
@@ -42,10 +42,10 @@
                                          LinkFiles CompilePythonSources MakeSymlink])
 (import doeff_core_effects._python_bytecode [compile-python-sources])
 (import doeff_core_effects._darwin_volume [darwin-volume-free])
-(import doeff_core_effects._offloaded_call [ThreadPerCall offloaded run-detached keep-nothing])
+(import doeff_core_effects._offloaded_call [ReusedThreads offloaded run-detached keep-nothing])
 
 ;; Threads of offloaded-lock-handler (one thread per lock acquisition -- the upper limit of concurrency is the number of tasks coming for a lock).
-(val LOCK-THREADS (ThreadPerCall))
+(val LOCK-THREADS (ReusedThreads))
 ;; Assembly of the IO priority for ioprio_set (linux/ioprio.h): priority = (class << 13) | level. With IOPRIO_WHO_PROCESS, who = 0 is the calling thread itself.
 (val IOPRIO-CLASS-SHIFT 13)
 (val IOPRIO-CLASS-IDLE 3)
@@ -54,7 +54,7 @@
 (val IOPRIO-SET-SYSCALL {"x86_64" 251 "aarch64" 30})
 
 
-(deff lower-io-priority []  ; cannot be a defk: an entry called at the start of a thread (on-start of ThreadPerCall -- outside the VM)
+(deff lower-io-priority []  ; cannot be a defk: an entry called at the start of a thread (on-start of ReusedThreads -- outside the VM)
   {:pre [] :post [(: % bool)]}
   "To set the IO priority of the calling thread to IDLE so the main body's small IO goes through first (mq-deadline of the node-h scheduler orders by priority class -- it does not look at the level,
    so the lowest BE is not effective). Does nothing and returns False on non-Linux, a platform not in the table, or a syscall failure (the cleanup proceeds even if the priority is not lowered)."
@@ -68,10 +68,10 @@
 
 
 ;; Threads of offloaded-tree-handler (one thread per tree measure, removal, or stat-carrying walk -- the IO priority is lowered to IDLE so the main body's IO goes through first).
-(val TREE-THREADS (ThreadPerCall :on-start lower-io-priority))
+(val TREE-THREADS (ReusedThreads :on-start lower-io-priority))
 ;; Threads of offloaded-file-handler (one thread per file read, write, append, copy, stat, listing, dir creation, rename, link, or free-space read, and per tree copy or walk
 ;; ).
-(val FILE-THREADS (ThreadPerCall))
+(val FILE-THREADS (ReusedThreads))
 
 
 (defk failed [path error]
