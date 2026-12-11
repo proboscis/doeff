@@ -363,3 +363,100 @@ def binary_declaration_row(
     cold_start: bool = False,
     warm_floor: Sequence[str] | None = None,
 ) -> dict[str, object]: ...
+
+# The runtime environment a task or a job declares (src/runtime_env.rs): the types take their fields by keyword only and refuse a wrong value with
+# the RuntimeEnvInvalid the Hy model module hands over.
+def set_runtime_env_invalid(error: type[ValueError], kind: type) -> None: ...
+
+RUNTIME_ENV_FORMAT: Final[int]
+ENV_KEY_LENGTH: Final[int]
+ENV_KEY_PREFIX: Final[str]
+
+class RepoCheckout:
+    __dataclass_fields__: ClassVar[dict[str, Field[Any]]]
+    name: str
+    url: str
+    commit: str
+    def __init__(self, *, name: str, url: str, commit: str) -> None: ...
+
+class NativeWheel:
+    __dataclass_fields__: ClassVar[dict[str, Field[Any]]]
+    package: str
+    repo: str
+    paths: tuple[str, ...]
+    def __init__(self, *, package: str, repo: str, paths: tuple[str, ...]) -> None: ...
+
+class PythonProject:
+    __dataclass_fields__: ClassVar[dict[str, Field[Any]]]
+    repo: str
+    path: str
+    lock_sha256: str
+    python: str
+    groups: tuple[str, ...]
+    native: tuple[NativeWheel, ...]
+    def __init__(
+        self, *, repo: str, path: str, lock_sha256: str, python: str, groups: tuple[str, ...] = (), native: tuple[NativeWheel, ...] = ()
+    ) -> None: ...
+
+class ToolRequirement:
+    __dataclass_fields__: ClassVar[dict[str, Field[Any]]]
+    name: str
+    version: str
+    def __init__(self, *, name: str, version: str = "") -> None: ...
+
+class EnvVar:
+    __dataclass_fields__: ClassVar[dict[str, Field[Any]]]
+    name: str
+    value: str
+    def __init__(self, *, name: str, value: str) -> None: ...
+
+class RuntimeEnv:
+    __dataclass_fields__: ClassVar[dict[str, Field[Any]]]
+    repos: tuple[RepoCheckout, ...]
+    project: PythonProject
+    import_roots: tuple[str, ...]
+    env_vars: tuple[EnvVar, ...]
+    tools: tuple[ToolRequirement, ...]
+    format: int
+    bytecode_entries: tuple[str, ...]
+    def __init__(
+        self,
+        *,
+        repos: tuple[RepoCheckout, ...],
+        project: PythonProject,
+        import_roots: tuple[str, ...],
+        env_vars: tuple[EnvVar, ...] = (),
+        tools: tuple[ToolRequirement, ...] = (),
+        format: int = 1,
+        bytecode_entries: tuple[str, ...] = (),
+    ) -> None: ...
+
+class LocalPath:
+    __dataclass_fields__: ClassVar[dict[str, Field[Any]]]
+    path: str
+    def __init__(self, *, path: str) -> None: ...
+
+class RemoteRepo:
+    __dataclass_fields__: ClassVar[dict[str, Field[Any]]]
+    host: str
+    owner: str
+    name: str
+    def __init__(self, *, host: str, owner: str, name: str) -> None: ...
+
+class EnvPlacement:
+    __dataclass_fields__: ClassVar[dict[str, Field[Any]]]
+    revision: str
+    runtime_env: str | None
+    env_key: str | None
+    def __init__(self, *, revision: str, runtime_env: str | None, env_key: str | None) -> None: ...
+
+def env_key(env: RuntimeEnv, platform: str) -> str: ...
+def dependency_key(env: RuntimeEnv, platform: str) -> str: ...
+def runtime_env_to_json(env: RuntimeEnv) -> dict[str, object]: ...
+def runtime_env_of_json(value: Mapping[str, object]) -> RuntimeEnv: ...
+def url_location(url: str) -> LocalPath | RemoteRepo: ...
+def repo_source_material(repo: RepoCheckout) -> dict[str, object]: ...
+def declared_project(declared: Mapping[str, object]) -> str: ...
+def root_split(root: str) -> tuple[str, str]: ...
+def current_platform() -> str: ...
+def env_placement(declared: Mapping[str, object] | None, revision: str | None) -> EnvPlacement: ...
