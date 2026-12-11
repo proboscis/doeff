@@ -67,6 +67,7 @@ fn read_top_level(stmt: &Stmt, source: &str, lines: &Lines, ir: &mut ModuleIr) {
                 members: mentions.members,
                 body,
                 owner: None,
+                implements: None,
                 text: String::new(),
             });
         }
@@ -100,6 +101,7 @@ fn value_defs(target: &Expr, value: Option<&Expr>, annotation: Option<&Expr>, li
             members: mentions.members.clone(),
             body: None,
             owner: None,
+            implements: None,
             text: String::new(),
         });
     }
@@ -166,6 +168,7 @@ fn function(syntax: &FnSyntax<'_>, line: usize, source: &str, lines: &Lines, own
         members: mentions.members,
         body: Some(body_of(&params, returns.map(|r| expr_text(source, r)), body, lines)),
         owner: owner.map(str::to_string),
+        implements: None,
         text: syntax.text.to_string(),
     }
 }
@@ -254,6 +257,7 @@ fn class_def(stmt: &Stmt, class: &rustpython_ast::StmtClassDef, line: usize, sou
         members: mentions.members,
         body: None,
         owner: None,
+        implements: None,
         text: String::new(),
     });
     ir.defs.extend(methods);

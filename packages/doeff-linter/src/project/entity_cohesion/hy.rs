@@ -105,6 +105,7 @@ fn top_level(source: &str, lines: &Lines, form: &Form) -> Option<Def> {
         members: mentions.members,
         body,
         owner: None,
+        implements: None,
         text: text(source, form).to_string(),
     })
 }

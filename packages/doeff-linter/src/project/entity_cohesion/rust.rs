@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use super::super::design_evidence::{tokenize_rust, TokenKind};
 use super::format_captures::captured_names;
-use super::ir::{Def, EntityKind, FunctionBody, Language, Lines, MesoFacts, ModuleIr, Visibility};
+use super::ir::{Def, EntityKind, FunctionBody, Language, Lines, MesoFacts, ModuleIr, TraitImpl, TraitOrigin, Visibility};
 use super::rust_body::{body_of, signature, Toks};
 
 const ITEM_KEYWORDS: &[&str] = &["fn", "struct", "enum", "trait", "type", "const", "static", "union"];
@@ -102,11 +102,16 @@ fn items(toks: &Toks<'_>, lines: &Lines, from: usize, to: usize, owner: Option<&
                 let (target, open) = impl_target(toks, i);
                 match open {
                     Some(open) => {
-                        if let (Some(target), false) = (&target, names_a_trait(toks, i, open)) {
+                        let path = trait_path(toks, i, open);
+                        if let (Some(target), None) = (&target, &path) {
                             ir.meso.inherent_impls.insert(target.clone());
                         }
-                        let end = toks.close(open);
+                        let (end, first) = (toks.close(open), ir.defs.len());
                         items(toks, lines, open + 1, end, target.as_deref(), ir);
+                        if let Some(path) = path.filter(|p| !p.is_empty()) {
+                            let implements = TraitImpl { name: path[path.len() - 1].clone(), origin: trait_origin(toks, &path) };
+                            ir.defs[first..].iter_mut().for_each(|d| d.implements = Some(implements.clone()));
+                        }
                         i = end + 1;
                     }
                     None => i += 1,
@@ -136,20 +141,57 @@ fn restricted(word: Option<&str>) -> Visibility {
     }
 }
 
-/// Whether the `impl` header from `at` to its `{` at `open` implements a trait (`impl … Trait for Type`; a `for<'a>` bound after `where` is not one).
-fn names_a_trait(toks: &Toks<'_>, at: usize, open: usize) -> bool {
-    let mut angle = 0i32;
+/// The path of the trait the `impl` header from `at` to its `{` at `open` implements (`impl<T> serde::Serialize for T` → serde, Serialize); None for an
+/// inherent impl (a `for<'a>` bound after `where` is not one).
+fn trait_path(toks: &Toks<'_>, at: usize, open: usize) -> Option<Vec<String>> {
+    let (mut angle, mut paren, mut path) = (0i32, 0i32, Vec::new());
     for j in at + 1..open {
-        match toks.tokens[j].kind {
+        match &toks.tokens[j].kind {
             TokenKind::Punct('<') => angle += 1,
             TokenKind::Punct('>') if !toks.punct(j.saturating_sub(1), '-') => angle -= 1,
-            _ if angle != 0 => {}
-            _ if toks.ident(j) == Some("where") => return false,
-            _ if toks.ident(j) == Some("for") => return true,
+            TokenKind::Punct('(') => paren += 1,
+            TokenKind::Punct(')') => paren -= 1,
+            _ if angle != 0 || paren != 0 => {}
+            TokenKind::Ident(word) if word == "where" => return None,
+            TokenKind::Ident(word) if word == "for" => return Some(path),
+            TokenKind::Ident(word) if word != "dyn" => path.push(word.clone()),
             _ => {}
         }
     }
-    false
+    None
+}
+
+/// Where the trait of `path` is defined, from what the file shows: a trait it defines, its `mod` items, and its `use` statements. A name no `use` brings
+/// is the prelude's or a glob's — the crate's when the file has a glob of `crate::`, `self::`, `super::`, or a module of the file (`use super::*;`).
+fn trait_origin(toks: &Toks<'_>, path: &[String]) -> TraitOrigin {
+    let declares = |keyword: &str, name: &str| (0..toks.tokens.len()).any(|i| toks.ident(i) == Some(keyword) && toks.ident(i + 1) == Some(name));
+    let local = |root: &str| matches!(root, "crate" | "self" | "super") || declares("mod", root);
+    let root = path[0].as_str();
+    let (mut imported, mut local_glob) = (None, false);
+    let mut i = 0;
+    while i < toks.tokens.len() {
+        if toks.ident(i) != Some("use") {
+            i += 1;
+            continue;
+        }
+        let from = (i + 1..toks.tokens.len()).find(|&j| toks.ident(j).is_some()).unwrap_or(i);
+        let end = (i..toks.tokens.len()).find(|&j| toks.punct(j, ';')).unwrap_or(toks.tokens.len());
+        let use_root = toks.ident(from).unwrap_or("");
+        local_glob |= local(use_root) && (from..end).any(|j| toks.punct(j, '*'));
+        if imported.is_none() && (from + 1..end).any(|j| toks.ident(j) == Some(root)) {
+            imported = Some(use_root);
+        }
+        i = end;
+    }
+    let ours = match imported {
+        Some(use_root) => local(use_root),
+        None => local(root) || (path.len() == 1 && (declares("trait", root) || local_glob)),
+    };
+    if ours {
+        TraitOrigin::ThisCrate
+    } else {
+        TraitOrigin::Foreign
+    }
 }
 
 /// The type an `impl … {` block is for (`impl<T> Trait for Type<T>` → Type) and the index of its `{`. The type ends where `where` begins: a path in a bound (`where S::Future: Send`) is not the type.
@@ -246,6 +288,7 @@ fn item(toks: &Toks<'_>, lines: &Lines, place: &ItemAt<'_>, owner: Option<&str>)
         members,
         body,
         owner: owner.map(str::to_string),
+        implements: None,
         text: toks.source.get(start_byte..toks.tokens[end.min(toks.tokens.len() - 1)].end).unwrap_or("").to_string(),
     }
 }

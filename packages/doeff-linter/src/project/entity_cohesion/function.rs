@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use super::graph::UnionFind;
-use super::ir::{Access, CallSite, Def, DefaultValue, EntityKind, ModuleIr, UnitKind};
+use super::ir::{Access, CallSite, Def, DefaultValue, EntityKind, ModuleIr, TraitOrigin, UnitKind};
 
 /// A record wider than this many fields is a bag (its fields are read as nodes of their own).
 pub(super) const WIDE_FIELDS: usize = 5;
@@ -424,8 +424,13 @@ fn carrier_branches(def: &Def, carriers: &BTreeSet<String>) -> Vec<CarrierBranch
     out
 }
 
+/// The bool and optional parameters the body branches on. A method of another crate's trait is not judged: the trait decides its signature (as Clippy's
+/// `fn_params_excessive_bools` skips trait impls); a trait of the same crate is the author's to change, so its implementations still are.
 fn mode_params(def: &Def) -> Vec<ModeParam> {
     let Some(body) = &def.body else { return Vec::new() };
+    if def.implements.as_ref().is_some_and(|t| t.origin == TraitOrigin::Foreign) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for param in body.params.iter().filter(|p| p.name != "self" && p.name != "cls") {
         let annotation = param.annotation.as_deref().unwrap_or("");

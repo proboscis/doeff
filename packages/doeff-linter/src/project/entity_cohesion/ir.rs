@@ -184,8 +184,26 @@ pub struct Def {
     pub body: Option<FunctionBody>,
     /// The type a method belongs to (Python class body, Rust `impl T`).
     pub owner: Option<String>,
+    /// The trait a method of `impl Trait for T` implements (Rust only) — the trait's definition, not the method, decides the signature.
+    pub implements: Option<TraitImpl>,
     /// The definition's source text (the gate compares it with the base to know which entities the change touched).
     pub text: String,
+}
+
+/// The trait an `impl Trait for T` block implements: its last name (`Formatter` for `serde_json::ser::Formatter`) and where it is defined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitImpl {
+    pub name: String,
+    pub origin: TraitOrigin,
+}
+
+/// Where a trait is defined, as far as one file shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraitOrigin {
+    /// The crate of the file: defined in the file, or named through `crate::`, `self::`, `super::`, a module of the file, or a glob of those.
+    ThisCrate,
+    /// Another crate (std's prelude among them) — its signature is not the implementation's to change.
+    Foreign,
 }
 
 /// One function of a type, as LCOM4 and TCC read it.
