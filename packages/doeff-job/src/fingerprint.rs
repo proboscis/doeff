@@ -38,6 +38,8 @@ pub struct Materials<'a> {
     pub runtime_env: Option<&'a str>,
     pub environ: &'a [(String, String)],
     pub content: Option<&'a str>,
+    /// The declared Rust executable `(source, ref, sha256)`; absent for every job that runs a Python entry.
+    pub binary: Option<(&'a str, &'a str, &'a str)>,
 }
 
 fn strings(items: &[String]) -> Value {
@@ -82,7 +84,8 @@ pub fn env_without_commits(runtime_env: &str) -> Result<String, String> {
 ///
 /// Without a content key the materials are `[name, entry, args, revision, once]`; with one the revision and the repos' commits are replaced by the key:
 /// `["content", name, entry, args, once, content]`. The runtime env follows when it is not empty, then the environ (a list of `[name, value]` pairs)
-/// when it is not empty. The entry is spelled under [`LEGACY_ENTRY_PLACE`].
+/// when it is not empty, then `["binary", source, ref, sha256]` when the job declares a Rust executable (nothing is added without one, so every job that
+/// has no binary keeps the fingerprint it had). The entry is spelled under [`LEGACY_ENTRY_PLACE`].
 pub fn fingerprint(m: &Materials<'_>) -> Result<String, String> {
     let entry = entry_at(m.entry, Some(LEGACY_ENTRY_PLACE));
     let mut items: Vec<Value> = Vec::new();
@@ -115,6 +118,14 @@ pub fn fingerprint(m: &Materials<'_>) -> Result<String, String> {
             m.environ.iter().map(|(k, v)| Value::Array(vec![Value::String(k.clone()), Value::String(v.clone())])).collect(),
         ));
     }
+    if let Some((source, reference, sha256)) = m.binary {
+        items.push(Value::Array(vec![
+            Value::String("binary".to_string()),
+            Value::String(source.to_string()),
+            Value::String(reference.to_string()),
+            Value::String(sha256.to_string()),
+        ]));
+    }
     let text = serde_json::to_string(&Value::Array(items)).map_err(|e| e.to_string())?;
     let digest = Sha256::digest(text.as_bytes());
     let mut hex = String::with_capacity(16);
@@ -129,7 +140,7 @@ mod tests {
     use super::*;
 
     fn plain<'a>(name: &'a str, entry: &'a str, args: &'a [String], revision: &'a str) -> Materials<'a> {
-        Materials { name, entry, args, revision, once: false, runtime_env: None, environ: &[], content: None }
+        Materials { name, entry, args, revision, once: false, runtime_env: None, environ: &[], content: None, binary: None }
     }
 
     fn s(items: &[&str]) -> Vec<String> {
@@ -205,5 +216,15 @@ mod tests {
         let args = s(&["x"]);
         let empty = Materials { runtime_env: Some(""), ..plain("a", "m", &args, "r") };
         assert_eq!(fingerprint(&empty).unwrap(), fingerprint(&plain("a", "m", &args, "r")).unwrap());
+    }
+
+    #[test]
+    fn a_binary_adds_one_item_at_the_end_and_a_job_without_one_keeps_its_fingerprint() {
+        let args = s(&["x"]);
+        let plain_print = fingerprint(&plain("a", "m", &args, "r")).unwrap();
+        let with = |sha: &'static str| Materials { binary: Some(("oci", "reg/x:1", sha)), ..plain("a", "m", &args, "r") };
+        assert_ne!(fingerprint(&with("aa")).unwrap(), plain_print);
+        assert_ne!(fingerprint(&with("aa")).unwrap(), fingerprint(&with("bb")).unwrap());
+        assert_eq!(fingerprint(&with("aa")).unwrap(), fingerprint(&with("aa")).unwrap());
     }
 }

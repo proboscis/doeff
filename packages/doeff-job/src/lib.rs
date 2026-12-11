@@ -29,6 +29,7 @@ fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(job_spec::spec_hash, m)?)?;
     m.add_function(wrap_pyfunction!(job_spec::set_default_handover, m)?)?;
     m.add_class::<job_spec::JobSpec>()?;
+    m.add_class::<job_spec::BinarySpec>()?;
     m.add("CHILD_ENTRY_PLACES", PyTuple::new(m.py(), fingerprint::CHILD_ENTRY_PLACES)?)?;
     m.add("LEGACY_ENTRY_PLACE", fingerprint::LEGACY_ENTRY_PLACE)?;
     Ok(())

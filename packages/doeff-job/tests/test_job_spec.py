@@ -5,7 +5,7 @@ import pickle
 
 import doeff_job
 import pytest
-from doeff_job import JobSpec, spec_hash
+from doeff_job import BinarySpec, JobSpec, spec_hash
 
 
 class Handover:
@@ -87,7 +87,7 @@ def test_entry_at_spells_the_entry_under_a_place() -> None:
 def test_dataclasses_tools_see_the_fields_in_constructor_order() -> None:
     assert dataclasses.is_dataclass(BASE) and not isinstance(BASE, type)
     names = [f.name for f in dataclasses.fields(BASE)]
-    assert names[:5] == ["name", "entry", "args", "revision", "once"] and len(names) == 29 and names[-1] == "warm_floor"
+    assert names[:5] == ["name", "entry", "args", "revision", "once"] and len(names) == 30 and names[-2:] == ["warm_floor", "binary"]
     assert dataclasses.replace(BASE, revision="rev9").revision == "rev9"
     assert {f.name: getattr(BASE, f.name) for f in dataclasses.fields(BASE)}["args"] == BASE.args
 
@@ -104,3 +104,34 @@ def test_copy_and_pickle_rebuild_an_equal_value() -> None:
     spec = JobSpec("a", "m", ("x",), "r", placement=2, environ=(("A", "1"),))
     for made in (copy.copy(spec), copy.deepcopy(spec)):
         assert made == spec and made.placement == 2 and made.environ == (("A", "1"),)
+
+
+def test_a_job_without_a_binary_has_no_binary_and_the_fingerprint_it_had() -> None:
+    assert BASE.binary is None
+    assert JobSpec("a", "m", ("x", "y"), "r1").fingerprint == "94f50811d9bce4fd"
+
+
+def test_a_binary_is_part_of_the_fingerprint_and_is_read_back() -> None:
+    binary = BinarySpec("oci", "reg.example/tool:1", "ab" * 32)
+    spec = BASE.replace(binary=binary)
+    assert spec.binary == binary and (spec.binary.source, spec.binary.ref, spec.binary.sha256) == ("oci", "reg.example/tool:1", "ab" * 32)
+    assert spec != BASE
+    assert spec != BASE.replace(binary=BinarySpec("oci", "reg.example/tool:1", "cd" * 32))
+    assert spec == BASE.replace(binary=BinarySpec("oci", "reg.example/tool:1", "ab" * 32))
+
+
+def test_a_binary_source_other_than_oci_and_an_empty_ref_are_refused() -> None:
+    with pytest.raises(ValueError, match="oci"):
+        BinarySpec("http", "x", "y")
+    with pytest.raises(ValueError, match="ref and sha256"):
+        BinarySpec("oci", "", "y")
+
+
+def test_a_binary_is_a_dataclass_the_record_codec_can_write_and_read() -> None:
+    binary = BinarySpec("oci", "r", "s")
+    assert dataclasses.is_dataclass(binary) and [f.name for f in dataclasses.fields(binary)] == ["source", "ref", "sha256"]
+    assert BinarySpec.__module__ == "doeff_job"
+    rebuilt = BinarySpec(**{f.name: getattr(binary, f.name) for f in dataclasses.fields(binary)})
+    assert rebuilt == binary and hash(rebuilt) == hash(binary)
+    for made in (copy.copy(binary), pickle.loads(pickle.dumps(binary))):
+        assert made == binary

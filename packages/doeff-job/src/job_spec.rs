@@ -23,7 +23,7 @@ use crate::fingerprint::{self, Materials};
 
 /// The fields in the order the constructor takes them (the order the Hy dataclass had), with whether the field is compared. Only the fingerprint
 /// compares, so the flag is recorded for the `__dataclass_fields__` table, which tools read.
-const FIELDS: [(&str, bool); 29] = [
+const FIELDS: [(&str, bool); 30] = [
     ("name", true),
     ("entry", true),
     ("args", true),
@@ -53,6 +53,7 @@ const FIELDS: [(&str, bool); 29] = [
     ("memory_mib", false),
     ("cold_start", false),
     ("warm_floor", false),
+    ("binary", false),
 ];
 
 /// How many leading fields have no default (name, entry, args, revision).
@@ -80,6 +81,74 @@ fn default_handover(py: Python<'_>) -> PyResult<Py<PyAny>> {
 fn pairs_to_py<'py>(py: Python<'py>, pairs: &[(String, String)]) -> PyResult<Bound<'py, PyTuple>> {
     let rows = pairs.iter().map(|(k, v)| PyTuple::new(py, [k, v])).collect::<PyResult<Vec<_>>>()?;
     PyTuple::new(py, rows)
+}
+
+/// The Rust executable a job declares (`run.binary` of the declaration): where to fetch it from (`source` — only `oci` is accepted today), the reference to
+/// fetch (`ref`) and the sha256 of the file the worker checks before it runs it. Frozen; equal by its three fields. It carries the same
+/// `__dataclass_fields__` table a JobSpec does, because it lives inside the specs the record codec persists.
+#[pyclass(frozen, eq, hash, from_py_object, name = "BinarySpec", module = "doeff_job")]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct BinarySpec {
+    #[pyo3(get)]
+    pub source: String,
+    #[pyo3(get, name = "ref")]
+    pub ref_: String,
+    #[pyo3(get)]
+    pub sha256: String,
+}
+
+const BINARY_FIELDS: [(&str, bool); 3] = [("source", true), ("ref", true), ("sha256", true)];
+
+#[pymethods]
+impl BinarySpec {
+    #[new]
+    #[pyo3(signature = (source, r#ref, sha256))]
+    fn new(source: String, r#ref: String, sha256: String) -> PyResult<Self> {
+        if source != "oci" {
+            return Err(PyValueError::new_err(format!("binary source must be oci: {source:?}")));
+        }
+        if r#ref.is_empty() || sha256.is_empty() {
+            return Err(PyValueError::new_err("a binary needs ref and sha256"));
+        }
+        Ok(BinarySpec { source, ref_: r#ref, sha256 })
+    }
+
+    fn __repr__(&self) -> String {
+        format!("BinarySpec(source={:?}, ref={:?}, sha256={:?})", self.source, self.ref_, self.sha256)
+    }
+
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyTuple>)> {
+        let py = slf.py();
+        let this = slf.get();
+        Ok((slf.get_type().into_any(), PyTuple::new(py, [&this.source, &this.ref_, &this.sha256])?))
+    }
+
+    #[classattr]
+    fn __dataclass_fields__(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+        dataclass_table(py, "BinarySpec", &BINARY_FIELDS, BINARY_FIELDS.len())
+    }
+}
+
+/// The table `dataclasses.fields()` and `dataclasses.is_dataclass()` read, built by `dataclasses.make_dataclass` so the entries are real `Field` objects.
+/// The first `required` fields have no default; the rest default to `None`.
+fn dataclass_table<'py>(py: Python<'py>, name: &str, fields: &[(&str, bool)], required: usize) -> PyResult<Bound<'py, PyDict>> {
+    let dataclasses = py.import("dataclasses")?;
+    let object = py.import("builtins")?.getattr("object")?;
+    let list = PyList::empty(py);
+    for (index, (field_name, compared)) in fields.iter().enumerate() {
+        let kwargs = PyDict::new(py);
+        if index >= required {
+            kwargs.set_item("default", py.None())?;
+        }
+        kwargs.set_item("compare", *compared)?;
+        let field = dataclasses.call_method("field", (), Some(&kwargs))?;
+        list.append((*field_name, &object, field))?;
+    }
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("frozen", true)?;
+    let made = dataclasses.call_method("make_dataclass", (name, list), Some(&kwargs))?;
+    let table = made.getattr("__dataclass_fields__")?;
+    table.cast_into::<PyDict>().map_err(|_| PyRuntimeError::new_err("__dataclass_fields__ is not a dict"))
 }
 
 /// One job's declaration. Frozen: no field changes after the value is made; [`JobSpec::replace`] makes the changed copy.
@@ -114,6 +183,7 @@ pub struct JobSpec {
     memory_mib: Option<i64>,
     cold_start: bool,
     warm_floor: Vec<String>,
+    binary: Option<BinarySpec>,
     /// The fingerprint, computed on the first read.
     fingerprint: OnceLock<String>,
 }
@@ -132,6 +202,7 @@ impl JobSpec {
             runtime_env: self.runtime_env.as_deref(),
             environ: &self.environ,
             content: self.content.as_deref(),
+            binary: self.binary.as_ref().map(|b| (b.source.as_str(), b.ref_.as_str(), b.sha256.as_str())),
         };
         let made = fingerprint::fingerprint(&materials).map_err(PyValueError::new_err)?;
         Ok(self.fingerprint.get_or_init(|| made))
@@ -177,6 +248,7 @@ impl JobSpec {
             self.memory_mib.into_bound_py_any(py)?,
             self.cold_start.into_bound_py_any(py)?,
             PyTuple::new(py, &self.warm_floor)?.into_any(),
+            self.binary.clone().into_bound_py_any(py)?,
         ])
     }
 }
@@ -190,7 +262,7 @@ impl JobSpec {
         name, entry, args, revision, once=false, placement=None, handoff=false, ready_instance=None, handover=None, retired_ms=None,
         retired_limit=None, retired_held=Vec::new(), elder_runs=false, detached=false, runtime_env=None, env_key=None, program=None,
         environ=Vec::new(), keep_when_cut_off=false, hold_version=false, versions=None, content=None, peak_mib=None, cpu_share=None,
-        priority=0, task_name=None, memory_mib=None, cold_start=false, warm_floor=Vec::new()
+        priority=0, task_name=None, memory_mib=None, cold_start=false, warm_floor=Vec::new(), binary=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -223,6 +295,7 @@ impl JobSpec {
         memory_mib: Option<i64>,
         cold_start: bool,
         warm_floor: Vec<String>,
+        binary: Option<BinarySpec>,
     ) -> PyResult<Self> {
         if name.is_empty() || entry.is_empty() || revision.is_empty() {
             return Err(PyValueError::new_err("a job needs name, entry and revision"));
@@ -260,6 +333,7 @@ impl JobSpec {
             memory_mib,
             cold_start,
             warm_floor,
+            binary,
             fingerprint: OnceLock::new(),
         })
     }
@@ -384,6 +458,11 @@ impl JobSpec {
         PyTuple::new(py, &self.warm_floor)
     }
 
+    #[getter]
+    fn binary(&self) -> Option<BinarySpec> {
+        self.binary.clone()
+    }
+
     /// The fingerprint `spec-hash`: the first 16 hex digits of the sha256 of the fields that decide what process runs (name, entry, args, revision, once,
     /// runtime env, environ — or the content key in place of the revision and the repos' commits). Computed once per value.
     #[getter]
@@ -445,23 +524,7 @@ impl JobSpec {
     /// Built by `dataclasses.make_dataclass` so the entries are real `Field` objects.
     #[classattr]
     fn __dataclass_fields__(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
-        let dataclasses = py.import("dataclasses")?;
-        let object = py.import("builtins")?.getattr("object")?;
-        let list = PyList::empty(py);
-        for (index, (name, compared)) in FIELDS.iter().enumerate() {
-            let kwargs = PyDict::new(py);
-            if index >= REQUIRED_FIELDS {
-                kwargs.set_item("default", py.None())?;
-            }
-            kwargs.set_item("compare", *compared)?;
-            let field = dataclasses.call_method("field", (), Some(&kwargs))?;
-            list.append((*name, &object, field))?;
-        }
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("frozen", true)?;
-        let made = dataclasses.call_method("make_dataclass", ("JobSpec", list), Some(&kwargs))?;
-        let fields = made.getattr("__dataclass_fields__")?;
-        fields.cast_into::<PyDict>().map_err(|_| PyRuntimeError::new_err("__dataclass_fields__ is not a dict"))
+        dataclass_table(py, "JobSpec", &FIELDS, REQUIRED_FIELDS)
     }
 }
 
