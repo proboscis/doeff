@@ -13,6 +13,9 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 pyo3 = "0.29"
+# The fingerprint of a job declaration: the sha256 and the JSON spelling of the materials (the same bytes the Hy JobSpec made with hashlib and json).
+sha2 = "0.10"
+serde_json = "1"
 
 [profile.release]
 opt-level = "s"

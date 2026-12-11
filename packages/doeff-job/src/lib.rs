@@ -1,10 +1,14 @@
 //! The native module that doeff-cluster's Python calls (`import doeff_job`).
 //!
 //! It exists so the job's types and the decisions that start a job can live in Rust and be removed from Hy (rule rust-port-moves-the-blocker-to-rust).
-//! For now it carries one function, [`version`], which proves the whole path: a cdylib built through `doeff_cargo_backend.py`, put in a wheel, and imported
-//! in the doeff-cluster worker's venv (free-threaded Python 3.14t).
+//! It carries [`job_spec::JobSpec`] (one job's declaration) with its fingerprint `spec_hash`, and the places a child's entry module can live. Built through
+//! `doeff_cargo_backend.py`, put in a wheel, and imported in the doeff-cluster worker's venv (free-threaded Python 3.14t).
+
+pub mod fingerprint;
+pub mod job_spec;
 
 use pyo3::prelude::*;
+use pyo3::types::PyTuple;
 
 /// The version of this crate, from Cargo.toml (the same string the wheel carries).
 pub fn crate_version() -> &'static str {
@@ -17,10 +21,16 @@ fn version() -> &'static str {
     crate_version()
 }
 
-// gil_used = false: no state is shared between calls, so a free-threaded interpreter keeps running without the GIL after this import.
+// gil_used = false: the classes hold only immutable data (the fingerprint is set once), so a free-threaded interpreter keeps running without the GIL
+// after this import.
 #[pymodule(gil_used = false)]
 fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(job_spec::spec_hash, m)?)?;
+    m.add_function(wrap_pyfunction!(job_spec::set_default_handover, m)?)?;
+    m.add_class::<job_spec::JobSpec>()?;
+    m.add("CHILD_ENTRY_PLACES", PyTuple::new(m.py(), fingerprint::CHILD_ENTRY_PLACES)?)?;
+    m.add("LEGACY_ENTRY_PLACE", fingerprint::LEGACY_ENTRY_PLACE)?;
     Ok(())
 }
 
