@@ -86,6 +86,7 @@ exclude = ["packages/doeff-agentd", "packages/doeff-design-gate", "packages/doef
 
 [tool.uv.sources]
 doeff-indexer = { workspace = true }
+doeff-job = { workspace = true }
 doeff-linter = { workspace = true }
 doeff-core-effects = { workspace = true }
 doeff-flow = { workspace = true }
@@ -933,6 +934,9 @@ dev = [
     # The public API inventory (tools/public_api_inventory.py) reads doeff-indexer's entry point by import (for packages with a Rust extension, the
     # extension's names cannot be counted textually), and the doeff run discovery checks answer the FindSymbols effect with the Rust indexer.
     "doeff-indexer",
+    # The job declaration (JobSpec and its fingerprint) is read by the doeff-cluster Hy code. dotfiles builds the doeff venv with `uv sync --frozen` (default
+    # groups only) and runs agora-controllers on it, so a workspace member left out of this group is missing there (ModuleNotFoundError: doeff_job, 2026-12-12).
+    "doeff-job",
     # The check that public API types work under mypy as well as pyright (tests/test_handler_installer_typing.py — users
     # check with either tool).
     "mypy>=2.4.0",
