@@ -7,6 +7,19 @@ from typing import Any, ClassVar, Final
 CHILD_ENTRY_PLACES: Final[tuple[str, ...]]
 LEGACY_ENTRY_PLACE: Final[str]
 
+class BinarySpec:
+    """The Rust executable a job declares: where it comes from (`source`, only "oci"), the reference to fetch and the sha256 the worker checks."""
+
+    __dataclass_fields__: ClassVar[dict[str, Field[Any]]]
+
+    def __init__(self, source: str, ref: str, sha256: str) -> None: ...
+    @property
+    def source(self) -> str: ...
+    @property
+    def ref(self) -> str: ...
+    @property
+    def sha256(self) -> str: ...
+
 class JobSpec:
     """One job's declaration. Frozen; equal and hashed by the fingerprint `spec_hash`."""
 
@@ -43,6 +56,7 @@ class JobSpec:
         memory_mib: int | None = None,
         cold_start: bool = False,
         warm_floor: Sequence[str] = (),
+        binary: BinarySpec | None = None,
     ) -> None: ...
     @property
     def name(self) -> str: ...
@@ -103,6 +117,8 @@ class JobSpec:
     @property
     def warm_floor(self) -> tuple[str, ...]: ...
     @property
+    def binary(self) -> BinarySpec | None: ...
+    @property
     def fingerprint(self) -> str: ...
     def entry_at(self, place: str | None) -> str: ...
     def replace(
@@ -137,6 +153,7 @@ class JobSpec:
         memory_mib: int | None = ...,
         cold_start: bool = ...,
         warm_floor: Sequence[str] = ...,
+        binary: BinarySpec | None = ...,
     ) -> JobSpec: ...
 
 def spec_hash(spec: JobSpec) -> str: ...
