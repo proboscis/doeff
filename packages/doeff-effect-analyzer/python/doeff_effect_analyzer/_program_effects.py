@@ -3140,9 +3140,10 @@ def _elements_of(expr: ast.expr, scope: _Scope, depth: int) -> "tuple[Any, ...] 
 
 
 def _decided(test: ast.expr, scope: _Scope, depth: int) -> bool | None:
-    """Whether a filter test holds for the element it is read with: ``isinstance`` of a value
-    the reader holds is decided, and so are ``not`` / ``and`` / ``or`` of decided tests; any
-    other test (a comparison with a runtime value) is not — None."""
+    """Whether a filter test holds for the element it is read with, or None when it is undecidable.
+
+    ``isinstance`` of a value the reader holds is decided, and so are ``not`` / ``and`` / ``or``
+    of decided tests.  Any other test (a comparison with a runtime value) is not."""
     match test:
         case ast.UnaryOp(op=ast.Not(), operand=operand):
             verdict = _decided(operand, scope, depth)
@@ -3714,10 +3715,11 @@ class _Reader:
         facts: _Facts,
         location: Location,
     ) -> None:
-        """A yielded call of a callable picked out of a tuple (``_Candidates``): it runs one of
-        the values — each is read, as both branches of a conditional are; a ``None`` (what the
-        pick falls back to) performs nothing, and a value that is not a Program function is a
-        place the reader cannot follow."""
+        """Reads a yielded call of a callable picked out of a tuple, as each value it may be.
+
+        Each value is read as both branches of a conditional are.  A ``None`` (what the pick
+        falls back to) performs nothing, and a value that is not a Program function is a place
+        the reader cannot follow."""
         for value in candidates.values:
             if value is None:
                 continue
