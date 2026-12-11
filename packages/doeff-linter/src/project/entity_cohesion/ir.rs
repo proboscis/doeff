@@ -94,10 +94,13 @@ impl Access {
     }
 }
 
-/// One call in a unit: the callee's last name and the reads of each argument (a keyword argument carries its keyword).
+/// One call in a unit: the callee's last name, the reads of its receiver, and the reads of each argument (a keyword argument carries its keyword).
 #[derive(Debug, Clone, Default)]
 pub struct CallSite {
     pub callee: String,
+    /// The reads of the receiver of a method call (`self` for `self.f(x)`, `self.inner` for `self.inner.f(x)`, `conn` for `conn.f()`); empty when the receiver is
+    /// an expression with no name to read (`g().f()`), `None` when the call has no receiver (`f(x)`, `Type::f(x)`).
+    pub receiver: Option<Vec<Access>>,
     pub args: Vec<(Option<String>, Vec<Access>)>,
 }
 

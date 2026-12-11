@@ -175,19 +175,23 @@ fn seq_call(source: &str, form: &Form, out: &mut Reads) -> bool {
     }
     // A call. `(.m x …)` reads its receiver x; `(x.m …)` reads x.m.
     let mut rest = &items[1..];
-    let callee = if let Some(method) = name.strip_prefix('.') {
-        if let Some(receiver) = rest.first() {
-            walk(source, receiver, out);
+    let (callee, receiver) = if let Some(method) = name.strip_prefix('.') {
+        let mut receiver = Some(Vec::new());
+        if let Some(first) = rest.first() {
+            walk(source, first, out);
+            receiver = Some(reads(source, first).flat());
             rest = &rest[1..];
         }
-        normal(method)
+        (normal(method), receiver)
     } else {
         if name.contains('.') {
             out.uses.extend(symbol_access(name));
         }
-        normal(name.rsplit('.').next().unwrap_or(name))
+        // `(a.b.m x)` calls `m` on `a.b`.
+        let receiver = name.rsplit_once('.').map(|(head, _)| symbol_access(head).into_iter().collect());
+        (normal(name.rsplit('.').next().unwrap_or(name)), receiver)
     };
-    let mut site = CallSite { callee, args: Vec::new() };
+    let mut site = CallSite { callee, receiver, args: Vec::new() };
     let mut i = 0;
     while i < rest.len() {
         let (keyword, value) = match &rest[i].node {

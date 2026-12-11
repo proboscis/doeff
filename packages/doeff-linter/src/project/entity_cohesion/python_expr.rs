@@ -189,7 +189,11 @@ fn walk_call(call: &rustpython_ast::ExprCall, out: &mut Reads) {
     if let Expr::Attribute(attr) = call.func.as_ref() {
         walk(&attr.value, out);
     }
-    let mut site = CallSite { callee: callee_name(&call.func), args: Vec::new() };
+    let receiver = match call.func.as_ref() {
+        Expr::Attribute(attr) => Some(reads(&attr.value).flat()),
+        _ => None,
+    };
+    let mut site = CallSite { callee: callee_name(&call.func), receiver, args: Vec::new() };
     for arg in &call.args {
         let inner = reads(arg);
         site.args.push((None, inner.flat()));

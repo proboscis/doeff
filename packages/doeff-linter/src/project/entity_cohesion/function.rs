@@ -208,7 +208,19 @@ fn mapped(call: &CallSite, parts: &[Part], helper: &Def) -> (Vec<Access>, Vec<Ve
         let mut reads = Vec::new();
         for (slot, field) in &part.slots {
             match slot {
-                Slot::Receiver => reads.push(Access { root: "self".to_string(), field: field.clone() }),
+                // The helper's own `self` is the call's receiver: the caller's `self` for `self.f(x)`, the field or the local it is called on for
+                // `self.inner.f(x)` and `conn.f()` — not the caller's `self`, which the other type's helper does not read.
+                Slot::Receiver => match &call.receiver {
+                    Some(receiver) => {
+                        for access in receiver {
+                            reads.push(match (&access.field, field) {
+                                (None, Some(f)) => Access::field(&access.root, f),
+                                _ => access.clone(),
+                            });
+                        }
+                    }
+                    None => reads.push(Access { root: "self".to_string(), field: field.clone() }),
+                },
                 Slot::Param(index) => {
                     for access in arg_of(*index) {
                         reads.push(match (&access.field, field) {

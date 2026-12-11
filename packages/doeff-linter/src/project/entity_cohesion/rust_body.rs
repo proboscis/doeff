@@ -124,6 +124,28 @@ fn reads_as_name(name: &str) -> bool {
     name.chars().next().is_some_and(|c| c.is_lowercase() || c == '_') && !KEYWORDS.contains(&name)
 }
 
+/// The reads of the receiver of the method call whose name is at `at` (`self.inner.f(x)` → `self.inner`, `conn.f()` → `conn`); a receiver that is not a chain of
+/// names (`g().f()`, `x?.f()`) reads nothing.
+fn receiver_reads(toks: &Toks<'_>, at: usize) -> Vec<Access> {
+    let mut chain: Vec<&str> = Vec::new();
+    let mut j = at.wrapping_sub(2);
+    loop {
+        let Some(name) = toks.ident(j) else { return Vec::new() };
+        chain.push(name);
+        if toks.punct(j.wrapping_sub(1), '.') && !toks.punct(j.wrapping_sub(2), '.') {
+            j = j.wrapping_sub(2);
+        } else {
+            break;
+        }
+    }
+    chain.reverse();
+    match chain.as_slice() {
+        [root] => vec![Access::name(root)],
+        [root, field, ..] => vec![Access::field(root, field)],
+        [] => Vec::new(),
+    }
+}
+
 /// The reads of a token range.
 #[derive(Debug, Default)]
 struct Reads {
@@ -171,7 +193,8 @@ fn reads(toks: &Toks<'_>, from: usize, to: usize) -> Reads {
                     continue;
                 }
             }
-            let mut site = CallSite { callee: name.to_string(), args: Vec::new() };
+            let receiver = after_dot.then(|| receiver_reads(toks, i));
+            let mut site = CallSite { callee: name.to_string(), receiver, args: Vec::new() };
             for (a, b) in toks.split_commas(i + 2, close) {
                 let inner = reads(toks, a, b);
                 site.args.push((None, inner.flat()));
