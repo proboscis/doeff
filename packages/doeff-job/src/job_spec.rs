@@ -69,7 +69,7 @@ pub fn set_default_handover(handover: Bound<'_, PyAny>) {
     *DEFAULT_HANDOVER.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handover.unbind());
 }
 
-fn default_handover(py: Python<'_>) -> PyResult<Py<PyAny>> {
+pub(crate) fn default_handover(py: Python<'_>) -> PyResult<Py<PyAny>> {
     DEFAULT_HANDOVER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -154,38 +154,38 @@ fn dataclass_table<'py>(py: Python<'py>, name: &str, fields: &[(&str, bool)], re
 /// One job's declaration. Frozen: no field changes after the value is made; [`JobSpec::replace`] makes the changed copy.
 #[pyclass(frozen, name = "JobSpec", module = "doeff_cluster._shared.intent.job_model")]
 pub struct JobSpec {
-    name: String,
-    entry: String,
-    args: Vec<String>,
-    revision: String,
-    once: bool,
-    placement: Option<i64>,
-    handoff: bool,
-    ready_instance: Option<String>,
-    handover: Option<Py<PyAny>>,
-    retired_ms: Option<i64>,
-    retired_limit: Option<i64>,
-    retired_held: Vec<String>,
-    elder_runs: bool,
-    detached: bool,
-    runtime_env: Option<String>,
-    env_key: Option<String>,
-    program: Option<String>,
-    environ: Vec<(String, String)>,
-    keep_when_cut_off: bool,
-    hold_version: bool,
-    versions: Option<Vec<(String, String)>>,
-    content: Option<String>,
-    peak_mib: Option<i64>,
-    cpu_share: Option<String>,
-    priority: i64,
-    task_name: Option<String>,
-    memory_mib: Option<i64>,
-    cold_start: bool,
-    warm_floor: Vec<String>,
-    binary: Option<BinarySpec>,
+    pub(crate) name: String,
+    pub(crate) entry: String,
+    pub(crate) args: Vec<String>,
+    pub(crate) revision: String,
+    pub(crate) once: bool,
+    pub(crate) placement: Option<i64>,
+    pub(crate) handoff: bool,
+    pub(crate) ready_instance: Option<String>,
+    pub(crate) handover: Option<Py<PyAny>>,
+    pub(crate) retired_ms: Option<i64>,
+    pub(crate) retired_limit: Option<i64>,
+    pub(crate) retired_held: Vec<String>,
+    pub(crate) elder_runs: bool,
+    pub(crate) detached: bool,
+    pub(crate) runtime_env: Option<String>,
+    pub(crate) env_key: Option<String>,
+    pub(crate) program: Option<String>,
+    pub(crate) environ: Vec<(String, String)>,
+    pub(crate) keep_when_cut_off: bool,
+    pub(crate) hold_version: bool,
+    pub(crate) versions: Option<Vec<(String, String)>>,
+    pub(crate) content: Option<String>,
+    pub(crate) peak_mib: Option<i64>,
+    pub(crate) cpu_share: Option<String>,
+    pub(crate) priority: i64,
+    pub(crate) task_name: Option<String>,
+    pub(crate) memory_mib: Option<i64>,
+    pub(crate) cold_start: bool,
+    pub(crate) warm_floor: Vec<String>,
+    pub(crate) binary: Option<BinarySpec>,
     /// The fingerprint, computed on the first read.
-    fingerprint: OnceLock<String>,
+    pub(crate) fingerprint: OnceLock<String>,
 }
 
 impl JobSpec {

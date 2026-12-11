@@ -5,15 +5,8 @@ import pickle
 
 import doeff_job
 import pytest
+from _stand_ins import DEFAULT
 from doeff_job import BinarySpec, JobSpec, spec_hash
-
-
-class Handover:
-    """Stands in for doeff_cluster's JobHandover (the default every spec without a handover has)."""
-
-
-DEFAULT = Handover()
-doeff_job.set_default_handover(DEFAULT)
 
 BASE = JobSpec("svc", "doeff_cluster.worker.entry.job_entry", ("service", "--identity", "abc"), "rev1")
 
