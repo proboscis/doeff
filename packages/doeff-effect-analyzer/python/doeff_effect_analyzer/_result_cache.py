@@ -94,6 +94,7 @@ from importlib.machinery import ModuleSpec
 from pathlib import Path
 from typing import Generic, Protocol, TypeVar, cast
 
+from doeff_effect_analyzer import _derived_cache as derived_cache
 from doeff_effect_analyzer import _env_places as env_places
 from doeff_effect_analyzer._derived_cache import _hy_cache_dir
 from doeff_effect_analyzer._program_effects import (
@@ -238,7 +239,10 @@ def cached_result(
     stored."""
     place = _place(identity)
     if place is None:
-        return compute()
+        try:
+            return compute()
+        finally:
+            _derived_written()
     for path in _entries_most_recent_first(place):
         stored = _read_entry(path)
         if stored is None:
@@ -258,18 +262,33 @@ def cached_result(
             observed.enter_context(observer())
         session = None if read_store is None else read_store()
         answer = _computed_with(session, compute)
-        depended = _depended_modules(answer.read, (compute, *depends_on))
-        installed = _installed(depended.installed)
-        if installed is None:
-            # A RECORD read a moment ago is gone (an install running alongside): the answer is not
-            # stored, rather than stored without that distribution in its key.
-            return answer.value
-        entry = _Entry(material=_material(depended.modules), installed=installed, value=answer.value)
-        _write_entry(place / _entry_name(entry.material, entry.installed), entry)
-        _drop_least_used(place)
-        if session is not None:
-            session.save(Dependencies(material=entry.material, edges=depended.edges))
+        try:
+            depended = _depended_modules(answer.read, (compute, *depends_on))
+            installed = _installed(depended.installed)
+            if installed is None:
+                # A RECORD read a moment ago is gone (an install running alongside): the answer is not
+                # stored, rather than stored without that distribution in its key.
+                return answer.value
+            entry = _Entry(material=_material(depended.modules), installed=installed, value=answer.value)
+            _write_entry(place / _entry_name(entry.material, entry.installed), entry)
+            _drop_least_used(place)
+            if session is not None:
+                session.save(Dependencies(material=entry.material, edges=depended.edges))
+        finally:
+            # The chunks this miss built are on disk when the answer is (written alongside the above).
+            derived_cache.written()
     return answer.value
+
+
+def _derived_written() -> None:
+    """Wait for the files of the derived-value cache this analysis left to the writing thread
+    (``derived_cache.written``), inside the observed miss: it is the tail of writing what a miss built."""
+    if not derived_cache.writes_pending():
+        return
+    with contextlib.ExitStack() as observed:
+        for observer in tuple(_EXPANSION_OBSERVERS):
+            observed.enter_context(observer())
+        derived_cache.written()
 
 
 def _computed_with(session: ReadSession | None, compute: Callable[[], T]) -> "SourcesRead[T]":

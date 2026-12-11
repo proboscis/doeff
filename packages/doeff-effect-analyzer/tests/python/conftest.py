@@ -46,3 +46,14 @@ def make_package(tmp_path: Path) -> Iterator[Callable[[Mapping[str, str]], str]]
     for name in names:
         for module in [m for m in sys.modules if m == name or m.startswith(name + ".")]:
             del sys.modules[module]
+
+
+@pytest.fixture(autouse=True)
+def cache_files_written_within_the_test() -> Iterator[None]:
+    """The files of the derived-value cache a test's analysis left to the writing thread are written before the
+    test ends (``derived_cache.written``): its directory, its environment and its stand-ins (a refusing
+    ``pickle``) are still the test's while they are written, never the next test's."""
+    yield
+    from doeff_effect_analyzer import _derived_cache as derived_cache
+
+    derived_cache.written()

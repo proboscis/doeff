@@ -18,17 +18,29 @@ and ``<number>.pickle`` holds one chunk. Each file is written to a temporary fil
 sees a file whole or not at all; two processes that build the same chunk write the same value from the same
 inputs, so no lock is needed. An unreadable chunk file is built again on its own; an unreadable index is
 the miss of the whole entry, which writes a new index and builds no chunk until one is asked for.
+
+The files are written on a thread of their own (``_Writes``): the reader goes on with the chunk it built
+while it is pickled. Writing was a fifth of the cold overhead of a closure test (4.1 s of 19.8 s for the
+patrol closure test: 5256 chunks and 591 indexes, mostly ``pickle.dump``), and nothing in this process
+reads a file it wrote — it keeps the chunk it built. A chunk is never changed once built, so it pickles the
+same on either thread. The analysis waits for the files still pending when it ends (``written`` — the result
+cache's ``cached_result`` and the exit of the process), so the entry is on disk when an analysis returns.
+When the thread cannot be started, a file is written on the reader's thread, as before, and that is named
+once on stderr.
 """
 
 import ast
+import atexit
 import contextlib
 import functools
 import hashlib
-import os
 import importlib.util
+import os
 import pickle
 import sys
 import tempfile
+import threading
+from collections import Counter, deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -371,7 +383,7 @@ class _ChunkedTree:
             chunk = self._reader.derive(self._mut_roots[number])
         except RecursionError:
             return None
-        _write_file(self._entry, f"{number}.pickle", lambda out: pickle.dump(chunk, out, protocol=pickle.HIGHEST_PROTOCOL))
+        _write_later(self._entry, f"{number}.pickle", lambda out: pickle.dump(chunk, out, protocol=pickle.HIGHEST_PROTOCOL))
         return chunk
 
 
@@ -382,7 +394,10 @@ def _find_cached_tree(
 ) -> "_ChunkedTree | None":
     """The tree of the entry in ``place`` whose macros are this environment's (None when no
     entry is — the caller reads the tree and starts one). The entry written last is tried first: the
-    others are of macros that changed since, and reading one only to find that costs a file read."""
+    others are of macros that changed since, and reading one only to find that costs a file read. The files
+    this process has still to write into ``place`` are written first, so a source read again in the same
+    process finds the entry it started."""
+    _WRITES.wait_for(place)
     for entry in _entries_newest_first(place):
         index = _read_index(entry)
         if index is not None:
@@ -459,7 +474,127 @@ def _write_index(entry: Path, macros: "MacroRecord", index: _TopLevelIndex) -> N
         pickle.dump(macros, out, protocol=pickle.HIGHEST_PROTOCOL)
         pickle.dump(index, out, protocol=pickle.HIGHEST_PROTOCOL)
 
-    _write_file(entry, _INDEX, write)
+    _write_later(entry, _INDEX, write)
+
+
+_Write = tuple[Path, str, Callable[[Any], None]]
+
+
+class _Writes:
+    """The files of entries this process has still to write, written in order on a thread of its own (see
+    the module's doc). ``submit`` returns at once; ``wait`` returns when every file submitted before it is
+    written or given up (``_write_file`` gives up a file it cannot write, as before), ``wait_for`` when every
+    one of a place is."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        """Forget the thread and every file submitted (a forked child: the thread is not in it, and the files
+        are its parent's to write)."""
+        self._lock = threading.Condition()
+        self._queue: deque[_Write] = deque()
+        self._unfinished = 0
+        self._places: Counter[Path] = Counter()
+        self._thread: threading.Thread | None = None
+        self._cannot_start: str | None = None
+
+    def submit(self, entry: Path, name: str, write: Callable[[Any], None]) -> None:
+        """Write ``entry/name`` on the writing thread; on the caller's when that thread cannot be started."""
+        with self._lock:
+            if self._started():
+                self._queue.append((entry, name, write))
+                self._unfinished += 1
+                self._places[entry.parent] += 1
+                self._lock.notify_all()
+                return
+        _write_file(entry, name, write)
+
+    def pending(self) -> int:
+        """How many submitted files are not written yet."""
+        with self._lock:
+            return self._unfinished
+
+    def wait(self) -> None:
+        """Return when every file submitted so far is written (or given up)."""
+        with self._lock:
+            while self._unfinished:
+                self._lock.wait()
+
+    def wait_for(self, place: Path) -> None:
+        """Return when every file submitted so far into an entry of ``place`` is written (or given up)."""
+        with self._lock:
+            while self._places[place]:
+                self._lock.wait()
+
+    def _started(self) -> bool:
+        """Whether the writing thread runs — started now when it is not yet (held under the lock)."""
+        if self._thread is not None:
+            return True
+        if self._cannot_start is not None:
+            return False
+        thread = threading.Thread(target=self._run, name="doeff-effect-analyzer-cache-writes", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError as error:  # the interpreter is shutting down, or no thread can be made
+            self._cannot_start = str(error)
+            print(
+                "doeff-effect-analyzer: cannot start the thread that writes the derived-value cache "
+                f"({error}) — writing its files on the reading thread",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+        self._thread = thread
+        return True
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                while not self._queue:
+                    self._lock.wait()
+                entry, name, write = self._queue.popleft()
+            try:
+                _write_file(entry, name, write)
+            except Exception as error:  # a file not written only costs building it again; the thread goes on
+                print(
+                    f"doeff-effect-analyzer: cannot write {entry / name} of the derived-value cache "
+                    f"({type(error).__name__}: {error}) — it is built again when next asked for",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            finally:
+                with self._lock:
+                    self._unfinished -= 1
+                    self._places[entry.parent] -= 1
+                    if not self._places[entry.parent]:
+                        del self._places[entry.parent]
+                    self._lock.notify_all()
+
+
+_WRITES = _Writes()
+
+
+os.register_at_fork(after_in_child=_WRITES.reset)
+
+
+def _write_later(entry: Path, name: str, write: Callable[[Any], None]) -> None:
+    """Write ``entry/name`` on the writing thread (``_Writes``)."""
+    _WRITES.submit(entry, name, write)
+
+
+def written() -> None:
+    """Wait until every file of an entry this process submitted is written (the end of an analysis, and the
+    exit of the process)."""
+    _WRITES.wait()
+
+
+def writes_pending() -> int:
+    """How many files of entries this process submitted are not written yet."""
+    return _WRITES.pending()
+
+
+atexit.register(_WRITES.wait)
 
 
 def _write_file(entry: Path, name: str, write: Callable[[Any], None]) -> None:

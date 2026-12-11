@@ -96,12 +96,16 @@ def expansions(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 def entries(cache_dir: Path) -> list[Path]:
     """Every entry of what the reader derives: one directory per source and reader, one entry in it
-    per set of macros used — a directory of its index and its chunks."""
+    per set of macros used — a directory of its index and its chunks (once the files this process left to
+    the writing thread are written)."""
+    derived_cache.written()
     return sorted(index.parent for index in cache_dir.glob("*/*/index.pickle"))
 
 
 def chunk_files(entry: Path) -> list[str]:
-    """The names of the chunk files of an entry (``<number>.pickle``), in their order."""
+    """The names of the chunk files of an entry (``<number>.pickle``), in their order (once the files this
+    process left to the writing thread are written)."""
+    derived_cache.written()
     return sorted((path.name for path in entry.glob("*.pickle") if path.name != "index.pickle"), key=lambda name: int(name.split(".")[0]))
 
 
@@ -372,6 +376,7 @@ def test_an_unreadable_cache_file_is_expanded_again_and_rewritten(
     tree = pe._compile_hy(SOURCE, "/src/m.hy", "m")
     assert seen == ["m", "m"]
     assert isinstance(tree.tree, ast.Module)
+    derived_cache.written()
     assert derived_cache._read_index(cached) is not None
     assert hy_expansion._read_expansion(stored) is not None
 
@@ -386,6 +391,7 @@ def test_an_unreadable_derived_entry_is_built_again_from_the_stored_tree(
     tree = pe._compile_hy(SOURCE, "/src/m.hy", "m")
     assert seen == ["m"]
     assert isinstance(tree.tree, ast.Module)
+    derived_cache.written()
     assert derived_cache._read_index(cached) is not None
 
 
@@ -450,7 +456,9 @@ def nested_in(qualnames: Iterable[str], outer: str, inner: str) -> str:
 
 
 def a_new_process() -> None:
-    """Forget everything derived in memory, as a new process starts."""
+    """Forget everything derived in memory, as a new process starts (after the files the earlier one left to
+    the writing thread are written, as they are when it exits)."""
+    derived_cache.written()
     pe._MODULE_CACHE.clear()
     pe._DEFINITION_INDEX.clear()
     chunk_build._BODY_FACTS.clear()
@@ -646,6 +654,7 @@ def test_a_chunk_file_cut_short_is_built_again_on_its_own(cache_dir: Path, monke
     assert read.find(asked["second_one"]) is not None
     assert built == ["second_one"]
     assert seen == ["two"]
+    derived_cache.written()
     assert derived_cache._read_chunk(broken, chunk_build._Chunk) is not None
 
 
@@ -665,6 +674,7 @@ def test_an_index_cut_short_starts_the_entry_again_without_building_a_chunk(
     a_new_process()
     built = derivations(monkeypatch)
     read = pe._compile_hy(TWO, "/src/two.hy", "two")
+    derived_cache.written()
     assert derived_cache._read_index(entry) is not None
     assert built == []
     assert read.find(asked["second_one"]) is not None
@@ -755,12 +765,15 @@ def test_an_entry_written_by_another_reader_is_not_read(cache_dir: Path, monkeyp
     assert isinstance(rewraps[0]["prog"], tuple), rewraps
 
 
-def test_writing_the_cache_entry_is_inside_the_observed_miss(cache_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Building and writing what is cached with the tree (the index, and a chunk when it is first asked
-    for) is part of the miss the budget subtracts — outside it, a cold cache would count against the test."""
+def test_building_the_cache_entry_is_inside_the_observed_miss(cache_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Building what is cached with the tree (a chunk when it is first asked for) is part of the miss the budget
+    subtracts — outside it, a cold cache would count against the test. Its files are written on the writing
+    thread, so they take none of the reading thread's time (and waiting for them is observed: ``cached_result``)."""
     import contextlib
+    import threading
 
-    inside: list[bool] = []
+    built: list[bool] = []
+    writes: list[bool] = []
     state = {"observing": False}
 
     @contextlib.contextmanager
@@ -772,9 +785,11 @@ def test_writing_the_cache_entry_is_inside_the_observed_miss(cache_dir: Path, mo
             state["observing"] = False
 
     real_derive, real_write = chunk_build._derive_chunk, derived_cache._write_file
-    monkeypatch.setattr(pe, "_derive_chunk", lambda root: inside.append(state["observing"]) or real_derive(root))
+    monkeypatch.setattr(pe, "_derive_chunk", lambda root: built.append(state["observing"]) or real_derive(root))
     monkeypatch.setattr(
-        derived_cache, "_write_file", lambda *args: inside.append(state["observing"]) or real_write(*args)
+        derived_cache,
+        "_write_file",
+        lambda *args: writes.append(threading.current_thread() is threading.main_thread()) or real_write(*args),
     )
     stop = pe.observe_expansions(watching)
     try:
@@ -782,7 +797,35 @@ def test_writing_the_cache_entry_is_inside_the_observed_miss(cache_dir: Path, mo
         assert read.find(asked_of(read.tree)["first_one"]) is not None
     finally:
         stop()
-    assert inside == [True, True, True]  # the index written; the chunk built, then written
+    derived_cache.written()
+    assert built == [True]
+    assert writes == [False, False]  # the index and the chunk, both on the writing thread
+
+
+def test_a_cold_read_writes_no_cache_file_on_the_reading_thread(cache_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The files a cold read leaves (each chunk it builds and the index of each entry it starts) are written on
+    the writing thread: the reading thread writes none of them (it wrote every one — 5256 chunks and 591 indexes,
+    4.1 s of a closure test's 19.8 s cold overhead), and they are all on disk once
+    ``written`` returns."""
+    import threading
+
+    on_reader: list[str] = []
+    real_write = derived_cache._write_file
+
+    def counted(entry: Path, name: str, write: Callable[[object], None]) -> None:
+        if threading.current_thread() is threading.main_thread():
+            on_reader.append(name)
+        real_write(entry, name, write)
+
+    monkeypatch.setattr(derived_cache, "_write_file", counted)
+    read = pe._compile_hy(TWO, "/src/r.hy", "r")
+    asked = asked_of(read.tree)
+    for name in ("first_one", "second_one"):
+        assert read.find(asked[name]) is not None
+    assert on_reader == []
+    derived_cache.written()
+    [entry] = entries(cache_dir)
+    assert len(chunk_files(entry)) == 2
 
 
 @pytest.fixture
@@ -1708,6 +1751,7 @@ def test_every_way_the_entry_is_not_written_or_read_answers_the_same(
     file = written_file(tmp_path / "checkout", f"{name}.hy", TWO_ASKS)
     cold = analyzed_from(file, monkeypatch)
     assert [use.effect.__name__ for use in cold.effects] == ["Ask"]
+    derived_cache.written()  # the cold analysis' files are on disk before the cache is changed under it
     if how == "off":
         monkeypatch.setenv("DOEFF_EFFECT_ANALYZER_CACHE", "off")
     elif how == "unwritable":
