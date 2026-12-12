@@ -502,7 +502,7 @@ pub enum EnvRoot {
 }
 
 impl EnvRoot {
-    /// A runtime environment with content declares a root; an empty or missing one does not.
+    /// Declared when the runtime environment has content.
     fn of(runtime_env: Option<&str>) -> Self {
         runtime_env.filter(|text| !text.is_empty()).map_or(Self::Absent, |_| Self::Declared)
     }
