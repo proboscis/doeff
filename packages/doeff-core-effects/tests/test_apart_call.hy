@@ -11,6 +11,7 @@
 (require doeff-hy.handle [defhandler])
 (import threading)
 (import time)
+(import pytest)
 (import dataclasses [dataclass])
 (import doeff [with_handlers EffectBase Program])
 (import collections.abc [Callable])
@@ -20,6 +21,10 @@
 (import doeff_core_effects [await-handler])
 (import doeff_time [Delay GetTime SimClock async-time-handler sim-time-handler])
 (import doeff_core_effects [ApartClosed run-apart])
+
+;; The waits in this file are about real time on another thread (what they cover is in this file's row of tests/realtime_tests.toml) - the test-sleep rule
+;; (DOEFF211 of doeff-linter) is not applied to sleeps inside a file that declares itself realtime.
+(val pytestmark pytest.mark.realtime)
 
 ;; The seconds the program computes without issuing an effect, the seconds of the tick of the other tasks of the run that fired it, the lower bound of ticks that must advance during the computation, and the upper bound in seconds for waiting for the program's cleanup after cancelling
 ;; (seconds).
