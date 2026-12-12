@@ -1548,3 +1548,77 @@ fn a_staged_file_changed_after_staging_is_linted_again_and_named() {
 fn linting_runs(log: &Path) -> Vec<(String, Vec<String>)> {
     recorded_runs(log).into_iter().filter(|(_, paths)| !paths.is_empty()).collect()
 }
+
+/// Fallback: when the cache's place for the HEAD tree cannot be made (here a file stands where the dir would go), the run stops the commit with the reason (exit
+/// code 2) -- it neither passes the commit as if it were clean nor falls to linting without a HEAD side.
+#[test]
+fn a_cache_place_that_cannot_be_made_stops_the_commit_with_the_reason() {
+    let dir = baseline_repo();
+    let root = dir.path();
+    let side = tempfile::TempDir::new().unwrap();
+    let (linter, log) = recording_linter(side.path());
+    let cache = side.path().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("commit-hook-tree"), "not a dir").unwrap();
+    write(root, "app/queue/main.hy", "(defk cycle [] 2)\n");
+    git(root, &["add", "app/queue/main.hy"]);
+    let got = doeff_linter::commit_hook::assess(&options_with(root, &linter, &cache, 60));
+    assert_eq!(got.code, 2, "{:?}", got);
+    assert!(got.lines.iter().any(|l| l.contains("cannot create")), "{:?}", got.lines);
+    assert!(linting_runs(&log).is_empty(), "linted although the HEAD side could not be prepared: {:?}", linting_runs(&log));
+}
+
+/// Fallback: the very first commit (no HEAD) has no HEAD tree to prepare -- the run writes no tree and lints only the staged file, and a staged error still stops it.
+#[test]
+fn the_first_commit_lints_only_the_staged_file_and_writes_no_tree() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path();
+    write(root, "pyproject.toml", PYPROJECT);
+    write(root, "architecture.hy", ARCHITECTURE);
+    write(root, "app/queue/main.hy", "(defk cycle [] 1)\n");
+    write(root, "app/queue/tool.py", "from . import main\n");
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["add", "app/queue/tool.py"]);
+    let side = tempfile::TempDir::new().unwrap();
+    let (linter, log) = recording_linter(side.path());
+    let cache = side.path().join("cache");
+    let got = doeff_linter::commit_hook::assess(&options_with(root, &linter, &cache, 60));
+    assert_eq!(got.code, 1, "a staged error on the first commit passed: {:?}", got);
+    for (_, paths) in linting_runs(&log) {
+        assert_eq!(paths, vec!["app/queue/tool.py".to_string()], "linted outside the staged file");
+    }
+    let home = cache.join("commit-hook-tree");
+    let written: Vec<_> = std::fs::read_dir(&home).into_iter().flatten().flatten().filter(|e| e.path().join("tree").exists()).map(|e| e.path()).collect();
+    assert!(written.is_empty(), "wrote a HEAD tree for a commit with no HEAD: {:?}", written);
+}
+
+/// Fallback: when the staged paths cannot be listed (git cannot read the root), the run stops the commit with git's reason (exit code 2) instead of passing it.
+#[test]
+fn staged_paths_that_cannot_be_listed_stop_the_commit_with_the_reason() {
+    let dir = baseline_repo();
+    let root = dir.path();
+    let side = tempfile::TempDir::new().unwrap();
+    let (linter, log) = recording_linter(side.path());
+    let options = options_with(root, &linter, &side.path().join("cache"), 60);
+    std::fs::rename(root.join(".git"), root.join(".git-gone")).unwrap();
+    let got = doeff_linter::commit_hook::assess(&options);
+    assert_eq!(got.code, 2, "{:?}", got);
+    assert!(got.lines.iter().any(|l| l.contains("git")), "{:?}", got.lines);
+    assert!(linting_runs(&log).is_empty(), "{:?}", linting_runs(&log));
+}
+
+/// Fallback: a stage with nothing the linter reads (no staged file) lints nothing and passes -- there is nothing to violate, and no tree is prepared.
+#[test]
+fn a_stage_with_no_linted_file_prepares_no_tree_and_lints_nothing() {
+    let dir = baseline_repo();
+    let root = dir.path();
+    let side = tempfile::TempDir::new().unwrap();
+    let (linter, log) = recording_linter(side.path());
+    let cache = side.path().join("cache");
+    write(root, "notes.md", "# notes\n");
+    git(root, &["add", "notes.md"]);
+    let got = doeff_linter::commit_hook::assess(&options_with(root, &linter, &cache, 60));
+    assert_eq!(got.code, 0, "{:?}", got);
+    assert!(linting_runs(&log).is_empty(), "{:?}", linting_runs(&log));
+    assert!(!cache.join("commit-hook-tree").exists(), "prepared a HEAD tree for a stage with no linted file");
+}
