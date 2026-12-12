@@ -765,8 +765,8 @@ fn without_report_out_the_hook_writes_no_report_and_its_stderr_is_unchanged() {
 
     let (code, with_report) = hook_from(cwd.path(), root, &["--report-out", "report.json"]);
     assert_eq!(code, 1, "{}", with_report);
-    // The second run of the same stage reads the kept answers (one line each) -- the rest of the text is the same.
-    let unreused = |text: &str| text.lines().filter(|l| !l.contains("reused the kept answer")).collect::<Vec<_>>().join("\n");
+    // The second run of the same stage reads the kept answers (one line each) and the kept HEAD tree (its "HEAD tree:" line says reused, not written) -- the rest of the text is the same.
+    let unreused = |text: &str| text.lines().filter(|l| !l.contains("reused the kept answer") && !l.contains("HEAD tree:")).collect::<Vec<_>>().join("\n");
     assert_eq!(unreused(&with_report), unreused(&plain), "the report outlet changed the stderr text");
     let report = read_report(&cwd.path().join("report.json"));
     assert_eq!(report["code"], 1);
@@ -1093,10 +1093,11 @@ fn an_overlaid_declaration_is_restored_on_the_next_run() {
     assert!(!plain.path.join("extra.hy").exists(), "a declaration file not on HEAD remained");
 }
 
-/// Failure case: two concurrent runs: while another run holds the tree's lock, this run does not touch the placed tree and uses a tree written to this run's temporary dir (it does not rewrite the tree
-/// that another run is measuring).
+/// Failure case: two concurrent runs: while another run holds the first slot, this run does not touch it and does not write a whole tree into its
+/// temporary dir either -- it takes the next slot, which stays in the cache for the next runs (before, it wrote a whole temporary tree each time: 72 CPU seconds on one busy machine,
+/// 2 of 33 hooks in 30 minutes). The held slot is reused by the next run once it is free.
 #[test]
-fn a_tree_in_use_is_not_rewritten_and_a_temporary_tree_is_used() {
+fn a_tree_in_use_is_not_rewritten_and_another_slot_is_used() {
     let dir = baseline_repo();
     let root = dir.path();
     let side = tempfile::TempDir::new().unwrap();
@@ -1107,14 +1108,118 @@ fn a_tree_in_use_is_not_rewritten_and_a_temporary_tree_is_used() {
     git(root, &["add", "-A"]);
     git(root, &["commit", "-q", "-m", "next"]);
     let other = doeff_linter::commit_hook::head_tree(root, &[], &home, &scratch, std::time::Duration::from_millis(200)).unwrap().unwrap();
-    assert_eq!(other.update, doeff_linter::commit_hook::TreeUpdate::Temporary);
-    assert!(other.path.starts_with(&scratch), "{:?}", other.path);
+    assert_ne!(other.update, doeff_linter::commit_hook::TreeUpdate::Temporary, "wrote a whole temporary tree while a slot was free");
+    assert!(!other.path.starts_with(&scratch), "{:?}", other.path);
+    assert_ne!(other.path, kept_path);
     assert_eq!(std::fs::read_to_string(other.path.join("app/queue/main.hy")).unwrap(), "(defk cycle [] 2)\n");
     assert_eq!(std::fs::read_to_string(kept_path.join("app/queue/main.hy")).unwrap(), "(defk cycle [] 1)\n", "rewrote the tree in use");
+    drop(other);
+    // The next run finds the second slot already at HEAD and writes nothing.
+    let again = place(root, &[], &home, &scratch);
+    assert_eq!(again.update, doeff_linter::commit_hook::TreeUpdate::Unchanged);
+    drop(again);
     drop(held);
     let after = place(root, &[], &home, &scratch);
-    assert_eq!(after.path, kept_path);
-    assert_eq!(std::fs::read_to_string(after.path.join("app/queue/main.hy")).unwrap(), "(defk cycle [] 2)\n");
+    assert_eq!(after.update, doeff_linter::commit_hook::TreeUpdate::Unchanged);
+}
+
+/// Only when every slot stays in use for the whole wait is a whole tree written into the run's temporary dir (the last resort -- it names itself before starting).
+#[test]
+fn a_temporary_tree_is_written_only_when_every_slot_stays_in_use() {
+    use doeff_linter::commit_hook::{TreeUpdate, TREE_SLOTS};
+    let dir = baseline_repo();
+    let root = dir.path();
+    let side = tempfile::TempDir::new().unwrap();
+    let (home, scratch) = (side.path().join("commit-hook-tree"), side.path().join("scratch"));
+    let wait = std::time::Duration::from_millis(200);
+    let held: Vec<_> = (0..TREE_SLOTS).map(|_| doeff_linter::commit_hook::head_tree(root, &[], &home, &scratch, wait).unwrap().unwrap()).collect();
+    assert!(held.iter().all(|h| h.update != TreeUpdate::Temporary), "{:?}", held.iter().map(|h| &h.update).collect::<Vec<_>>());
+    let last = doeff_linter::commit_hook::head_tree(root, &[], &home, &scratch, wait).unwrap().unwrap();
+    assert_eq!(last.update, TreeUpdate::Temporary);
+    assert!(last.path.starts_with(&scratch), "{:?}", last.path);
+    let line = doeff_linter::commit_hook::slots_busy_line(TREE_SLOTS, wait);
+    assert!(line.contains("writing the whole tree into this run's temporary dir"), "{}", line);
+}
+
+/// Pure: slots already at HEAD come first, then slots holding a tree, then slots not made yet; ties keep the slot order.
+#[test]
+fn slots_are_tried_at_head_first_then_present_then_new() {
+    use doeff_linter::commit_hook::slot_order;
+    assert_eq!(slot_order(&[(false, false), (false, false), (false, false), (false, false)]), vec![0, 1, 2, 3]);
+    assert_eq!(slot_order(&[(true, false), (true, true), (false, false), (true, false)]), vec![1, 0, 3, 2]);
+    assert_eq!(doeff_linter::commit_hook::slot_name("abcd", 0), "abcd");
+    assert_eq!(doeff_linter::commit_hook::slot_name("abcd", 2), "abcd.2");
+}
+
+/// Failure case: a HEAD that moved by more than 4,000 paths since the tree's sha (a working tree on an old base, after another working tree moved the
+/// tree to a newer main) advances by the difference -- before, over 4,000 paths the whole tree was written out again (git archive takes the paths in chunks, so there was no
+/// need for the limit, and a difference is never more work than the whole tree).
+#[test]
+fn a_large_difference_advances_by_the_difference() {
+    use doeff_linter::commit_hook::TreeUpdate;
+    let dir = baseline_repo();
+    let root = dir.path();
+    let side = tempfile::TempDir::new().unwrap();
+    let (home, scratch) = (side.path().join("commit-hook-tree"), side.path().join("scratch"));
+    assert_eq!(place(root, &[], &home, &scratch).update, TreeUpdate::Rebuilt);
+    for n in 0..4100 {
+        write(root, &format!("app/bulk/m{}.py", n), "x = 1\n");
+    }
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "bulk"]);
+    let advanced = place(root, &[], &home, &scratch);
+    assert_eq!(advanced.update, TreeUpdate::Advanced { rewritten: 4100, removed: 0 });
+    assert!(advanced.path.join("app/bulk/m4099.py").is_file());
+}
+
+/// Failure case: every hook run names on stderr how the HEAD tree was prepared -- written whole (with the reason, printed before the write starts) or
+/// reused -- so the hook's log counts the whole writes; and two runs in a row on the same HEAD write the tree once.
+#[test]
+fn the_hook_names_how_the_head_tree_was_prepared_and_writes_it_once() {
+    let dir = baseline_repo();
+    let root = dir.path();
+    write(root, "app/queue/main.hy", "(defk cycle [] 2)\n");
+    git(root, &["add", "app/queue/main.hy"]);
+    let (code, first) = hook(root, &[]);
+    assert_eq!(code, 0, "{}", first);
+    let before = first.find("HEAD tree: writing the whole tree (slot 0) — first use of this slot").expect(&first);
+    let after = first.find("HEAD tree: wrote the whole tree (slot 0)").expect(&first);
+    assert!(before < after, "{}", first);
+    write(root, "app/queue/lease_invariants.hy", &format!("(defk fenced-writes [writes]\n  {}\n  \"Fencing clause, again.\"\n  #())\n", JUDGED));
+    git(root, &["add", "app/queue/lease_invariants.hy"]);
+    let (code, second) = hook(root, &[]);
+    assert_eq!(code, 0, "{}", second);
+    assert!(second.contains("HEAD tree: reused (slot 0), unchanged"), "{}", second);
+    assert!(!second.contains("writing the whole tree"), "{}", second);
+}
+
+/// Failure case: the HEAD tree's lock is released once the HEAD version is measured -- the child that lints the staged files on the working tree does
+/// not hold it (before, the lock was held to the end of the run, so a concurrent commit waited on it or wrote a whole tree of its own).
+#[test]
+fn the_tree_is_free_while_the_staged_files_are_linted() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = baseline_repo();
+    let root = dir.path();
+    let side = tempfile::TempDir::new().unwrap();
+    let cache = side.path().join("cache");
+    let log = side.path().join("locks.log");
+    let linter = side.path().join("probing-doeff-linter");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$(pwd -P)\" = '{root}' ]; then for l in '{home}'/*/lock; do if flock -n \"$l\" true; then echo free; else echo held; fi; done >> '{log}'; fi\nexec '{bin}' \"$@\"\n",
+        root = root.canonicalize().unwrap().display(),
+        home = cache.join("commit-hook-tree").display(),
+        log = log.display(),
+        bin = env!("CARGO_BIN_EXE_doeff-linter")
+    );
+    std::fs::write(&linter, script).unwrap();
+    std::fs::set_permissions(&linter, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write(root, "app/queue/main.hy", "(defk cycle [] 2)\n");
+    git(root, &["add", "app/queue/main.hy"]);
+    let got = doeff_linter::commit_hook::assess(&options_with(root, &linter, &cache, 60));
+    assert_eq!(got.code, 0, "{:?}", got);
+    let probed = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(probed.lines().any(|l| l == "free"), "the staged files' child did not run or saw no slot: {:?}", probed);
+    assert!(!probed.lines().any(|l| l == "held"), "the tree was still locked while the staged files were linted: {:?}", probed);
 }
 
 /// Different working trees of the same repo share one tree (the name for the repo comes from its root commits). A repo dir of the previous form, named by the path of git's
