@@ -310,6 +310,7 @@ def job_launch(
     native_watch: str | None = None,
     binaries_dir: str | None = None,
 ) -> JobLaunch: ...
+def launch_refusal(spec: JobSpec, native_watch: str | None = None, binaries_dir: str | None = None) -> str | None: ...
 
 # How a job written in a system is checked and turned into a row (src/service_build.rs).
 REPLICAS_VALUES: tuple[int, ...]

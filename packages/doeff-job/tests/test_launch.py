@@ -212,6 +212,23 @@ def test_a_binary_job_that_cannot_be_fetched_is_refused_and_never_falls_back_to_
         launch(both, venv="/r/.venv", native_watch="/nw", binaries_dir="/b")
 
 
+def test_the_host_asks_the_refusal_of_a_binary_job_before_starting_anything_and_gets_the_same_text() -> None:
+    both = spec(binary=BINARY, runtime_env='{"project": {"repo": "a", "path": "."}}', env_key="k")
+    cases = [
+        (spec(binary=BINARY), {"binaries_dir": "/b"}, "native watcher"),
+        (spec(binary=BINARY), {"native_watch": "/nw"}, "binaries are placed"),
+        (both, {"native_watch": "/nw", "binaries_dir": "/b"}, "both a binary and an environment root"),
+    ]
+    for job, given, words in cases:
+        text = doeff_job.launch_refusal(job, **given)
+        assert text is not None and job.name in text and words in text, text
+        with pytest.raises(ValueError) as raised:
+            launch(job, venv="/r/.venv", **given)
+        assert str(raised.value) == text
+    assert doeff_job.launch_refusal(spec(binary=BINARY), native_watch="/nw", binaries_dir="/b") is None
+    assert doeff_job.launch_refusal(spec()) is None
+
+
 def test_a_job_without_a_binary_has_no_fetch_flag_even_with_the_native_watcher() -> None:
     plan = launch(spec(), native_watch="/nw", binaries_dir="/state/binaries")
     assert "--fetch" not in plan.argv and plan.argv[0] == "/nw"

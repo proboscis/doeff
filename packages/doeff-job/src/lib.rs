@@ -92,6 +92,7 @@ fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(launch::worker_context_of_environ, m)?)?;
     m.add_function(wrap_pyfunction!(launch::shim_argv, m)?)?;
     m.add_function(wrap_pyfunction!(launch::job_launch, m)?)?;
+    m.add_function(wrap_pyfunction!(launch::launch_refusal, m)?)?;
     m.add_class::<launch::JobLaunch>()?;
     launch::add_constants(m)?;
     m.add("NOTICE_ENV", notice::NOTICE_ENV)?;

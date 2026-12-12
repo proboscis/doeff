@@ -494,6 +494,34 @@ fn concat<'py>(py: Python<'py>, parts: &[&Bound<'py, PyTuple>]) -> PyResult<Boun
     PyTuple::new(py, all)
 }
 
+/// Why a worker cannot start the job `name` (`None` = it can): a job that declares a binary needs the native watcher and the directory binaries are
+/// placed in, and cannot also declare an environment root. The one definition of the three refusals, read by [`job_launch`] (which raises it as a
+/// `ValueError`) and by the host through [`launch_refusal`] (which turns it into a job that was not started, before any child process is made).
+pub fn launch_refusal_of(name: &str, declares_binary: bool, on_host: bool, native_watch: Option<&str>, binaries_dir: Option<&str>) -> Option<String> {
+    if !declares_binary {
+        return None;
+    }
+    if on_host {
+        return Some(format!("the job {name} declares both a binary and an environment root"));
+    }
+    if native_watch.is_none() {
+        return Some(format!("the binary job {name} needs the native watcher (doeff-watch)"));
+    }
+    if binaries_dir.is_none() {
+        return Some(format!("the binary job {name} needs the directory binaries are placed in"));
+    }
+    None
+}
+
+/// The refusal of [`launch_refusal_of`] for a job spec, as the host asks it before it starts the job: the text names the job and what is missing.
+#[pyfunction]
+#[pyo3(signature = (spec, native_watch=None, binaries_dir=None))]
+pub fn launch_refusal(spec: &Bound<'_, JobSpec>, native_watch: Option<&str>, binaries_dir: Option<&str>) -> Option<String> {
+    let s = spec.get();
+    let on_host = s.runtime_env.as_deref().is_some_and(|text| !text.is_empty());
+    launch_refusal_of(&s.name, s.binary.is_some(), on_host, native_watch, binaries_dir)
+}
+
 /// How a job's child process is started, decided from the values handed over (the host does the I/O).
 ///
 /// The child's context (`DOEFF_WORKER_*`) is built by [`process_context_environ`]; a Program job gets its packed Program's file as an argument and as the
@@ -549,11 +577,12 @@ pub fn job_launch<'py>(
     let env_mode_class = py.import("doeff_core_effects")?.getattr("EnvMode")?;
 
     if let Some(binary) = &s.binary {
-        if on_host {
-            return Err(PyValueError::new_err(format!("the job {} declares both a binary and an environment root", s.name)));
+        if let Some(refusal) = launch_refusal_of(&s.name, true, on_host, native_watch, binaries_dir) {
+            return Err(PyValueError::new_err(refusal));
         }
-        let native = native_watch.ok_or_else(|| PyValueError::new_err(format!("the binary job {} needs the native watcher (doeff-watch)", s.name)))?;
-        let dir = binaries_dir.ok_or_else(|| PyValueError::new_err(format!("the binary job {} needs the directory binaries are placed in", s.name)))?;
+        let (Some(native), Some(dir)) = (native_watch, binaries_dir) else {
+            return Err(PyValueError::new_err(format!("the binary job {} needs the native watcher and the directory binaries are placed in", s.name)));
+        };
         let fetch = Some((binary.ref_.as_str(), binary.sha256.as_str(), dir));
         let words = ShimWords { python, grace_ms: shim_grace_ms, stamp_lines: true, notice_env: Some(notice_env), orphan_seconds: orphan, owner_socket, exit_path, native: Some(native), fetch };
         let shim = PyTuple::new(py, shim_words(py, &words)?)?;
@@ -666,6 +695,24 @@ pub fn add_constants(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_binary_job_is_refused_for_each_of_the_three_missing_things_and_named() {
+        let refusal = |on_host, native, dir| launch_refusal_of("runner", true, on_host, native, dir);
+        assert_eq!(refusal(true, Some("/w"), Some("/b")).as_deref(), Some("the job runner declares both a binary and an environment root"));
+        assert_eq!(refusal(false, None, Some("/b")).as_deref(), Some("the binary job runner needs the native watcher (doeff-watch)"));
+        assert_eq!(refusal(false, Some("/w"), None).as_deref(), Some("the binary job runner needs the directory binaries are placed in"));
+        assert_eq!(refusal(false, Some("/w"), Some("/b")), None);
+        // Several things missing at once: the first of the three, in this order, is the one named.
+        assert_eq!(refusal(true, None, None).as_deref(), Some("the job runner declares both a binary and an environment root"));
+        assert_eq!(refusal(false, None, None).as_deref(), Some("the binary job runner needs the native watcher (doeff-watch)"));
+    }
+
+    #[test]
+    fn a_job_without_a_binary_is_never_refused() {
+        assert_eq!(launch_refusal_of("app", false, true, None, None), None);
+        assert_eq!(launch_refusal_of("app", false, false, None, None), None);
+    }
 
     #[test]
     fn normpath_matches_posixpath() {
