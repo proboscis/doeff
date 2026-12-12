@@ -729,8 +729,13 @@ fn unique_dir(base: &Path, prefix: &str) -> Result<PathBuf, String> {
 //   or unreadable, or whose files cannot be listed (no listing, and the recorded sha is not among this repo's objects), is treated as a tree that crashed midway and everything is written
 //   out again (everything is written only in this case and the very first time). The overlaid declaration files (the one-time directive
 //   Lint-Baseline) are put in the record, and restored to the contents of the tree's sha when next advancing.
-//   Two at the same time: while using the tree (from the rewrite until the child linter finishes measuring), hold the exclusive lock of `lock`. If it cannot be taken after waiting LOCK_WAIT,
-//   write the tree out into this run's temporary dir and use that (do not touch the placed tree -- the fact cache does not work, but it does not stop).
+//   Two at the same time: while using the tree (from the rewrite until the child linter finishes measuring the HEAD version -- or the whole-repo comparison of a declaration
+//   change), hold the exclusive lock of the slot's `lock`. A repo keeps up to TREE_SLOTS slots (`<name>`, `<name>.1` …, each a unit of the cap sweep of its own); a run takes
+//   the first free one (slot_order: already at HEAD, then holding a tree, then not made yet) instead of waiting for, or writing a whole tree beside, the one another run holds.
+//   Only when every slot stays in use for LOCK_WAIT does it write the tree out into this run's temporary dir (the fact cache does not work, but it does not stop) -- that and
+//   every other whole write print their reason on stderr before starting (with one slot and a 30-second wait, 2 of 33 hooks on one busy machine in 30 minutes wrote
+//   a whole temporary tree, 72 CPU seconds each). There is no limit on the number of paths advanced by difference (git archive takes them in chunks of ARCHIVE_CHUNK) --
+//   a difference is never more work than the whole tree.
 //   Cleanup: delete trees per sha in the previous form (`<sha>`, `<sha>-<16 digits>`, and leftover write-outs `.partial-…`) when found. Also delete repo dirs of the previous form named by
 //   the git common dir's path (record `repo.path`) whose recorded common dir no longer exists (only those whose lock could be taken). One whose working tree still exists is left to
 //   the cap sweep: a linter of the previous version still in that working tree's environment keeps using it, and deleting it would make its next commit write a whole tree.
@@ -760,17 +765,20 @@ pub const ANSWERS_DIR: &str = "answers";
 pub const ANSWERS_KEPT: usize = 32;
 /// The dir, inside the repo's dir, of the staged run's answers (quick_keys -- apart from the whole-repo answers, so that the many small ones do not push those out).
 pub const QUICK_ANSWERS_DIR: &str = "quick-answers";
-/// The upper limit of waiting when another run at the same time is using the tree.
-pub const LOCK_WAIT: Duration = Duration::from_secs(30);
-/// If more paths than this need rewriting, write everything out instead of advancing by diff (just before git's argument length limit).
-const REWRITE_LIMIT: usize = 4000;
+/// The upper limit of waiting when every slot of the repo is in use by other runs at the same time (only then; a free slot is taken at once). Waiting costs no CPU; the
+/// fallback after it (a whole tree written into this run's temporary dir) costs a full checkout's worth, so the wait is long and the fallback names itself before it starts.
+pub const LOCK_WAIT: Duration = Duration::from_secs(240);
+/// How many trees (slots) one repo keeps: `<name>` (slot 0, the form before slots) and `<name>.1` … `<name>.<TREE_SLOTS-1>`. A run takes a free slot instead of writing a
+/// whole tree into its temporary dir while another run holds the first one (on one busy machine 2 of 33 hooks in 30 minutes wrote a whole temporary tree, 72 CPU
+/// seconds each, because the one tree was held by a concurrent run for longer than the old 30-second wait).
+pub const TREE_SLOTS: usize = 4;
 /// The number of paths passed to git archive at once.
 const ARCHIVE_CHUNK: usize = 500;
 
 /// How the tree was prepared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TreeUpdate {
-    /// Wrote everything out (the first time, the record is absent or unreadable, the diff could not be taken, or too many paths changed).
+    /// Wrote everything out (the first time, the record is absent or unreadable, or the diff could not be taken).
     Rebuilt,
     /// Advanced by diff from the recorded sha -- rewritten = the number of files written, removed = the number of paths removed.
     Advanced { rewritten: usize, removed: usize },
@@ -787,7 +795,30 @@ pub struct HeadTree {
     pub update: TreeUpdate,
     /// Where the whole-repo answers of this repo are kept (`<name representing the repo>/answers` -- None for a temporary tree, whose path is not stable).
     pub answers: Option<PathBuf>,
-    _lock: Option<std::fs::File>,
+    lock: std::cell::RefCell<Option<std::fs::File>>,
+}
+
+impl HeadTree {
+    /// Releases the tree's lock before this value is dropped -- once the run no longer reads the tree (the HEAD version is measured and no whole-repo comparison follows),
+    /// so a concurrent run can take the tree while this run's child lints the staged files on the working tree.
+    pub fn release(&self) {
+        self.lock.borrow_mut().take();
+    }
+
+    /// Whether this value still holds the tree's lock.
+    pub fn holds_lock(&self) -> bool {
+        self.lock.borrow().is_some()
+    }
+}
+
+/// Pure: the one line naming how the HEAD tree was prepared (printed by every run that prepared one -- the hook's log counts the trees written whole and the ones reused).
+pub fn tree_update_line(update: &TreeUpdate, slot: &str) -> String {
+    match update {
+        TreeUpdate::Rebuilt => format!("HEAD tree: wrote the whole tree (slot {})", slot),
+        TreeUpdate::Advanced { rewritten, removed } => format!("HEAD tree: reused (slot {}), advanced by {} file(s) rewritten and {} removed", slot, rewritten, removed),
+        TreeUpdate::Unchanged => format!("HEAD tree: reused (slot {}), unchanged", slot),
+        TreeUpdate::Temporary => "HEAD tree: wrote the whole tree into this run's temporary dir".to_string(),
+    }
 }
 
 /// The tree's record -- the tree's current sha and the declaration files overlaid on it from the tip.
@@ -917,9 +948,12 @@ fn acquire_lock(path: &Path, wait: Duration) -> Result<Option<std::fs::File>, St
     }
 }
 
-/// Prepares the HEAD tree at one fixed path per repo (`<name representing the repo>/tree` in the location home) and returns its root (the note above). If the tree exists, only the files whose
-/// git object differs between the tree's listing and HEAD's are rewritten; if it is absent or crashed, everything is written out. If another run at the same time does not release the tree until wait,
-/// returns a temporary tree written out under scratch. None if there is no HEAD (the first commit).
+/// Prepares the HEAD tree at one of the repo's fixed slots (`<name representing the repo>/tree`, `<name>.1/tree` … in the location home) and returns its root (the note above).
+/// A free slot is taken at once -- first one already at HEAD, then any slot that holds a tree, then a slot not made yet -- so a run never waits for, nor writes a whole tree
+/// beside, a tree another run is using while a slot is free. In the slot taken, only the files whose git object differs between the tree's listing and HEAD's are rewritten;
+/// a whole tree is written only for a slot used for the first time or a tree left broken (no record, or no listing it can be diffed from). If every slot stays in use until
+/// wait, a temporary tree is written out under scratch. Every whole write names itself and its reason on stderr before it starts, and every run names how the tree was
+/// prepared after (tree_update_line). None if there is no HEAD (the first commit).
 pub fn head_tree(root: &Path, overlay: &[String], home: &Path, scratch: &Path, wait: Duration) -> Result<Option<HeadTree>, String> {
     let Ok(head) = git(root, &["rev-parse", "--verify", "-q", "HEAD^{commit}"]) else { return Ok(None) };
     let head = String::from_utf8_lossy(&head).trim().to_string();
@@ -932,29 +966,95 @@ pub fn head_tree(root: &Path, overlay: &[String], home: &Path, scratch: &Path, w
     let identity = repo_identity(&split_lines(&roots), &root_prefix(root)?);
     let key = repo_key(&identity);
     retire_vanished_repos(&home, &key);
-    let repo_dir = home.join(&key);
-    std::fs::create_dir_all(&repo_dir).map_err(|e| format!("cannot create {}: {}", repo_dir.display(), e))?;
-    let Some(lock) = acquire_lock(&repo_dir.join(TREE_LOCK), wait)? else {
+    let slots: Vec<PathBuf> = (0..TREE_SLOTS).map(|n| home.join(slot_name(&key, n))).collect();
+    let Some((slot, lock)) = take_slot(&slots, &head, wait)? else {
+        eprintln!("{}{}", PREFIX, slots_busy_line(TREE_SLOTS, wait));
         let path = scratch.join("head-tree");
         std::fs::create_dir_all(&path).map_err(|e| format!("cannot create {}: {}", path.display(), e))?;
         write_whole_tree(root, &head, overlay, &path)?;
-        return Ok(Some(HeadTree { path, update: TreeUpdate::Temporary, answers: None, _lock: None }));
+        eprintln!("{}{}", PREFIX, tree_update_line(&TreeUpdate::Temporary, ""));
+        return Ok(Some(HeadTree { path, update: TreeUpdate::Temporary, answers: None, lock: std::cell::RefCell::new(None) }));
     };
-    crate::project::facts_cache::mark_used(&repo_dir);
+    let repo_dir = &slots[slot];
+    crate::project::facts_cache::mark_used(repo_dir);
     if std::fs::read_to_string(repo_dir.join(REPO_RECORD)).ok().as_deref() != Some(identity.as_str()) {
         std::fs::write(repo_dir.join(REPO_RECORD), &identity).map_err(|e| format!("cannot write {}: {}", REPO_RECORD, e))?;
     }
     let place = Place { tree: repo_dir.join(TREE_DIR), record: repo_dir.join(TREE_RECORD), listing: repo_dir.join(TREE_LIST) };
     let record = std::fs::read_to_string(&place.record).ok().and_then(|text| parse_tree_record(&text)).filter(|_| place.tree.is_dir());
+    let rebuild = |reason: String| {
+        eprintln!("{}HEAD tree: writing the whole tree (slot {}) — {}", PREFIX, slot, reason);
+        rebuild_tree(root, &head, overlay, &place)
+    };
     let update = match record {
         Some(record) => match advance_tree(root, &record, &head, overlay, &place) {
             Ok(update) => update,
             // A tree whose files cannot be listed or that failed midway through a rewrite is written out again in full (the record is gone).
-            Err(_) => rebuild_tree(root, &head, overlay, &place)?,
+            Err(reason) => rebuild(format!("the tree cannot be advanced by its difference: {}", reason))?,
         },
-        None => rebuild_tree(root, &head, overlay, &place)?,
+        None if place.tree.exists() => rebuild("the tree's record is missing or unreadable (a run stopped in the middle of an update)".to_string())?,
+        None => rebuild("first use of this slot on this machine".to_string())?,
     };
-    Ok(Some(HeadTree { path: place.tree, update, answers: Some(repo_dir.join(ANSWERS_DIR)), _lock: Some(lock) }))
+    eprintln!("{}{}", PREFIX, tree_update_line(&update, &slot.to_string()));
+    Ok(Some(HeadTree { path: place.tree, update, answers: Some(repo_dir.join(ANSWERS_DIR)), lock: std::cell::RefCell::new(Some(lock)) }))
+}
+
+/// Pure: the dir name of slot n of the repo named key (slot 0 is the name itself -- the form before slots, so its tree stays in use).
+pub fn slot_name(key: &str, n: usize) -> String {
+    if n == 0 { key.to_string() } else { format!("{}.{}", key, n) }
+}
+
+/// Pure: the line printed before a run writes a whole temporary tree because every slot stayed in use.
+pub fn slots_busy_line(slots: usize, wait: Duration) -> String {
+    format!(
+        "HEAD tree: all {} slots of this repo stayed in use by other runs for {} s — writing the whole tree into this run's temporary dir (a full checkout's worth of work)",
+        slots,
+        wait.as_secs()
+    )
+}
+
+/// Pure: the order slots are tried in -- slots whose tree is at head first (nothing to write), then slots holding a tree (written by difference), then slots not made yet
+/// (written whole). state[n] = (whether slot n holds a tree, whether its record names head).
+pub fn slot_order(state: &[(bool, bool)]) -> Vec<usize> {
+    let rank = |&(present, at_head): &(bool, bool)| match (present, at_head) {
+        (true, true) => 0,
+        (true, false) => 1,
+        (false, true) | (false, false) => 2,
+    };
+    let mut order: Vec<usize> = (0..state.len()).collect();
+    order.sort_by_key(|&n| (rank(&state[n]), n));
+    order
+}
+
+/// Takes the lock of the first free slot in slot_order, polling until wait while every slot is in use (one line on stderr when the waiting starts). None if none came free.
+fn take_slot(slots: &[PathBuf], head: &str, wait: Duration) -> Result<Option<(usize, std::fs::File)>, String> {
+    let state: Vec<(bool, bool)> = slots
+        .iter()
+        .map(|dir| {
+            let present = dir.join(TREE_DIR).is_dir();
+            let at_head = std::fs::read_to_string(dir.join(TREE_RECORD)).ok().and_then(|t| parse_tree_record(&t)).is_some_and(|r| r.sha == head && r.overlay.is_empty());
+            (present, at_head)
+        })
+        .collect();
+    let order = slot_order(&state);
+    let deadline = Instant::now() + wait;
+    let mut announced = false;
+    loop {
+        for &n in &order {
+            std::fs::create_dir_all(&slots[n]).map_err(|e| format!("cannot create {}: {}", slots[n].display(), e))?;
+            if let Some(lock) = acquire_lock(&slots[n].join(TREE_LOCK), Duration::ZERO)? {
+                return Ok(Some((n, lock)));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        if !announced {
+            eprintln!("{}HEAD tree: all {} slots of this repo are in use by other runs — waiting up to {} s for one (no CPU while waiting)", PREFIX, slots.len(), wait.as_secs());
+            announced = true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// The files of the placed tree inside the repo's dir: the tree, the record of its sha, and the listing of that sha's files.
@@ -984,8 +1084,8 @@ fn write_whole_tree(root: &Path, head: &str, overlay: &[String], tree: &Path) ->
 }
 
 /// Rewrites to HEAD's contents only the paths whose git object differs between the tree's listing and HEAD's, plus the declaration files overlaid before and to be overlaid now (deleted
-/// paths are deleted). The record is removed during the rewrite. If the tree's files cannot be listed (no listing, and the recorded sha is not among this repo's objects) or too many paths
-/// changed, Err (the caller writes everything out again).
+/// paths are deleted). The record is removed during the rewrite. If the tree's files cannot be listed (no listing, and the recorded sha is not among this repo's objects), Err
+/// (the caller names the reason and writes everything out again).
 fn advance_tree(root: &Path, record: &TreeRecord, head: &str, overlay: &[String], place: &Place) -> Result<TreeUpdate, String> {
     let kept = std::fs::read(&place.listing).ok().and_then(|contents| parse_listing_file(&contents, &record.sha));
     let listed_for_head = kept.is_some() && record.sha == head;
@@ -1003,9 +1103,6 @@ fn advance_tree(root: &Path, record: &TreeRecord, head: &str, overlay: &[String]
     let refresh: BTreeSet<String> = differing_paths(&before, &now).into_iter().chain(record.overlay.iter().cloned()).chain(overlay.iter().cloned()).collect();
     if refresh.is_empty() && had_listing {
         return Ok(TreeUpdate::Unchanged);
-    }
-    if refresh.len() > REWRITE_LIMIT {
-        return Err(format!("{} paths changed (limit {})", refresh.len(), REWRITE_LIMIT));
     }
     let present: Vec<String> = refresh.iter().filter(|rel| now.contains_key(*rel)).cloned().collect();
     remove_record(&place.record)?;
@@ -1665,7 +1762,7 @@ fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
     let mut blocking = Blocking::default();
     let scratch = Scratch::create().map_err(Stop::Failed)?;
     // The HEAD tree is placed one per repo at commit-hook-tree/<name representing the repo>/tree under the fact cache's root and advanced by diff (head_tree, #3858).
-    // The tree's lock is held until this function exits (until the child linter finishes measuring the tree). A run that does not use the cache (DOEFF_LINTER_NO_CACHE)
+    // The tree's lock is held until the child linter finishes measuring the tree (released right after the HEAD version unless a whole-repo comparison follows). A run that does not use the cache (DOEFF_LINTER_NO_CACHE)
     // uses this run's temporary dir as the location (deleted at the end). The tree for the one-time directive (Lint-Baseline) measures the HEAD tree with the current declarations -- existing hits
     // become present in the baseline, and only new hits stop (the overlaid declaration files are restored to HEAD's contents when next advancing).
     let home = match &options.cache {
@@ -1731,6 +1828,13 @@ fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
             }
             _ => empty_report(),
         };
+        // The HEAD tree is not read again unless a whole-repo comparison follows: release it now, so a concurrent run can take it while the staged files are linted on the
+        // working tree (before, the lock was held to the end of this run, and a concurrent run waited or wrote a whole tree of its own).
+        if promotion.promoted.is_empty() {
+            if let Some(held) = &held {
+                held.release();
+            }
+        }
         let baseline = scratch.path.join("baseline.json");
         std::fs::write(&baseline, base.to_string()).map_err(|e| Stop::Failed(format!("cannot write {}: {}", baseline.display(), e)))?;
         let extra = vec!["--baseline-report".to_string(), baseline.to_string_lossy().into_owned()];
