@@ -1,4 +1,4 @@
-//! The stop a worker asks of a job: SIGTERM, and the time the job has to end.
+//! The SIGTERM stop a worker asks of a job, with the time the job has to end.
 //!
 //! The worker's watcher sends TERM to the job's process group, waits [`STOP_GRACE`], then forces the group down. A job that is a Rust binary installs one
 //! handler ([`StopSignal::install`]) that records when the signal came and wakes whoever waits; the job then finishes what it must (release a lease, flush)
@@ -34,6 +34,7 @@ pub enum StopError {
 }
 
 impl fmt::Display for StopError {
+    /// The sentence that says why the stop signal cannot be handled.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StopError::AlreadyInstalled => write!(f, "the stop signal is already handled in this process"),
@@ -52,6 +53,7 @@ fn monotonic_ns() -> i64 {
     now.tv_sec * 1_000_000_000 + now.tv_nsec
 }
 
+/// The SIGTERM handler, which notes when the first TERM came. It then writes one byte to the wake-up pipe for whoever waits, and calls only async-signal-safe functions.
 extern "C" fn on_term(_signal: libc::c_int) {
     let _ = SIGNALLED_AT_NS.compare_exchange(-1, monotonic_ns(), Ordering::SeqCst, Ordering::SeqCst);
     let fd = WAKE_FD.load(Ordering::SeqCst);
@@ -62,6 +64,47 @@ extern "C" fn on_term(_signal: libc::c_int) {
     }
 }
 
+/// The error for the failed system call `what`, with what the operating system said.
+fn os_error(what: &str) -> StopError {
+    StopError::Os(format!("{what}: {}", std::io::Error::last_os_error()))
+}
+
+/// The wake-up pipe as `[read end, write end]`, whose ends close on exec and whose write end never blocks the handler.
+fn wake_pipe() -> Result<[RawFd; 2], StopError> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` has room for the two fds pipe fills.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(os_error("pipe"));
+    }
+    for fd in fds {
+        // SAFETY: fcntl on the fds just made, with integer arguments.
+        let (flags, status) = unsafe { (libc::fcntl(fd, libc::F_GETFD), libc::fcntl(fd, libc::F_GETFL)) };
+        // SAFETY: as above.
+        let set = flags >= 0 && status >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == 0;
+        // The write end never blocks the handler.
+        // SAFETY: as above.
+        if !set || (fd == fds[1] && unsafe { libc::fcntl(fd, libc::F_SETFL, status | libc::O_NONBLOCK) } != 0) {
+            return Err(os_error("fcntl"));
+        }
+    }
+    Ok(fds)
+}
+
+/// Makes SIGTERM run [`on_term`].
+fn point_term_at_handler() -> Result<(), StopError> {
+    // SAFETY: `action` is plain data; the handler only calls async-signal-safe functions.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = on_term as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    action.sa_flags = libc::SA_RESTART;
+    // SAFETY: `action.sa_mask` is a valid sigset to empty.
+    unsafe { libc::sigemptyset(&mut action.sa_mask) };
+    // SAFETY: `action` is valid for the call; the old action is not asked for.
+    if unsafe { libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut()) } != 0 {
+        return Err(os_error("sigaction"));
+    }
+    Ok(())
+}
+
 /// The process's stop signal. Waiting for it never consumes it: once TERM came, every wait returns at once.
 #[derive(Debug)]
 pub struct StopSignal {
@@ -69,43 +112,20 @@ pub struct StopSignal {
 }
 
 impl StopSignal {
-    /// Handles SIGTERM in this process (once). The default action (ending at once) is replaced: the job decides how it ends.
+    /// Installs the SIGTERM handler, once in this process. The default action (ending at once) is replaced: the job decides how it ends.
     pub fn install() -> Result<StopSignal, StopError> {
         if INSTALLED.swap(true, Ordering::SeqCst) {
             return Err(StopError::AlreadyInstalled);
         }
-        let fail = |what: &str| {
+        let installed = wake_pipe().and_then(|[wake_read, wake_write]| {
+            WAKE_FD.store(wake_write, Ordering::SeqCst);
+            point_term_at_handler()?;
+            Ok(StopSignal { wake_read })
+        });
+        if installed.is_err() {
             INSTALLED.store(false, Ordering::SeqCst);
-            StopError::Os(format!("{what}: {}", std::io::Error::last_os_error()))
-        };
-        let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: `fds` has room for the two fds pipe fills.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(fail("pipe"));
         }
-        for fd in fds {
-            // SAFETY: fcntl on the fds just made, with integer arguments.
-            let (flags, status) = unsafe { (libc::fcntl(fd, libc::F_GETFD), libc::fcntl(fd, libc::F_GETFL)) };
-            // SAFETY: as above.
-            let set = flags >= 0 && status >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == 0;
-            // The write end never blocks the handler.
-            // SAFETY: as above.
-            if !set || (fd == fds[1] && unsafe { libc::fcntl(fd, libc::F_SETFL, status | libc::O_NONBLOCK) } != 0) {
-                return Err(fail("fcntl"));
-            }
-        }
-        WAKE_FD.store(fds[1], Ordering::SeqCst);
-        // SAFETY: `action` is plain data; the handler only calls async-signal-safe functions.
-        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-        action.sa_sigaction = on_term as extern "C" fn(libc::c_int) as libc::sighandler_t;
-        action.sa_flags = libc::SA_RESTART;
-        // SAFETY: `action.sa_mask` is a valid sigset to empty.
-        unsafe { libc::sigemptyset(&mut action.sa_mask) };
-        // SAFETY: `action` is valid for the call; the old action is not asked for.
-        if unsafe { libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut()) } != 0 {
-            return Err(fail("sigaction"));
-        }
-        Ok(StopSignal { wake_read: fds[0] })
+        installed
     }
 
     /// Whether TERM has come.

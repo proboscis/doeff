@@ -8,7 +8,13 @@
 //! This module needs no Python: the sample binary (`src/bin/sample.rs`) is built with `--no-default-features`.
 
 use std::collections::BTreeMap;
-use std::fmt;
+
+mod job_vars;
+mod read;
+
+pub use job_vars::{job_vars, JobFacts};
+pub use read::{ContextError, InvalidVar};
+use read::Reader;
 
 /// The names of the variables. `COORDINATOR` and `NAME` go to every child of a worker; the others are set per started process.
 pub mod var {
@@ -65,118 +71,6 @@ pub struct WorkerContext {
 pub struct RuntimeEnvContext {
     pub declaration: String,
     pub key: Option<String>,
-}
-
-/// A variable that is present but does not have the type it should have.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InvalidVar {
-    pub name: &'static str,
-    pub value: String,
-    pub expected: &'static str,
-}
-
-/// Every variable the context lacks or holds wrongly. It is never empty.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContextError {
-    pub missing: Vec<&'static str>,
-    pub invalid: Vec<InvalidVar>,
-}
-
-impl fmt::Display for ContextError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the worker's context cannot be used")?;
-        if !self.missing.is_empty() {
-            write!(f, "; missing or empty: {}", self.missing.join(", "))?;
-        }
-        for bad in &self.invalid {
-            write!(f, "; {} = {:?} is not {}", bad.name, bad.value, bad.expected)?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for ContextError {}
-
-/// What the worker knows about one job's process when it starts it (the declaration's part and the attempt's part).
-#[derive(Debug, Clone, Copy)]
-pub struct JobFacts<'a> {
-    pub job: &'a str,
-    pub revision: &'a str,
-    pub attempt: i64,
-    pub instance: &'a str,
-    pub spec_hash: &'a str,
-    pub placement: Option<i64>,
-    pub runtime_env: Option<&'a str>,
-    pub env_key: Option<&'a str>,
-    pub task_memory_mib: Option<i64>,
-}
-
-/// What the worker writes for the process it starts from one job: the variables that come from the declaration and the attempt. The worker adds the
-/// coordinator, its own name and pid, and the Program's file (see [`WorkerContext::to_environ`]).
-pub fn job_vars(facts: JobFacts<'_>) -> BTreeMap<String, String> {
-    let mut vars = BTreeMap::new();
-    vars.insert(var::JOB.to_string(), facts.job.to_string());
-    vars.insert(var::REVISION.to_string(), facts.revision.to_string());
-    vars.insert(var::ATTEMPT.to_string(), facts.attempt.to_string());
-    vars.insert(var::INSTANCE.to_string(), facts.instance.to_string());
-    vars.insert(var::SPEC_HASH.to_string(), facts.spec_hash.to_string());
-    vars.insert(var::PLACEMENT.to_string(), facts.placement.map(|place| place.to_string()).unwrap_or_default());
-    if let Some(declaration) = facts.runtime_env.filter(|text| !text.is_empty()) {
-        vars.insert(var::RUNTIME_ENV.to_string(), declaration.to_string());
-        vars.insert(var::RUNTIME_ENV_KEY.to_string(), facts.env_key.unwrap_or("").to_string());
-    }
-    if let Some(memory) = facts.task_memory_mib {
-        vars.insert(var::TASK_MEMORY_MIB.to_string(), memory.to_string());
-    }
-    vars
-}
-
-struct Reader<'a> {
-    lookup: &'a dyn Fn(&str) -> Option<String>,
-    missing: Vec<&'static str>,
-    invalid: Vec<InvalidVar>,
-}
-
-impl Reader<'_> {
-    /// A text that must be there and not empty.
-    fn text(&mut self, name: &'static str) -> String {
-        match (self.lookup)(name).filter(|value| !value.is_empty()) {
-            Some(value) => value,
-            None => {
-                self.missing.push(name);
-                String::new()
-            }
-        }
-    }
-
-    /// A text that may be absent; the empty text counts as absent.
-    fn optional_text(&mut self, name: &'static str) -> Option<String> {
-        (self.lookup)(name).filter(|value| !value.is_empty())
-    }
-
-    /// A number that must be there.
-    fn number<T: std::str::FromStr + Default>(&mut self, name: &'static str, expected: &'static str) -> T {
-        let Some(value) = (self.lookup)(name).filter(|value| !value.is_empty()) else {
-            self.missing.push(name);
-            return T::default();
-        };
-        value.parse().unwrap_or_else(|_| {
-            self.invalid.push(InvalidVar { name, value, expected });
-            T::default()
-        })
-    }
-
-    /// A number that may be absent (absent and empty both mean none).
-    fn optional_number<T: std::str::FromStr>(&mut self, name: &'static str, expected: &'static str) -> Option<T> {
-        let value = (self.lookup)(name).filter(|value| !value.is_empty())?;
-        match value.parse() {
-            Ok(number) => Some(number),
-            Err(_) => {
-                self.invalid.push(InvalidVar { name, value, expected });
-                None
-            }
-        }
-    }
 }
 
 const COUNT: &str = "a non-negative integer";

@@ -16,7 +16,6 @@ use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFloat, PyFrozenSet, PyTuple};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::fingerprint::{CHILD_ENTRY_PLACES, LEGACY_ENTRY_PLACE};
 use crate::job_spec::JobSpec;
@@ -233,43 +232,6 @@ fn entries_of<'py>(py: Python<'py>, env: &Env) -> PyResult<Bound<'py, PyTuple>> 
         entries.push(entry_class.call((), Some(&kwargs))?);
     }
     PyTuple::new(py, entries)
-}
-
-// ---- the Program's cache file ------------------------------------------------------------------------------------------------------------
-
-/// The cache file of a packed Program, by the Program's key under the worker's Program directory.
-#[pyfunction]
-pub fn program_file<'py>(program_dir: &Bound<'py, PyAny>, sha: &str) -> PyResult<Bound<'py, PyAny>> {
-    program_dir.call_method1("__truediv__", (format!("{sha}.json"),))
-}
-
-/// The text of a cache file: what the child's entry reads, `{"blob": ..., "versions": ...}`.
-#[pyfunction]
-pub fn program_file_text<'py>(py: Python<'py>, blob: &str, versions: &Bound<'py, PyAny>) -> PyResult<String> {
-    let dict = PyDict::new(py);
-    dict.set_item("blob", blob)?;
-    dict.set_item("versions", versions)?;
-    py.import("json")?.call_method1("dumps", (dict,))?.extract()
-}
-
-/// Where a Program job's cache file is, relative to the Program directory: `<digest of the versions>/<sha>.json`. The digest is the first 16 hex digits of
-/// the sha256 of the compact JSON of the ordered `[name, version]` pairs, so the same Program declared at another version is another file.
-#[pyfunction]
-pub fn spec_program_name(spec: &Bound<'_, JobSpec>) -> PyResult<String> {
-    let s = spec.get();
-    let program = s.program.as_deref().ok_or_else(|| PyValueError::new_err("the job has no Program"))?;
-    let versions = s.versions.as_ref().ok_or_else(|| PyValueError::new_err("the Program job has no versions"))?;
-    let pairs: Vec<Value> = versions.iter().map(|(k, v)| Value::Array(vec![Value::String(k.clone()), Value::String(v.clone())])).collect();
-    let canonical = serde_json::to_string(&Value::Array(pairs)).map_err(|error| PyValueError::new_err(error.to_string()))?;
-    let digest = Sha256::digest(canonical.as_bytes());
-    let hex: String = digest.iter().take(8).map(|byte| format!("{byte:02x}")).collect();
-    Ok(format!("{hex}/{program}.json"))
-}
-
-/// The path of a Program job's cache file under the worker's Program directory.
-#[pyfunction]
-pub fn spec_program_file<'py>(program_dir: &Bound<'py, PyAny>, spec: &Bound<'py, JobSpec>) -> PyResult<Bound<'py, PyAny>> {
-    program_dir.call_method1("__truediv__", (spec_program_name(spec)?,))
 }
 
 // ---- decisions about a spec --------------------------------------------------------------------------------------------------------------
@@ -655,29 +617,6 @@ pub fn job_launch<'py>(
         entry_args: entry_args.into_any().unbind(),
         entry_env: PyTuple::empty(py).into_any().unbind(),
     })
-}
-
-/// What a child of a worker reads from its environment, as the typed reader reads it ([`crate::context::WorkerContext`]), as a dict. A variable that
-/// is missing or has the wrong type raises `ValueError` naming every such variable; nothing is defaulted.
-#[pyfunction]
-pub fn worker_context_of_environ<'py>(py: Python<'py>, environ: BTreeMap<String, String>) -> PyResult<Bound<'py, PyDict>> {
-    let context = crate::context::WorkerContext::from_lookup(&|name| environ.get(name).cloned())
-        .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    let out = PyDict::new(py);
-    out.set_item("coordinator", context.coordinator)?;
-    out.set_item("worker", context.worker)?;
-    out.set_item("job", context.job)?;
-    out.set_item("revision", context.revision)?;
-    out.set_item("attempt", context.attempt)?;
-    out.set_item("instance", context.instance)?;
-    out.set_item("spec_hash", context.spec_hash)?;
-    out.set_item("placement", context.placement)?;
-    out.set_item("worker_pid", context.worker_pid)?;
-    out.set_item("program", context.program)?;
-    out.set_item("runtime_env", context.runtime_env.as_ref().map(|env| env.declaration.as_str()))?;
-    out.set_item("runtime_env_key", context.runtime_env.as_ref().and_then(|env| env.key.as_deref()))?;
-    out.set_item("task_memory_mib", context.task_memory_mib)?;
-    Ok(out)
 }
 
 /// The constants the worker reads, as Python values (a frozenset of the allowed names, the prefixes as a tuple).

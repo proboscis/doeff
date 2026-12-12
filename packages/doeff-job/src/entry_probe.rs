@@ -1,5 +1,6 @@
-//! Which jobs the worker probes at their entry before it starts them, and when the probe refuses them without running it.
+//! The decision of which jobs the worker probes at their entry before it starts them.
 //!
+//! The same module holds the reasons the probe refuses a probed job without running it.
 //! The entry probe (`ProbeEntry`) asks "can the worker's environment import this tree's entry module?". Only a service job of the Program form has such a
 //! module: its `args` start with `service` and it runs `job_entry`. A job that declares a Rust executable (`binary`) has no entry module, so there is
 //! nothing to import and it is never probed — even when its `args` happen to start with `service`. A `once` job (a task) and a bare entry are not probed.
@@ -23,22 +24,29 @@ pub fn probed_of(once: bool, declares_binary: bool, args: &[String]) -> bool {
     !once && !declares_binary && args.first().is_some_and(|first| first == "service")
 }
 
-/// Why a probed job is refused before the probe runs (`None` when it is let through). An old coordinator's reply carries the old service form, which an
-/// import-only probe would pass and the child's argument parser would then reject over and over, so the probe stage refuses it with the reason. A job
-/// that is not probed is never refused here.
-#[must_use]
-pub fn probe_refusal_of(probed: bool, args: &[String], program: Option<&str>) -> Option<String> {
-    if !probed {
-        return None;
-    }
+/// The reason a job that carries the old service form is refused (`None` when it carries none of its flags). An old coordinator's reply carries that form,
+/// which an import-only probe would pass and the child's argument parser would then reject over and over.
+fn old_form_refusal_of(args: &[String]) -> Option<String> {
     let old: Vec<&str> = OLD_SERVICE_FLAGS.iter().copied().filter(|flag| args.iter().any(|arg| arg == flag)).collect();
-    if !old.is_empty() {
-        return Some(format!("旧い service の spec の引数 {} は受け付けない — Program の job(service --identity と詰めた Program)で宣言し直す", old.join("・")));
-    }
-    if program.map_or(true, str::is_empty) {
-        return Some("service の spec に詰めた Program の置き場のキー(program)が無い — Program の job で宣言し直す".to_string());
-    }
-    None
+    (!old.is_empty()).then(|| format!("旧い service の spec の引数 {} は受け付けない — Program の job(service --identity と詰めた Program)で宣言し直す", old.join("・")))
+}
+
+/// The reason a service job with no packed Program key is refused (`None` when the key is there).
+fn missing_program_refusal_of(program: &str) -> Option<String> {
+    program.is_empty().then(|| "service の spec に詰めた Program の置き場のキー(program)が無い — Program の job で宣言し直す".to_string())
+}
+
+/// Why a probed job is refused before the probe runs (`None` when it is let through). The caller asks only about a job it probes: a binary row or a task is
+/// outside the probe and is never refused by it. An empty `program` is a missing key.
+#[must_use]
+pub fn probe_refusal_of(args: &[String], program: &str) -> Option<String> {
+    old_form_refusal_of(args).or_else(|| missing_program_refusal_of(program))
+}
+
+/// Why a job with these parts is refused by the probe stage (`None` when it is not probed or is let through).
+#[must_use]
+pub fn row_refusal_of(once: bool, declares_binary: bool, args: &[String], program: &str) -> Option<String> {
+    probed_of(once, declares_binary, args).then(|| probe_refusal_of(args, program)).flatten()
 }
 
 /// [`probed_of`] for a [`JobSpec`].
@@ -48,16 +56,16 @@ pub fn probed_job(spec: &JobSpec) -> bool {
     probed_of(spec.once, spec.binary.is_some(), &spec.args)
 }
 
-/// [`probe_refusal_of`] for a [`JobSpec`].
+/// [`row_refusal_of`] for a [`JobSpec`].
 #[pyfunction]
 #[must_use]
 pub fn probe_refusal(spec: &JobSpec) -> Option<String> {
-    probe_refusal_of(probed_of(spec.once, spec.binary.is_some(), &spec.args), &spec.args, spec.program.as_deref())
+    row_refusal_of(spec.once, spec.binary.is_some(), &spec.args, spec.program.as_deref().unwrap_or(""))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{probe_refusal_of, probed_of, PROBE_ARGS};
+    use super::{probe_refusal_of, probed_of, row_refusal_of, PROBE_ARGS};
 
     fn args(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| (*part).to_string()).collect()
@@ -88,26 +96,27 @@ mod tests {
     #[test]
     fn the_probe_refuses_the_old_service_form_and_names_every_old_flag_it_carries() {
         let old = args(&["service", "--factory", "m.f:program", "--env", "m.e:handlers", "--config", "{}"]);
-        let reason = probe_refusal_of(true, &old, Some("p")).unwrap();
+        let reason = probe_refusal_of(&old, "p").unwrap();
         assert!(reason.contains("--factory・--env・--config"), "{reason}");
     }
 
     #[test]
-    fn the_probe_refuses_a_service_row_with_no_program_key_whether_it_is_missing_or_empty() {
+    fn the_probe_refuses_a_service_row_with_no_program_key() {
         let service = args(&["service", "--identity", "x"]);
-        assert!(probe_refusal_of(true, &service, None).unwrap().contains("置き場のキー"));
-        assert!(probe_refusal_of(true, &service, Some("")).unwrap().contains("置き場のキー"));
+        assert!(probe_refusal_of(&service, "").unwrap().contains("置き場のキー"));
     }
 
     #[test]
     fn the_probe_lets_a_current_service_row_through() {
-        assert_eq!(probe_refusal_of(true, &args(&["service", "--identity", "x"]), Some("abc")), None);
+        assert_eq!(probe_refusal_of(&args(&["service", "--identity", "x"]), "abc"), None);
     }
 
     #[test]
     fn a_row_that_is_not_probed_is_never_refused_by_the_probe() {
         let old = args(&["service", "--factory", "m.f:program"]);
-        assert_eq!(probe_refusal_of(false, &old, None), None, "a binary row or a task is outside the probe");
+        assert_eq!(row_refusal_of(false, true, &old, ""), None, "a binary row is outside the probe");
+        assert_eq!(row_refusal_of(true, false, &old, ""), None, "a task is outside the probe");
+        assert!(row_refusal_of(false, false, &old, "").is_some());
     }
 
     #[test]

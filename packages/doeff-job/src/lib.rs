@@ -13,17 +13,25 @@ pub mod stop;
 #[cfg(feature = "python")]
 pub mod declaration;
 #[cfg(feature = "python")]
+pub mod context_dict;
+#[cfg(feature = "python")]
 pub mod entry_probe;
 #[cfg(feature = "python")]
 pub mod job_spec;
 #[cfg(feature = "python")]
 pub mod launch;
 #[cfg(feature = "python")]
+pub mod program_blob;
+#[cfg(feature = "python")]
+pub mod program_cache;
+#[cfg(feature = "python")]
 pub mod pyjson;
 #[cfg(feature = "python")]
 pub mod runtime_env;
 #[cfg(feature = "python")]
 pub mod service_build;
+#[cfg(feature = "python")]
+pub mod sim_host;
 #[cfg(feature = "python")]
 pub mod wire;
 
@@ -61,8 +69,8 @@ fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(declaration::spec_of_declaration, m)?)?;
     m.add_function(wrap_pyfunction!(declaration::program_row_refusal, m)?)?;
     m.add_function(wrap_pyfunction!(declaration::binary_row_refusal, m)?)?;
-    m.add_function(wrap_pyfunction!(declaration::sim_start_refusal, m)?)?;
-    m.add_function(wrap_pyfunction!(declaration::sim_program_path, m)?)?;
+    m.add_function(wrap_pyfunction!(sim_host::sim_start_refusal, m)?)?;
+    m.add_function(wrap_pyfunction!(program_cache::sim_program_path, m)?)?;
     m.add_function(wrap_pyfunction!(entry_probe::probed_job, m)?)?;
     m.add_function(wrap_pyfunction!(entry_probe::probe_refusal, m)?)?;
     m.add("PROBE_ARGS", PyTuple::new(m.py(), entry_probe::PROBE_ARGS)?)?;
@@ -87,14 +95,14 @@ fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(launch::uv_run_environ, m)?)?;
     m.add_function(wrap_pyfunction!(launch::child_environment, m)?)?;
     m.add_function(wrap_pyfunction!(launch::child_environ_names, m)?)?;
-    m.add_function(wrap_pyfunction!(launch::program_file, m)?)?;
-    m.add_function(wrap_pyfunction!(launch::program_file_text, m)?)?;
-    m.add_function(wrap_pyfunction!(launch::spec_program_name, m)?)?;
-    m.add_function(wrap_pyfunction!(launch::spec_program_file, m)?)?;
+    m.add_function(wrap_pyfunction!(program_cache::program_file, m)?)?;
+    m.add_function(wrap_pyfunction!(program_blob::program_file_text, m)?)?;
+    m.add_function(wrap_pyfunction!(program_cache::spec_program_name, m)?)?;
+    m.add_function(wrap_pyfunction!(program_cache::spec_program_file, m)?)?;
     m.add_function(wrap_pyfunction!(launch::outlives_worker, m)?)?;
     m.add_function(wrap_pyfunction!(launch::orphan_seconds_of, m)?)?;
     m.add_function(wrap_pyfunction!(launch::process_context_environ, m)?)?;
-    m.add_function(wrap_pyfunction!(launch::worker_context_of_environ, m)?)?;
+    m.add_function(wrap_pyfunction!(context_dict::worker_context_of_environ, m)?)?;
     m.add_function(wrap_pyfunction!(launch::shim_argv, m)?)?;
     m.add_function(wrap_pyfunction!(launch::job_launch, m)?)?;
     m.add_function(wrap_pyfunction!(launch::launch_refusal, m)?)?;

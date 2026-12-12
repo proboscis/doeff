@@ -5,22 +5,22 @@
 //! worker does not stop it at the lifetime limit. The lease expires by itself, so a process that stops or hangs loses it and the limit applies again.
 //!
 //! The lease is the coordinator's `POST /leases/<name>` with `{"op": claim|renew|release|drop, "token", "permits", "ttlMs"}`; its answer is
-//! `{"ok", "reason", "ttlMs", "dropped"}` (all four fields). The coordinator judges with its own clock. This module speaks plain HTTP/1.1 over `std`
-//! (the coordinator is inside the cluster: no TLS, no async runtime — the same choice as the watcher's registry client).
+//! `{"ok", "reason", "ttlMs", "dropped"}` (all four fields). The coordinator judges with its own clock. The requests are plain HTTP/1.1 over `std`
+//! ([`wire`]: the coordinator is inside the cluster, so no TLS and no async runtime — the same choice as the watcher's registry client).
 //!
 //! [`RetirementHold`] is a guard: it renews the lease every third of its time-to-live on its own thread and releases it when it is dropped. It never
 //! pretends: when the coordinator says the lease is lost, or when no renewal got through before the time-to-live ended, [`RetirementHold::is_held`]
 //! is false.
 
 use std::fmt;
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Value};
+
+mod hold;
+mod wire;
+
+pub use hold::RetirementHold;
 
 /// The lease's name.
 pub const RETIREMENT_HOLD: &str = "retirement-hold";
@@ -30,20 +30,6 @@ pub const RETIREMENT_HOLD_PERMITS: u32 = 1024;
 pub const DEFAULT_TTL: Duration = Duration::from_secs(15);
 /// The longest time-to-live the coordinator accepts for one claim or renewal.
 pub const MAX_TTL: Duration = Duration::from_secs(600);
-/// How long one request may take (connect, write and read each).
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// The largest answer that is read.
-const ANSWER_LIMIT: u64 = 1 << 20;
-
-/// The holder's name: `<job>/<instance>` (the worker drops a process's leases by this prefix when the process ends).
-pub fn holder(job: &str, instance: &str) -> String {
-    format!("{job}/{instance}")
-}
-
-/// The first token of a holder (`<holder>/1`).
-pub fn first_token(holder: &str) -> String {
-    format!("{holder}/1")
-}
 
 /// What a lease request can ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +41,7 @@ pub enum LeaseOp {
 }
 
 impl LeaseOp {
+    /// The word the coordinator knows the operation by.
     fn word(self) -> &'static str {
         match self {
             LeaseOp::Claim => "claim",
@@ -91,7 +78,15 @@ pub enum LeaseError {
     Refused { op: &'static str, reason: String },
 }
 
+impl LeaseError {
+    /// The refusal of `op` that the coordinator's `answer` (with `ok` false) stands for.
+    fn refusal_of(op: LeaseOp, answer: LeaseAnswer) -> LeaseError {
+        LeaseError::Refused { op: op.word(), reason: answer.reason.unwrap_or_default() }
+    }
+}
+
 impl fmt::Display for LeaseError {
+    /// The sentence that names what went wrong with the lease request.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LeaseError::Url(url) => write!(f, "the coordinator's URL {url:?} is not http://<host>[:<port>]"),
@@ -147,18 +142,19 @@ impl LeaseClient {
     pub fn request(&self, name: &str, op: LeaseOp, token: &str, permits: u32, ttl: Duration) -> Result<LeaseAnswer, LeaseError> {
         let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
         let body = json!({"op": op.word(), "token": token, "permits": permits, "ttlMs": ttl_ms}).to_string();
-        let (code, answer) = self.post(&format!("/leases/{}", url_quote(name)), &body)?;
+        let (code, answer) = wire::post_lease(&self.host, self.port, name, &body)?;
         if !(200..300).contains(&code) {
             return Err(LeaseError::Status { code, body: answer.chars().take(300).collect() });
         }
         read_answer(&answer)
     }
 
-    /// Takes the retirement hold for `holder`'s first token.
-    pub fn claim(&self, holder: &str, ttl: Duration) -> Result<(), LeaseError> {
-        self.checked(LeaseOp::Claim, &first_token(holder), ttl)
+    /// Takes the retirement hold for `token`.
+    pub fn claim(&self, token: &str, ttl: Duration) -> Result<(), LeaseError> {
+        self.checked(LeaseOp::Claim, token, ttl)
     }
 
+    /// One request on the retirement hold that is refused at once when the time-to-live is out of range and is an error when the coordinator says no.
     fn checked(&self, op: LeaseOp, token: &str, ttl: Duration) -> Result<(), LeaseError> {
         if ttl.is_zero() || ttl > MAX_TTL {
             return Err(LeaseError::Ttl(ttl));
@@ -167,95 +163,12 @@ impl LeaseClient {
         if answer.ok {
             Ok(())
         } else {
-            Err(LeaseError::Refused { op: op.word(), reason: answer.reason.unwrap_or_default() })
+            Err(LeaseError::refusal_of(op, answer))
         }
-    }
-
-    fn post(&self, path: &str, body: &str) -> Result<(u16, String), LeaseError> {
-        let transport = |what: String| LeaseError::Transport(what);
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
-        let addresses = (self.host.as_str(), self.port).to_socket_addrs().map_err(|e| transport(format!("{}:{}: {e}", self.host, self.port)))?;
-        let mut stream = None;
-        let mut last = String::from("no address");
-        for address in addresses {
-            let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
-            match TcpStream::connect_timeout(&address, left) {
-                Ok(connected) => {
-                    stream = Some(connected);
-                    break;
-                }
-                Err(error) => last = format!("{address}: {error}"),
-            }
-        }
-        let mut stream = stream.ok_or_else(|| transport(last))?;
-        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).map_err(|e| transport(e.to_string()))?;
-        stream.set_write_timeout(Some(REQUEST_TIMEOUT)).map_err(|e| transport(e.to_string()))?;
-        let request = format!(
-            "POST {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            self.host,
-            self.port,
-            body.len()
-        );
-        stream.write_all(request.as_bytes()).map_err(|e| transport(format!("write: {e}")))?;
-        let mut raw = Vec::new();
-        stream.take(ANSWER_LIMIT).read_to_end(&mut raw).map_err(|e| transport(format!("read: {e}")))?;
-        read_http(&raw)
     }
 }
 
-/// Percent-encodes a path segment (everything but unreserved characters).
-fn url_quote(text: &str) -> String {
-    text.bytes()
-        .map(|byte| if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) { char::from(byte).to_string() } else { format!("%{byte:02X}") })
-        .collect()
-}
-
-/// Splits an HTTP/1.x answer into its status and body (`Content-Length` and chunked bodies; otherwise everything after the head).
-fn read_http(raw: &[u8]) -> Result<(u16, String), LeaseError> {
-    let malformed = |what: &str| LeaseError::Transport(format!("the answer is not HTTP/1.x: {what}"));
-    let split = raw.windows(4).position(|window| window == b"\r\n\r\n").ok_or_else(|| malformed("no end of head"))?;
-    let head = String::from_utf8_lossy(&raw[..split]);
-    let mut lines = head.split("\r\n");
-    let status = lines.next().unwrap_or_default();
-    let mut words = status.split(' ');
-    let code = match (words.next(), words.next().map(str::parse::<u16>)) {
-        (Some(version), Some(Ok(code))) if version.starts_with("HTTP/1.") => code,
-        _ => return Err(malformed(status)),
-    };
-    let mut length = None;
-    let mut chunked = false;
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            match name.trim().to_ascii_lowercase().as_str() {
-                "content-length" => length = value.trim().parse::<usize>().ok(),
-                "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
-                _ => {}
-            }
-        }
-    }
-    let body = &raw[split + 4..];
-    let body = if chunked {
-        unchunked(body).ok_or_else(|| malformed("chunked body"))?
-    } else {
-        length.map_or(body, |length| &body[..length.min(body.len())]).to_vec()
-    };
-    Ok((code, String::from_utf8_lossy(&body).into_owned()))
-}
-
-fn unchunked(mut rest: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let end = rest.windows(2).position(|window| window == b"\r\n")?;
-        let size = usize::from_str_radix(std::str::from_utf8(&rest[..end]).ok()?.split(';').next()?.trim(), 16).ok()?;
-        rest = &rest[end + 2..];
-        if size == 0 {
-            return Some(out);
-        }
-        out.extend_from_slice(rest.get(..size)?);
-        rest = rest.get(size + 2..)?;
-    }
-}
-
+/// The four-field answer read from the body of a response.
 fn read_answer(text: &str) -> Result<LeaseAnswer, LeaseError> {
     let malformed = |what: String| LeaseError::Malformed(format!("{what} in {text:?}"));
     let value: Value = serde_json::from_str(text).map_err(|e| malformed(e.to_string()))?;
@@ -269,97 +182,12 @@ fn read_answer(text: &str) -> Result<LeaseAnswer, LeaseError> {
     Ok(LeaseAnswer { ok, reason, ttl_ms: number("ttlMs")?, dropped: number("dropped")? })
 }
 
-struct HoldState {
-    client: LeaseClient,
-    token: String,
-    ttl: Duration,
-    lost: AtomicBool,
-    stopped: Mutex<bool>,
-    wake: Condvar,
-}
-
-/// A held retirement lease. It is renewed in the background and released when the guard is dropped (or by [`RetirementHold::release`]).
-pub struct RetirementHold {
-    state: Arc<HoldState>,
-    renewing: Option<JoinHandle<()>>,
-}
-
-impl RetirementHold {
-    /// Takes the lease for `holder` (`<job>/<instance>`) and starts renewing it every third of `ttl`. A refusal is an error: it is never retried here.
-    pub fn acquire(client: LeaseClient, holder: &str, ttl: Duration) -> Result<RetirementHold, LeaseError> {
-        let token = first_token(holder);
-        client.checked(LeaseOp::Claim, &token, ttl)?;
-        let state = Arc::new(HoldState { client, token, ttl, lost: AtomicBool::new(false), stopped: Mutex::new(false), wake: Condvar::new() });
-        let background = Arc::clone(&state);
-        let renewing = std::thread::Builder::new()
-            .name("retirement-hold".to_string())
-            .spawn(move || renew_until_stopped(&background))
-            .map_err(|error| LeaseError::Transport(format!("starting the renewing thread: {error}")))?;
-        Ok(RetirementHold { state, renewing: Some(renewing) })
-    }
-
-    /// Whether the lease is still held as far as this process knows: false once the coordinator said it was lost, or once the time-to-live ended
-    /// without a renewal getting through.
-    pub fn is_held(&self) -> bool {
-        !self.state.lost.load(Ordering::SeqCst)
-    }
-
-    /// Releases the lease now and says whether the coordinator took it back (a hold that is dropped releases too, but cannot say).
-    pub fn release(mut self) -> Result<(), LeaseError> {
-        self.finish()
-    }
-
-    fn finish(&mut self) -> Result<(), LeaseError> {
-        let Some(renewing) = self.renewing.take() else { return Ok(()) };
-        *self.state.stopped.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        self.state.wake.notify_all();
-        let _ = renewing.join();
-        let state = &self.state;
-        let answer = state.client.request(RETIREMENT_HOLD, LeaseOp::Release, &state.token, RETIREMENT_HOLD_PERMITS, Duration::ZERO)?;
-        if answer.ok {
-            Ok(())
-        } else {
-            Err(LeaseError::Refused { op: LeaseOp::Release.word(), reason: answer.reason.unwrap_or_default() })
-        }
-    }
-}
-
-impl Drop for RetirementHold {
-    fn drop(&mut self) {
-        // A failed release is not lost work: the lease ends at its time-to-live by itself.
-        let _ = self.finish();
-    }
-}
-
-fn renew_until_stopped(state: &HoldState) {
-    let every = state.ttl / 3;
-    let mut last_ok = Instant::now();
-    loop {
-        let stopped = state.stopped.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (stopped, _) = state.wake.wait_timeout_while(stopped, every, |stopped| !*stopped).unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *stopped {
-            return;
-        }
-        drop(stopped);
-        match state.client.request(RETIREMENT_HOLD, LeaseOp::Renew, &state.token, RETIREMENT_HOLD_PERMITS, state.ttl) {
-            Ok(answer) if answer.ok => last_ok = Instant::now(),
-            Ok(_) => {
-                state.lost.store(true, Ordering::SeqCst);
-                return;
-            }
-            Err(_) if last_ok.elapsed() >= state.ttl => {
-                state.lost.store(true, Ordering::SeqCst);
-                return;
-            }
-            Err(_) => {}
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::hold::{first_token, holder};
     use super::*;
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::time::Instant;
     use std::net::TcpListener;
     use std::sync::mpsc::{channel, Receiver};
 
@@ -422,7 +250,7 @@ mod tests {
     fn a_claim_is_a_post_to_the_lease_with_the_four_fields() {
         let (url, seen) = coordinator(|_, _| http("200 OK", OK));
         let client = LeaseClient::new(&url).unwrap();
-        client.claim("job/1-a", Duration::from_secs(15)).unwrap();
+        client.claim("job/1-a/1", Duration::from_secs(15)).unwrap();
         let (line, body) = seen.recv().unwrap();
         assert_eq!(line, "POST /leases/retirement-hold HTTP/1.1");
         assert_eq!(body, json!({"op": "claim", "token": "job/1-a/1", "permits": 1024, "ttlMs": 15000}));
@@ -443,7 +271,7 @@ mod tests {
     fn a_no_from_the_coordinator_is_an_answer_and_a_refusal_for_a_claim() {
         let (url, _seen) = coordinator(|_, _| http("200 OK", r#"{"ok":false,"reason":"no room","ttlMs":15000,"dropped":0}"#));
         let client = LeaseClient::new(&url).unwrap();
-        assert_eq!(client.claim("job/1-a", DEFAULT_TTL), Err(LeaseError::Refused { op: "claim", reason: "no room".to_string() }));
+        assert_eq!(client.claim("job/1-a/1", DEFAULT_TTL), Err(LeaseError::Refused { op: "claim", reason: "no room".to_string() }));
     }
 
     #[test]
@@ -466,21 +294,21 @@ mod tests {
     fn a_coordinator_that_is_not_there_is_a_transport_error() {
         let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let client = LeaseClient::new(&format!("http://{free}")).unwrap();
-        assert!(matches!(client.claim("job/1-a", DEFAULT_TTL), Err(LeaseError::Transport(_))));
+        assert!(matches!(client.claim("job/1-a/1", DEFAULT_TTL), Err(LeaseError::Transport(_))));
     }
 
     #[test]
     fn a_time_to_live_the_coordinator_would_refuse_is_refused_before_a_request_is_sent() {
         let client = LeaseClient::new("http://127.0.0.1:1").unwrap();
         for ttl in [Duration::ZERO, MAX_TTL + Duration::from_millis(1)] {
-            assert_eq!(client.claim("job/1-a", ttl), Err(LeaseError::Ttl(ttl)));
+            assert_eq!(client.claim("job/1-a/1", ttl), Err(LeaseError::Ttl(ttl)));
         }
     }
 
     #[test]
     fn a_hold_renews_every_third_of_its_time_to_live_and_releases_when_dropped() {
         let (url, seen) = coordinator(|_, _| http("200 OK", OK));
-        let hold = RetirementHold::acquire(LeaseClient::new(&url).unwrap(), "job/1-a", Duration::from_millis(300)).unwrap();
+        let hold = RetirementHold::acquire(LeaseClient::new(&url).unwrap(), "job", "1-a", Duration::from_millis(300)).unwrap();
         std::thread::sleep(Duration::from_millis(450));
         assert!(hold.is_held());
         drop(hold);
@@ -494,14 +322,14 @@ mod tests {
     #[test]
     fn an_explicit_release_says_whether_the_coordinator_took_it_back() {
         let (url, _seen) = coordinator(|index, _| if index < 1 { http("200 OK", OK) } else { http("200 OK", r#"{"ok":false,"reason":"lost","ttlMs":0,"dropped":0}"#) });
-        let hold = RetirementHold::acquire(LeaseClient::new(&url).unwrap(), "job/1-a", Duration::from_secs(30)).unwrap();
+        let hold = RetirementHold::acquire(LeaseClient::new(&url).unwrap(), "job", "1-a", Duration::from_secs(30)).unwrap();
         assert_eq!(hold.release(), Err(LeaseError::Refused { op: "release", reason: "lost".to_string() }));
     }
 
     #[test]
     fn a_hold_the_coordinator_says_is_lost_is_not_held_any_more() {
         let (url, _seen) = coordinator(|index, _| if index == 0 { http("200 OK", OK) } else { http("200 OK", r#"{"ok":false,"reason":"lost","ttlMs":300,"dropped":0}"#) });
-        let hold = RetirementHold::acquire(LeaseClient::new(&url).unwrap(), "job/1-a", Duration::from_millis(150)).unwrap();
+        let hold = RetirementHold::acquire(LeaseClient::new(&url).unwrap(), "job", "1-a", Duration::from_millis(150)).unwrap();
         let until = Instant::now() + Duration::from_secs(5);
         while hold.is_held() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
@@ -531,7 +359,7 @@ mod tests {
             reader.read_exact(&mut vec![0; length]).unwrap();
             stream.write_all(http("200 OK", OK).as_bytes()).unwrap();
         });
-        let hold = RetirementHold::acquire(LeaseClient::new(&url).unwrap(), "job/1-a", Duration::from_millis(300)).unwrap();
+        let hold = RetirementHold::acquire(LeaseClient::new(&url).unwrap(), "job", "1-a", Duration::from_millis(300)).unwrap();
         serving.join().unwrap();
         let until = Instant::now() + Duration::from_secs(10);
         while hold.is_held() && Instant::now() < until {

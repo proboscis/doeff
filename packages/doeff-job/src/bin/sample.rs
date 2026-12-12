@@ -1,6 +1,6 @@
-//! A sample of a job that is a Rust binary: it reads the context its worker gave it, with types, and shows what the worker's rules ask of such a job.
+//! A sample of a job that is a Rust binary, which reads the context its worker gave it with types.
 //!
-//! It needs no Python (`cargo build --no-default-features --bin doeff-job-sample`). A job that declares a `binary` is started by `doeff-watch --fetch`, which
+//! It shows what the worker's rules ask of such a job. It needs no Python (`cargo build --no-default-features --bin doeff-job-sample`). A job that declares a `binary` is started by `doeff-watch --fetch`, which
 //! puts the worker's variables (`DOEFF_WORKER_*`) in the environment; this binary is what a contract test of such a job starts.
 //!
 //! - It prints one line of JSON on stdout (the context it read) and ends with 0.
@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use doeff_job::context::WorkerContext;
-use doeff_job::lease::{holder, LeaseClient, RetirementHold, DEFAULT_TTL};
+use doeff_job::lease::{LeaseClient, RetirementHold, DEFAULT_TTL};
 use doeff_job::notice::{Notices, Retirement};
 use doeff_job::stop::StopSignal;
 
@@ -33,18 +33,21 @@ const ARGUMENTS_REFUSED: u8 = 64;
 /// How often the loop looks at the stop signal and the notices.
 const TICK: Duration = Duration::from_millis(25);
 
+/// How long the job stays running after it has printed its context.
 enum Stay {
     No,
     For(Duration),
     Forever,
 }
 
+/// What the command line asked for.
 struct Options {
     exit: u8,
     stay: Stay,
     hold_on_retire: Option<Duration>,
 }
 
+/// The number of seconds a flag was given, as a duration (a finite number that is not negative).
 fn seconds(flag: &str, text: &str) -> Result<Duration, String> {
     text.parse::<f64>()
         .ok()
@@ -53,6 +56,7 @@ fn seconds(flag: &str, text: &str) -> Result<Duration, String> {
         .ok_or_else(|| format!("{flag} {text:?} is not a number of seconds"))
 }
 
+/// The command line read into [`Options`], refusing with the reason a flag that is unknown, lacks its value or is out of range.
 fn options(args: &[String]) -> Result<Options, String> {
     let mut options = Options { exit: 0, stay: Stay::No, hold_on_retire: None };
     let mut rest = args.iter();
@@ -75,14 +79,17 @@ fn options(args: &[String]) -> Result<Options, String> {
     Ok(options)
 }
 
+/// The text as a JSON string.
 fn json_text(text: &str) -> String {
     serde_json::Value::String(text.to_string()).to_string()
 }
 
+/// The text as a JSON string, or `null` when there is none.
 fn optional(text: Option<&str>) -> String {
     text.map_or_else(|| "null".to_string(), json_text)
 }
 
+/// The one line of JSON that shows the context.
 fn line(context: &WorkerContext) -> String {
     let number = |value: Option<i64>| value.map_or_else(|| "null".to_string(), |n| n.to_string());
     let (env, env_key) = match &context.runtime_env {
@@ -107,7 +114,7 @@ fn line(context: &WorkerContext) -> String {
     )
 }
 
-/// What the job does while it stays: reads the notices, holds the lease when asked, and ends on TERM, on its own time, or when the hold is over.
+/// The loop a job runs while it stays, until TERM, its own time or the end of its hold. It reads the notices and takes the lease when it is asked to.
 fn stay(options: &Options, context: &WorkerContext, stop: &StopSignal, notices: &Notices) -> ExitCode {
     let until = match options.stay {
         Stay::For(time) => Some(Instant::now() + time),
@@ -119,7 +126,8 @@ fn stay(options: &Options, context: &WorkerContext, stop: &StopSignal, notices: 
         if stop.is_set() {
             let after_ms = stop.since_signal().map_or(0, |since| since.as_millis());
             println!("{}", serde_json::json!({"stop": "term", "after_ms": after_ms}));
-            return ExitCode::from(0); // a hold that is dropped here is released
+            drop(hold); // a hold that is dropped is released
+            return ExitCode::from(0);
         }
         if until.is_some_and(|until| Instant::now() >= until) {
             return ExitCode::from(options.exit);
@@ -153,7 +161,7 @@ fn stay(options: &Options, context: &WorkerContext, stop: &StopSignal, notices: 
                 println!("{}", serde_json::json!({"notice": notice.word()}));
                 if let (Retirement::Retired, Some(keep), None) = (notice, options.hold_on_retire, &hold) {
                     let taken = LeaseClient::new(&context.coordinator)
-                        .and_then(|client| RetirementHold::acquire(client, &holder(&context.job, &context.instance), DEFAULT_TTL));
+                        .and_then(|client| RetirementHold::acquire(client, &context.job, &context.instance, DEFAULT_TTL));
                     match taken {
                         Ok(held) => {
                             println!("{}", serde_json::json!({"hold": "claimed"}));
@@ -170,6 +178,7 @@ fn stay(options: &Options, context: &WorkerContext, stop: &StopSignal, notices: 
     }
 }
 
+/// The sample's whole run, from its arguments to its exit code.
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let options = match options(&args) {

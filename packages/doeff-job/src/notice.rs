@@ -60,6 +60,7 @@ pub enum NoticeError {
 }
 
 impl fmt::Display for NoticeError {
+    /// The sentence that says why the notice pipe cannot be used.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             NoticeError::BadVariable { name, value } => write!(f, "{name} = {value:?} is not <fd>:<inode> (two decimal numbers)"),
@@ -127,8 +128,8 @@ impl Notices {
         Notices::from_lookup(NOTICE_ENV, &|name| std::env::var(name).ok())
     }
 
-    /// Reads the variable `name` through `lookup`: absent = no pipe; present but unreadable = an error that names it; present and the fd is that pipe =
-    /// a thread reads its lines.
+    /// Reads the notice pipe that the variable `name` names, through `lookup`. An absent variable means no pipe, and one that is present but unreadable is
+    /// an error that names it. When the fd is that pipe, a thread reads its lines.
     pub fn from_lookup(name: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Notices, NoticeError> {
         let (sender, receiver) = channel();
         let notices = Notices { receiver, _keep: sender.clone() };
