@@ -502,8 +502,17 @@ pub enum EnvRoot {
 }
 
 impl EnvRoot {
+    /// A runtime environment with content declares a root; an empty or missing one does not.
     fn of(runtime_env: Option<&str>) -> Self {
         runtime_env.filter(|text| !text.is_empty()).map_or(Self::Absent, |_| Self::Declared)
+    }
+
+    /// A binary job runs without an environment root, so a declared one refuses it.
+    fn permits_binary(self) -> Result<(), LaunchRefusal> {
+        match self {
+            Self::Absent => Ok(()),
+            Self::Declared => Err(LaunchRefusal::EnvRootAlso),
+        }
     }
 }
 
@@ -535,8 +544,9 @@ pub struct BinaryPlace<'a> {
 /// The place a binary job starts from, or the first refusal. The one definition of the three refusals: [`job_launch`] raises it as a `ValueError` and
 /// the host asks it through [`launch_refusal`] before any child process is made.
 pub fn binary_place<'a>(root: EnvRoot, native_watch: Option<&'a str>, binaries_dir: Option<&'a str>) -> Result<BinaryPlace<'a>, LaunchRefusal> {
-    (root == EnvRoot::Absent).then_some(()).ok_or(LaunchRefusal::EnvRootAlso)?;
-    Ok(BinaryPlace { native_watch: native_watch.ok_or(LaunchRefusal::NoNativeWatcher)?, binaries_dir: binaries_dir.ok_or(LaunchRefusal::NoBinariesDir)? })
+    root.permits_binary()
+        .and_then(|()| native_watch.ok_or(LaunchRefusal::NoNativeWatcher))
+        .and_then(|native_watch| binaries_dir.ok_or(LaunchRefusal::NoBinariesDir).map(|binaries_dir| BinaryPlace { native_watch, binaries_dir }))
 }
 
 /// The refusal text for a job spec, as the host asks it before it starts the job (`None` = it can start).
