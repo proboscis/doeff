@@ -5,7 +5,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -56,13 +56,19 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn run(address: &str, digest: &str, store: &Path, job_words: &[&str]) -> Output {
-    Command::new(WATCH)
+    // Keep stdin open like a live worker: doeff-watch treats EOF on stdin as the worker vanishing and stops the job.
+    let mut child = Command::new(WATCH)
         .args(["2", "--fetch", &format!("{address}/jobs@sha256:{digest}"), "--binaries-dir"])
         .arg(store)
         .arg("--")
         .args(job_words)
-        .output()
-        .unwrap()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _owner_stdin = child.stdin.take();
+    child.wait_with_output().unwrap()
 }
 
 #[test]
