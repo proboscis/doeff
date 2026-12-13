@@ -815,6 +815,12 @@ tests = [
 ]
 
 [[tool.doeff.contract-tests]]
+prefix = "packages/doeff-job/"
+tests = [
+    "tests/test_public_api_known_violations.py::test_public_api_outside_effects_and_handlers_is_in_the_known_table[doeff-job]",  # the public names other than effects and handlers match the known table
+]
+
+[[tool.doeff.contract-tests]]
 prefix = "packages/doeff-linter/"
 tests = [
     "tests/test_public_api_known_violations.py::test_public_api_outside_effects_and_handlers_is_in_the_known_table[doeff-linter]",  # 0.6 s — the public names other than effects and handlers match the known table
@@ -878,6 +884,12 @@ tests = [
 prefix = "packages/doeff-validation/"
 tests = [
     "tests/test_public_api_known_violations.py::test_public_api_outside_effects_and_handlers_is_in_the_known_table[doeff-validation]",  # 0.6 s — the public names other than effects and handlers match the known table
+]
+
+[[tool.doeff.contract-tests]]
+prefix = "packages/doeff-watch/"
+tests = [
+    "tests/test_public_api_known_violations.py::test_public_api_outside_effects_and_handlers_is_in_the_known_table[doeff-watch]",  # the public names other than effects and handlers match the known table
 ]
 
 [dependency-groups]

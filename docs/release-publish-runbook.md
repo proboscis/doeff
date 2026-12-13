@@ -85,6 +85,8 @@ of the tables above, and the build and metadata checks in the same change.
 | `doeff-effect-analyzer` | Native analysis tool | A development tool, not part of PyPI's user surface |
 | `doeff-linter` | Native analysis tool | Installed through Cargo tooling. Not released on PyPI |
 | `doeff-vm-core` | Internal native crate | The implementation inside `doeff-vm` |
+| `doeff-job` | Internal native extension | Built via `rust-wheels.yml` for internal `doeff-cluster` callers. Not released on PyPI |
+| `doeff-watch` | Internal native binary | Built via `rust-wheels.yml` as the native job watcher for `doeff-cluster`. Not released on PyPI |
 
 ## Versions and tags
 

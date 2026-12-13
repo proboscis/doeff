@@ -104,6 +104,11 @@
    "scope": "in scope",
    "names": {}
   },
+  "doeff-job": {
+   "scope": "out of scope",
+   "basis": "An internal PyO3 cdylib extension that doeff-cluster imports for job specification and launch decisions; it is not published on PyPI and exposes no user-facing effects or handlers.",
+   "names": {}
+  },
   "doeff-linter": {
    "scope": "in scope",
    "names": {}
@@ -158,6 +163,11 @@
   },
   "doeff-vm-core": {
    "scope": "in scope",
+   "names": {}
+  },
+  "doeff-watch": {
+   "scope": "out of scope",
+   "basis": "A Rust binary crate built through maturin as the native job watcher for doeff-cluster workers; it has no Python package, is not published on PyPI, and exposes no user-facing API.",
    "names": {}
   }
  },

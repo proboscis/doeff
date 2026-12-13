@@ -356,8 +356,10 @@ def test_every_maturin_package_builds_through_the_backend() -> None:
     assert sorted(backends) == [
         "doeff-effect-analyzer",
         "doeff-indexer",
+        "doeff-job",
         "doeff-linter",
         "doeff-vm",
+        "doeff-watch",
     ]
     assert {
         name: (system["build-backend"], system.get("backend-path"))
@@ -365,8 +367,10 @@ def test_every_maturin_package_builds_through_the_backend() -> None:
     } == {
         "doeff-effect-analyzer": ("doeff_cargo_backend", ["."]),
         "doeff-indexer": ("doeff_indexer_build_backend", ["."]),
+        "doeff-job": ("doeff_cargo_backend", ["."]),
         "doeff-linter": ("doeff_cargo_backend", ["."]),
         "doeff-vm": ("doeff_cargo_backend", ["."]),
+        "doeff-watch": ("doeff_cargo_backend", ["."]),
     }
     assert [
         package.name
@@ -463,8 +467,10 @@ def test_every_maturin_package_sdist_carries_the_backend_at_its_root(tmp_path: P
     assert sorted(missing) == [
         "doeff-effect-analyzer",
         "doeff-indexer",
+        "doeff-job",
         "doeff-linter",
         "doeff-vm",
+        "doeff-watch",
     ]
     assert _leftovers(temp_root) == []
 
