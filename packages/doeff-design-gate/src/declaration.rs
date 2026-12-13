@@ -16,6 +16,13 @@ use doeff_linter::project::paths::segments_match;
 use crate::git::{BaseTree, ChangedTree, FileRead};
 use crate::timings::Clock;
 
+/// What the base declares: the `:design-evidence` declaration, or why it has none (no pyproject.toml, no declaration file, or no `:design-evidence` in them) — the
+/// gate refuses to judge such a base unless `--undeclared` asks for the facts that need no declaration.
+pub(crate) enum Declaration {
+    Declared(BaseDeclaration),
+    Absent(String),
+}
+
 /// The declaration at the base and the file that holds it.
 pub(crate) struct BaseDeclaration {
     pub(crate) decl: DesignEvidenceDecl,
@@ -69,9 +76,14 @@ fn files_of(base: &BaseTree, pattern: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// Reads the declaration at the base (Err with the reason if it cannot be read or declares no `:design-evidence` — the gate then cannot judge, and fails closed).
-pub(crate) fn at_base(base: &BaseTree, clock: &Clock) -> Result<BaseDeclaration, String> {
-    let patterns = architecture_patterns(&present(base, PYPROJECT)?)?;
+/// Reads the declaration at the base (Err with the reason if a file of it cannot be read or parsed; Absent with the reason if the base declares no `:design-evidence`).
+pub(crate) fn at_base(base: &BaseTree, clock: &Clock) -> Result<Declaration, String> {
+    let pyproject = match base.read(PYPROJECT) {
+        FileRead::Present(text) => text,
+        FileRead::Absent => return Ok(Declaration::Absent(format!("{} is not at the base", PYPROJECT))),
+        FileRead::Unreadable(reason) => return Err(reason),
+    };
+    let patterns = architecture_patterns(&pyproject)?;
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for pattern in &patterns {
         let files = files_of(base, pattern)?;
@@ -84,14 +96,14 @@ pub(crate) fn at_base(base: &BaseTree, clock: &Clock) -> Result<BaseDeclaration,
                 .map_err(|problems| format!("the declaration at the base cannot be read: {}", problems.join("; ")))?
                 .ok_or_else(|| format!("{} at the base spells :design-evidence outside a defarchitecture", rel))?;
             clock.mark("declaration_parse");
-            return Ok(BaseDeclaration { decl, file: rel, spelling });
+            return Ok(Declaration::Declared(BaseDeclaration { decl, file: rel, spelling }));
         }
     }
-    if seen.is_empty() {
-        Err(format!("no declaration file at the base matches {:?}", patterns))
+    Ok(Declaration::Absent(if seen.is_empty() {
+        format!("no declaration file at the base matches {:?}", patterns)
     } else {
-        Err("the declaration at the base has no :design-evidence".to_string())
-    }
+        "the declaration at the base has no :design-evidence".to_string()
+    }))
 }
 
 /// The declaration's spelling in the tree after the change (None if the file or the key is gone — a removed declaration is a change).

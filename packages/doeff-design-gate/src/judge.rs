@@ -258,7 +258,7 @@ pub(crate) fn judge(base: &BaseTree, now: &ChangedTree, declaration: &BaseDeclar
     // base (a land that removes hundreds of modules reads none of them). What a removal can loosen is still judged: a removed ledger or
     // approvals file against the base's (judge_guarded above), and a removed evidence file through the module next to it that stays.
     let mut removed = 0;
-    for rel in modules(now, paths, at.decl()) {
+    for rel in modules(now, paths, Some(at.decl())) {
         match now.read(&rel) {
             FileRead::Present(source) => hits.extend(judge_module(&at, now, &rel, source)?),
             FileRead::Absent => removed += 1,
@@ -270,8 +270,37 @@ pub(crate) fn judge(base: &BaseTree, now: &ChangedTree, declaration: &BaseDeclar
     Ok(hits)
 }
 
-/// The modules of the population a change touches: each changed .hy or .rs, and the module next to each changed evidence file.
-pub(crate) fn modules(now: &ChangedTree, paths: &[String], decl: &DesignEvidenceDecl) -> BTreeSet<String> {
+/// Judges the changed paths of a base without a `:design-evidence` declaration (`--undeclared`): only DOEFF215 and DOEFF216, which read the source and its base
+/// version alone. DOEFF212 to 214 read the declaration, its ledgers, and its approvals, so they do not apply; no approval is at the base, so none covers a field.
+pub(crate) fn judge_undeclared(base: &BaseTree, now: &ChangedTree, paths: &[String], clock: &Clock) -> Result<Vec<Hit>, String> {
+    let approvals = BaseApprovals::default();
+    clock.mark("judge_load");
+    let mut hits = Vec::new();
+    let mut removed = 0;
+    for rel in modules(now, paths, None) {
+        match now.read(&rel) {
+            FileRead::Present(source) => {
+                let was = base_text(base, Some(&rel))?;
+                let evidence_rel = evidence::evidence_rel(&rel);
+                hits.extend(cohesion::judge(&rel, &source, was.as_deref(), &approvals)?.into_iter().map(|h| Hit {
+                    rel: rel.clone(),
+                    rule: h.problem.rule(),
+                    detail: h.problem.key_detail(&h.name),
+                    reason: h.problem.describe(&h.name, &evidence_rel),
+                }));
+            }
+            FileRead::Absent => removed += 1,
+            FileRead::Unreadable(reason) => return Err(reason),
+        }
+    }
+    clock.tally("removed_modules_skipped", removed);
+    clock.mark("judge");
+    Ok(hits)
+}
+
+/// The modules of the population a change touches: each changed .hy or .rs, and the module next to each changed evidence file. Without a declaration (None —
+/// `--undeclared`) every changed .hy and .rs is of the population.
+pub(crate) fn modules(now: &ChangedTree, paths: &[String], decl: Option<&DesignEvidenceDecl>) -> BTreeSet<String> {
     let suffix = ".evidence.toml";
     let mut modules: BTreeSet<String> = BTreeSet::new();
     for rel in paths {
@@ -281,6 +310,9 @@ pub(crate) fn modules(now: &ChangedTree, paths: &[String], decl: &DesignEvidence
             modules.insert(rel.clone());
         }
     }
-    modules.retain(|rel| evidence::wants(rel, decl));
+    match decl {
+        Some(decl) => modules.retain(|rel| evidence::wants(rel, decl)),
+        None => modules.retain(|rel| rel.ends_with(".hy") || rel.ends_with(".rs")),
+    }
     modules
 }

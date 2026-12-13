@@ -159,8 +159,9 @@ fn design_doc_fact(rel: &str, text: &str) -> Fact {
     }
 }
 
-/// The facts of the changed paths (Err = cannot judge: a changed file or its base version cannot be read or parsed).
-pub(crate) fn facts(base: &BaseTree, now: &ChangedTree, decl: &DesignEvidenceDecl, paths: &[String]) -> Result<Vec<Fact>, String> {
+/// The facts of the changed paths (Err = cannot judge: a changed file or its base version cannot be read or parsed). Without a declaration (None — `--undeclared`)
+/// every changed .hy and .rs is of the population.
+pub(crate) fn facts(base: &BaseTree, now: &ChangedTree, decl: Option<&DesignEvidenceDecl>, paths: &[String]) -> Result<Vec<Fact>, String> {
     let mut changed: BTreeMap<String, String> = BTreeMap::new();
     for rel in paths.iter().filter(|rel| rel.ends_with(".hy") || rel.ends_with(".rs") || is_design_doc(rel)) {
         if let Some(text) = now_text(now, rel)? {

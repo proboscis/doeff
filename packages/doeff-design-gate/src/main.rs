@@ -17,6 +17,10 @@
 //! object on stderr after the outcome (src/timings.rs), with `reads`: the files read at the base (`base_blob_reads`) and the modules of the population the change
 //! removed, judged without reading their base (`removed_modules_skipped`). The refusal line of the text format ends with the same two counts.
 //!
+//! `--undeclared` judges a base without a `:design-evidence` declaration instead of refusing to (exit 2): DOEFF212 to 214 read the declaration, its ledgers, and its
+//! approvals, so they are `not_applicable`; DOEFF215, 216, and 217 and the facts (LCOM4 among them) read the source alone, so they are judged over every changed .hy
+//! and .rs. The JSON outcome of such a run says `declaration` (`present` or `absent`) and `not_applicable`; without the flag the outcome is as before.
+//!
 //! `doeff-design-gate cohesion …` writes the EntityCohesionIR measures (k_fn, LCOM4 + TCC, k_mod / k_mod*, carrier branches, ResponsibilitySpec) of files or of
 //! the changed paths as one JSON object (src/cohesion.rs) — facts only, read from the source alone.
 #![forbid(unsafe_code)]
@@ -69,11 +73,31 @@ enum Timings {
     Kept,
 }
 
+/// What a base without a `:design-evidence` declaration gets (`--undeclared`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Undeclared {
+    /// It cannot be judged (exit 2) — the default.
+    Refused,
+    /// The rules and facts that read the source alone are judged.
+    Judged,
+}
+
+/// Whether the base declared `:design-evidence`, as a run with `--undeclared` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Declared {
+    Present,
+    Absent,
+}
+
+/// The rules that read the declaration, which a base without one does not have.
+const DECLARATION_RULES: [&str; 3] = ["DOEFF212", "DOEFF213", "DOEFF214"];
+
 /// The choices of a run besides what it judges.
 struct Report {
     format: Format,
     lcom4: Lcom4,
     timings: Timings,
+    undeclared: Undeclared,
 }
 
 #[derive(Serialize)]
@@ -95,6 +119,12 @@ struct JsonOutcome<'a> {
     srp_review_required: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     triggers: Option<Vec<Trigger>>,
+    /// `present` or `absent` — written only with `--undeclared`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    declaration: Option<&'static str>,
+    /// The rules that did not apply — written only with `--undeclared`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_applicable: Option<&'static [&'static str]>,
 }
 
 fn exit_code(verdict: &Verdict) -> ExitCode {
@@ -105,7 +135,10 @@ fn exit_code(verdict: &Verdict) -> ExitCode {
     }
 }
 
-fn write_text(verdict: &Verdict, clock: &Clock) {
+fn write_text(verdict: &Verdict, declared: Option<Declared>, clock: &Clock) {
+    if declared == Some(Declared::Absent) {
+        eprintln!("doeff-design-gate: no :design-evidence declaration at the base — {} not applicable", DECLARATION_RULES.join(", "));
+    }
     match verdict {
         Verdict::Pass => {}
         Verdict::Reject(hits) => {
@@ -124,7 +157,7 @@ fn write_text(verdict: &Verdict, clock: &Clock) {
 }
 
 /// The JSON outcome. A change that cannot be judged needs the review (fail closed).
-fn write_json(verdict: &Verdict, facts: &[Fact], classified: bool) {
+fn write_json(verdict: &Verdict, facts: &[Fact], declared: Option<Declared>, classified: bool) {
     let (name, reason, hits): (&str, Option<&str>, &[Hit]) = match verdict {
         Verdict::Pass => ("pass", None, &[]),
         Verdict::Reject(hits) => ("reject", None, hits),
@@ -138,6 +171,14 @@ fn write_json(verdict: &Verdict, facts: &[Fact], classified: bool) {
         facts,
         srp_review_required: triggers.as_ref().map(|t| !t.is_empty() || matches!(verdict, Verdict::Unjudgeable(_))),
         triggers,
+        declaration: declared.map(|d| match d {
+            Declared::Present => "present",
+            Declared::Absent => "absent",
+        }),
+        not_applicable: declared.map(|d| match d {
+            Declared::Present => &[][..],
+            Declared::Absent => &DECLARATION_RULES[..],
+        }),
     };
     match serde_json::to_string(&outcome) {
         Ok(text) => println!("{}", text),
@@ -146,7 +187,7 @@ fn write_json(verdict: &Verdict, facts: &[Fact], classified: bool) {
 }
 
 const USAGE: &str =
-    "usage: doeff-design-gate --base <commit> [--repo <dir>] [--index | --head <commit>] [--format text|json] [--classify-trigger] [--disable DOEFF217] [--timings] --paths <path>…";
+    "usage: doeff-design-gate --base <commit> [--repo <dir>] [--index | --head <commit>] [--format text|json] [--classify-trigger] [--disable DOEFF217] [--timings] [--undeclared] --paths <path>…";
 
 /// The arguments: `--base <commit>` (required), `--repo <dir>` (default the current dir), where the tree after the change is read (`--index` or `--head <commit>`,
 /// default the work tree), `--paths <path>…` (the rest).
@@ -167,6 +208,7 @@ fn args(given: impl Iterator<Item = String>) -> Result<(Args, Report), String> {
     };
     let mut paths = Vec::new();
     let (mut json, mut classify, mut lcom4, mut timings) = (false, false, Lcom4::Refuses, Timings::Kept);
+    let mut undeclared = Undeclared::Refused;
     let mut given = given.peekable();
     while let Some(word) = given.next() {
         match word.as_str() {
@@ -185,6 +227,7 @@ fn args(given: impl Iterator<Item = String>) -> Result<(Args, Report), String> {
                 other => return Err(format!("--disable takes DOEFF217, not {:?} ({})", other, USAGE)),
             },
             "--timings" => timings = Timings::Written,
+            "--undeclared" => undeclared = Undeclared::Judged,
             "--paths" => paths.extend(given.by_ref()),
             other => return Err(format!("unknown argument {} ({})", other, USAGE)),
         }
@@ -196,37 +239,52 @@ fn args(given: impl Iterator<Item = String>) -> Result<(Args, Report), String> {
         (false, true) => return Err(format!("--classify-trigger needs --format json ({})", USAGE)),
     };
     let source = source.unwrap_or(ReadSource::Worktree);
-    Ok((Args { base: base.ok_or("--base is required")?, repo, source, paths }, Report { format, lcom4, timings }))
+    Ok((Args { base: base.ok_or("--base is required")?, repo, source, paths }, Report { format, lcom4, timings, undeclared }))
 }
 
-fn run(args: Args, lcom4: Lcom4, clock: &Clock) -> (Verdict, Vec<Fact>) {
+/// The outcome of a run: the verdict, the facts, and whether the base declared (None unless `--undeclared`).
+type Outcome = (Verdict, Vec<Fact>, Option<Declared>);
+
+fn run(args: Args, report: &Report, clock: &Clock) -> Outcome {
     let base = match git::BaseTree::open(&args.repo, &args.base) {
         Ok(base) => base,
-        Err(reason) => return (Verdict::Unjudgeable(reason), Vec::new()),
+        Err(reason) => return (Verdict::Unjudgeable(reason), Vec::new(), None),
     };
-    let outcome = judge_at(&base, args, lcom4, clock);
+    let outcome = judge_at(&base, args, report, clock);
     clock.tally("base_blob_reads", base.blobs_read());
     outcome
 }
 
-fn judge_at(base: &git::BaseTree, args: Args, lcom4: Lcom4, clock: &Clock) -> (Verdict, Vec<Fact>) {
+fn judge_at(base: &git::BaseTree, args: Args, report: &Report, clock: &Clock) -> Outcome {
     let now = match git::ChangedTree::open(base, args.source) {
         Ok(now) => now,
-        Err(reason) => return (Verdict::Unjudgeable(reason), Vec::new()),
+        Err(reason) => return (Verdict::Unjudgeable(reason), Vec::new(), None),
     };
     clock.mark("open");
-    let declaration = match declaration::at_base(base, clock) {
-        Ok(declaration) => declaration,
-        Err(reason) => return (Verdict::Unjudgeable(reason), Vec::new()),
+    let declared = match declaration::at_base(base, clock) {
+        Ok(declared) => declared,
+        Err(reason) => return (Verdict::Unjudgeable(reason), Vec::new(), None),
     };
-    let facts = match facts::facts(base, &now, &declaration.decl, &args.paths) {
+    let reported = |d: Declared| (report.undeclared == Undeclared::Judged).then_some(d);
+    let (decl, state) = match &declared {
+        declaration::Declaration::Declared(found) => (Some(found), reported(Declared::Present)),
+        declaration::Declaration::Absent(reason) => match report.undeclared {
+            Undeclared::Refused => return (Verdict::Unjudgeable(reason.clone()), Vec::new(), None),
+            Undeclared::Judged => (None, reported(Declared::Absent)),
+        },
+    };
+    let facts = match facts::facts(base, &now, decl.map(|d| &d.decl), &args.paths) {
         Ok(facts) => facts,
-        Err(reason) => return (Verdict::Unjudgeable(reason), Vec::new()),
+        Err(reason) => return (Verdict::Unjudgeable(reason), Vec::new(), state),
     };
     clock.mark("facts");
-    let verdict = match judge::judge(base, &now, &declaration, &args.paths, clock) {
+    let judged = match decl {
+        Some(declaration) => judge::judge(base, &now, declaration, &args.paths, clock),
+        None => judge::judge_undeclared(base, &now, &args.paths, clock),
+    };
+    let verdict = match judged {
         Ok(mut hits) => {
-            if lcom4 == Lcom4::Refuses {
+            if report.lcom4 == Lcom4::Refuses {
                 hits.extend(facts::lcom4_hits(&facts));
             }
             if hits.is_empty() {
@@ -237,7 +295,7 @@ fn judge_at(base: &git::BaseTree, args: Args, lcom4: Lcom4, clock: &Clock) -> (V
         }
         Err(reason) => Verdict::Unjudgeable(reason),
     };
-    (verdict, facts)
+    (verdict, facts, state)
 }
 
 fn main() -> ExitCode {
@@ -246,17 +304,17 @@ fn main() -> ExitCode {
         return cohesion::main(given.skip(1));
     }
     let clock = Clock::start();
-    let (verdict, facts, format, timings) = match args(given) {
+    let (verdict, facts, declared, format, timings) = match args(given) {
         Ok((args, report)) => {
-            let (verdict, facts) = run(args, report.lcom4, &clock);
-            (verdict, facts, report.format, report.timings)
+            let (verdict, facts, declared) = run(args, &report, &clock);
+            (verdict, facts, declared, report.format, report.timings)
         }
-        Err(reason) => (Verdict::Unjudgeable(reason), Vec::new(), Format::Text, Timings::Kept),
+        Err(reason) => (Verdict::Unjudgeable(reason), Vec::new(), None, Format::Text, Timings::Kept),
     };
     match format {
-        Format::Text => write_text(&verdict, &clock),
-        Format::Json => write_json(&verdict, &facts, false),
-        Format::JsonClassified => write_json(&verdict, &facts, true),
+        Format::Text => write_text(&verdict, declared, &clock),
+        Format::Json => write_json(&verdict, &facts, declared, false),
+        Format::JsonClassified => write_json(&verdict, &facts, declared, true),
     }
     clock.mark("output");
     if timings == Timings::Written {
