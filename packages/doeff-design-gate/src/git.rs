@@ -5,7 +5,8 @@
 //! in the index or the commit after the change, and lists the dirs a declaration glob names from their tree objects (a process per file spent most of the gate's
 //! seconds on a land of a few hundred files, and `rev-parse` with an `ls-tree -r` of the whole base spent 230 ms of a 400 ms run on a repo of 28,806
 //! paths). Each object is read once: a second read of the same name is answered from memory. Only `cohesion --include-meso` lists the whole
-//! base (`paths`, one `ls-tree`).
+//! base (`paths`, one `ls-tree`). A comparison of two commits reads, for a move (`moves`), the entries of each dir a path was added to once at each side
+//! through the same batch (`listing`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -59,6 +60,8 @@ enum ChangedAt {
 struct Batch {
     cat: RefCell<Option<CatFile>>,
     read: RefCell<HashMap<String, FileRead>>,
+    /// Dir listings read for the comparison of a move (`listing` — `cohesion` reports the count).
+    trees_listed: Cell<usize>,
 }
 
 /// The running `git cat-file --batch` (killed and waited for on drop, so a gate stopped early leaves no git behind).
@@ -135,9 +138,24 @@ fn commit_id(reference: &str, id: &str) -> Result<CommitId, String> {
     }
 }
 
-/// The names of a tree object's entries and whether each is a tree (the body is `<mode> <name>\0<20-byte id>` per entry; a submodule is neither file nor dir and is
-/// left out).
-fn tree_entries(body: &[u8]) -> Result<Vec<(String, bool)>, String> {
+/// One entry of a tree object: its name, its mode as git writes it (`100644`, `100755`, `120000`, `40000` for a dir, `160000` for a submodule) and the id of its
+/// object in hex.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TreeEntry {
+    pub(crate) name: String,
+    pub(crate) mode: String,
+    pub(crate) oid: String,
+}
+
+impl TreeEntry {
+    /// Whether the entry is a file of the tree (a blob of mode `100644` or `100755` — not a dir, a link or a submodule).
+    pub(crate) fn is_file(&self) -> bool {
+        self.mode == "100644" || self.mode == "100755"
+    }
+}
+
+/// The entries of a tree object (the body is `<mode> <name>\0<20-byte id>` per entry).
+fn tree_entries(body: &[u8]) -> Result<Vec<TreeEntry>, String> {
     let mut entries = Vec::new();
     let mut rest = body;
     while !rest.is_empty() {
@@ -146,12 +164,9 @@ fn tree_entries(body: &[u8]) -> Result<Vec<(String, bool)>, String> {
         if nul < space || rest.len() < nul + 21 {
             return Err("git cat-file: a tree entry is cut short".to_string());
         }
-        let (mode, name) = (&rest[..space], String::from_utf8_lossy(&rest[space + 1..nul]).into_owned());
-        match mode {
-            b"40000" => entries.push((name, true)),
-            b"160000" => {}
-            _ => entries.push((name, false)),
-        }
+        let oid = rest[nul + 1..nul + 21].iter().map(|b| format!("{:02x}", b)).collect();
+        let mode = String::from_utf8_lossy(&rest[..space]).into_owned();
+        entries.push(TreeEntry { name: String::from_utf8_lossy(&rest[space + 1..nul]).into_owned(), mode, oid });
         rest = &rest[nul + 21..];
     }
     Ok(entries)
@@ -159,7 +174,7 @@ fn tree_entries(body: &[u8]) -> Result<Vec<(String, bool)>, String> {
 
 impl Batch {
     fn new() -> Batch {
-        Batch { cat: RefCell::new(None), read: RefCell::new(HashMap::new()) }
+        Batch { cat: RefCell::new(None), read: RefCell::new(HashMap::new()), trees_listed: Cell::new(0) }
     }
 
     fn object(&self, repo: &Path, name: &str) -> Result<Object, String> {
@@ -187,6 +202,38 @@ impl Batch {
         };
         self.read.borrow_mut().insert(name.to_string(), read.clone());
         read
+    }
+
+    /// The entries of the dir `dir` at `commit` (`""` for the root — None if the commit has no such dir). Each call reads the tree once (`trees_listed` counts it).
+    fn listing(&self, repo: &Path, commit: &CommitId, dir: &str) -> Result<Option<Vec<TreeEntry>>, String> {
+        self.trees_listed.set(self.trees_listed.get() + 1);
+        match self.object(repo, &format!("{}:{}", commit.0, dir.trim_end_matches('/')))? {
+            Object::Found { kind, body, .. } if kind == "tree" => tree_entries(&body).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// The files under the dir `dir` at `commit`, in path order, read from the tree objects under it (empty if the commit has no such dir; a submodule is
+    /// neither file nor dir and is left out).
+    fn files_under(&self, repo: &Path, commit: &CommitId, dir: &str) -> Result<Vec<String>, String> {
+        let mut found = Vec::new();
+        let mut pending = vec![dir.trim_end_matches('/').to_string()];
+        while let Some(at) = pending.pop() {
+            let Object::Found { kind, body, .. } = self.object(repo, &format!("{}:{}", commit.0, at))? else { continue };
+            if kind != "tree" {
+                continue;
+            }
+            for entry in tree_entries(&body)? {
+                let rel = if at.is_empty() { entry.name } else { format!("{}/{}", at, entry.name) };
+                match entry.mode.as_str() {
+                    "40000" => pending.push(rel),
+                    "160000" => {}
+                    _ => found.push(rel),
+                }
+            }
+        }
+        found.sort();
+        Ok(found)
     }
 
     /// The commit `reference` names, through the batch (no process of its own).
@@ -227,24 +274,17 @@ impl BaseTree {
     /// The files under the dir `dir` of the base (`""` for the root), in path order, read from the tree objects under it through the batch (empty if the base has no
     /// such dir).
     pub(crate) fn files_under(&self, dir: &str) -> Result<Vec<String>, String> {
-        let mut found = Vec::new();
-        let mut pending = vec![dir.trim_end_matches('/').to_string()];
-        while let Some(at) = pending.pop() {
-            let Object::Found { kind, body, .. } = self.reader.object(&self.repo, &format!("{}:{}", self.commit.0, at))? else { continue };
-            if kind != "tree" {
-                continue;
-            }
-            for (name, is_tree) in tree_entries(&body)? {
-                let rel = if at.is_empty() { name } else { format!("{}/{}", at, name) };
-                if is_tree {
-                    pending.push(rel);
-                } else {
-                    found.push(rel);
-                }
-            }
-        }
-        found.sort();
-        Ok(found)
+        self.reader.files_under(&self.repo, &self.commit, dir)
+    }
+
+    /// The entries of the dir `dir` of the base (None if the base has no such dir — one tree read).
+    pub(crate) fn listing(&self, dir: &str) -> Result<Option<Vec<TreeEntry>>, String> {
+        self.reader.listing(&self.repo, &self.commit, dir)
+    }
+
+    /// How many dir listings the run read at the base and after the change for the comparison of a move.
+    pub(crate) fn trees_listed(&self) -> usize {
+        self.reader.trees_listed.get()
     }
 
     /// The paths of the whole base's tree (one `ls-tree -r` — for `cohesion --include-meso`).
@@ -285,6 +325,31 @@ impl<'a> ChangedTree<'a> {
             ChangedAt::Index => reader.read(repo, &format!(":{}", rel), rel, "in the index"),
             ChangedAt::Commit(commit) => reader.read(repo, &format!("{}:{}", commit.0, rel), rel, &format!("at {}", commit.0)),
         }
+    }
+
+    /// The commit the tree after the change is (None for the work tree and the index, whose entries are not compared as a move).
+    fn commit(&self) -> Option<&CommitId> {
+        match &self.at {
+            ChangedAt::Commit(commit) => Some(commit),
+            ChangedAt::Worktree | ChangedAt::Index => None,
+        }
+    }
+
+    /// Whether the tree after the change is a commit (`--head`) — only a comparison of two commits is read for a move.
+    pub(crate) fn is_commit(&self) -> bool {
+        self.commit().is_some()
+    }
+
+    /// The entries of the dir `dir` of the commit after the change (None if it has no such dir; Err for the work tree and the index — one tree read).
+    pub(crate) fn listing(&self, dir: &str) -> Result<Option<Vec<TreeEntry>>, String> {
+        let commit = self.commit().ok_or("only a commit (--head) is listed")?;
+        self.base.reader.listing(&self.base.repo, commit, dir)
+    }
+
+    /// The files under the dir `dir` of the commit after the change, in path order (Err for the work tree and the index).
+    pub(crate) fn files_under(&self, dir: &str) -> Result<Vec<String>, String> {
+        let commit = self.commit().ok_or("only a commit (--head) is listed")?;
+        self.base.reader.files_under(&self.base.repo, commit, dir)
     }
 
     /// Whether the tree after the change has the path (a path that cannot be read counts as there, so reading it fails closed).

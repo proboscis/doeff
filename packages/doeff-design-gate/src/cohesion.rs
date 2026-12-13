@@ -5,7 +5,11 @@
 //!   the entities the change touched (new, or their text differs) and the findings on them the base did not have (a k of `split-function`,
 //!   `split-type` or `module-islands` counts only when it rose above the base's or the base had none: a kept or lowered k is not new);
 //! - `--include-meso` (before `--paths`) adds the meso findings of the crates the changed .rs paths are in to the same `new_findings` (`meso`): without it the
-//!   JSON and the `kind` words are what they were, so a reader that refuses unknown words is not broken by the flag existing.
+//!   JSON and the `kind` words are what they were, so a reader that refuses unknown words is not broken by the flag existing;
+//! - with `--head`, a path the base does not have that is a file moved inside its dir (`moves` — the same blob, the old file gone, the same standing in the
+//!   declaration) carries `moved_from`: the old path, the blob, and the `existing` findings — those of its `new_findings` the old body, measured under the new
+//!   path, already had (the same entity and kind at no lower k; meso findings are of the placement and never existing). `new_findings` stays whole: whether
+//!   the existing ones count is the review's decision, and a reader that drops `moved_from` still sees them all. Without a move the JSON is what it was.
 //!
 //! The measures are facts: the exit code is 0 when they were written, 2 when the trees or the arguments cannot be read (a file one reader cannot parse is
 //! an `error` of its entry, not a failure of the run). Whether a finding refuses a change is the review's decision (srp-design-gate v2), not this command's.
@@ -20,6 +24,7 @@ use doeff_linter::project::entity_cohesion::{self, EntityKind, Language, ModuleC
 use serde::Serialize;
 
 use crate::git::{BaseTree, ChangedTree, FileRead, ReadSource};
+use crate::moves::{moved_paths, Moved};
 
 mod meso;
 
@@ -65,8 +70,19 @@ struct ChangedEntry {
     touched: Vec<String>,
     /// The findings on the touched entities that the base did not have (a count finding: only a k above the base's, or one the base had not).
     new_findings: Vec<Finding>,
+    /// The file this path was moved from inside its dir (None = no move held — `moves`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moved_from: Option<MovedFrom>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+}
+
+/// Where a moved path came from: `path` = the old path, `oid` = the blob both name, `existing` = the findings of `new_findings` the old body already had.
+#[derive(Serialize)]
+struct MovedFrom {
+    path: String,
+    oid: String,
+    existing: Vec<Finding>,
 }
 
 #[derive(Serialize)]
@@ -152,9 +168,10 @@ fn entity_texts(ir: &ModuleIr) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn changed_entry(change: &Change) -> ChangedEntry {
+fn changed_entry(change: &Change, moved: Option<&Moved>) -> ChangedEntry {
     let rel = change.rel.as_str();
-    let mut entry = ChangedEntry { path: rel.to_string(), after: None, before: None, touched: Vec::new(), new_findings: Vec::new(), error: None };
+    let mut entry =
+        ChangedEntry { path: rel.to_string(), after: None, before: None, touched: Vec::new(), new_findings: Vec::new(), moved_from: None, error: None };
     let was = change.was.as_deref();
     let before = was.and_then(|text| entity_cohesion::read(rel, text).ok());
     let Some(now) = change.now.as_deref() else { return entry };
@@ -173,8 +190,14 @@ fn changed_entry(change: &Change) -> ChangedEntry {
         touched.insert(format!("module:{}", rel));
     }
     let old = before_measures.as_ref().map(findings).unwrap_or_default();
-    entry.new_findings =
-        findings(&after).into_iter().filter(|(f, k)| touched.contains(&f.entity) && added(&old, f, *k)).map(|(f, _)| f).collect();
+    let new: Vec<(Finding, Option<usize>)> = findings(&after).into_iter().filter(|(f, k)| touched.contains(&f.entity) && added(&old, f, *k)).collect();
+    entry.moved_from = moved.map(|moved| {
+        // A move holds only for the same blob, so the old body read under the new path is `after` itself.
+        let had = findings(&after);
+        let existing = new.iter().filter(|(f, k)| !added(&had, f, *k)).map(|(f, _)| f.clone()).collect();
+        MovedFrom { path: moved.from.clone(), oid: moved.oid.clone(), existing }
+    });
+    entry.new_findings = new.into_iter().map(|(f, _)| f).collect();
     entry.before = before_measures.map(|m| BeforeCounts { k_mod_star: m.module.k_mod_star, counts: m.counts });
     entry.touched = touched.into_iter().collect();
     entry.after = Some(after);
@@ -253,12 +276,19 @@ fn run(repo: PathBuf, mode: Mode) -> Result<ExitCode, String> {
             let tree = BaseTree::open(&repo, &base)?;
             let now = ChangedTree::open(&tree, source)?;
             let mut changes = Vec::new();
+            let mut absent = Vec::new();
             for rel in paths.iter().filter(|rel| Language::of(rel).is_some()) {
+                let at_base = tree.read(rel);
+                if matches!(at_base, FileRead::Absent) {
+                    absent.push(rel.clone());
+                }
                 // A base that cannot be read counts as no base: every entity is then touched (more findings, never fewer).
-                let was = text_of(tree.read(rel)).unwrap_or(None);
+                let was = text_of(at_base).unwrap_or(None);
                 changes.push(Change { rel: rel.clone(), was, now: text_of(now.read(rel))? });
             }
-            let mut modules: Vec<ChangedEntry> = changes.iter().map(changed_entry).collect();
+            let moved = moved_paths(&tree, &now, &absent);
+            eprintln!("doeff-design-gate cohesion: {} moved of {} added, {} dir listings read", moved.len(), absent.len(), tree.trees_listed());
+            let mut modules: Vec<ChangedEntry> = changes.iter().map(|change| changed_entry(change, moved.get(&change.rel))).collect();
             if let Meso::Included = meso {
                 let mut found = meso::new_findings(&tree, &changes)?;
                 for entry in &mut modules {

@@ -13,6 +13,8 @@ path = "src/main.rs"
 [dependencies]
 # The judging parts of the rules (design_evidence, type_substitutes, ledger_guard, architecture) — only those are called; the facts of the project are not built.
 doeff-linter = { path = "../doeff-linter" }
+# The Hy reader the declaration parser reads with — `moves` reads the declaration's literals through it (comments are not forms).
+doeff-indexer = { path = "../doeff-indexer", default-features = false }
 toml = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

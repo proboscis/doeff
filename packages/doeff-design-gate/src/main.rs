@@ -30,6 +30,7 @@ mod declaration;
 mod facts;
 mod git;
 mod judge;
+mod moves;
 mod timings;
 
 use std::path::PathBuf;

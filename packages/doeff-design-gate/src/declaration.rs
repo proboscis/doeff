@@ -16,6 +16,32 @@ use doeff_linter::project::paths::segments_match;
 use crate::git::{BaseTree, ChangedTree, FileRead};
 use crate::timings::Clock;
 
+/// A tree a declaration is read from: the base, or the commit after the change (`moves` reads the declaration at both to see how each names a moved file).
+pub(crate) trait DeclaredTree {
+    fn read_file(&self, rel: &str) -> FileRead;
+    fn files_under(&self, dir: &str) -> Result<Vec<String>, String>;
+}
+
+impl DeclaredTree for BaseTree {
+    fn read_file(&self, rel: &str) -> FileRead {
+        self.read(rel)
+    }
+
+    fn files_under(&self, dir: &str) -> Result<Vec<String>, String> {
+        BaseTree::files_under(self, dir)
+    }
+}
+
+impl DeclaredTree for ChangedTree<'_> {
+    fn read_file(&self, rel: &str) -> FileRead {
+        self.read(rel)
+    }
+
+    fn files_under(&self, dir: &str) -> Result<Vec<String>, String> {
+        ChangedTree::files_under(self, dir)
+    }
+}
+
 /// What the base declares: the `:design-evidence` declaration, or why it has none (no pyproject.toml, no declaration file, or no `:design-evidence` in them) — the
 /// gate refuses to judge such a base unless `--undeclared` asks for the facts that need no declaration.
 pub(crate) enum Declaration {
@@ -57,9 +83,9 @@ fn present(base: &BaseTree, rel: &str) -> Result<String, String> {
 
 /// The files at the base one spelling names, as doeff-linter expands it: a path without `*` as it is (if the base has it), a glob matched against the files under
 /// the dir before its first `*`.
-fn files_of(base: &BaseTree, pattern: &str) -> Result<Vec<String>, String> {
+fn files_of(base: &impl DeclaredTree, pattern: &str) -> Result<Vec<String>, String> {
     if !pattern.contains('*') {
-        return Ok(match base.read(pattern) {
+        return Ok(match base.read_file(pattern) {
             FileRead::Absent => Vec::new(),
             _ => vec![pattern.to_string()],
         });
@@ -104,6 +130,28 @@ pub(crate) fn at_base(base: &BaseTree, clock: &Clock) -> Result<Declaration, Str
     } else {
         "the declaration at the base has no :design-evidence".to_string()
     }))
+}
+
+/// Every declaration file `tree`'s pyproject.toml names, with its text, in the written order (None = the tree has no pyproject.toml or no declaration file: the
+/// convention is unknown there; Err = a file of it cannot be read). Only `moves` reads the whole set, and only when a commit comparison has a move to judge.
+pub(crate) fn declaration_files(tree: &impl DeclaredTree) -> Result<Option<Vec<(String, String)>>, String> {
+    let pyproject = match tree.read_file(PYPROJECT) {
+        FileRead::Present(text) => text,
+        FileRead::Absent => return Ok(None),
+        FileRead::Unreadable(reason) => return Err(reason),
+    };
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut files = Vec::new();
+    for pattern in architecture_patterns(&pyproject)? {
+        for rel in files_of(tree, &pattern)?.into_iter().filter(|rel| seen.insert(rel.clone())) {
+            match tree.read_file(&rel) {
+                FileRead::Present(text) => files.push((rel, text)),
+                FileRead::Absent => return Err(format!("{} is listed but cannot be read", rel)),
+                FileRead::Unreadable(reason) => return Err(reason),
+            }
+        }
+    }
+    Ok((!files.is_empty()).then_some(files))
 }
 
 /// The declaration's spelling in the tree after the change (None if the file or the key is gone — a removed declaration is a change).
