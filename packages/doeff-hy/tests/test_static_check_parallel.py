@@ -118,8 +118,8 @@ import json, runpy, sys
 import doeff_hy._static_cache as cache
 seen = {"hit": 0, "miss": 0}
 real = cache.load
-def load(cache_dir, name):
-    answer = real(cache_dir, name)
+def load(cache_dir, name, *args, **kwargs):
+    answer = real(cache_dir, name, *args, **kwargs)
     seen["hit" if isinstance(answer, cache.CachedProjection) else "miss"] += 1
     return answer
 cache.load = load
