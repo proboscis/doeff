@@ -23,20 +23,24 @@ pub(crate) trait DeclaredTree {
 }
 
 impl DeclaredTree for BaseTree {
+    /// A file at the base.
     fn read_file(&self, rel: &str) -> FileRead {
         self.read(rel)
     }
 
+    /// The files under a dir of the base.
     fn files_under(&self, dir: &str) -> Result<Vec<String>, String> {
         BaseTree::files_under(self, dir)
     }
 }
 
 impl DeclaredTree for ChangedTree<'_> {
+    /// A file of the commit after the change.
     fn read_file(&self, rel: &str) -> FileRead {
         self.read(rel)
     }
 
+    /// The files under a dir of the commit after the change.
     fn files_under(&self, dir: &str) -> Result<Vec<String>, String> {
         ChangedTree::files_under(self, dir)
     }

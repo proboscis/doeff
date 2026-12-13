@@ -60,8 +60,6 @@ enum ChangedAt {
 struct Batch {
     cat: RefCell<Option<CatFile>>,
     read: RefCell<HashMap<String, FileRead>>,
-    /// Dir listings read for the comparison of a move (`listing` — `cohesion` reports the count).
-    trees_listed: Cell<usize>,
 }
 
 /// The running `git cat-file --batch` (killed and waited for on drop, so a gate stopped early leaves no git behind).
@@ -141,18 +139,43 @@ fn commit_id(reference: &str, id: &str) -> Result<CommitId, String> {
 /// One entry of a tree object: its name, its mode as git writes it (`100644`, `100755`, `120000`, `40000` for a dir, `160000` for a submodule) and the id of its
 /// object in hex.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TreeEntry {
-    pub(crate) name: String,
-    pub(crate) mode: String,
-    pub(crate) oid: String,
+struct TreeEntry {
+    name: String,
+    mode: String,
+    oid: String,
 }
 
 impl TreeEntry {
     /// Whether the entry is a file of the tree (a blob of mode `100644` or `100755` — not a dir, a link or a submodule).
-    pub(crate) fn is_file(&self) -> bool {
+    fn is_file(&self) -> bool {
         self.mode == "100644" || self.mode == "100755"
     }
 }
+
+/// The entries of one dir of a commit, read from its one tree object (`listing`).
+pub(crate) struct DirListing(Vec<TreeEntry>);
+
+impl DirListing {
+    /// The old file of `before` (the same dir at the base) that the file `name` of this listing was moved from, with the blob both name: None when the blob
+    /// is on more or fewer files than one on either side, the old file is still here, or the mode or the extension differs.
+    pub(crate) fn moved_from(&self, before: &DirListing, name: &str) -> Option<(String, String)> {
+        let added = self.0.iter().find(|e| e.name == name && e.is_file())?;
+        if self.0.iter().filter(|e| e.oid == added.oid).count() != 1 {
+            return None;
+        }
+        let mut same = before.0.iter().filter(|e| e.oid == added.oid);
+        let old = same.next().filter(|_| same.next().is_none())?;
+        let gone = !self.0.iter().any(|e| e.name == old.name);
+        let extension = |name: &str| Path::new(name).extension().map(|x| x.to_os_string());
+        let alike = old.is_file() && old.mode == added.mode && extension(&old.name) == extension(&added.name);
+        (gone && alike && old.name != added.name).then(|| (old.name.clone(), added.oid.clone()))
+    }
+}
+
+/// The mode git writes for a dir entry of a tree.
+const DIR: &str = "40000";
+/// The mode git writes for a submodule entry (neither file nor dir).
+const SUBMODULE: &str = "160000";
 
 /// The entries of a tree object (the body is `<mode> <name>\0<20-byte id>` per entry).
 fn tree_entries(body: &[u8]) -> Result<Vec<TreeEntry>, String> {
@@ -174,7 +197,7 @@ fn tree_entries(body: &[u8]) -> Result<Vec<TreeEntry>, String> {
 
 impl Batch {
     fn new() -> Batch {
-        Batch { cat: RefCell::new(None), read: RefCell::new(HashMap::new()), trees_listed: Cell::new(0) }
+        Batch { cat: RefCell::new(None), read: RefCell::new(HashMap::new()) }
     }
 
     fn object(&self, repo: &Path, name: &str) -> Result<Object, String> {
@@ -204,11 +227,10 @@ impl Batch {
         read
     }
 
-    /// The entries of the dir `dir` at `commit` (`""` for the root — None if the commit has no such dir). Each call reads the tree once (`trees_listed` counts it).
-    fn listing(&self, repo: &Path, commit: &CommitId, dir: &str) -> Result<Option<Vec<TreeEntry>>, String> {
-        self.trees_listed.set(self.trees_listed.get() + 1);
+    /// The entries of the dir `dir` at `commit` (`""` for the root — None if the commit has no such dir; one tree read).
+    fn listing(&self, repo: &Path, commit: &CommitId, dir: &str) -> Result<Option<DirListing>, String> {
         match self.object(repo, &format!("{}:{}", commit.0, dir.trim_end_matches('/')))? {
-            Object::Found { kind, body, .. } if kind == "tree" => tree_entries(&body).map(Some),
+            Object::Found { kind, body, .. } if kind == "tree" => tree_entries(&body).map(|entries| Some(DirListing(entries))),
             _ => Ok(None),
         }
     }
@@ -223,12 +245,12 @@ impl Batch {
             if kind != "tree" {
                 continue;
             }
-            for entry in tree_entries(&body)? {
-                let rel = if at.is_empty() { entry.name } else { format!("{}/{}", at, entry.name) };
-                match entry.mode.as_str() {
-                    "40000" => pending.push(rel),
-                    "160000" => {}
-                    _ => found.push(rel),
+            for entry in tree_entries(&body)?.into_iter().filter(|entry| entry.mode != SUBMODULE) {
+                let rel = if at.is_empty() { entry.name.clone() } else { format!("{}/{}", at, entry.name) };
+                if entry.mode == DIR {
+                    pending.push(rel);
+                } else {
+                    found.push(rel);
                 }
             }
         }
@@ -278,13 +300,8 @@ impl BaseTree {
     }
 
     /// The entries of the dir `dir` of the base (None if the base has no such dir — one tree read).
-    pub(crate) fn listing(&self, dir: &str) -> Result<Option<Vec<TreeEntry>>, String> {
+    pub(crate) fn listing(&self, dir: &str) -> Result<Option<DirListing>, String> {
         self.reader.listing(&self.repo, &self.commit, dir)
-    }
-
-    /// How many dir listings the run read at the base and after the change for the comparison of a move.
-    pub(crate) fn trees_listed(&self) -> usize {
-        self.reader.trees_listed.get()
     }
 
     /// The paths of the whole base's tree (one `ls-tree -r` — for `cohesion --include-meso`).
@@ -341,7 +358,7 @@ impl<'a> ChangedTree<'a> {
     }
 
     /// The entries of the dir `dir` of the commit after the change (None if it has no such dir; Err for the work tree and the index — one tree read).
-    pub(crate) fn listing(&self, dir: &str) -> Result<Option<Vec<TreeEntry>>, String> {
+    pub(crate) fn listing(&self, dir: &str) -> Result<Option<DirListing>, String> {
         let commit = self.commit().ok_or("only a commit (--head) is listed")?;
         self.base.reader.listing(&self.base.repo, commit, dir)
     }

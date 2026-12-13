@@ -17,13 +17,12 @@
 //! is read only when a dir has a candidate.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use doeff_indexer::hy_index::reader::{Form, Node, Reader};
 use doeff_linter::project::paths::segments_match;
 
 use crate::declaration::{declaration_files, DeclaredTree};
-use crate::git::{BaseTree, ChangedTree, TreeEntry};
+use crate::git::{BaseTree, ChangedTree};
 
 /// A path added by the change that is a file moved inside its dir: `from` = the old path (gone after the change), `oid` = the blob both name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,25 +36,13 @@ fn split(rel: &str) -> (&str, &str) {
     rel.rsplit_once('/').unwrap_or(("", rel))
 }
 
+/// The path of the name `name` in the dir `dir`.
 fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() {
         name.to_string()
     } else {
         format!("{}/{}", dir, name)
     }
-}
-
-/// The one old file of `before` that `added` (an entry of `after`) is moved from (None when the blob is on more or fewer files than one on either side, the old
-/// file is still there, or the mode or the extension differs).
-fn old_of<'e>(added: &TreeEntry, before: &'e [TreeEntry], after: &[TreeEntry]) -> Option<&'e TreeEntry> {
-    if !added.is_file() || after.iter().filter(|e| e.oid == added.oid).count() != 1 {
-        return None;
-    }
-    let mut same = before.iter().filter(|e| e.oid == added.oid);
-    let old = same.next().filter(|_| same.next().is_none())?;
-    let gone = !after.iter().any(|e| e.name == old.name);
-    let extension = |name: &str| Path::new(name).extension().map(|x| x.to_os_string());
-    (gone && old.is_file() && old.mode == added.mode && old.name != added.name && extension(&old.name) == extension(&added.name)).then_some(old)
 }
 
 /// The candidates of `added` (paths absent at the base) read from the listing of each of their dirs at both commits (a dir that cannot be listed holds none).
@@ -69,9 +56,8 @@ fn candidates(base: &BaseTree, now: &ChangedTree, added: &[String]) -> BTreeMap<
     for (dir, names) in by_dir {
         let (Ok(Some(before)), Ok(Some(after))) = (base.listing(dir), now.listing(dir)) else { continue };
         for name in names {
-            let Some(added) = after.iter().find(|e| e.name == name) else { continue };
-            if let Some(old) = old_of(added, &before, &after) {
-                found.insert(join(dir, name), Moved { from: join(dir, &old.name), oid: added.oid.clone() });
+            if let Some((old, oid)) = after.moved_from(&before, name) {
+                found.insert(join(dir, name), Moved { from: join(dir, &old), oid });
             }
         }
     }
@@ -84,6 +70,7 @@ struct Literals {
     words: Vec<String>,
 }
 
+/// Appends the string literals under `form` to `out`.
 fn collect(source: &str, form: &Form, out: &mut Vec<String>) {
     match &form.node {
         Node::Str { body, .. } => out.push(source[body.start..body.end].to_string()),
@@ -116,7 +103,7 @@ fn mentions(word: &str, name: &str) -> bool {
     word.match_indices(name).any(|(at, _)| !word[at + name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-'))
 }
 
-/// The spellings a declaration in `dir` can name the file `rel` by: the path, the path from `dir`, and the dotted module (last).
+/// The spellings a declaration in `dir` can name the file `rel` by (the path, the path from `dir`, the dotted module last).
 fn spellings(rel: &str, dir: &str) -> Vec<String> {
     let mut out = vec![rel.to_string()];
     if let Some(under) = rel.strip_prefix(&format!("{}/", dir)).filter(|_| !dir.is_empty()) {
@@ -150,6 +137,16 @@ fn globs_on(declaration: &[Literals], rel: &str) -> BTreeSet<String> {
         }
     }
     found
+}
+
+/// How many dirs a comparison of two commits lists for `added` (each once at each commit — `cohesion` reports it; 0 for the work tree and the index).
+pub(crate) fn dirs_compared(now: &ChangedTree, added: &[String]) -> usize {
+    let dirs: BTreeSet<&str> = added.iter().map(|rel| split(rel).0).collect();
+    if now.is_commit() {
+        dirs.len()
+    } else {
+        0
+    }
 }
 
 /// The added paths of a comparison of two commits (`added` — paths the base does not have) that are a file moved inside its dir, by the new path (empty for the

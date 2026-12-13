@@ -24,7 +24,7 @@ use doeff_linter::project::entity_cohesion::{self, EntityKind, Language, ModuleC
 use serde::Serialize;
 
 use crate::git::{BaseTree, ChangedTree, FileRead, ReadSource};
-use crate::moves::{moved_paths, Moved};
+use crate::moves::{dirs_compared, moved_paths, Moved};
 
 mod meso;
 
@@ -287,7 +287,7 @@ fn run(repo: PathBuf, mode: Mode) -> Result<ExitCode, String> {
                 changes.push(Change { rel: rel.clone(), was, now: text_of(now.read(rel))? });
             }
             let moved = moved_paths(&tree, &now, &absent);
-            eprintln!("doeff-design-gate cohesion: {} moved of {} added, {} dir listings read", moved.len(), absent.len(), tree.trees_listed());
+            eprintln!("doeff-design-gate cohesion: {} moved of {} added, {} dirs listed at each commit", moved.len(), absent.len(), dirs_compared(&now, &absent));
             let mut modules: Vec<ChangedEntry> = changes.iter().map(|change| changed_entry(change, moved.get(&change.rel))).collect();
             if let Meso::Included = meso {
                 let mut found = meso::new_findings(&tree, &changes)?;
