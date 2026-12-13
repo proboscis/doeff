@@ -21,7 +21,7 @@
 (import doeff_core_effects [HttpRequest ResolveHost])
 (import doeff_core_effects [MemoGetEffect MemoPutEffect MemoDeleteEffect MemoExistsEffect])
 (import doeff_core_effects [CacheGetEffect CachePutEffect CacheDeleteEffect CacheExistsEffect])
-(import doeff_core_effects [Spawn TaskCompleted Gather Wait Cancel Discard Race CreatePromise CompletePromise FailPromise CreateSemaphore AcquireSemaphore ReleaseSemaphore CreateExternalPromise SchedulerIntrospection ShieldEnter ShieldExit scheduled])
+(import doeff_core_effects [Spawn TaskCompleted Gather Wait Cancel Discard Race CreatePromise CompletePromise FailPromise CreateSemaphore AcquireSemaphore ReleaseSemaphore CreateExternalPromise SchedulerIntrospection ShieldEnter ShieldExit RunOutside scheduled run-apart-scheduled])
 (import doeff_core_effects [reader state writer slog-handler slog-discard-handler try-handler local-handler listen-handler await-handler lazy-ask env-var-ask])
 (import doeff_core_effects [cache-handler])
 ;; defhandler-made factories are listed directly from the implementation modules (the real
@@ -177,14 +177,16 @@
   :effects [Spawn TaskCompleted Gather Wait Cancel Discard Race
             CreatePromise CompletePromise FailPromise
             CreateSemaphore AcquireSemaphore ReleaseSemaphore
-            CreateExternalPromise SchedulerIntrospection ShieldEnter ShieldExit]
+            CreateExternalPromise SchedulerIntrospection ShieldEnter ShieldExit
+            RunOutside]
   :handlers [(Handles scheduled
                       Spawn TaskCompleted Gather Wait Cancel Discard Race
                       CreatePromise CompletePromise FailPromise
                       CreateSemaphore AcquireSemaphore ReleaseSemaphore
-                      CreateExternalPromise SchedulerIntrospection ShieldEnter ShieldExit)]
+                      CreateExternalPromise SchedulerIntrospection ShieldEnter ShieldExit)
+             (Handles run-apart-scheduled RunOutside)]
   :adrs ["ADR-DOE-DOMAIN-001"]
-  :docs "scheduled covers all scheduler effects as the single execution-foundation prompt.")
+  :docs "scheduled covers all scheduler effects as the single execution-foundation prompt; run_apart_scheduled handles RunOutside (running a program at the firing site, past the inner scheduler).")
 
 
 (defdomain doeff-http
