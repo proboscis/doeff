@@ -13,7 +13,7 @@ from types import ModuleType
 from typing import TextIO, TypeVar, overload
 
 # Lower modules that `import hy` loads at runtime (chained from hy.importer in hy/__init__) — `import hy` alone lets you read `hy.models.Symbol` and
-# `hy.macros.require`, so they are re-exported as attributes. models is models.pyi; the others are hy's source (partial).
+# `hy.macros.require`, so they are re-exported as attributes. errors is errors.pyi, models is models.pyi, and macros is macros.pyi; the others are hy's source (partial).
 from hy import compat as compat
 from hy import compiler as compiler
 from hy import core as core
