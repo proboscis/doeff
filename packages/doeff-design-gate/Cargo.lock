@@ -318,6 +318,7 @@ dependencies = [
 name = "doeff-design-gate"
 version = "0.1.0"
 dependencies = [
+ "doeff-indexer",
  "doeff-linter",
  "regex",
  "serde",
