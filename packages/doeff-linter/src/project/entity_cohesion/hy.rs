@@ -5,9 +5,11 @@
 //! last form in tail position returns, and any other form is an effect. `if` / `when` / `unless` / `cond` / `match` / `for` / `while` condition what they hold.
 //! The types (their fields and functions) are read by srp_metrics, so LCOM4 here is the number DOEFF217 judges.
 
+use std::collections::BTreeMap;
+
 use doeff_indexer::hy_index::reader::{Delim, Form, Node, Reader};
 
-use super::hy_effects::{effect_of, failure_record, join_effects};
+use super::hy_effects::{effect_of, failure_record, join_effects, listing};
 use super::hy_expr::{head, is_carrier_source, live, normal, reads, text, Mentions, Reads};
 use super::ir::{Access, Branch, Def, DefaultValue, EntityKind, FunctionBody, Language, Lines, MesoFacts, ModuleIr, Param, Unit, UnitKind, Visibility};
 
@@ -15,8 +17,9 @@ const FUNCTION_HEADS: &[&str] = &["defn", "defn/a", "defk", "deff", "defp", "def
 const TYPE_HEADS: &[&str] = &["defrecord", "defclass", "defdataclass", "defeffect"];
 const VALUE_HEADS: &[&str] = &["val", "var", "setv"];
 
-/// Reads one Hy module (Err = the reader finds unclosed or stray brackets).
-pub(crate) fn read(rel: &str, source: &str) -> Result<ModuleIr, String> {
+/// Reads one Hy module (Err = the reader finds unclosed or stray brackets). `base` = the module's text at the base, whose effects decide which answer
+/// types are shared (`hy_effects` — None, or a base the reader cannot read, = the module read on its own).
+pub(crate) fn read(rel: &str, source: &str, base: Option<&str>) -> Result<ModuleIr, String> {
     let mut reader = Reader::new(source, 0, source.len());
     let forms = reader.read_all();
     if let Some(issue) = reader.issues.first() {
@@ -37,8 +40,17 @@ pub(crate) fn read(rel: &str, source: &str) -> Result<ModuleIr, String> {
         sites.extend(effect_of(source, form));
         failures.extend(failure_record(source, form));
     }
-    ir.effects = join_effects(&mut ir.defs, &sites, &failures.into_iter().collect());
+    let anchor = base.and_then(base_listing);
+    ir.effects = join_effects(&mut ir.defs, &sites, &failures.into_iter().collect(), anchor.as_ref());
     Ok(ir)
+}
+
+/// How many effects of the Hy text `source` list each type in their `:answer` (None = the reader cannot read it).
+fn base_listing(source: &str) -> Option<BTreeMap<String, usize>> {
+    let mut reader = Reader::new(source, 0, source.len());
+    let forms = reader.read_all();
+    let sites: Vec<_> = forms.iter().filter_map(|form| effect_of(source, form)).collect();
+    reader.issues.is_empty().then(|| listing(&sites))
 }
 
 /// The comment block at the top of the file (`;;;` lines before the first form, up to the first blank line).

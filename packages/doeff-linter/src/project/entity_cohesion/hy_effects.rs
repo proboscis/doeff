@@ -8,7 +8,10 @@
 //! Three kinds of answer types join nothing, because they are shared failures rather than the answer of one operation:
 //! - the members the effect itself lists under `:absent` or `:failure` (they leave `<-` as Absent or Raise);
 //! - a `defrecord` that declares itself a failure value (`{:failure True}` in its head dict — ADR-DOE-HY-007 R10);
-//! - a type two or more effects of the module list in their `:answer`.
+//! - a type two or more effects of the module list in their `:answer`. Read against a base (`entity_cohesion::read_against`), the base decides for the
+//!   types its effects listed: a type two or more of them listed stays shared, and a type one of them listed joins every effect that lists it now (a new
+//!   effect that reuses an existing effect's answer joins that effect's component instead of splitting it). Only a type no effect of the base listed is
+//!   shared by the count of the effects that list it now.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -91,22 +94,33 @@ fn mentioned(source: &str, form: &Form) -> BTreeSet<String> {
     mentions.names
 }
 
-/// Makes each effect's definition in `defs` read only the answer types it joins (the module's head comment), and returns the effects with those of
-/// its types the module defines. `failures` = the module's failure records.
-pub(super) fn join_effects(defs: &mut [Def], sites: &[EffectSite], failures: &BTreeSet<String>) -> Vec<EffectDecl> {
-    let mut listed: BTreeMap<&str, usize> = BTreeMap::new();
-    for site in sites {
-        for answer in &site.answer {
-            *listed.entry(answer.as_str()).or_default() += 1;
-        }
+/// How many of the effects `sites` list each type in their `:answer`.
+pub(super) fn listing(sites: &[EffectSite]) -> BTreeMap<String, usize> {
+    let mut listed: BTreeMap<String, usize> = BTreeMap::new();
+    for answer in sites.iter().flat_map(|site| site.answer.iter()) {
+        *listed.entry(answer.clone()).or_default() += 1;
     }
+    listed
+}
+
+/// Makes each effect's definition in `defs` read only the answer types it joins (the module's head comment), and returns the effects with those of
+/// its types the module defines. `failures` = the module's failure records, `base` = the base's `listing` (None = the module read on its own).
+pub(super) fn join_effects(defs: &mut [Def], sites: &[EffectSite], failures: &BTreeSet<String>, base: Option<&BTreeMap<String, usize>>) -> Vec<EffectDecl> {
+    let listed = listing(sites);
+    let shared = |answer: &str| {
+        let now = listed.get(answer).copied().unwrap_or_default();
+        match base.map(|base| base.get(answer).copied().unwrap_or_default()) {
+            None | Some(0) => now >= 2,
+            Some(was) => was >= 2,
+        }
+    };
     let types: BTreeSet<String> = defs.iter().filter(|d| d.kind == EntityKind::Type && d.owner.is_none()).map(|d| d.name.clone()).collect();
     let mut out = Vec::new();
     for site in sites {
         let joined: BTreeSet<String> = site
             .answer
             .iter()
-            .filter(|a| !site.outcomes.contains(*a) && !failures.contains(*a) && listed.get(a.as_str()) == Some(&1) && **a != site.name)
+            .filter(|a| !site.outcomes.contains(*a) && !failures.contains(*a) && !shared(a.as_str()) && **a != site.name)
             .cloned()
             .collect();
         let Some(def) = defs.iter_mut().find(|d| d.kind == EntityKind::Type && d.owner.is_none() && d.name == site.name) else { continue };

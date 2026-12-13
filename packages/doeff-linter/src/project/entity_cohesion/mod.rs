@@ -66,9 +66,19 @@ pub struct ModuleCohesion {
 
 /// Reads one source file into the IR (Err = not a .py/.hy/.rs file, or the source cannot be read).
 pub fn read(rel: &str, source: &str) -> Result<ModuleIr, String> {
+    read_with(rel, source, None)
+}
+
+/// Reads one source file after a change into the IR against its text `base` before the change: the same as `read`, except that the base's effects decide
+/// which answer types of a Hy module are shared (`hy_effects` — a change that adds an effect does not regroup the effects the base had).
+pub fn read_against(rel: &str, source: &str, base: &str) -> Result<ModuleIr, String> {
+    read_with(rel, source, Some(base))
+}
+
+fn read_with(rel: &str, source: &str, base: Option<&str>) -> Result<ModuleIr, String> {
     let mut ir = match Language::of(rel) {
         Some(Language::Python) => python::read(rel, source)?,
-        Some(Language::Hy) => hy::read(rel, source)?,
+        Some(Language::Hy) => hy::read(rel, source, base)?,
         Some(Language::Rust) => rust::read(rel, source)?,
         None => return Err(format!("{} is not a .py, .hy, or .rs file", rel)),
     };

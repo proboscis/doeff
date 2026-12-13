@@ -14,8 +14,11 @@
 //! - each changed Hy path names the effects the change added (`operations` — an effect the base did not define, with the types of the same file its
 //!   `defeffect` `:answer` joins it to) and how the components behind k_mod* moved (`island_shift` — the components after the change the base did not have,
 //!   and those of the base it no longer has, each the sorted names of its definitions): the review decides from them whether a raised k_mod* is one new
-//!   operation with its own answer types, and that an added operation is reviewed even when no count rose. Both are left out when empty, so a path
-//!   with no effect added and no component moved is written as it was.
+//!   operation with its own answer types, and that an added operation is reviewed even when no count rose. `island_shift` also names the definitions the
+//!   change added that no component holds (`unplaced` — a type a Bag Hub hides from the components). A Hy path with a base is read against it: the base's
+//!   effects decide which answer types are shared, so an effect added beside them does not regroup them. Each is left out when empty, so a path with no
+//!   effect added and no component moved is written as it was;
+//! - the outcome carries `measure_version` (`MEASURE_VERSION`), so a reader can refuse the facts of an older reading that lacks the fields above.
 //!
 //! The measures are facts: the exit code is 0 when they were written, 2 when the trees or the arguments cannot be read (a file one reader cannot parse is
 //! an `error` of its entry, not a failure of the run). Whether a finding refuses a change is the review's decision (srp-design-gate v2), not this command's.
@@ -76,7 +79,7 @@ struct ChangedEntry {
     /// The effects the change added (the module's head comment).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     operations: Vec<Operation>,
-    /// How the components behind k_mod* moved (the module's head comment — None when none did).
+    /// How the components behind k_mod* moved, with the added definitions no component holds (the module's head comment — None when nothing did).
     #[serde(skip_serializing_if = "Option::is_none")]
     island_shift: Option<IslandShift>,
 }
@@ -93,6 +96,16 @@ struct Operation {
 struct IslandShift {
     added: Vec<Vec<String>>,
     removed: Vec<Vec<String>>,
+    /// The definitions (not values) the change added that no component holds — a type that joined a Bag Hub is hidden from the components (sorted).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unplaced: Vec<String>,
+}
+
+/// What the base defined, for the operations and the moved components: its effects, its components, and the names of its definitions (not values).
+struct BaseShape {
+    effects: Vec<String>,
+    islands: Vec<Vec<String>>,
+    definitions: BTreeSet<String>,
 }
 
 /// What a changed path is at the base: its text, the file of its dir it was moved from whole (`moves`), or nothing (absent, or unreadable — every entity is
@@ -146,8 +159,15 @@ struct FilesOutcome {
     modules: Vec<FileEntry>,
 }
 
+/// The version of what `--base` measures, for a reader to tell the facts of this reading from an older one that lacks them: 1 = a Hy `defeffect` is a type
+/// joined only to its `:answer` types (the shared ones decided at the base), with `operations` and `island_shift` (and its `unplaced`). It rises when a
+/// change of the reading changes what a reader may conclude from the same fields.
+const MEASURE_VERSION: u32 = 1;
+
 #[derive(Serialize)]
 struct ChangeOutcome {
+    /// `MEASURE_VERSION`.
+    measure_version: u32,
     base: String,
     modules: Vec<ChangedEntry>,
 }
@@ -233,15 +253,20 @@ fn entry_of(change: &Change, moved: &BTreeMap<String, Moved>) -> ChangedEntry {
 
 /// The entry of the changed path `rel` from what it is at the base and its text `now` after the change.
 fn changed_entry(rel: &str, base: BaseState, now: &str) -> ChangedEntry {
-    let after_ir = match entity_cohesion::read(rel, now) {
-        Ok(ir) => ir,
-        Err(error) => return unmeasured(rel, Measure::Error { error }),
-    };
-    let after = entity_cohesion::measure(&after_ir);
     let was = match base {
         BaseState::Existing(text) => Some(text),
         BaseState::Moved(_) | BaseState::Absent => None,
     };
+    // Read against the base, a change that adds an effect does not regroup the effects the base had (the shared answer types are the base's).
+    let read_after = match was {
+        Some(text) => entity_cohesion::read_against(rel, now, text),
+        None => entity_cohesion::read(rel, now),
+    };
+    let after_ir = match read_after {
+        Ok(ir) => ir,
+        Err(error) => return unmeasured(rel, Measure::Error { error }),
+    };
+    let after = entity_cohesion::measure(&after_ir);
     let before = was.and_then(|text| entity_cohesion::read(rel, text).ok());
     let before_measures = before.as_ref().map(entity_cohesion::measure);
     let (was_texts, now_texts) = (before.as_ref().map(entity_texts).unwrap_or_default(), entity_texts(&after_ir));
@@ -251,10 +276,15 @@ fn changed_entry(rel: &str, base: BaseState, now: &str) -> ChangedEntry {
     }
     let old = before_measures.as_ref().map(findings).unwrap_or_default();
     // What the base defined, for the operations and the moved components: a moved file's base is its own body (the same blob), no base defines nothing.
-    let (base_effects, base_islands): (Option<Vec<String>>, Option<Vec<Vec<String>>>) = match (&base, &before, &before_measures) {
-        (BaseState::Moved(_), _, _) => (Some(after_ir.effects.iter().map(|e| e.name.clone()).collect()), Some(after.module.islands.clone())),
-        (_, Some(ir), Some(m)) => (Some(ir.effects.iter().map(|e| e.name.clone()).collect()), Some(m.module.islands.clone())),
-        _ => (None, None),
+    let shape = |ir: &ModuleIr, islands: &[Vec<String>]| BaseShape {
+        effects: ir.effects.iter().map(|e| e.name.clone()).collect(),
+        islands: islands.to_vec(),
+        definitions: definitions(ir),
+    };
+    let base_shape: Option<BaseShape> = match (&base, &before, &before_measures) {
+        (BaseState::Moved(_), _, _) => Some(shape(&after_ir, &after.module.islands)),
+        (_, Some(ir), Some(m)) => Some(shape(ir, &m.module.islands)),
+        _ => None,
     };
     let new: Vec<(Finding, Option<usize>)> = findings(&after).into_iter().filter(|(f, k)| touched.contains(&f.entity) && added(&old, f, *k)).collect();
     let origin = match (base, before_measures) {
@@ -268,8 +298,8 @@ fn changed_entry(rel: &str, base: BaseState, now: &str) -> ChangedEntry {
         (_, None) => BaseOrigin::Absent {},
     };
     let new_findings = new.into_iter().map(|(f, _)| f).collect();
-    let operations = operations(base_effects.as_deref(), &after_ir);
-    let island_shift = island_shift(base_islands.as_deref(), &after.module.islands);
+    let operations = operations(base_shape.as_ref().map(|b| b.effects.as_slice()), &after_ir);
+    let island_shift = island_shift(base_shape.as_ref(), &after_ir, &after.module.islands);
     let measure = Measure::Measured { after, origin };
     ChangedEntry { path: rel.to_string(), measure, touched: touched.into_iter().collect(), new_findings, operations, island_shift }
 }
@@ -280,14 +310,25 @@ fn operations(base: Option<&[String]>, after: &ModuleIr) -> Vec<Operation> {
     after.effects.iter().filter(|e| !had(&e.name)).map(|e| Operation { effect: e.name.clone(), answer: e.answer.clone() }).collect()
 }
 
-/// The components `after` has and the base's `base` (None = no base) does not, and those the base has and `after` does not (None when both are empty).
-fn island_shift(base: Option<&[Vec<String>]>, after: &[Vec<String>]) -> Option<IslandShift> {
-    let base = base.unwrap_or_default();
-    let mut added: Vec<Vec<String>> = after.iter().filter(|c| !base.contains(c)).cloned().collect();
-    let mut removed: Vec<Vec<String>> = base.iter().filter(|c| !after.contains(c)).cloned().collect();
+/// The names of the definitions of `ir` that are not values (a method stands for its type) — the nodes the components are made of.
+fn definitions(ir: &ModuleIr) -> BTreeSet<String> {
+    ir.defs.iter().filter(|d| d.owner.is_some() || d.kind != EntityKind::Value).map(|d| d.owner.clone().unwrap_or_else(|| d.name.clone())).collect()
+}
+
+/// The components `after` (the IR `after_ir`) has and the base `base` (None = no base) does not, those the base has and `after` does not, and the
+/// definitions `after_ir` added that no component of `after` holds (None when all three are empty).
+fn island_shift(base: Option<&BaseShape>, after_ir: &ModuleIr, after: &[Vec<String>]) -> Option<IslandShift> {
+    let (base_islands, base_definitions) = base.map(|b| (b.islands.as_slice(), Some(&b.definitions))).unwrap_or_default();
+    let mut added: Vec<Vec<String>> = after.iter().filter(|c| !base_islands.contains(c)).cloned().collect();
+    let mut removed: Vec<Vec<String>> = base_islands.iter().filter(|c| !after.contains(c)).cloned().collect();
     added.sort();
     removed.sort();
-    (!added.is_empty() || !removed.is_empty()).then_some(IslandShift { added, removed })
+    let placed: BTreeSet<&String> = after.iter().flatten().collect();
+    let unplaced: Vec<String> = definitions(after_ir)
+        .into_iter()
+        .filter(|name| !base_definitions.is_some_and(|had| had.contains(name)) && !placed.contains(name))
+        .collect();
+    (!added.is_empty() || !removed.is_empty() || !unplaced.is_empty()).then_some(IslandShift { added, removed, unplaced })
 }
 
 /// What the changed path `change` is at the base, given the moves `moved` of the comparison.
@@ -390,7 +431,7 @@ fn run(repo: PathBuf, mode: Mode) -> Result<ExitCode, String> {
                     entry.new_findings.extend(found.remove(&entry.path).unwrap_or_default());
                 }
             }
-            Ok(write(&ChangeOutcome { base, modules }))
+            Ok(write(&ChangeOutcome { measure_version: MEASURE_VERSION, base, modules }))
         }
     }
 }

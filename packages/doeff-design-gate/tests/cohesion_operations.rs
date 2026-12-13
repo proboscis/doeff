@@ -1,6 +1,7 @@
 //! `cohesion` on the effects of a Hy module: a `defclass` written with decorators and a `defeffect` are types of the module graph, an effect joins only
 //! the types its `defeffect` `:answer` declares (not its input fields, a type two effects answer with, or a declared failure), and a change names the
-//! effects it added (`operations`) and the components behind k_mod* it added and removed (`island_shift`).
+//! effects it added (`operations`) and the components behind k_mod* it added and removed (`island_shift`, with the added definitions no component holds).
+//! Against a base, the base's effects decide which answer types are shared, and the outcome names the version of the reading (`measure_version`).
 
 use std::path::Path;
 use std::process::Command;
@@ -32,6 +33,14 @@ fn islands(source: &str) -> Vec<Vec<String>> {
 
 /// The entry of `effects.hy` changed from `base` to `after`.
 fn changed(base: &str, after: &str) -> Value {
+    let outcome = outcome_of(base, after);
+    let entry = outcome["modules"][0].clone();
+    assert!(entry["error"].is_null(), "{}", entry["error"]);
+    entry
+}
+
+/// The whole outcome of `--base` for `effects.hy` changed from `base` to `after`.
+fn outcome_of(base: &str, after: &str) -> Value {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q", "-b", "main"]);
@@ -41,10 +50,7 @@ fn changed(base: &str, after: &str) -> Value {
     git(root, &["add", "-A"]);
     git(root, &["commit", "-q", "-m", "base"]);
     std::fs::write(root.join("effects.hy"), after).unwrap();
-    let outcome = measure(root, &["--base", "main", "--paths", "effects.hy"]);
-    let entry = outcome["modules"][0].clone();
-    assert!(entry["error"].is_null(), "{}", entry["error"]);
-    entry
+    measure(root, &["--base", "main", "--paths", "effects.hy"])
 }
 
 fn kinds(entry: &Value) -> Vec<String> {
@@ -156,4 +162,109 @@ fn an_unrelated_record_or_an_effect_class_is_its_own_component() {
 fn a_change_that_adds_no_effect_and_moves_no_component_writes_neither() {
     let entry = changed(BASE, &BASE.replace("The marks of one card.", "The marks one card carries."));
     assert!(entry["operations"].is_null() && entry["island_shift"].is_null(), "{}", entry);
+}
+
+/// A base where one `defeffect` answers with a record of its own, and two others share a failure-free answer.
+const ANSWERED: &str = r#"(defrecord CardMarks
+  "The marks of one card."
+  #^ tuple marks)
+
+(defrecord Unreachable
+  "The store cannot be reached."
+  #^ str detail)
+
+(defrecord Count
+  "A count of rows."
+  #^ int count)
+
+(defrecord Row
+  "One row."
+  #^ str row)
+
+(defeffect ReadCardMarks
+  "Reads the marks of one card."
+  {:fields [(: card str)] :answer (| CardMarks) :tags {:context "land" :role "intent"}})
+
+(defeffect CountRows
+  "Counts the rows."
+  {:fields [] :answer (| Count Unreachable) :tags {:context "land" :role "intent"}})
+
+(defeffect ReadRow
+  "Reads one row."
+  {:fields [(: key str)] :answer (| Row Unreachable) :tags {:context "land" :role "intent"}})
+"#;
+
+/// A new effect that answers with the record one existing effect answered.
+const REUSE: &str = r#"
+(defeffect ReadCardMarksAgain
+  "Reads the marks of one card again."
+  {:fields [(: card str)] :answer (| CardMarks) :tags {:context "land" :role "intent"}})
+"#;
+
+#[test]
+fn a_new_effect_that_reuses_an_existing_effects_answer_joins_its_component_and_raises_no_count() {
+    let entry = changed(ANSWERED, &(ANSWERED.to_string() + REUSE));
+    assert_eq!(entry["operations"], json!([{"effect": "ReadCardMarksAgain", "answer": ["CardMarks"]}]));
+    assert_eq!(
+        entry["island_shift"],
+        json!({"added": [["CardMarks", "ReadCardMarks", "ReadCardMarksAgain"]], "removed": [["CardMarks", "ReadCardMarks"]]}),
+        "the base decides that CardMarks is ReadCardMarks' own answer, so the new effect does not split it off"
+    );
+    assert!(!kinds(&entry).contains(&"module-islands".to_string()), "{}", entry["new_findings"]);
+}
+
+#[test]
+fn the_same_reuse_with_an_unrelated_record_still_raises_the_count() {
+    let record = "\n(defrecord UnrelatedNote\n  \"A note nobody reads.\"\n  #^ str text)\n";
+    let entry = changed(ANSWERED, &(ANSWERED.to_string() + REUSE + record));
+    assert_eq!(
+        entry["island_shift"],
+        json!({"added": [["CardMarks", "ReadCardMarks", "ReadCardMarksAgain"], ["UnrelatedNote"]], "removed": [["CardMarks", "ReadCardMarks"]]})
+    );
+    assert!(kinds(&entry).contains(&"module-islands".to_string()), "{}", entry["new_findings"]);
+}
+
+#[test]
+fn an_answer_the_base_shared_stays_shared_against_the_base() {
+    // Unreachable was answered by two effects at the base: a third that lists it joins nothing through it, and the base's components stay as they were.
+    let more = r#"
+(defrecord Written
+  "One written row."
+  #^ str row)
+
+(defeffect WriteRow
+  "Writes one row."
+  {:fields [(: row str)] :answer (| Written Unreachable) :tags {:context "land" :role "intent"}})
+"#;
+    let entry = changed(ANSWERED, &(ANSWERED.to_string() + more));
+    assert_eq!(entry["operations"], json!([{"effect": "WriteRow", "answer": ["Written"]}]));
+    assert_eq!(entry["island_shift"], json!({"added": [["WriteRow", "Written"]], "removed": []}));
+}
+
+#[test]
+fn an_added_type_a_bag_hub_hides_from_the_components_is_named_unplaced() {
+    // Hidden is read by five answer records and by Detail (which the fifth carries), so it is a Bag Hub and no component holds it: the operation's
+    // component alone cannot show it.
+    let answers: String = (1..=5)
+        .map(|i| {
+            let detail = if i == 5 { "\n  #^ Detail detail" } else { "" };
+            format!("(defrecord Answer{i}\n  \"Answer {i}.\"\n  #^ Hidden hidden{detail}\n  #^ str text)\n\n")
+        })
+        .collect();
+    let union: Vec<String> = (1..=5).map(|i| format!("Answer{i}")).collect();
+    let added = format!(
+        "\n(defrecord Hidden\n  \"A note every answer carries.\"\n  #^ str text)\n\n(defrecord Detail\n  \"What an answer details.\"\n  #^ Hidden hidden)\n\n{answers}(defeffect AskMany\n  \"Asks for one of five answers.\"\n  {{:fields [] :answer (| {}) :tags {{:context \"land\" :role \"intent\"}}}})\n",
+        union.join(" ")
+    );
+    let entry = changed(BASE, &(BASE.to_string() + &added));
+    let mut component = union.clone();
+    component.extend(["AskMany".to_string(), "Detail".to_string()]);
+    component.sort();
+    assert_eq!(entry["island_shift"], json!({"added": [component], "removed": [], "unplaced": ["Hidden"]}));
+}
+
+#[test]
+fn the_outcome_names_the_version_of_the_reading() {
+    let outcome = outcome_of(BASE, &(BASE.to_string() + AUTHORIZE));
+    assert_eq!(outcome["measure_version"], json!(1));
 }
