@@ -528,6 +528,20 @@
   },
   {
    "package": "doeff-core-effects",
+   "module": "doeff_core_effects.await_tally_effects",
+   "name": "AwaitStepTally",
+   "group": "Allowed — effect answer type",
+   "basis": "ADR-DOE-API-001 R2"
+  },
+  {
+   "package": "doeff-core-effects",
+   "module": "doeff_core_effects.await_tally_effects",
+   "name": "AwaitStepTallyBook",
+   "group": "Allowed — effect answer type",
+   "basis": "ADR-DOE-API-001 R2"
+  },
+  {
+   "package": "doeff-core-effects",
    "module": "doeff_core_effects.cache_effects",
    "name": "CacheLifecycle",
    "group": "Allowed — effect value type",
