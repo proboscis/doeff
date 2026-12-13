@@ -54,14 +54,13 @@ _BINDING_NODES = frozenset(
 # The fields that hold a leaf nothing asks the list for (the context of a name, attribute, subscript, starred, list
 # or tuple; the operator of a binary, boolean, unary or augmented operation; the operators of a comparison), and the
 # fields that hold only a name, a number, a flag or a constant — never a node. A walk does not read them. A test
-# checks both sets against the field types ``ast`` declares for every class of node.
+# checks both sets and ``_PLAIN_KIND_FIELDS`` against the field types ``ast`` declares for every class of node.
 _LEAF_FIELDS = frozenset({"ctx", "op", "ops"})
 _PLAIN_FIELDS = frozenset(
     {
         "id",
         "attr",
         "arg",
-        "name",
         "asname",
         "module",
         "level",
@@ -76,8 +75,31 @@ _PLAIN_FIELDS = frozenset(
 )
 _LEFT_OUT_FIELDS = _LEAF_FIELDS | _PLAIN_FIELDS
 
-# A constant's value and a singleton pattern's value are not nodes (``ast.Constant`` holds a constant).
-_PLAIN_KIND_FIELDS: dict[type, frozenset[str]] = {ast.Constant: frozenset({"value"}), ast.MatchSingleton: frozenset({"value"})}
+_VALUE_KIND_FIELDS = frozenset({"value"})
+_NAME_KIND_FIELDS = frozenset({"name"})
+
+# Fields whose type depends on the AST node class:
+# - ``value`` is a constant/singleton only on ``ast.Constant`` and ``ast.MatchSingleton`` (it is an ``ast.expr`` on
+#   assignments, returns, ``ast.TypeAlias``, etc.).
+# - ``name`` is a ``str`` (or ``str | None``) on definitions, handlers, patterns, aliases, and type parameters, whereas
+#   ``ast.TypeAlias.name`` (Python 3.12+) is an ``ast.Name`` (``ast.expr``) node and must be walked.
+_PLAIN_KIND_FIELDS: dict[type, frozenset[str]] = {
+    ast.Constant: _VALUE_KIND_FIELDS,
+    ast.MatchSingleton: _VALUE_KIND_FIELDS,
+    **dict.fromkeys(
+        (
+            ast.FunctionDef,
+            ast.AsyncFunctionDef,
+            ast.ClassDef,
+            ast.ExceptHandler,
+            ast.MatchAs,
+            ast.MatchStar,
+            ast.alias,
+            *(getattr(ast, name) for name in ("TypeVar", "ParamSpec", "TypeVarTuple") if hasattr(ast, name)),
+        ),
+        _NAME_KIND_FIELDS,
+    ),
+}
 
 # The fields of each class of node a walk reads, forward; kept per class so that a walk does not ask the class for
 # them again (``_children_of``).

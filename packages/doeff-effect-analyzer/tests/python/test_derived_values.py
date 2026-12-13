@@ -15,6 +15,7 @@ import contextlib
 import dataclasses
 import inspect
 import pickle
+import sys
 import types
 import typing
 from collections import deque
@@ -130,6 +131,39 @@ def test_a_body_is_listed_in_the_order_ast_iter_child_nodes_gives() -> None:
     assert checked > 800  # the corpus has what to check (not a vacuous pass)
 
 
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 type statement requires Python 3.12+")
+def test_walk_and_children_include_type_alias_name() -> None:
+    """``ast.TypeAlias.name`` is an ``ast.Name`` node (unlike ``ast.FunctionDef.name`` which is ``str``),
+    so ``_walk_body_nodes`` and ``_children_of`` enumerate it in ``ast.iter_child_nodes`` order without
+    skipping it."""
+    source = """
+def with_type_alias():
+    type Plain = int
+    type Generic[T] = list[T]
+    return Plain, Generic
+"""
+    tree = ast.parse(source)
+    (function,) = functions_of(tree)
+    aliases = [node for node in ast.walk(function) if isinstance(node, ast.TypeAlias)]
+    assert len(aliases) == 2
+
+    expected_walk = [
+        node for node in preorder_by_iter_child_nodes(function) if not isinstance(node, LEAVES)
+    ]
+    found_walk = body_walk._walk_body_nodes(function)
+    assert len(found_walk) == len(expected_walk)
+    assert all(a is b for a, b in zip(found_walk, expected_walk, strict=True))
+    for alias in aliases:
+        assert any(node is alias.name for node in found_walk)
+        expected_children = [
+            child for child in ast.iter_child_nodes(alias) if not isinstance(child, LEAVES)
+        ]
+        found_children = body_walk._children_of(alias)
+        assert len(found_children) == len(expected_children)
+        assert all(a is b for a, b in zip(found_children, expected_children, strict=True))
+        assert found_children[0] is alias.name
+
+
 def test_the_nodes_the_facts_are_read_from_are_every_node_that_binds() -> None:
     """``_BINDING_NODES`` is the gate in front of the helpers ``_read_body_facts`` asks of each node (a name that is
     read does not pass it either). A node of any other class gives nothing from any of them, in every node of the corpus — so a rule added to a helper for
@@ -242,12 +276,16 @@ def annotation_parts(annotation: object) -> set[object]:
 
 
 def test_the_fields_a_walk_leaves_out_hold_no_node_a_reader_asks_for() -> None:
-    """``_LEAF_FIELDS`` hold only a context or an operator, and ``_PLAIN_FIELDS`` only a name, a number or a flag —
-    in every class of node ``ast`` declares (its ``_field_types``) — so leaving them out leaves out no other node."""
+    """``_LEAF_FIELDS`` hold only a context or an operator, and ``_PLAIN_FIELDS`` / ``_PLAIN_KIND_FIELDS``
+    only a name, a number, a flag or a constant — in every class of node ``ast`` declares (its
+    ``_field_types``) — so leaving them out leaves out no other node."""
     leaf_types = {ast.expr_context, ast.operator, ast.boolop, ast.unaryop, ast.cmpop}
     plain_types = {str, int, bool, type(None)}
     checked = 0
-    for kind in every_node_class():
+    for kind in sorted(every_node_class(), key=lambda cls: cls.__name__):
+        if not kind._fields:
+            assert not body_walk._PLAIN_KIND_FIELDS.get(kind, frozenset()), kind
+            continue
         types_of = getattr(kind, "_field_types", None)
         if types_of is None:
             pytest.skip("this Python does not declare the field types of ast")
@@ -256,6 +294,15 @@ def test_the_fields_a_walk_leaves_out_hold_no_node_a_reader_asks_for() -> None:
             checked += 1
         for name in body_walk._PLAIN_FIELDS & set(kind._fields):
             assert annotation_parts(types_of[name]) <= plain_types, (kind, name)
+            checked += 1
+        for name in body_walk._PLAIN_KIND_FIELDS.get(kind, frozenset()):
+            assert name in kind._fields, (kind, name)
+            allowed = (
+                plain_types | {object}
+                if name == "value" and kind in (ast.Constant, ast.MatchSingleton)
+                else plain_types
+            )
+            assert annotation_parts(types_of[name]) <= allowed, (kind, name)
             checked += 1
     assert checked > 40
 
