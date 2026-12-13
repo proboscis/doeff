@@ -609,7 +609,7 @@ def _bridged_error(error: BaseException) -> BaseException:
 
 
 @dataclass(frozen=True)
-class AwaitStepTally:
+class _AwaitStepTally:
     """What the bridge loop spent on the Awaits of one coroutine name while the tally was on.
 
     ``awaits`` counts the finished Awaits, ``steps`` the times the loop resumed the
@@ -624,13 +624,13 @@ class AwaitStepTally:
 
 
 # One book per process, like the bridge loop. Only the loop thread adds to it; the lock lets
-# ``take_await_step_tally`` read and empty it from any thread.
+# ``_take_await_step_tally`` read and empty it from any thread.
 _await_tally_lock = _threading.Lock()
 _await_tally_state: dict[str, bool] = {"enabled": False}
 _await_tally_book: dict[str, tuple[int, int, float]] = {}
 
 
-def set_await_step_tally(enabled: bool) -> None:
+def _set_await_step_tally(enabled: bool) -> None:
     """Turn the per-name step tally of the Await bridge on or off (off by default).
 
     While off, an Await takes the same path as without the tally: its coroutine is not
@@ -641,14 +641,14 @@ def set_await_step_tally(enabled: bool) -> None:
         _await_tally_state["enabled"] = bool(enabled)
 
 
-def take_await_step_tally() -> tuple[AwaitStepTally, ...]:
+def _take_await_step_tally() -> tuple[_AwaitStepTally, ...]:
     """Return what the tally gathered, most CPU seconds first, and empty the book."""
     with _await_tally_lock:
         rows = dict(_await_tally_book)
         _await_tally_book.clear()
     return tuple(
         sorted(
-            (AwaitStepTally(name, awaits, steps, cpu) for name, (awaits, steps, cpu) in rows.items()),
+            (_AwaitStepTally(name, awaits, steps, cpu) for name, (awaits, steps, cpu) in rows.items()),
             key=lambda row: row.cpu_seconds,
             reverse=True,
         )

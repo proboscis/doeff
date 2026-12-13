@@ -4,7 +4,7 @@
 - On: a coroutine that suspends three times on ``asyncio.sleep(0)`` is one Await of four steps.
 - A coroutine's exception reaches the caller unchanged and is still tallied.
 - An Await cancelled before it started raises no "never awaited" warning.
-- ``take_await_step_tally`` empties the book.
+- ``_take_await_step_tally`` empties the book.
 
 CPU seconds depend on the clock, so only ``>= 0`` is checked.
 """
@@ -25,11 +25,11 @@ from doeff_core_effects import (
     Spawn,
     Wait,
     scheduled,
-    set_await_step_tally,
-    take_await_step_tally,
 )
 from doeff_core_effects._handlers import (
     _get_await_bridge_loop,  # pyright: ignore[reportPrivateUsage]
+    _set_await_step_tally,  # pyright: ignore[reportPrivateUsage]
+    _take_await_step_tally,  # pyright: ignore[reportPrivateUsage]
     await_handler,
 )
 
@@ -46,11 +46,11 @@ def _run(program: Any) -> Any:
 
 @pytest.fixture(autouse=True)
 def _clean_tally() -> Iterator[None]:
-    set_await_step_tally(False)
-    take_await_step_tally()
+    _set_await_step_tally(False)
+    _take_await_step_tally()
     yield
-    set_await_step_tally(False)
-    take_await_step_tally()
+    _set_await_step_tally(False)
+    _take_await_step_tally()
 
 
 async def _three_sleeps() -> str:
@@ -73,15 +73,22 @@ def _await_once(coroutine: Any):
     return body()
 
 
+def test_tally_helpers_are_not_exported_at_root() -> None:
+    import doeff_core_effects
+
+    for name in ("AwaitStepTally", "set_await_step_tally", "take_await_step_tally"):
+        assert not hasattr(doeff_core_effects, name)
+
+
 def test_off_leaves_the_book_empty_and_the_answer_unchanged() -> None:
     assert _run(_await_once(_three_sleeps())) == "done"
-    assert take_await_step_tally() == ()
+    assert _take_await_step_tally() == ()
 
 
 def test_on_counts_one_await_and_four_steps() -> None:
-    set_await_step_tally(True)
+    _set_await_step_tally(True)
     assert _run(_await_once(_three_sleeps())) == "done"
-    rows = take_await_step_tally()
+    rows = _take_await_step_tally()
     assert len(rows) == 1
     row = rows[0]
     assert row.name.endswith("_three_sleeps")
@@ -90,17 +97,17 @@ def test_on_counts_one_await_and_four_steps() -> None:
 
 
 def test_exception_reaches_the_caller_and_is_tallied() -> None:
-    set_await_step_tally(True)
+    _set_await_step_tally(True)
     with pytest.raises(ValueError, match="boom"):
         _run(_await_once(_fails()))
-    rows = take_await_step_tally()
+    rows = _take_await_step_tally()
     assert [(r.awaits, r.steps) for r in rows] == [(1, 2)]
     assert rows[0].name.endswith("_fails")
     assert rows[0].cpu_seconds >= 0
 
 
 def test_cancel_before_start_raises_no_never_awaited_warning() -> None:
-    set_await_step_tally(True)
+    _set_await_step_tally(True)
     loop_busy = threading.Event()
     release_loop = threading.Event()
     _get_await_bridge_loop().call_soon_threadsafe(
@@ -133,11 +140,11 @@ def test_cancel_before_start_raises_no_never_awaited_warning() -> None:
         )
         gc.collect()
     assert [w for w in caught if "never awaited" in str(w.message)] == []
-    assert all(row.steps == 0 or row.steps >= 1 for row in take_await_step_tally())
+    assert all(row.steps == 0 or row.steps >= 1 for row in _take_await_step_tally())
 
 
 def test_take_empties_the_book() -> None:
-    set_await_step_tally(True)
+    _set_await_step_tally(True)
     _run(_await_once(_three_sleeps()))
-    assert len(take_await_step_tally()) == 1
-    assert take_await_step_tally() == ()
+    assert len(_take_await_step_tally()) == 1
+    assert _take_await_step_tally() == ()
