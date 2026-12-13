@@ -50,7 +50,7 @@ class _Site:
 
     def install(self, name: str, version: str, requires: tuple[str, ...] = ()) -> None:
         """Install distribution `name` with one top-level package of the same name (a typed function f)."""
-        self.remove(name)
+        self.uninstall(name)
         package = self.packages / name
         package.mkdir()
         (package / "__init__.py").write_text(f"def f() -> int:\n    return {len(version)}\n", encoding="utf-8")
@@ -63,7 +63,7 @@ class _Site:
         record = [f"{name}/__init__.py,,", f"{name}/py.typed,,", f"{info.name}/METADATA,,", f"{info.name}/RECORD,,"]
         (info / "RECORD").write_text("\n".join(record) + "\n", encoding="utf-8")
 
-    def remove(self, name: str) -> None:
+    def uninstall(self, name: str) -> None:
         for item in (self.packages / name, *self.packages.glob(f"{name}-*.dist-info")):
             if item.is_dir():
                 for inner in sorted(item.rglob("*"), reverse=True):

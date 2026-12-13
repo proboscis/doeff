@@ -511,57 +511,62 @@ class _Writes:
     one of a place is."""
 
     def __init__(self) -> None:
-        self.reset()
+        self._mut_lock = threading.Condition()
+        self._mut_queue: deque[_Write] = deque()
+        self._mut_unfinished = 0
+        self._mut_places: Counter[Path] = Counter()
+        self._mut_thread: threading.Thread | None = None
+        self._mut_cannot_start: str | None = None
 
     def reset(self) -> None:
         """Forget the thread and every file submitted (a forked child: the thread is not in it, and the files
         are its parent's to write)."""
-        self._lock = threading.Condition()
-        self._queue: deque[_Write] = deque()
-        self._unfinished = 0
-        self._places: Counter[Path] = Counter()
-        self._thread: threading.Thread | None = None
-        self._cannot_start: str | None = None
+        self._mut_lock = threading.Condition()
+        self._mut_queue = deque()
+        self._mut_unfinished = 0
+        self._mut_places = Counter()
+        self._mut_thread = None
+        self._mut_cannot_start = None
 
     def submit(self, entry: Path, name: str, write: Callable[[Any], None]) -> None:
         """Write ``entry/name`` on the writing thread; on the caller's when that thread cannot be started."""
-        with self._lock:
+        with self._mut_lock:
             if self._started():
-                self._queue.append((entry, name, write))
-                self._unfinished += 1
-                self._places[entry.parent] += 1
-                self._lock.notify_all()
+                self._mut_queue.append((entry, name, write))
+                self._mut_unfinished += 1
+                self._mut_places[entry.parent] += 1
+                self._mut_lock.notify_all()
                 return
         _write_file(entry, name, write)
 
     def pending(self) -> int:
         """How many submitted files are not written yet."""
-        with self._lock:
-            return self._unfinished
+        with self._mut_lock:
+            return self._mut_unfinished
 
     def wait(self) -> None:
         """Return when every file submitted so far is written (or given up)."""
-        with self._lock:
-            while self._unfinished:
-                self._lock.wait()
+        with self._mut_lock:
+            while self._mut_unfinished:
+                self._mut_lock.wait()
 
     def wait_for(self, place: Path) -> None:
         """Return when every file submitted so far into an entry of ``place`` is written (or given up)."""
-        with self._lock:
-            while self._places[place]:
-                self._lock.wait()
+        with self._mut_lock:
+            while self._mut_places[place]:
+                self._mut_lock.wait()
 
     def _started(self) -> bool:
         """Whether the writing thread runs — started now when it is not yet (held under the lock)."""
-        if self._thread is not None:
+        if self._mut_thread is not None:
             return True
-        if self._cannot_start is not None:
+        if self._mut_cannot_start is not None:
             return False
         thread = threading.Thread(target=self._run, name="doeff-effect-analyzer-cache-writes", daemon=True)
         try:
             thread.start()
         except RuntimeError as error:  # the interpreter is shutting down, or no thread can be made
-            self._cannot_start = str(error)
+            self._mut_cannot_start = str(error)
             print(
                 "doeff-effect-analyzer: cannot start the thread that writes the derived-value cache "
                 f"({error}) — writing its files on the reading thread",
@@ -569,15 +574,15 @@ class _Writes:
                 flush=True,
             )
             return False
-        self._thread = thread
+        self._mut_thread = thread
         return True
 
     def _run(self) -> None:
         while True:
-            with self._lock:
-                while not self._queue:
-                    self._lock.wait()
-                entry, name, write = self._queue.popleft()
+            with self._mut_lock:
+                while not self._mut_queue:
+                    self._mut_lock.wait()
+                entry, name, write = self._mut_queue.popleft()
             try:
                 _write_file(entry, name, write)
             except Exception as error:  # a file not written only costs building it again; the thread goes on
@@ -588,12 +593,12 @@ class _Writes:
                     flush=True,
                 )
             finally:
-                with self._lock:
-                    self._unfinished -= 1
-                    self._places[entry.parent] -= 1
-                    if not self._places[entry.parent]:
-                        del self._places[entry.parent]
-                    self._lock.notify_all()
+                with self._mut_lock:
+                    self._mut_unfinished -= 1
+                    self._mut_places[entry.parent] -= 1
+                    if not self._mut_places[entry.parent]:
+                        del self._mut_places[entry.parent]
+                    self._mut_lock.notify_all()
 
 
 _WRITES = _Writes()

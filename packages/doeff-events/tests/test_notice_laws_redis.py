@@ -29,6 +29,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, final
@@ -1046,18 +1047,24 @@ def test_a_crowd_that_came_is_handed_out_with_a_few_reads_on_redis(redis_url: st
 # on the server (BLPOP) and is woken by a word left or a hold released.
 
 
+@dataclass(frozen=True)
+class _HoldWindow:
+    hold_seconds: float
+    renew_seconds: float
+
+
 @pytest.fixture
-def short_holds(monkeypatch: pytest.MonkeyPatch) -> tuple[float, float]:
+def short_holds(monkeypatch: pytest.MonkeyPatch) -> _HoldWindow:
     """Holds of 0.6 s renewed every 0.15 s on the Redis handler, so the tests see a hold outlive its seconds."""
     from doeff_events._handlers import redis_notices
 
     monkeypatch.setattr(redis_notices, "SENDING_HOLD_SECONDS", 0.6)
     monkeypatch.setattr(redis_notices, "SENDING_RENEW_SECONDS", 0.15)
-    return (0.6, 0.15)
+    return _HoldWindow(hold_seconds=0.6, renew_seconds=0.15)
 
 
 def test_a_kept_hold_outlives_its_seconds_until_it_is_released_on_redis(
-    redis_url: str, short_holds: tuple[float, float]
+    redis_url: str, short_holds: _HoldWindow
 ) -> None:
     from doeff_events import AwaitHandover, HandoverStillHeld, KeepSending, ReleaseSending
 
@@ -1077,7 +1084,7 @@ def test_a_kept_hold_outlives_its_seconds_until_it_is_released_on_redis(
         done = yield CreatePromise()
         task = yield Spawn(redis_notice_handler(redis_url, TIMEOUT_SECONDS)(previous(ready, done)))
         yield Wait(ready.future)
-        yield Delay(3 * short_holds[0])
+        yield Delay(3 * short_holds.hold_seconds)
         held = yield redis_notice_handler(redis_url, TIMEOUT_SECONDS)(AwaitHandover(channel, "sender", "new", 0.0, "", 2000))
         yield CompletePromise(done, None)
         yield Wait(task)
@@ -1090,7 +1097,7 @@ def test_a_kept_hold_outlives_its_seconds_until_it_is_released_on_redis(
 
 
 def test_a_start_waiting_behind_a_process_that_dies_goes_on_when_its_hold_runs_out_on_redis(
-    redis_url: str, short_holds: tuple[float, float]
+    redis_url: str, short_holds: _HoldWindow
 ) -> None:
     # The previous process's handler ends without releasing (its renewal stops — it died): the start waiting past its
     # seconds is answered once the hold ran out, by the hold's own deadline (no word: False).
@@ -1109,7 +1116,7 @@ def test_a_start_waiting_behind_a_process_that_dies_goes_on_when_its_hold_runs_o
 
     answer, waited = _run_on_wall_clock(scene())
     assert answer is False, answer
-    assert waited <= short_holds[0] + 0.5, waited
+    assert waited <= short_holds.hold_seconds + 0.5, waited
 
 
 def test_a_word_left_wakes_the_waiting_start_at_once_on_redis(redis_url: str) -> None:
@@ -1142,7 +1149,7 @@ def test_a_word_left_wakes_the_waiting_start_at_once_on_redis(redis_url: str) ->
 
 
 def test_a_renewal_refused_by_a_full_pool_is_raised_at_the_release_on_redis(
-    redis_url: str, short_holds: tuple[float, float], monkeypatch: pytest.MonkeyPatch
+    redis_url: str, short_holds: _HoldWindow, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # BrokerConnectionsExhausted is never swallowed: a renewal that meets a full pool stops, logs it, and the release
     # of the hold raises it.
@@ -1165,7 +1172,7 @@ def test_a_renewal_refused_by_a_full_pool_is_raised_at_the_release_on_redis(
     @do
     def scene() -> "EffectGenerator[None]":
         yield KeepSending(channel, "sender", "previous", "", 1000)
-        yield Delay(3 * short_holds[1])
+        yield Delay(3 * short_holds.renew_seconds)
         yield ReleaseSending(channel, "sender", "previous")
 
     with pytest.raises(BrokerConnectionsExhausted):

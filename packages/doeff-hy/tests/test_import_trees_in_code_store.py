@@ -17,6 +17,7 @@ import os
 import pickle
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -278,7 +279,13 @@ def real_records(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(expansion_trees, "record_is_current_here", hooks.record_is_current_here)
 
 
-def loaded_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[str, Path]:
+@dataclass(frozen=True)
+class _LoadedPackage:
+    name: str
+    path: Path
+
+
+def loaded_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _LoadedPackage:
     """A package whose ``m`` requires a macro and counts its compiles, imported with no store named (so it left no tree); returns its name and ``m``'s file."""
     import importlib
     import uuid
@@ -298,7 +305,7 @@ def loaded_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[str
     for name in list(sys.modules):
         if name == package or name.startswith(f"{package}."):
             monkeypatch.setitem(sys.modules, name, sys.modules[name])  # removed again at the end of the test
-    return package, directory / "m.hy"
+    return _LoadedPackage(name=package, path=directory / "m.hy")
 
 
 def test_a_missing_tree_is_written_by_the_import_compile_and_the_loaded_module_is_left_alone(
@@ -307,7 +314,8 @@ def test_a_missing_tree_is_written_by_the_import_compile_and_the_loaded_module_i
     """The import compiled with no store named, so no tree; asked for it, the import side compiles the source as an import does and writes the tree into the
     code's directory — in a scratch module that is not placed in ``sys.modules``, so the loaded module's macro table and functions are as they were, and the
     name still names the loaded module while it compiles."""
-    package, path = loaded_package(tmp_path, monkeypatch)
+    loaded_pkg = loaded_package(tmp_path, monkeypatch)
+    package, path = loaded_pkg.name, loaded_pkg.path
     loaded = sys.modules[f"{package}.m"]
     table = dict(vars(loaded)["_hy_macros"])
     table_object = vars(loaded)["_hy_macros"]
@@ -333,7 +341,8 @@ def test_a_missing_tree_is_written_by_the_import_compile_and_the_loaded_module_i
 
 def test_asking_with_no_store_named_writes_nothing(real_records: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """With no store named nothing is compiled or written (not the default cache either) — the reason comes back."""
-    package, path = loaded_package(tmp_path, monkeypatch)
+    loaded_pkg = loaded_package(tmp_path, monkeypatch)
+    package, path = loaded_pkg.name, loaded_pkg.path
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
     for setting in (None, "", "off"):
         if setting is None:
@@ -350,7 +359,8 @@ def test_a_compile_that_fails_or_a_store_that_cannot_be_written_gives_the_reason
     real_records: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The ways the import side cannot leave a tree come back as reasons, not as a silent None."""
-    package, path = loaded_package(tmp_path, monkeypatch)
+    loaded_pkg = loaded_package(tmp_path, monkeypatch)
+    package, path = loaded_pkg.name, loaded_pkg.path
     blocked = tmp_path / "a-file"
     blocked.write_text("", encoding="utf-8")
     monkeypatch.setenv("DOEFF_HY_CODE_STORE", str(blocked))  # a file: no directory can be made in it

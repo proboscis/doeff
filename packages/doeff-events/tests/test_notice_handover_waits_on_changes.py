@@ -143,16 +143,18 @@ def test_a_start_behind_a_held_channel_wakes_only_when_it_ends(caplog: pytest.Lo
     # The wait runs out while the previous process holds (said once), then the start waits on with no deadline and
     # takes the word the moment it is left: the clock is asked the same for a 600 s and a 1200 s drain.
     counts = []
+    seen = 0
     for seconds in (600.0, 1200.0):
         above: Counter[str] = Counter()
         below: Counter[str] = Counter()
         with caplog.at_level("INFO", logger="doeff_events._handlers.notice_events"):
             run_on_virtual_clock(_sender(MemoryBroker(), _previous_keeps_beside(seconds), above, below))
         counts.append((above, below))
-        held = [r for r in caplog.records if "still sends" in r.getMessage()]
+        records = caplog.records[seen:]
+        seen = len(caplog.records)
+        held = [r for r in records if "still sends" in r.getMessage()]
         assert len(held) == 1, held
-        assert not [r for r in caplog.records if "no clean end was left" in r.getMessage()]
-        caplog.clear()
+        assert not [r for r in records if "no clean end was left" in r.getMessage()]
     assert counts[0] == counts[1], counts
     assert counts[1][1]["WaitWithinEffect"] == 3, counts[1]
 

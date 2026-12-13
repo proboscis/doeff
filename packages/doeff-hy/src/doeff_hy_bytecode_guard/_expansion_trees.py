@@ -55,7 +55,7 @@ import sys
 import time
 import zlib
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import NoReturn
 
 from doeff_hy_bytecode_guard import _code_store as code_store
@@ -113,29 +113,75 @@ class TreeTable:
         return max((start + length for start, length, _ in (self.prelude, *self.fragments)), default=0)
 
 
-@dataclass
 class TreeReads:
     """What this process read of the stored trees (``read_statistics``): per module whose entry was read, its table (or, for an entry of the previous
     format, the whole tree); each part decoded, counted per entry and part, so a part decoded twice shows; the syntax nodes those parts hold and the nodes
     of every tree whose entry was read; and the seconds spent reading entries and decoding parts."""
 
-    modules: int = 0
-    read_whole: int = 0
-    decoded: Counter[tuple[str, int | str]] = field(default_factory=Counter)
-    nodes_read: int = 0
-    nodes_total: int = 0
-    seconds: float = 0.0
+    def __init__(self) -> None:
+        self._mut_modules: int = 0
+        self._mut_read_whole: int = 0
+        self._mut_decoded: Counter[tuple[str, int | str]] = Counter()
+        self._mut_nodes_read: int = 0
+        self._mut_nodes_total: int = 0
+        self._mut_seconds: float = 0.0
+
+    @property
+    def modules(self) -> int:
+        return self._mut_modules
+
+    @property
+    def read_whole(self) -> int:
+        return self._mut_read_whole
+
+    @property
+    def decoded(self) -> Counter[tuple[str, int | str]]:
+        return self._mut_decoded
+
+    @property
+    def nodes_read(self) -> int:
+        return self._mut_nodes_read
+
+    @property
+    def nodes_total(self) -> int:
+        return self._mut_nodes_total
+
+    @property
+    def seconds(self) -> float:
+        return self._mut_seconds
+
+    def record_entry(self, nodes: int) -> None:
+        """Record reading one current-format entry's table."""
+        self._mut_modules += 1
+        self._mut_nodes_total += nodes
+
+    def record_whole_entry(self, entry: str, nodes: int) -> None:
+        """Record reading one previous-format entry whole."""
+        self._mut_modules += 1
+        self._mut_read_whole += 1
+        self._mut_nodes_read += nodes
+        self._mut_nodes_total += nodes
+        self._mut_decoded[(entry, "whole")] += 1
+
+    def record_decode(self, entry: str, part: int | str, nodes: int) -> None:
+        """Record decoding one part of a current-format entry."""
+        self._mut_decoded[(entry, part)] += 1
+        self._mut_nodes_read += nodes
+
+    def add_seconds(self, elapsed: float) -> None:
+        """Accumulate time spent reading entries and decoding parts."""
+        self._mut_seconds += elapsed
 
     def decodes(self) -> int:
         """How many parts were decoded (a part decoded twice counts twice)."""
-        return sum(self.decoded.values())
+        return sum(self._mut_decoded.values())
 
     def line(self) -> str:
         """The one line that names what was read."""
         return (
-            f"doeff-hy: import trees read: {self.modules} modules ({self.read_whole} read whole: previous format), "
-            f"{self.nodes_read} of {self.nodes_total} syntax nodes in {self.decodes()} parts "
-            f"({len(self.decoded)} distinct), {self.seconds:.2f} s"
+            f"doeff-hy: import trees read: {self._mut_modules} modules ({self._mut_read_whole} read whole: previous format), "
+            f"{self._mut_nodes_read} of {self._mut_nodes_total} syntax nodes in {self.decodes()} parts "
+            f"({len(self._mut_decoded)} distinct), {self._mut_seconds:.2f} s"
         )
 
 
@@ -174,6 +220,15 @@ class BrokenTreeError(Exception):
     """A part of a stored tree cannot be decoded (the entry is named and removed when this is raised — ``StoredDefinitions``)."""
 
 
+@dataclass(frozen=True)
+class _PreludeParts:
+    """The decoded prelude statements, type ignores, and top-level definition roots found inside them."""
+
+    statements: list[ast.stmt]
+    type_ignores: list[ast.TypeIgnore]
+    roots: tuple[ast.AST, ...]
+
+
 class StoredDefinitions(Definitions):
     """The top-level definitions of a tree read from an entry of the store: the table and the compressed parts are read with the entry, and each part is
     decoded the first time it is asked for, once (the prelude with the first root found in it or with the whole tree). A part that cannot be decoded names
@@ -184,8 +239,8 @@ class StoredDefinitions(Definitions):
         self._table = table
         self._data = memoryview(data)
         self._fragments: dict[int, ast.stmt] = {}
-        self._prelude: tuple[list[ast.stmt], list[ast.TypeIgnore], tuple[ast.AST, ...]] | None = None
-        self._whole: ast.Module | None = None
+        self._mut_prelude: _PreludeParts | None = None
+        self._mut_whole: ast.Module | None = None
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -195,14 +250,14 @@ class StoredDefinitions(Definitions):
         where = self._table.roots[number]
         if where >= 0:
             return self._fragment(where)
-        return self._prelude_parts()[2][-1 - where]
+        return self._prelude_parts().roots[-1 - where]
 
     def whole(self) -> ast.Module:
-        if self._whole is None:
-            statements, type_ignores, _ = self._prelude_parts()
-            body = [self._fragment(at) if at >= 0 else statements[-1 - at] for at in self._table.body]
-            self._whole = ast.Module(body=body, type_ignores=type_ignores)  # noqa: DOEFF002 — the whole tree, put together once
-        return self._whole
+        if self._mut_whole is None:
+            prelude = self._prelude_parts()
+            body = [self._fragment(at) if at >= 0 else prelude.statements[-1 - at] for at in self._table.body]
+            self._mut_whole = ast.Module(body=body, type_ignores=prelude.type_ignores)
+        return self._mut_whole
 
     def _fragment(self, number: int) -> ast.stmt:
         found = self._fragments.get(number)
@@ -214,14 +269,18 @@ class StoredDefinitions(Definitions):
             self._fragments[number] = found
         return found
 
-    def _prelude_parts(self) -> tuple[list[ast.stmt], list[ast.TypeIgnore], tuple[ast.AST, ...]]:
-        if self._prelude is None:
+    def _prelude_parts(self) -> _PreludeParts:
+        if self._mut_prelude is None:
             decoded = self._decoded("prelude", self._table.prelude)
             if not (isinstance(decoded, tuple) and len(decoded) == 2 and isinstance(decoded[0], list)):
                 self._broken(f"the prelude is {type(decoded).__name__}, not the prelude's statements")
             statements, type_ignores = decoded
-            self._prelude = (statements, type_ignores, tuple(top_level_definitions(statements)))  # noqa: DOEFF002 — decoded once
-        return self._prelude
+            self._mut_prelude = _PreludeParts(
+                statements=statements,
+                type_ignores=type_ignores,
+                roots=tuple(top_level_definitions(statements)),
+            )
+        return self._mut_prelude
 
     def _decoded(self, part: int | str, place: tuple[int, int, int]) -> object:
         start, length, nodes = place
@@ -231,9 +290,8 @@ class StoredDefinitions(Definitions):
         except (pickle.UnpicklingError, EOFError, AttributeError, ImportError, IndexError, ValueError, zlib.error) as error:
             self._broken(f"part {part}: {type(error).__name__}: {error}")
         finally:
-            _READS.seconds += time.perf_counter() - began
-        _READS.decoded[(self._entry, part)] += 1
-        _READS.nodes_read += nodes
+            _READS.add_seconds(time.perf_counter() - began)
+        _READS.record_decode(self._entry, part, nodes)
         return value
 
     def _broken(self, problem: str) -> NoReturn:
@@ -300,7 +358,7 @@ def read_import_tree(module_name: str, source: str) -> ImportTree | None:
                 return previous
         return None
     finally:
-        _READS.seconds += time.perf_counter() - began
+        _READS.add_seconds(time.perf_counter() - began)
 
 
 class _BrokenEntryError(Exception):
@@ -336,8 +394,7 @@ def _read_entry(entry: str) -> ImportTree | None:
     except _UNREADABLE as error:
         code_store.discard_entry(entry, f"unreadable import tree: {type(error).__name__}: {error}")
         return None
-    _READS.modules += 1
-    _READS.nodes_total += table.nodes()
+    _READS.record_entry(table.nodes())
     return ImportTree(definitions=StoredDefinitions(entry, table, data), macros=macros)
 
 
@@ -363,11 +420,7 @@ def _read_previous_entry(entry: str) -> ImportTree | None:
         code_store.discard_entry(entry, f"unreadable import tree: {type(error).__name__}: {error}")
         return None
     nodes = sum(1 for _ in ast.walk(tree)) - 1
-    _READS.modules += 1
-    _READS.read_whole += 1
-    _READS.nodes_read += nodes
-    _READS.nodes_total += nodes
-    _READS.decoded[(entry, "whole")] += 1
+    _READS.record_whole_entry(entry, nodes)
     return ImportTree(definitions=HeldDefinitions(tree), macros=macros)
 
 
@@ -375,7 +428,15 @@ def _nodes(node: ast.AST) -> int:
     return sum(1 for _ in ast.walk(node))
 
 
-def stored_form(tree: ast.Module) -> tuple[TreeTable, bytes]:
+@dataclass(frozen=True)
+class StoredForm:
+    """A tree's serialized ``TreeTable`` and compressed part bytes ready to write after the macro record."""
+
+    table: TreeTable
+    data: bytes
+
+
+def stored_form(tree: ast.Module) -> StoredForm:
     """The table and the data of a tree in this format: the prelude and each definition statement of the body pickled and compressed on their own
     (``TreeTable``; the cut is ``_definition_split``'s)."""
     prelude: list[ast.stmt] = []
@@ -410,7 +471,7 @@ def stored_form(tree: ast.Module) -> tuple[TreeTable, bytes]:
         fragments=tuple(spans[1:]),
         body=tuple(body),
     )
-    return table, b"".join(parts)
+    return StoredForm(table=table, data=b"".join(parts))
 
 
 def add_import_tree(module_name: str, source: str | bytes, macros: MacroRecord, tree: object) -> None:
@@ -421,8 +482,8 @@ def add_import_tree(module_name: str, source: str | bytes, macros: MacroRecord, 
     if store is None or not isinstance(tree, ast.Module):
         return
     try:
-        table, parts = stored_form(tree)
-        data = pickle.dumps(macros, protocol=pickle.HIGHEST_PROTOCOL) + pickle.dumps(table, protocol=pickle.HIGHEST_PROTOCOL) + parts
+        stored = stored_form(tree)
+        data = pickle.dumps(macros, protocol=pickle.HIGHEST_PROTOCOL) + pickle.dumps(stored.table, protocol=pickle.HIGHEST_PROTOCOL) + stored.data
     except (pickle.PicklingError, RecursionError):
         return
     code_store.add_tree(store, _key(module_name, source), record_fingerprint(macros), _format_mark(), data)
