@@ -4,6 +4,9 @@
 //!   * With it, DOEFF212 to 214 are not applicable and the JSON says `declaration: absent`; a new type without evidence passes (exit 0) with its facts.
 //!   * DOEFF215 and DOEFF216 refuse a seventh field its module does not use, and DOEFF217 refuses an LCOM4 rise (exit 1).
 //!   * On a declared base the flag changes nothing but `declaration: present`: the same verdict and hits, and without the flag the JSON has no `declaration`.
+//!   * Fallbacks: with the flag a pyproject.toml or a declaration that cannot be parsed, a source that cannot be parsed, a path that cannot be read, a base that is
+//!     not a commit, and no git still cannot be judged (2); a removed module and a path outside .hy and .rs are judged with no fact.
+//!   * 265 changed paths (and 120 removed) take under a second with one git process (`cat-file --batch`), each object asked once, no ledger and no removed base read.
 
 use std::path::Path;
 use std::process::Command;
@@ -171,4 +174,157 @@ fn on_a_declared_base_the_flag_adds_only_declaration_present() {
     assert!(rules(&flagged).contains(&"DOEFF212".to_string()), "{}", flagged);
     let (text_plain, text_flagged) = (gate(root, &[], &["app/core/kept.hy"]), gate(root, &["--undeclared"], &["app/core/kept.hy"]));
     assert_eq!(text_plain, text_flagged, "the text outcome of a declared base does not change");
+}
+
+fn gate_env(root: &Path, flags: &[&str], env: &[(&str, &Path)], paths: &[&str]) -> (i32, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_doeff-design-gate"));
+    command.args(["--base", "main"]).args(flags).arg("--paths").args(paths).current_dir(root);
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let output = command.output().unwrap();
+    (output.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)))
+}
+
+/// A `git` first on PATH that logs each process it starts (its first argument) to `<dir>/started` and what `cat-file --batch` is asked to `<dir>/asked`.
+fn counting_git(dir: &Path) -> std::path::PathBuf {
+    let real = Command::new("sh").args(["-c", "command -v git"]).output().unwrap();
+    let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\necho \"$1\" >> '{log}/started'\nif [ \"$1\" = cat-file ]; then tee -a '{log}/asked' | '{real}' \"$@\"; else exec '{real}' \"$@\"; fi\n",
+        log = dir.display(),
+        real = real
+    );
+    std::fs::write(bin.join("git"), script).unwrap();
+    Command::new("chmod").args(["755"]).arg(bin.join("git")).status().unwrap();
+    bin
+}
+
+fn timings_of(out: &str) -> Value {
+    let line = out.lines().find(|l| l.starts_with("{\"stages_ms\"")).unwrap_or_else(|| panic!("no timings line: {}", out));
+    serde_json::from_str(line).unwrap()
+}
+
+/// An undeclared base of 265 modules (and 120 more the change removes) whose 265 modules the change touches, committed on the work branch.
+fn many_paths() -> (tempfile::TempDir, Vec<String>, Vec<String>) {
+    let files: Vec<(String, String)> =
+        (0..265).map(|i| (format!("app/m{}/kept_{}.hy", i % 13, i), format!("(defrecord Kept{}\n  (#^ str card))\n", i))).collect();
+    let gone: Vec<(String, String)> =
+        (0..120).map(|i| (format!("app/gone/m{}/gone_{}.hy", i % 7, i), format!("(defrecord Gone{}\n  (#^ str card))\n", i))).collect();
+    let mut refs: Vec<(&str, &str)> = vec![("pyproject.toml", "[tool.doeff-linter]\nenable = [\"DOEFF212\"]\n")];
+    refs.extend(files.iter().chain(gone.iter()).map(|(r, t)| (r.as_str(), t.as_str())));
+    let dir = repo(&refs);
+    let root = dir.path();
+    for (rel, text) in &files {
+        write(root, rel, &format!(";; touched\n{}", text));
+    }
+    for (rel, _) in &gone {
+        std::fs::remove_file(root.join(rel)).unwrap();
+    }
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "touch and remove"]);
+    (dir, files.into_iter().map(|(r, _)| r).collect(), gone.into_iter().map(|(r, _)| r).collect())
+}
+
+#[test]
+fn one_change_and_265_paths_are_judged_in_under_a_second_with_timings() {
+    let (dir, touched, _) = many_paths();
+    let root = dir.path();
+    let one = [touched[0].as_str()];
+    let all: Vec<&str> = touched.iter().map(String::as_str).collect();
+    for (name, paths) in [("one change", &one[..]), ("265 paths", &all[..])] {
+        let (code, out) = gate_env(root, &["--undeclared", "--head", "HEAD", "--timings"], &[], paths);
+        assert_eq!(code, 0, "{}", out);
+        let timings = timings_of(&out);
+        let total = timings["total_ms"].as_f64().unwrap_or_else(|| panic!("no total_ms: {}", timings));
+        eprintln!("doeff-design-gate --undeclared --timings, {} ({} paths): {}", name, paths.len(), timings);
+        assert!(total <= 1000.0, "{} took {} ms", name, total);
+    }
+}
+
+#[test]
+fn one_judgment_starts_one_git_reads_each_object_once_and_reads_no_ledger_and_no_removed_base() {
+    let (dir, touched, gone) = many_paths();
+    let root = dir.path();
+    let paths: Vec<&str> = touched.iter().chain(gone.iter()).map(String::as_str).collect();
+    let logs = tempfile::TempDir::new().unwrap();
+    let bin = counting_git(logs.path());
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let (code, out) = gate_env(root, &["--undeclared", "--head", "HEAD", "--timings"], &[("PATH", Path::new(&path))], &paths);
+    assert_eq!(code, 0, "{}", out);
+    let started = std::fs::read_to_string(logs.path().join("started")).unwrap();
+    let asked = std::fs::read_to_string(logs.path().join("asked")).unwrap();
+    let names: Vec<&str> = asked.lines().collect();
+    let distinct: std::collections::BTreeSet<&str> = names.iter().copied().collect();
+    let timings = timings_of(&out);
+    eprintln!(
+        "doeff-design-gate --undeclared over {} paths ({} removed): git processes {:?}, {} objects asked ({} distinct), reads {}",
+        paths.len(),
+        gone.len(),
+        started.lines().collect::<Vec<_>>(),
+        names.len(),
+        distinct.len(),
+        timings["reads"]
+    );
+    assert_eq!(started.lines().collect::<Vec<_>>(), ["cat-file"], "more than the one cat-file was started");
+    assert_eq!(names.len(), distinct.len(), "an object was asked twice");
+    let main = Command::new("git").args(["rev-parse", "main"]).current_dir(root).output().unwrap();
+    let at_base = format!("{}:", String::from_utf8_lossy(&main.stdout).trim());
+    assert!(names.iter().any(|n| n.starts_with(&at_base)), "the base is asked by its commit id: {}", asked);
+    // The removed paths are asked of the tree after the change (to find them absent), never of the base.
+    assert!(!names.iter().any(|n| n.starts_with(&at_base) && n.contains("app/gone/")), "the base of a removed module was read: {}", asked);
+    assert!(!names.iter().any(|n| n.ends_with(".toml") && !n.ends_with("pyproject.toml")), "a ledger or approvals file was read: {}", asked);
+    assert_eq!(timings["reads"]["removed_modules_skipped"], 120, "{}", timings);
+}
+
+#[test]
+fn with_the_flag_what_cannot_be_read_still_cannot_be_judged() {
+    let broken_pyproject = repo(&[("pyproject.toml", "[tool.doeff-linter\n"), ("app/core/kept.hy", KEPT)]);
+    let (code, out) = gate_env(broken_pyproject.path(), &["--undeclared"], &[], &["app/core/kept.hy"]);
+    assert_eq!(code, 2, "a pyproject.toml that cannot be parsed: {}", out);
+
+    let stray = "(defarchitecture-lists :words [])\n(setv x {:design-evidence {:files []}})\n";
+    let broken_declaration = undeclared(&[("architecture.hy", stray)]);
+    for flags in [&[][..], &["--undeclared"][..]] {
+        let (code, out) = gate_env(broken_declaration.path(), flags, &[], &["app/core/kept.hy"]);
+        assert_eq!(code, 2, "{:?}: a declaration spelled outside a defarchitecture is broken, not absent: {}", flags, out);
+    }
+
+    let dir = undeclared(&[]);
+    let root = dir.path();
+    write(root, "app/core/kept.hy", "(defrecord Broken\n  (#^ str card)\n");
+    let (code, out) = gate_env(root, &["--undeclared"], &[], &["app/core/kept.hy"]);
+    assert_eq!(code, 2, "a source that cannot be parsed: {}", out);
+    write(root, "app/core/kept.hy", KEPT);
+
+    std::fs::create_dir_all(root.join("app/core/dir.hy")).unwrap();
+    let (code, out) = gate_env(root, &["--undeclared"], &[], &["app/core/dir.hy"]);
+    assert_eq!(code, 2, "a changed path that cannot be read: {}", out);
+
+    let (code, out) = gate_env(root, &["--undeclared", "--format", "json"], &[], &["README.md"]);
+    let _ = std::fs::remove_dir(root.join("app/core/dir.hy"));
+    assert_eq!(code, 0, "a path outside .hy and .rs is judged with no fact: {}", out);
+    assert!(out.contains("\"facts\":[]") && out.contains("\"declaration\":\"absent\""), "{}", out);
+
+    let empty = tempfile::TempDir::new().unwrap();
+    let (code, out) = gate_env(root, &["--undeclared", "--index"], &[("PATH", empty.path())], &["app/core/kept.hy"]);
+    assert_eq!(code, 2, "without git: {}", out);
+    let output = Command::new(env!("CARGO_BIN_EXE_doeff-design-gate"))
+        .args(["--base", "no-such-ref", "--undeclared", "--paths", "app/core/kept.hy"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "a base that is not a commit: {}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn a_removed_module_is_skipped_without_reading_its_base() {
+    let dir = undeclared(&[("app/core/lending.hy", LENDING)]);
+    let root = dir.path();
+    std::fs::remove_file(root.join("app/core/lending.hy")).unwrap();
+    let (code, out) = gate_env(root, &["--undeclared", "--timings"], &[], &["app/core/lending.hy"]);
+    assert_eq!(code, 0, "{}", out);
+    assert_eq!(timings_of(&out)["reads"]["removed_modules_skipped"], 1, "{}", out);
 }
