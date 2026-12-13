@@ -15,6 +15,7 @@
 (import signal)
 (import subprocess)
 (import sys)
+(import threading)
 (import time)
 (import unittest [mock])
 (import pytest)
@@ -115,19 +116,29 @@
 
 (deftest test-the-group-poll-loop-does-not-walk-members [monkeypatch]
   (when (!= sys.platform "linux") (pytest.skip "the zombie state and process group members are read from /proc on Linux"))
-  ;; (4) While the GROUP-POLL loop runs (a grandchild that ignores SIGTERM lives 0.4 s more), only signal 0 is asked; the walk of /proc is not called
-  ;; once the group empties before the deadline.
+  ;; (4) While the GROUP-POLL loop runs (a group member that ignores SIGTERM lives 0.4 s more, and the test itself reaps it once it exits so no external
+  ;; subreaper is relied upon), only signal 0 is asked; the walk of /proc is not called once the group empties before the deadline.
   (val walks (mock.Mock :wraps os-process-module.group-has-live-member))
   (.setattr monkeypatch os-process-module "group_has_live_member" walks)
-  (val head (subprocess.Popen ["sh" "-c" "(trap '' TERM; echo ready; sleep 0.4) & exec sleep 30"] :process-group 0 :stdout subprocess.PIPE))
-  ;; The grandchild has set its trap once it says ready.
-  (assert (= (.readline head.stdout) b"ready\n"))
-  (os.killpg head.pid signal.SIGTERM)
-  (val started (time.monotonic))
+  (val head (subprocess.Popen ["sleep" "30"] :process-group 0))
   (try
-    (assert (is (run (group-gone-by head (+ started 5.0))) True))
-    (assert (>= (- (time.monotonic) started) 0.2))
-    (assert (= walks.call-count 0))
+    (val member (subprocess.Popen ["sh" "-c" "trap '' TERM; echo ready; exec sleep 0.4"] :process-group head.pid :stdout subprocess.PIPE))
+    (val reaper (threading.Thread :target member.wait :daemon True))
+    (try
+      ;; The member has set its trap once it says ready.
+      (assert (= (.readline member.stdout) b"ready\n"))
+      (.start reaper)
+      (os.killpg head.pid signal.SIGTERM)
+      (val started (time.monotonic))
+      (assert (is (run (group-gone-by head (+ started 5.0))) True))
+      (val elapsed (- (time.monotonic) started))
+      (assert (>= elapsed 0.2))
+      (assert (<= elapsed 2.0))
+      (assert (= walks.call-count 0))
+      (finally
+        (.close member.stdout)
+        (when (is (.poll member) None) (.kill member))
+        (when (.is-alive reaper) (.join reaper))
+        (when (is (.poll member) None) (.wait member))))
     (finally
-      (.close head.stdout)
       (when (is (.poll head) None) (.kill head) (.wait head)))))

@@ -56,6 +56,9 @@ def doeff_interpreter_name() -> str:
 @pytest.fixture
 def doeff_interpreter(doeff_interpreter_name: str) -> Callable[[Program], object]:
     """Run the deftest Program once with a scheduler under the handler set of the :interpreters name."""
+    if doeff_interpreter_name == PLAIN:
+        return lambda program: run(scheduled(program))
+
     from heap_contract_handlers import INTERPRETERS as HEAP_INTERPRETERS
     from http_contract_handlers import INTERPRETERS as HTTP_INTERPRETERS
     from http_server_contract_handlers import INTERPRETERS as HTTP_SERVER_INTERPRETERS
