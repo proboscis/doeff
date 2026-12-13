@@ -362,20 +362,23 @@
 
 
 (defk free-reader-for [system]
-  {:pre [(: system str)] :post [(: % (| Callable None))]}
-  "To pick the re-reader of free space for the platform (name from platform.system): macOS (Darwin) uses darwin-volume-free, which also counts part of the area macOS
-   frees automatically that statvfs reports (see the header comment of darwin_volume.hy); other platforms (Linux) get None = the statvfs free space as is."
-  (if (= system "Darwin") darwin-volume-free None))
+  {:pre [(: system str)] :post [(: % (| str None))]}
+  "To pick the re-reader name of free space for the platform (name from platform.system): macOS (Darwin) uses \"darwin-volume-free\", which also counts part of the area macOS
+   frees automatically that statvfs reports (see the header comment of darwin_volume.hy); Linux and other platforms get None = the statvfs free space as is."
+  (if (= system "Darwin") "darwin-volume-free" None))
 
 
-(defk reread-free [probe floor reader]
-  {:pre [(: probe str) (: floor int) (: reader (| Callable None))] :post [(: % int)]}
-  "To re-read the statvfs free space floor with the platform's re-reader. When there is no answer, or the answer is smaller than floor, floor stays -- the statvfs free space is the amount that can be written right now without deleting anything,
+(defk reread-free [probe floor system]
+  {:pre [(: probe str) (: floor int) (: system str)] :post [(: % int)]}
+  "To re-read the statvfs free space floor for the platform (system = name from platform.system).
+   Darwin calls darwin-volume-free directly by module name; Linux and any other platform do not call a re-reader and keep floor as is.
+   When Darwin has no answer, or the answer is smaller than floor, floor stays -- the statvfs free space is the amount that can be written right now without deleting anything,
    so the re-read must not measure less than now."
-  (if (is reader None)
-      floor
-      (do (<- answered (| int None) (reader probe))
-          (if (is answered None) floor (max floor answered)))))
+  (<- chosen (| str None) (free-reader-for system))
+  (if (= chosen "darwin-volume-free")
+      (do (<- answered (| int None) (darwin-volume-free probe))
+          (if (is answered None) floor (max floor answered)))
+      floor))
 
 
 (defk disk-usage [path]
@@ -386,8 +389,7 @@
   (val usage (try (shutil.disk-usage probe) (except [error OSError] error)))
   (when (isinstance usage OSError)
     (return (FileFailed :path path :detail (str usage))))
-  (<- reader (| Callable None) (free-reader-for (platform.system)))
-  (<- free int (reread-free (str probe) usage.free reader))
+  (<- free int (reread-free (str probe) usage.free (platform.system)))
   (DiskUsage :total usage.total :free free))
 
 

@@ -6,9 +6,11 @@
 (require doeff-hy.macros [defk deftest <- val])
 (import platform)
 (import shutil)
+(import types [SimpleNamespace])
 (import doeff [with_handlers])
 (import doeff_core_effects [ReadDiskFree ReadDiskUsage DiskUsage])
 (import doeff_core_effects [os-file-handler]
+        doeff_core_effects._os_file :as os-file-module
         doeff_core_effects._os_file [free-reader-for reread-free])
 (import doeff_core_effects._darwin_volume [darwin-volume-free])
 
@@ -31,23 +33,63 @@
   None)
 
 
+(defk must-not-reread [probe]
+  {:pre [(: probe str)] :post [(: % None)] :tags {:context "file-test" :role "program"}}
+  "Guard re-reader used by tests to assert non-Darwin platforms never call darwin-volume-free."
+  (raise (AssertionError f"unexpected darwin-volume-free call for {probe}")))
+
+
 (deftest test-the-free-reader-follows-the-machine
   ;; macOS re-reads with CoreFoundation's free space; Linux and unknown machines do not re-read (statvfs free space as is).
   (<- mac (free-reader-for "Darwin"))
   (<- linux (free-reader-for "Linux"))
   (<- other (free-reader-for "Windows"))
-  (assert (is mac darwin-volume-free) mac)
+  (<- unknown (free-reader-for "UnknownOS"))
+  (assert (= mac "darwin-volume-free") mac)
   (assert (is linux None) linux)
-  (assert (is other None) other))
+  (assert (is other None) other)
+  (assert (is unknown None) unknown))
 
 
-(deftest test-the-reread-keeps-the-statvfs-floor
-  ;; Floor 5 (statvfs free space): no re-reader = 5, large answer 9 = 9, small answer 2 = 5, no answer = 5.
-  (<- unread int (reread-free "/v" 5 None))
-  (<- larger int (reread-free "/v" 5 answers-nine))
-  (<- smaller int (reread-free "/v" 5 answers-two))
-  (<- missing int (reread-free "/v" 5 answers-nothing))
-  (assert (= #(unread larger smaller missing) #(5 9 5 5)) #(unread larger smaller missing)))
+(deftest test-the-reread-keeps-the-statvfs-floor [monkeypatch]
+  ;; Floor 5 (statvfs free space): Linux/Windows/unknown skip re-read = 5; Darwin large answer 9 = 9, small answer 2 = 5, no answer = 5.
+  (.setattr monkeypatch os-file-module "darwin_volume_free" must-not-reread)
+  (<- linux int (reread-free "/v" 5 "Linux"))
+  (<- windows int (reread-free "/v" 5 "Windows"))
+  (<- unknown int (reread-free "/v" 5 "UnknownOS"))
+  (.setattr monkeypatch os-file-module "darwin_volume_free" answers-nine)
+  (<- larger int (reread-free "/v" 5 "Darwin"))
+  (.setattr monkeypatch os-file-module "darwin_volume_free" answers-two)
+  (<- smaller int (reread-free "/v" 5 "Darwin"))
+  (.setattr monkeypatch os-file-module "darwin_volume_free" answers-nothing)
+  (<- missing int (reread-free "/v" 5 "Darwin"))
+  (assert (= #(linux windows unknown larger smaller missing) #(5 5 5 9 5 5))
+          #(linux windows unknown larger smaller missing)))
+
+
+(deftest test-read-disk-free-follows-platform-branches [tmp-path monkeypatch]
+  ;; Across platform branches: Linux and unknown platforms return statvfs free without calling darwin-volume-free; Darwin takes max(statvfs, darwin-volume-free).
+  (defk darwin-answers-seventy-five [probe]
+    {:pre [(: probe str)] :post [(: % int)] :tags {:context "file-test" :role "program"}}
+    75)
+  (defk darwin-answers-twenty [probe]
+    {:pre [(: probe str)] :post [(: % int)] :tags {:context "file-test" :role "program"}}
+    20)
+  (.setattr monkeypatch os-file-module.shutil "disk_usage" (fn [_] (SimpleNamespace :total 100 :free 40)))
+  (.setattr monkeypatch os-file-module "darwin_volume_free" must-not-reread)
+  (.setattr monkeypatch platform "system" (fn [] "Linux"))
+  (<- linux-free int (with_handlers [os-file-handler] (ReadDiskFree (str tmp-path))))
+  (.setattr monkeypatch platform "system" (fn [] "UnknownOS"))
+  (<- unknown-free int (with_handlers [os-file-handler] (ReadDiskFree (str tmp-path))))
+  (.setattr monkeypatch platform "system" (fn [] "Darwin"))
+  (.setattr monkeypatch os-file-module "darwin_volume_free" darwin-answers-seventy-five)
+  (<- darwin-larger int (with_handlers [os-file-handler] (ReadDiskFree (str tmp-path))))
+  (.setattr monkeypatch os-file-module "darwin_volume_free" darwin-answers-twenty)
+  (<- darwin-smaller int (with_handlers [os-file-handler] (ReadDiskFree (str tmp-path))))
+  (.setattr monkeypatch os-file-module "darwin_volume_free" answers-nothing)
+  (<- darwin-missing int (with_handlers [os-file-handler] (ReadDiskFree (str tmp-path))))
+  (assert (= #(linux-free unknown-free darwin-larger darwin-smaller darwin-missing) #(40 40 75 40 40))
+          #(linux-free unknown-free darwin-larger darwin-smaller darwin-missing)))
 
 
 (deftest test-linux-reads-the-statvfs-free-as-before [tmp-path]

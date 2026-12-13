@@ -27,7 +27,7 @@ from doeff import EffectBase, EffectGenerator, do, run, with_handlers
 if importlib.util.find_spec("doeff_effect_analyzer") is None:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "doeff-effect-analyzer" / "python"))
 
-from doeff_effect_analyzer import (  # noqa: E402
+from doeff_effect_analyzer import (
     AnalyzeProgram,
     CheckCoverage,
     Coverage,
