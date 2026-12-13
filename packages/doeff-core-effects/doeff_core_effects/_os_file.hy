@@ -361,33 +361,26 @@
   (try (fcntl.flock held.token fcntl.LOCK-UN) (finally (os.close held.token))))
 
 
-(defk free-reader-for [system]
-  {:pre [(: system str)] :post [(: % (| Callable None))]}
-  "To pick the re-reader of free space for the platform (name from platform.system): macOS (Darwin) uses darwin-volume-free, which also counts part of the area macOS
-   frees automatically that statvfs reports (see the header comment of darwin_volume.hy); other platforms (Linux) get None = the statvfs free space as is."
-  (if (= system "Darwin") darwin-volume-free None))
-
-
-(defk reread-free [probe floor reader]
-  {:pre [(: probe str) (: floor int) (: reader (| Callable None))] :post [(: % int)]}
-  "To re-read the statvfs free space floor with the platform's re-reader. When there is no answer, or the answer is smaller than floor, floor stays -- the statvfs free space is the amount that can be written right now without deleting anything,
+(defk reread-free [probe floor system]
+  {:pre [(: probe str) (: floor int) (: system str)] :post [(: % int)]}
+  "To re-read the statvfs free space floor for the platform (name from platform.system): macOS (Darwin) re-reads with darwin-volume-free, which also counts part of the area macOS
+   frees automatically that statvfs reports (see the header comment of darwin_volume.hy); other platforms (Linux) keep floor as is. When there is no answer, or the answer is smaller than floor, floor stays -- the statvfs free space is the amount that can be written right now without deleting anything,
    so the re-read must not measure less than now."
-  (if (is reader None)
+  (if (!= system "Darwin")
       floor
-      (do (<- answered (| int None) (reader probe))
+      (do (<- answered (| int None) (darwin-volume-free probe))
           (if (is answered None) floor (max floor answered)))))
 
 
 (defk disk-usage [path]
   {:pre [(: path str)] :post [(: % (| DiskUsage FileFailed))]}
-  "To read the total and free space of the file system containing path (a nonexistent path is measured at the existing parent; the free space is re-read by the platform's re-reader -- reread-free)."
+  "To read the total and free space of the file system containing path (a nonexistent path is measured at the existing parent; the free space is re-read for the platform -- reread-free)."
   (var probe (Path path))
   (while (not (.exists probe)) (:= probe probe.parent))
   (val usage (try (shutil.disk-usage probe) (except [error OSError] error)))
   (when (isinstance usage OSError)
     (return (FileFailed :path path :detail (str usage))))
-  (<- reader (| Callable None) (free-reader-for (platform.system)))
-  (<- free int (reread-free (str probe) usage.free reader))
+  (<- free int (reread-free (str probe) usage.free (platform.system)))
   (DiskUsage :total usage.total :free free))
 
 

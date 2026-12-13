@@ -1,16 +1,28 @@
-;;; Tests for the per-machine choice of reader and the floor for free-space reads (ReadDiskFree, ReadDiskUsage -- os_file.hy).
+;;; Tests for the per-machine choice and floor for free-space reads (ReadDiskFree, ReadDiskUsage -- os_file.hy) and analyzer closure.
 ;;;
-;;;   - Choice of re-reader: macOS (Darwin) = darwin-volume-free (CoreFoundation's Opportunistic free space), Linux = None (statvfs free space as is).
-;;;   - Floor: when the re-read has no answer, or its answer is smaller than the statvfs free space, the statvfs free space stays -- a re-read never measures smaller than now.
-;;;   - Tests that call the real CoreFoundation run only on macOS (the Linux tests check the choice and the floor).
+;;;   - Non-Darwin platforms (Linux, Windows): return statvfs free space as is without calling darwin-volume-free.
+;;;   - Darwin when darwin-volume-free returns None: keep statvfs free space as the floor.
+;;;   - Darwin when darwin-volume-free returns smaller than statvfs free: keep statvfs free space as the floor (returns larger when Darwin reports more).
+;;;   - shutil.disk_usage raising OSError: return FileFailed on both Linux and Darwin.
+;;;   - Analyzer closure: os-file-handler and offloaded-file-handler clauses for ReadDiskFree and ReadDiskUsage close with zero unresolved calls.
 (require doeff-hy.macros [defk deftest <- val])
+(import importlib.util)
+(import pathlib [Path])
 (import platform)
 (import shutil)
+(import sys)
+(import types [SimpleNamespace])
 (import doeff [with_handlers])
-(import doeff_core_effects [ReadDiskFree ReadDiskUsage DiskUsage])
-(import doeff_core_effects [os-file-handler]
-        doeff_core_effects._os_file [free-reader-for reread-free])
+(import doeff_core_effects [ReadDiskFree ReadDiskUsage DiskUsage FileFailed])
+(import doeff_core_effects [os-file-handler offloaded-file-handler scheduled]
+        doeff_core_effects._os_file :as os-file-module)
+(import doeff_core_effects._os_file [reread-free])
 (import doeff_core_effects._darwin_volume [darwin-volume-free])
+
+(when (is (importlib.util.find_spec "doeff_effect_analyzer") None)
+  (.insert sys.path 0 (str (/ (get (. (.resolve (Path __file__)) parents) 2) "doeff-effect-analyzer" "python"))))
+
+(import doeff_effect_analyzer [AnalyzeHandler AnalyzeProgram CheckCoverage Coverage FoldCarried HandlerEffects ProgramEffects effect-analysis])
 
 
 (defk answers-nine [probe]
@@ -31,23 +43,104 @@
   None)
 
 
-(deftest test-the-free-reader-follows-the-machine
-  ;; macOS re-reads with CoreFoundation's free space; Linux and unknown machines do not re-read (statvfs free space as is).
-  (<- mac (free-reader-for "Darwin"))
-  (<- linux (free-reader-for "Linux"))
-  (<- other (free-reader-for "Windows"))
-  (assert (is mac darwin-volume-free) mac)
-  (assert (is linux None) linux)
-  (assert (is other None) other))
+(defk answers-refused [probe]
+  {:pre [(: probe str)] :post [(: % None)] :tags {:context "file-test" :role "program"}}
+  "To fail the test if darwin-volume-free is called on a non-Darwin platform."
+  (raise (AssertionError (.format "darwin-volume-free called for {}" probe))))
 
 
-(deftest test-the-reread-keeps-the-statvfs-floor
-  ;; Floor 5 (statvfs free space): no re-reader = 5, large answer 9 = 9, small answer 2 = 5, no answer = 5.
-  (<- unread int (reread-free "/v" 5 None))
-  (<- larger int (reread-free "/v" 5 answers-nine))
-  (<- smaller int (reread-free "/v" 5 answers-two))
-  (<- missing int (reread-free "/v" 5 answers-nothing))
-  (assert (= #(unread larger smaller missing) #(5 9 5 5)) #(unread larger smaller missing)))
+(defk disk-reads [path]
+  {:pre [(: path str)] :post [(: % tuple)] :tags {:context "file-test" :role "program"}}
+  "To emit ReadDiskFree and ReadDiskUsage."
+  (<- free (ReadDiskFree path))
+  (<- usage (ReadDiskUsage path))
+  #(free usage))
+
+
+(defk disk-reads-under-os [path]
+  {:pre [(: path str)] :post [(: % tuple)] :tags {:context "file-test" :role "program"}}
+  "To emit ReadDiskFree and ReadDiskUsage under os-file-handler for analyzer closure verification."
+  (<- answer tuple (with_handlers [os-file-handler] (disk-reads path)))
+  answer)
+
+
+(defk disk-reads-offloaded [path]
+  {:pre [(: path str)] :post [(: % tuple)] :tags {:context "file-test" :role "program"}}
+  "To emit ReadDiskFree and ReadDiskUsage under scheduled and offloaded-file-handler for analyzer closure verification."
+  (<- answer tuple (with_handlers [scheduled os-file-handler offloaded-file-handler] (disk-reads path)))
+  answer)
+
+
+(deftest test-the-reread-keeps-the-statvfs-floor [monkeypatch]
+  ;; Floor 5 (statvfs free space): non-Darwin skips darwin-volume-free = 5; Darwin large answer 9 = 9, small answer 2 = 5, no answer = 5.
+  (.setattr monkeypatch os-file-module "darwin_volume_free" answers-refused)
+  (<- linux int (reread-free "/v" 5 "Linux"))
+  (<- other int (reread-free "/v" 5 "Windows"))
+  (.setattr monkeypatch os-file-module "darwin_volume_free" answers-nine)
+  (<- larger int (reread-free "/v" 5 "Darwin"))
+  (.setattr monkeypatch os-file-module "darwin_volume_free" answers-two)
+  (<- smaller int (reread-free "/v" 5 "Darwin"))
+  (.setattr monkeypatch os-file-module "darwin_volume_free" answers-nothing)
+  (<- missing int (reread-free "/v" 5 "Darwin"))
+  (assert (= #(linux other larger smaller missing) #(5 5 9 5 5)) #(linux other larger smaller missing)))
+
+
+(deftest test-disk-free-and-usage-defaults-and-fallbacks-under-both-platforms [tmp-path monkeypatch]
+  (val fake-usage (SimpleNamespace :total 100 :used 95 :free 5))
+  (.setattr monkeypatch shutil "disk_usage" (fn [probe] fake-usage))
+  ;; 1. Non-Darwin (Linux) returns statvfs free as is without calling darwin-volume-free.
+  (.setattr monkeypatch platform "system" (fn [] "Linux"))
+  (.setattr monkeypatch os-file-module "darwin_volume_free" answers-refused)
+  (<- linux-free int (with_handlers [os-file-handler] (ReadDiskFree (str tmp-path))))
+  (<- linux-usage DiskUsage (with_handlers [os-file-handler] (ReadDiskUsage (str tmp-path))))
+  (assert (= linux-free 5) linux-free)
+  (assert (= linux-usage (DiskUsage :total 100 :free 5)) linux-usage)
+  ;; 2. Darwin when darwin-volume-free returns None keeps statvfs free.
+  (.setattr monkeypatch platform "system" (fn [] "Darwin"))
+  (.setattr monkeypatch os-file-module "darwin_volume_free" answers-nothing)
+  (<- darwin-none-free int (with_handlers [os-file-handler] (ReadDiskFree (str tmp-path))))
+  (<- darwin-none-usage DiskUsage (with_handlers [os-file-handler] (ReadDiskUsage (str tmp-path))))
+  (assert (= darwin-none-free 5) darwin-none-free)
+  (assert (= darwin-none-usage (DiskUsage :total 100 :free 5)) darwin-none-usage)
+  ;; 3. Darwin when darwin-volume-free returns smaller (< statvfs free) keeps statvfs free; larger (> statvfs free) uses reread.
+  (.setattr monkeypatch os-file-module "darwin_volume_free" answers-two)
+  (<- darwin-small-free int (with_handlers [os-file-handler] (ReadDiskFree (str tmp-path))))
+  (<- darwin-small-usage DiskUsage (with_handlers [os-file-handler] (ReadDiskUsage (str tmp-path))))
+  (assert (= darwin-small-free 5) darwin-small-free)
+  (assert (= darwin-small-usage (DiskUsage :total 100 :free 5)) darwin-small-usage)
+  (.setattr monkeypatch os-file-module "darwin_volume_free" answers-nine)
+  (<- darwin-large-free int (with_handlers [os-file-handler] (ReadDiskFree (str tmp-path))))
+  (<- darwin-large-usage DiskUsage (with_handlers [os-file-handler] (ReadDiskUsage (str tmp-path))))
+  (assert (= darwin-large-free 9) darwin-large-free)
+  (assert (= darwin-large-usage (DiskUsage :total 100 :free 9)) darwin-large-usage)
+  ;; 4. shutil.disk_usage raising OSError returns FileFailed on both Linux and Darwin.
+  (defn fail-disk-usage [probe] (raise (OSError 5 "I/O error")))
+  (.setattr monkeypatch shutil "disk_usage" fail-disk-usage)
+  (for [plat #("Linux" "Darwin")]
+    (.setattr monkeypatch platform "system" (fn [[p plat]] p))
+    (<- failed-free FileFailed (with_handlers [os-file-handler] (ReadDiskFree (str tmp-path))))
+    (<- failed-usage FileFailed (with_handlers [os-file-handler] (ReadDiskUsage (str tmp-path))))
+    (assert (isinstance failed-free FileFailed) #(plat failed-free))
+    (assert (isinstance failed-usage FileFailed) #(plat failed-usage))))
+
+
+(deftest test-read-disk-free-and-usage-handlers-close-in-analyzer
+  ;; Verify both handler clause analysis and program coverage over ReadDiskFree and ReadDiskUsage leave 0 unresolved calls.
+  (val fold (FoldCarried :declared True))
+  (for [handler #(os-file-handler offloaded-file-handler)]
+    (<- analyzed HandlerEffects ((effect-analysis) (AnalyzeHandler handler)))
+    (assert analyzed.known analyzed)
+    (assert (= analyzed.unresolved #()) analyzed.unresolved)
+    (val disk-clauses (lfor c analyzed.clauses :if (in c.handles #(ReadDiskFree ReadDiskUsage)) c))
+    (assert (= (len disk-clauses) 2) disk-clauses)
+    (for [c disk-clauses]
+      (assert (= c.emits.unresolved #()) #(c.handles c.emits.unresolved))))
+  (for [prog #(disk-reads-under-os disk-reads-offloaded)]
+    (<- report ProgramEffects ((effect-analysis) (AnalyzeProgram prog)))
+    (<- coverage Coverage ((effect-analysis) (CheckCoverage report :fold fold)))
+    (assert (= coverage.gaps #()) coverage.gaps)
+    (assert (= coverage.unknown-handlers #()) coverage.unknown-handlers)
+    (assert (= coverage.unresolved #()) coverage.unresolved)))
 
 
 (deftest test-linux-reads-the-statvfs-free-as-before [tmp-path]
