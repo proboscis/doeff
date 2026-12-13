@@ -88,13 +88,14 @@
 (deftest test-disk-free-and-usage-defaults-and-fallbacks-under-both-platforms [tmp-path monkeypatch]
   (val fake-usage (SimpleNamespace :total 100 :used 95 :free 5))
   (.setattr monkeypatch shutil "disk_usage" (fn [probe] fake-usage))
-  ;; 1. Non-Darwin (Linux) returns statvfs free as is without calling darwin-volume-free.
-  (.setattr monkeypatch platform "system" (fn [] "Linux"))
+  ;; 1. Non-Darwin (Linux and unknown platforms) return statvfs free as is without calling darwin-volume-free.
   (.setattr monkeypatch os-file-module "darwin_volume_free" answers-refused)
-  (<- linux-free int (with_handlers [os-file-handler] (ReadDiskFree (str tmp-path))))
-  (<- linux-usage DiskUsage (with_handlers [os-file-handler] (ReadDiskUsage (str tmp-path))))
-  (assert (= linux-free 5) linux-free)
-  (assert (= linux-usage (DiskUsage :total 100 :free 5)) linux-usage)
+  (for [plat #("Linux" "UnknownOS")]
+    (.setattr monkeypatch platform "system" (fn [[p plat]] p))
+    (<- non-darwin-free int (with_handlers [os-file-handler] (ReadDiskFree (str tmp-path))))
+    (<- non-darwin-usage DiskUsage (with_handlers [os-file-handler] (ReadDiskUsage (str tmp-path))))
+    (assert (= non-darwin-free 5) #(plat non-darwin-free))
+    (assert (= non-darwin-usage (DiskUsage :total 100 :free 5)) #(plat non-darwin-usage)))
   ;; 2. Darwin when darwin-volume-free returns None keeps statvfs free.
   (.setattr monkeypatch platform "system" (fn [] "Darwin"))
   (.setattr monkeypatch os-file-module "darwin_volume_free" answers-nothing)
