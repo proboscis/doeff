@@ -232,8 +232,19 @@ pub struct ModuleIr {
     pub doc: Option<String>,
     pub defs: Vec<Def>,
     pub types: Vec<TypeShape>,
+    /// The effects the module defines (Hy only — empty for Python and Rust).
+    pub effects: Vec<EffectDecl>,
     /// What the module adds to the module tree (read by `meso` across the modules of one crate; empty for Python and Hy).
     pub meso: MesoFacts,
+}
+
+/// One effect a module defines (a Hy `defeffect`, or a `defclass` on `EffectBase`): its name, its line, and the types of the same module its
+/// `defeffect` `:answer` joins it to in k_mod (sorted — a `defclass` effect declares no answer and joins nothing).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EffectDecl {
+    pub name: String,
+    pub line: usize,
+    pub answer: Vec<String>,
 }
 
 /// The facts of one module that only matter across modules.

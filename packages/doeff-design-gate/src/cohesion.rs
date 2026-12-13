@@ -11,6 +11,12 @@
 //!   path, already had (the same entity and kind at no lower k; meso findings are of the placement and never existing). `new_findings` stays whole: whether
 //!   the existing ones count is the review's decision, and a reader that drops `moved_from` still sees them all. Without a move the JSON is what it was.
 //!
+//! - each changed Hy path names the effects the change added (`operations` — an effect the base did not define, with the types of the same file its
+//!   `defeffect` `:answer` joins it to) and how the components behind k_mod* moved (`island_shift` — the components after the change the base did not have,
+//!   and those of the base it no longer has, each the sorted names of its definitions): the review decides from them whether a raised k_mod* is one new
+//!   operation with its own answer types, and that an added operation is reviewed even when no count rose. Both are left out when empty, so a path
+//!   with no effect added and no component moved is written as it was.
+//!
 //! The measures are facts: the exit code is 0 when they were written, 2 when the trees or the arguments cannot be read (a file one reader cannot parse is
 //! an `error` of its entry, not a failure of the run). Whether a finding refuses a change is the review's decision (srp-design-gate v2), not this command's.
 //! The JSON of the gate's own run (`--format json`) is unchanged: its readers refuse fields they do not know.
@@ -67,6 +73,26 @@ struct ChangedEntry {
     touched: Vec<String>,
     /// The findings on the touched entities that the base did not have (a count finding: only a k above the base's, or one the base had not).
     new_findings: Vec<Finding>,
+    /// The effects the change added (the module's head comment).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    operations: Vec<Operation>,
+    /// How the components behind k_mod* moved (the module's head comment — None when none did).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    island_shift: Option<IslandShift>,
+}
+
+/// One effect a change added: `effect` = its name, `answer` = the types of the same file its `defeffect` `:answer` joins it to (sorted).
+#[derive(Serialize)]
+struct Operation {
+    effect: String,
+    answer: Vec<String>,
+}
+
+/// The components behind k_mod* the change added and removed, each the sorted names of its definitions (two lists sorted).
+#[derive(Serialize)]
+struct IslandShift {
+    added: Vec<Vec<String>>,
+    removed: Vec<Vec<String>>,
 }
 
 /// What a changed path is at the base: its text, the file of its dir it was moved from whole (`moves`), or nothing (absent, or unreadable — every entity is
@@ -194,7 +220,7 @@ fn entity_texts(ir: &ModuleIr) -> BTreeMap<String, String> {
 
 /// The entry of a changed path that was not measured after the change (`measure` says why).
 fn unmeasured(rel: &str, measure: Measure) -> ChangedEntry {
-    ChangedEntry { path: rel.to_string(), measure, touched: Vec::new(), new_findings: Vec::new() }
+    ChangedEntry { path: rel.to_string(), measure, touched: Vec::new(), new_findings: Vec::new(), operations: Vec::new(), island_shift: None }
 }
 
 /// The entry of the changed path `change` given the moves `moved` of the comparison (a path the change removed is gone).
@@ -224,6 +250,12 @@ fn changed_entry(rel: &str, base: BaseState, now: &str) -> ChangedEntry {
         touched.insert(format!("module:{}", rel));
     }
     let old = before_measures.as_ref().map(findings).unwrap_or_default();
+    // What the base defined, for the operations and the moved components: a moved file's base is its own body (the same blob), no base defines nothing.
+    let (base_effects, base_islands): (Option<Vec<String>>, Option<Vec<Vec<String>>>) = match (&base, &before, &before_measures) {
+        (BaseState::Moved(_), _, _) => (Some(after_ir.effects.iter().map(|e| e.name.clone()).collect()), Some(after.module.islands.clone())),
+        (_, Some(ir), Some(m)) => (Some(ir.effects.iter().map(|e| e.name.clone()).collect()), Some(m.module.islands.clone())),
+        _ => (None, None),
+    };
     let new: Vec<(Finding, Option<usize>)> = findings(&after).into_iter().filter(|(f, k)| touched.contains(&f.entity) && added(&old, f, *k)).collect();
     let origin = match (base, before_measures) {
         (BaseState::Moved(moved), _) => {
@@ -236,7 +268,26 @@ fn changed_entry(rel: &str, base: BaseState, now: &str) -> ChangedEntry {
         (_, None) => BaseOrigin::Absent {},
     };
     let new_findings = new.into_iter().map(|(f, _)| f).collect();
-    ChangedEntry { path: rel.to_string(), measure: Measure::Measured { after, origin }, touched: touched.into_iter().collect(), new_findings }
+    let operations = operations(base_effects.as_deref(), &after_ir);
+    let island_shift = island_shift(base_islands.as_deref(), &after.module.islands);
+    let measure = Measure::Measured { after, origin };
+    ChangedEntry { path: rel.to_string(), measure, touched: touched.into_iter().collect(), new_findings, operations, island_shift }
+}
+
+/// The effects of `after` whose names the base's effects `base` (None = no base) do not have.
+fn operations(base: Option<&[String]>, after: &ModuleIr) -> Vec<Operation> {
+    let had = |name: &String| base.is_some_and(|names| names.contains(name));
+    after.effects.iter().filter(|e| !had(&e.name)).map(|e| Operation { effect: e.name.clone(), answer: e.answer.clone() }).collect()
+}
+
+/// The components `after` has and the base's `base` (None = no base) does not, and those the base has and `after` does not (None when both are empty).
+fn island_shift(base: Option<&[Vec<String>]>, after: &[Vec<String>]) -> Option<IslandShift> {
+    let base = base.unwrap_or_default();
+    let mut added: Vec<Vec<String>> = after.iter().filter(|c| !base.contains(c)).cloned().collect();
+    let mut removed: Vec<Vec<String>> = base.iter().filter(|c| !after.contains(c)).cloned().collect();
+    added.sort();
+    removed.sort();
+    (!added.is_empty() || !removed.is_empty()).then_some(IslandShift { added, removed })
 }
 
 /// What the changed path `change` is at the base, given the moves `moved` of the comparison.

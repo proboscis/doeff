@@ -7,11 +7,12 @@
 
 use doeff_indexer::hy_index::reader::{Delim, Form, Node, Reader};
 
+use super::hy_effects::{effect_of, failure_record, join_effects};
 use super::hy_expr::{head, is_carrier_source, live, normal, reads, text, Mentions, Reads};
 use super::ir::{Access, Branch, Def, DefaultValue, EntityKind, FunctionBody, Language, Lines, MesoFacts, ModuleIr, Param, Unit, UnitKind, Visibility};
 
 const FUNCTION_HEADS: &[&str] = &["defn", "defn/a", "defk", "deff", "defp", "defh", "defhandler"];
-const TYPE_HEADS: &[&str] = &["defrecord", "defclass", "defdataclass"];
+const TYPE_HEADS: &[&str] = &["defrecord", "defclass", "defdataclass", "defeffect"];
 const VALUE_HEADS: &[&str] = &["val", "var", "setv"];
 
 /// Reads one Hy module (Err = the reader finds unclosed or stray brackets).
@@ -27,12 +28,16 @@ pub(crate) fn read(rel: &str, source: &str) -> Result<ModuleIr, String> {
         Some(Node::Str { body, .. }) => source.get(body.start..body.end).map(str::to_string),
         _ => leading_comment(source, first.map(|f| f.span.start).unwrap_or(source.len())),
     };
-    let mut ir = ModuleIr { rel: rel.to_string(), language: Language::Hy, doc, defs: Vec::new(), types: Vec::new(), meso: MesoFacts::default() };
+    let mut ir = ModuleIr { rel: rel.to_string(), language: Language::Hy, doc, defs: Vec::new(), types: Vec::new(), effects: Vec::new(), meso: MesoFacts::default() };
+    let (mut sites, mut failures) = (Vec::new(), Vec::new());
     for form in &forms {
         if let Some(def) = top_level(source, &lines, form) {
             ir.defs.push(def);
         }
+        sites.extend(effect_of(source, form));
+        failures.extend(failure_record(source, form));
     }
+    ir.effects = join_effects(&mut ir.defs, &sites, &failures.into_iter().collect());
     Ok(ir)
 }
 
@@ -74,8 +79,9 @@ fn top_level(source: &str, lines: &Lines, form: &Form) -> Option<Def> {
     } else {
         return None;
     };
-    // The name follows the decorators `[…]` and may carry its type (`#^ T name`).
-    let at = items.iter().skip(1).position(|f| !matches!(f.node, Node::Seq { delim: Delim::Bracket, .. }) || kind != EntityKind::Function)? + 1;
+    // The name of a function or a type follows the decorators `[…]` (`(defclass [(dataclass :frozen True)] Name [Bases] …)`) and may carry its type
+    // (`#^ T name`).
+    let at = items.iter().skip(1).position(|f| !matches!(f.node, Node::Seq { delim: Delim::Bracket, .. }) || kind == EntityKind::Value)? + 1;
     let (name, returns) = match &items[at].node {
         Node::Symbol => (text(source, items[at]), None),
         Node::Annotated { target: Some(target), annotation } if matches!(target.node, Node::Symbol) => {

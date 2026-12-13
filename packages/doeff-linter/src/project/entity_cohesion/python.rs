@@ -16,7 +16,7 @@ pub(crate) fn read(rel: &str, source: &str) -> Result<ModuleIr, String> {
     let parsed = parse(source, Mode::Module, rel).map_err(|error| format!("does not form a syntax tree: {}", error))?;
     let Mod::Module(module) = parsed else { return Err("not a module".to_string()) };
     let lines = Lines::new(source);
-    let mut ir = ModuleIr { rel: rel.to_string(), language: Language::Python, doc: docstring(&module.body), defs: Vec::new(), types: Vec::new(), meso: MesoFacts::default() };
+    let mut ir = ModuleIr { rel: rel.to_string(), language: Language::Python, doc: docstring(&module.body), defs: Vec::new(), types: Vec::new(), effects: Vec::new(), meso: MesoFacts::default() };
     for stmt in &module.body {
         top_level(stmt, source, &lines, &mut ir);
     }

@@ -15,6 +15,7 @@ mod format_captures;
 mod function;
 pub(crate) mod graph;
 mod hy;
+mod hy_effects;
 mod hy_expr;
 pub mod ir;
 pub mod meso;
@@ -29,7 +30,7 @@ mod types;
 use serde::Serialize;
 
 pub use function::{CarrierBranch, FunctionCohesion, ModeKind, ModeParam};
-pub use ir::{EntityKind, Language, MesoFacts, ModuleIr, Visibility};
+pub use ir::{EffectDecl, EntityKind, Language, MesoFacts, ModuleIr, Visibility};
 pub use meso::{measure_meso, MesoCohesion, ModuleBoundaryDepth, SplitImpl};
 pub use module::{BagHub, ModuleGraph};
 pub use responsibility::{ResponsibilitySpec, SpecProblem};

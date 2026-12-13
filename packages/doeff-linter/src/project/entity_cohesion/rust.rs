@@ -21,7 +21,7 @@ pub(crate) fn read(rel: &str, source: &str) -> Result<ModuleIr, String> {
     let toks = Toks { tokens: &tokens, source };
     let lines = Lines::new(source);
     let doc = module_doc(source);
-    let mut ir = ModuleIr { rel: rel.to_string(), language: Language::Rust, doc, defs: Vec::new(), types: Vec::new(), meso: MesoFacts::default() };
+    let mut ir = ModuleIr { rel: rel.to_string(), language: Language::Rust, doc, defs: Vec::new(), types: Vec::new(), effects: Vec::new(), meso: MesoFacts::default() };
     items(&toks, &lines, 0, tokens.len(), None, &mut ir);
     let (use_super_globs, impl_lines) = outside_inline_modules(&toks, &lines);
     ir.meso.use_super_globs = use_super_globs;
