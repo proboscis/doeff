@@ -3385,6 +3385,13 @@
   {
    "package": "doeff-events",
    "module": "doeff_events",
+   "name": "HandoverStillHeld",
+   "group": "Allowed — effect answer type",
+   "basis": "ADR-DOE-API-001 R2"
+  },
+  {
+   "package": "doeff-events",
+   "module": "doeff_events",
    "name": "MarkGap",
    "group": "Allowed — handler setting type",
    "basis": "ADR-DOE-API-001 R2"
