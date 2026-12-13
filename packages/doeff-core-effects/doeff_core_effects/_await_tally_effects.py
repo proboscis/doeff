@@ -1,4 +1,4 @@
-"""Effects that turn on and read the per-coroutine step tally of the Await bridge.
+"""The per-coroutine step tally of the Await bridge: the effects that switch it and its book.
 
 ``await_handler`` bridges every ``Await`` onto one process-wide asyncio loop thread. While the
 tally is on, that loop thread counts, per coroutine name, the finished Awaits, the times the loop
@@ -12,7 +12,7 @@ takes the same path as without it while it is off.
     yield CloseAwaitStepTally()            # turn off
 
 ``await_step_tally_handler`` answers both. The book is one per process, like the bridge loop, so
-``take`` may be called from any thread (a sampling thread that is not a doeff program reads it
+``take`` may be called from any thread (a sampling thread that is not a doeff program uses it
 that way) and, once opened, keeps answering until the process ends.
 """
 
@@ -53,9 +53,11 @@ class OpenAwaitStepTally(EffectBase[AwaitStepTallyBook]):
     """
 
     def __init__(self) -> None:
+        """Takes no field: the switch and the book are the process's."""
         super().__init__()
 
     def __repr__(self) -> str:
+        """Show the effect as its bare constructor call."""
         return "OpenAwaitStepTally()"
 
 
@@ -66,7 +68,13 @@ class CloseAwaitStepTally(EffectBase[None]):
     """
 
     def __init__(self) -> None:
+        """Takes no field: the switch and the book are the process's."""
         super().__init__()
 
     def __repr__(self) -> str:
+        """Show the effect as its bare constructor call."""
         return "CloseAwaitStepTally()"
+
+
+# The closed set of effects ``await_step_tally_handler`` answers: one match per variant.
+AwaitStepTallyEffect = OpenAwaitStepTally | CloseAwaitStepTally

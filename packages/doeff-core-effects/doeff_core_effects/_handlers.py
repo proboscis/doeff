@@ -57,6 +57,7 @@ from doeff_core_effects._effects import (
 from doeff_core_effects._await_tally_effects import (
     AwaitStepTally,
     AwaitStepTallyBook,
+    AwaitStepTallyEffect,
     CloseAwaitStepTally,
     OpenAwaitStepTally,
 )
@@ -793,7 +794,7 @@ await_handler: FormerFactoryHandler = _former_factory_handler(_await_handler, "a
 
 
 @do
-def _await_step_tally_handler(effect: OpenAwaitStepTally | CloseAwaitStepTally, k):
+def _await_step_tally_handler(effect: AwaitStepTallyEffect, k):
     """Answers the effects that turn the Await bridge's per-coroutine step tally on and off
     (``doeff_core_effects._await_tally_effects``). Stateless and needs no other handler: the book
     and the switch are the process's, next to the bridge loop that fills them."""
