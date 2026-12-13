@@ -275,9 +275,10 @@
 
 (defrecord WsShortcut
   "One ws message entry that the answerer answers on the spot (header comment): marker = matches if a message's text contains it, answer = a function that receives the ticket and the one message's text and returns a closed Program
-   answering a tuple of texts to send (the answerer runs it in its own run for each message)."
+   answering a tuple of texts to send (the answerer runs it in its own run for each message). foreground = whether to place the answer texts in the foreground lane ahead of background messages in the connection's send box."
   (#^ str marker)
-  (#^ (get Callable #([str str] Program)) answer))
+  (#^ (get Callable #([str str] Program)) answer)
+  (setv #^ bool foreground False))
 
 
 (defrecord WsShortcutAhead
@@ -381,15 +382,17 @@
 
 
 (defclass [(dataclass :frozen True)] WsSendText [(get EffectBase None)]
-  "Sends one text message to the connection of a ticket raised to ws (header comment)."
+  "Sends one text message to the connection of a ticket raised to ws (header comment). foreground = whether to place in the foreground lane ahead of background messages in the connection's send box."
   (#^ str ticket)
-  (#^ str text))
+  (#^ str text)
+  (setv #^ bool foreground False))
 
 
 (defclass [(dataclass :frozen True)] WsSendTextEach [(get EffectBase None)]
-  "Sends the same one text message each, in one request, to the connections of a list of tickets raised to ws (header comment)."
+  "Sends the same one text message each, in one request, to the connections of a list of tickets raised to ws (header comment). foreground = whether to place in the foreground lane ahead of background messages in the connection's send box."
   (#^ (get tuple #(str ...)) tickets)
-  (#^ str text))
+  (#^ str text)
+  (setv #^ bool foreground False))
 
 
 (defclass [(dataclass :frozen True)] WsClose [(get EffectBase None)]

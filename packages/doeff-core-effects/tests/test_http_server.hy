@@ -32,7 +32,7 @@
 (import doeff_core_effects [scheduled])
 (import doeff_core_effects [MemoryFiles])
 (import doeff_core_effects [memory-file-handler])
-(import doeff_core_effects [HttpAddress HttpHeader HttpRequestArrived HttpServerClosed HttpListen HttpNextRequest HttpRespond HttpForward WsForward HttpBodyBytes HttpBodyFileRange HttpNoBody HttpScript ScriptedUpstream ReadHttpServed HttpEvent WsAccept WsSendText WsClose HttpShutdown TakeWsSendReport WsSendReport WsTextArrived WsClosed HttpTakeQueued WsCloseSent AppendHttpScript HttpReadBody HttpBodyRead HttpBodyFailed HttpBodyOutcome ScriptedBody HttpProbe HttpProbeAnswer HttpStopListening WsTextSent]
+(import doeff_core_effects [HttpAddress HttpHeader HttpRequestArrived HttpServerClosed HttpListen HttpNextRequest HttpRespond HttpForward WsForward HttpBodyBytes HttpBodyFileRange HttpNoBody HttpScript ScriptedUpstream ReadHttpServed HttpEvent WsOpened WsAccept WsSendText WsSendTextEach WsClose HttpShutdown TakeWsSendReport WsSendReport WsTextArrived WsClosed HttpTakeQueued WsCloseSent AppendHttpScript HttpReadBody HttpBodyRead HttpBodyFailed HttpBodyOutcome ScriptedBody HttpProbe HttpProbeAnswer HttpStopListening WsTextSent WsShortcut]
         doeff_core_effects._http_server_effects [WS-CUT-REASON])
 (import doeff_core_effects [scripted-http-server])
 
@@ -1381,3 +1381,94 @@
   ;; cycle holding the last sent str-subclass payload, so all WRITER-CYCLE-ROUNDS weakrefs stayed alive while GC was disabled.
   (<- got tuple (ws-writer-payload-release-checked))
   (assert (= got #(WRITER-CYCLE-ROUNDS 0)) got))
+
+
+;; --- Foreground ws sends and shortcuts overtake queued background messages in the peer outbox ------------------------------
+
+(val FOREGROUND-EXPECTED #("bg-0" "fg-0" "fg-1" "fg-shortcut" "bg-1" "bg-2"))
+
+
+(defk foreground-shortcut-answer [ticket text]
+  {:pre [(: ticket str) (: text str)] :post [(: % (get tuple #(str ...)))] :tags {:context "http-server-test" :role "program"}}
+  "To return a single foreground shortcut text for the overtaking test."
+  #("fg-shortcut"))
+
+
+(defk foreground-overtake-serve [box started ready gate-holder]
+  {:pre [(: box queue.Queue) (: started threading.Event) (: ready threading.Event) (: gate-holder dict)] :post [(: % WsSendReport)]
+   :tags {:context "http-server-test" :role "program"}}
+  "To hold write-loop on bg-0, enqueue queued background messages followed by foreground WsSendText / WsSendTextEach and a foreground WsShortcut, release write-loop, and close."
+  (val shortcuts #((WsShortcut :marker "open-me" :answer foreground-shortcut-answer :foreground True)))
+  (<- bound HttpAddress (HttpListen :address (HttpAddress :host "127.0.0.1" :port 0) :ws-shortcuts shortcuts))
+  (.put box bound)
+  (<- arrived HttpRequestArrived (HttpNextRequest))
+  (<- (WsAccept :ticket arrived.ticket))
+  (<- _opened WsOpened (HttpNextRequest))
+  (<- (WsSendText :ticket arrived.ticket :text "bg-0"))
+  (assert (.wait started :timeout HOLD-SECONDS))
+  (<- (WsSendText :ticket arrived.ticket :text "bg-1"))
+  (<- (WsSendTextEach :tickets #(arrived.ticket "ghost") :text "bg-2"))
+  (<- (WsSendText :ticket arrived.ticket :text "fg-0" :foreground True))
+  (<- (WsSendTextEach :tickets #("ghost" arrived.ticket) :text "fg-1" :foreground True))
+  (.set ready)
+  (<- shortcut-arrived WsTextArrived (HttpNextRequest))
+  (assert (= shortcut-arrived.answered #("fg-shortcut")) shortcut-arrived)
+  (<- queued-report WsSendReport (TakeWsSendReport))
+  (assert (= queued-report.queued-frames (len FOREGROUND-EXPECTED)) queued-report)
+  (.call-soon-threadsafe (get gate-holder "loop") (. (get gate-holder "gate") set))
+  (<- (WsClose :ticket arrived.ticket :code SENT-CLOSE-CODE :reason "finished"))
+  (<- closed WsClosed (HttpNextRequest))
+  (assert (= closed.code SENT-CLOSE-CODE) closed)
+  (<- flushed-report WsSendReport (TakeWsSendReport))
+  (<- (HttpShutdown :reason "the test closed it" :drain-seconds 1.0))
+  flushed-report)
+
+
+(deff hear-foreground-overtake [box ready answers]  ; cannot be a defk: a callback that threading.Thread calls on another thread
+  {:pre [(: box queue.Queue) (: ready threading.Event) (: answers queue.Queue)] :post [(: % None)]
+   :tags {:context "http-server-test" :role "foundation"}}
+  "To connect by ws, wait until background and foreground sends are queued behind bg-0, send open-me to trigger the foreground shortcut, and record all text frames plus the close code."
+  (import aiohttp)
+  (defn :async #^ tuple heard [#^ HttpAddress bound]
+    (with [:async session (aiohttp.ClientSession)]
+      (with [:async ws (.ws-connect session (.format "http://127.0.0.1:{}/ws" bound.port))]
+        (await (asyncio.to_thread ready.wait HOLD-SECONDS))
+        (await (.send-str ws "open-me"))
+        (setv frames (lfor _ (range (+ (len FOREGROUND-EXPECTED) 1)) (await (.receive ws :timeout HOLD-SECONDS))))
+        #((tuple (gfor frame frames :if (= frame.type aiohttp.WSMsgType.TEXT) frame.data))
+          (next (gfor frame frames :if (!= frame.type aiohttp.WSMsgType.TEXT) frame.data) None)))))
+  (try
+    (.put answers (asyncio.run (heard (.get box :timeout HOLD-SECONDS))))
+    (except [error Exception]
+      (.put answers error)))
+  None)
+
+
+(deftest test-a-foreground-ws-send-and-shortcut-overtake-queued-background-texts [monkeypatch]
+  ;; Failure case: before the fix, WsPeer had a single FIFO outbox, so bg-1 and bg-2 were written before fg-0, fg-1, and fg-shortcut.
+  (pytest.importorskip "aiohttp" :reason "aiohttp is a dependency of the extra http-server")
+  (import aiohttp)
+  (import doeff_core_effects [aiohttp-http-server])
+  (val original aiohttp.web.WebSocketResponse.send_str)
+  (val started (threading.Event))
+  (val ready (threading.Event))
+  (val gate-holder {})
+  (defn :async #^ None gated-send-str [self #^ str data #* args #** kwargs]
+    (when (and (= data "bg-0") (not (.is-set started)))
+      (setv (get gate-holder "loop") (asyncio.get-running-loop)
+            (get gate-holder "gate") (asyncio.Event))
+      (.set started)
+      (await (.wait (get gate-holder "gate"))))
+    (await (original self data #* args #** kwargs)))
+  (.setattr monkeypatch aiohttp.web.WebSocketResponse "send_str" gated-send-str)
+  (val box (queue.Queue))
+  (val answers (queue.Queue))
+  (.start (threading.Thread :target hear-foreground-overtake :args #(box ready answers) :daemon True))
+  (<- report WsSendReport (with-handler [await-handler (state) aiohttp-http-server]
+                            (foreground-overtake-serve box started ready gate-holder)))
+  (val got (.get answers :timeout HOLD-SECONDS))
+  (when (isinstance got Exception)
+    (raise got))
+  (assert (= got #(FOREGROUND-EXPECTED SENT-CLOSE-CODE)) got)
+  (assert (= report.dropped-bytes 0) report)
+  (assert (= report.cuts 0) report))

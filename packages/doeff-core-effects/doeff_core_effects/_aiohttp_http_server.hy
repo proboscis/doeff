@@ -228,8 +228,9 @@
 
 
 (defclass WsPeer []
-  "One connection upgraded to ws and its send box (touched only on the listener loop). outbox = a queue of enqueued items (#(\"text\" text enqueued-tick)
-   or #(\"close\" #(status-code reason) enqueued-tick)), pending = total bytes of text in the box, closed = nothing is enqueued after this (a close was enqueued, cut, or finished),
+  "One connection upgraded to ws and its send box (touched only on the listener loop). front = a queue of foreground text items (#(\"text\" text enqueued-tick))
+   written ahead of outbox, outbox = a queue of background items (#(\"text\" text enqueued-tick)
+   or #(\"close\" #(status-code reason) enqueued-tick)), pending = total bytes of text across both queues, closed = nothing is enqueued after this (a close was enqueued, cut, or finished),
    cut = the reason it was cut at the send limit (None = not cut), sent = the close we enqueued (WsCloseFrame), received = the close received from the peer,
    wake = the signal that wakes the writer, writer = the writer's task."
 
@@ -237,6 +238,7 @@
     (setv self.ticket ticket
           self.request request
           self.ws ws
+          self.front (deque)
           self.outbox (deque)
           self.pending 0
           self.closed False
@@ -578,7 +580,7 @@
       (match outcome
         (WsShortcutAnswered :texts texts :rest rest :carried value)
           (do (for [one texts]
-                (self.send-text ticket one))
+                (self.send-text ticket one shortcut.foreground))
               (when texts
                 (setv sent (+ sent texts)
                       answered-at (time.monotonic)))
@@ -619,9 +621,10 @@
     None)
 
   (defn :async #^ None write-loop [self #^ WsPeer peer]
-    "The per-connection writer: write the box's messages to the peer in order (counting the flushed tally and time taken), and on an enqueued close send close and finish. If it cannot write, discard the box."
+    "The per-connection writer: write foreground messages before background messages while keeping the order within each lane (counting the flushed tally and time taken),
+     and on an enqueued close send close and finish. If it cannot write, discard the box."
     (while True
-      (while (not peer.outbox)
+      (while (and (not peer.front) (not peer.outbox))
         (when peer.closed
           (return None))
         (.clear peer.wake)
@@ -629,7 +632,7 @@
           (await (.wait peer.wake))
           (except [asyncio.CancelledError]
             (return None))))
-      (setv [kind payload queued-at] (.popleft peer.outbox))
+      (setv [kind payload queued-at] (.popleft (if peer.front peer.front peer.outbox)))
       ;; Clear payload in finally so an idle waiter or cancelled frame does not pin the last sent message until the next send or cyclic GC.
       (try
         (match kind
@@ -659,29 +662,29 @@
     "To close the connection's box and discard its contents (unsent = bytes the writer took out but could not write -- counted as discarded together with the box's contents)."
     (setv peer.closed True)
     (setv dropped (+ peer.pending unsent))
-    (setv peer.outbox (deque) peer.pending 0)
+    (setv peer.front (deque) peer.outbox (deque) peer.pending 0)
     (setv self.dropped-bytes (+ self.dropped-bytes dropped))
     (.set peer.wake)
     None)
 
-  (defn #^ None post-text [self #^ str ticket #^ str text]
+  (defn #^ None post-text [self #^ str ticket #^ str text #^ bool [foreground False]]
     "To only enqueue the main body's send to the listener loop and return (without going through the shared loop, without waiting for a round trip -- ws termination in the header note). The listener loop runs in the order
      enqueued, so sends to the same ticket enter the box in the order fired, and are handed over before the coroutine of an across fired later (close, read of the tally, listener close)."
-    (.call-soon-threadsafe (self.edge-loop) self.send-text ticket text)
+    (.call-soon-threadsafe (self.edge-loop) self.send-text ticket text foreground)
     None)
 
-  (defn #^ None post-text-each [self #^ (get tuple #(str ...)) tickets #^ str text]
+  (defn #^ None post-text-each [self #^ (get tuple #(str ...)) tickets #^ str text #^ bool [foreground False]]
     "To enqueue to the listener loop, only once, the work of sending one text message to the connections of a list of tickets (enters the boxes in ticket order with the same rules as send-text)."
-    (.call-soon-threadsafe (self.edge-loop) self.send-text-each tickets text)
+    (.call-soon-threadsafe (self.edge-loop) self.send-text-each tickets text foreground)
     None)
 
-  (defn #^ None send-text-each [self #^ (get tuple #(str ...)) tickets #^ str text]
+  (defn #^ None send-text-each [self #^ (get tuple #(str ...)) tickets #^ str text #^ bool [foreground False]]
     "To enqueue one text message into the boxes of a list of tickets (does not wait -- call on the listener loop). The per-ticket rules are the same as send-text."
     (for [ticket tickets]
-      (self.send-text ticket text))
+      (self.send-text ticket text foreground))
     None)
 
-  (defn #^ None send-text [self #^ str ticket #^ str text]
+  (defn #^ None send-text [self #^ str ticket #^ str text #^ bool [foreground False]]
     "To enqueue one text message into the ticket's connection box (does not wait -- call on the listener loop). Closed and unknown tickets are discarded. If it is a message that makes the backlog exceed the limit,
      cut the connection on the spot."
     (setv peer (.get self.peers ticket))
@@ -698,7 +701,7 @@
             (self.seal peer 0)
             (when peer.request.transport
               (.abort peer.request.transport)))
-        (do (.append peer.outbox #("text" text (time.monotonic)))
+        (do (.append (if foreground peer.front peer.outbox) #("text" text (time.monotonic)))
             (setv peer.pending (+ peer.pending size)
                   self.queued-frames (+ self.queued-frames 1)
                   self.queued-bytes (+ self.queued-bytes size))
@@ -956,13 +959,13 @@
   (WsAccept [ticket]
     (<- (Await (.across edge (.settle edge ticket effect))))
     (resume None))
-  (WsSendText [ticket text]
+  (WsSendText [ticket text foreground]
     ;; The send is only enqueued to the listener loop (without going through the shared loop -- ws termination in the header note).
-    (.post-text edge ticket text)
+    (.post-text edge ticket text foreground)
     (resume None))
-  (WsSendTextEach [tickets text]
+  (WsSendTextEach [tickets text foreground]
     ;; A send to a list of tickets is also enqueued to the listener loop only once (the per-ticket enqueuing is the same as send-text).
-    (.post-text-each edge tickets text)
+    (.post-text-each edge tickets text foreground)
     (resume None))
   (WsClose [ticket code reason]
     (<- (Await (.across edge (.close-ws edge ticket code reason))))
