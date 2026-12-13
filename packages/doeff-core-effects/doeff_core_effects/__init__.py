@@ -27,6 +27,10 @@ from doeff_core_effects import _hy_submodules  # noqa: F401 - installs the lazy 
 
 # `X as X` makes each name public to type checkers: this package ships py.typed, where a plain import is not a
 # re-export (pyright: reportPrivateImportUsage, mypy --strict: attr-defined). `__all__` is not used (DOEFF021).
+from doeff_core_effects._await_tally_effects import AwaitStepTally as AwaitStepTally
+from doeff_core_effects._await_tally_effects import AwaitStepTallyBook as AwaitStepTallyBook
+from doeff_core_effects._await_tally_effects import CloseAwaitStepTally as CloseAwaitStepTally
+from doeff_core_effects._await_tally_effects import OpenAwaitStepTally as OpenAwaitStepTally
 from doeff_core_effects._effects import Absent as Absent
 from doeff_core_effects._effects import Ask as Ask
 from doeff_core_effects._effects import Await as Await
@@ -44,6 +48,7 @@ from doeff_core_effects._effects import Try as Try
 from doeff_core_effects._effects import WriterTellEffect as WriterTellEffect
 from doeff_core_effects._effects import slog as slog
 from doeff_core_effects._handlers import await_handler as await_handler
+from doeff_core_effects._handlers import await_step_tally_handler as await_step_tally_handler
 from doeff_core_effects._handlers import env_var_ask as env_var_ask
 from doeff_core_effects._handlers import lazy_ask as lazy_ask
 from doeff_core_effects._handlers import listen_handler as listen_handler

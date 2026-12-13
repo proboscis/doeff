@@ -20,8 +20,11 @@ from typing import Any
 
 import pytest
 from doeff_core_effects import (
+    AwaitStepTally,
     Cancel,
+    CloseAwaitStepTally,
     CreateExternalPromise,
+    OpenAwaitStepTally,
     Spawn,
     Wait,
     scheduled,
@@ -30,7 +33,9 @@ from doeff_core_effects._handlers import (
     _get_await_bridge_loop,  # pyright: ignore[reportPrivateUsage]
     _set_await_step_tally,  # pyright: ignore[reportPrivateUsage]
     _take_await_step_tally,  # pyright: ignore[reportPrivateUsage]
+    _await_step_tally_enabled,  # pyright: ignore[reportPrivateUsage]
     await_handler,
+    await_step_tally_handler,
 )
 
 from doeff import Await, do
@@ -76,8 +81,60 @@ def _await_once(coroutine: Any):
 def test_tally_helpers_are_not_exported_at_root() -> None:
     import doeff_core_effects
 
-    for name in ("AwaitStepTally", "set_await_step_tally", "take_await_step_tally"):
+    # The plain functions stay private; the way in is the effects and the handler.
+    for name in ("set_await_step_tally", "take_await_step_tally"):
         assert not hasattr(doeff_core_effects, name)
+    for name in (
+        "AwaitStepTally",
+        "AwaitStepTallyBook",
+        "OpenAwaitStepTally",
+        "CloseAwaitStepTally",
+        "await_step_tally_handler",
+    ):
+        assert hasattr(doeff_core_effects, name)
+
+
+def _open_awaits_close(coroutine: Any, *, raises: bool = False):
+    @do
+    def body():
+        book = yield OpenAwaitStepTally()
+        try:
+            yield Await(coroutine)
+            if raises:
+                raise RuntimeError("body failed")
+        finally:
+            yield CloseAwaitStepTally()
+        return book
+
+    return body()
+
+
+def _run_with_tally_handler(program: Any) -> Any:
+    return doeff_run(scheduled(_program_handler(await_handler)(_program_handler(await_step_tally_handler)(program))))
+
+
+def test_the_effects_turn_the_tally_on_and_off_and_the_book_reads_it() -> None:
+    book = _run_with_tally_handler(_open_awaits_close(_three_sleeps()))
+    # Closed again after the body.
+    assert _await_step_tally_enabled() is False
+    rows = book.take()
+    assert [(row.name, row.awaits, row.steps) for row in rows] == [("_three_sleeps", 1, 4)]
+    assert isinstance(rows[0], AwaitStepTally)
+    assert book.take() == ()
+
+
+def test_the_tally_is_off_after_a_failing_body() -> None:
+    with pytest.raises(RuntimeError, match="body failed"):
+        _run_with_tally_handler(_open_awaits_close(_three_sleeps(), raises=True))
+    assert _await_step_tally_enabled() is False
+
+
+def test_the_book_is_emptied_by_each_take() -> None:
+    book = _run_with_tally_handler(_open_awaits_close(_three_sleeps()))
+    assert len(book.take()) == 1
+    assert book.take() == ()
+    book = _run_with_tally_handler(_open_awaits_close(_three_sleeps()))
+    assert [(row.awaits, row.steps) for row in book.take()] == [(1, 4)]
 
 
 def test_off_leaves_the_book_empty_and_the_answer_unchanged() -> None:

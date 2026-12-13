@@ -25,7 +25,6 @@ import threading as _threading
 import time as _time
 import types as _types
 from collections.abc import Awaitable, Generator, Mapping
-from dataclasses import dataclass
 from typing import Any
 
 from doeff import do
@@ -54,6 +53,12 @@ from doeff_core_effects._effects import (
     Slog,
     Try,
     WriterTellEffect,
+)
+from doeff_core_effects._await_tally_effects import (
+    AwaitStepTally,
+    AwaitStepTallyBook,
+    CloseAwaitStepTally,
+    OpenAwaitStepTally,
 )
 from doeff_core_effects._vm_probe_effects import (
     ReadInvariantChecks,
@@ -608,21 +613,6 @@ def _bridged_error(error: BaseException) -> BaseException:
     return error
 
 
-@dataclass(frozen=True)
-class _AwaitStepTally:
-    """What the bridge loop spent on the Awaits of one coroutine name while the tally was on.
-
-    ``awaits`` counts the finished Awaits, ``steps`` the times the loop resumed the
-    coroutine (each ``send`` or ``throw`` into it), ``cpu_seconds`` the thread CPU time
-    of the loop thread inside those steps.
-    """
-
-    name: str
-    awaits: int
-    steps: int
-    cpu_seconds: float
-
-
 # One book per process, like the bridge loop. Only the loop thread adds to it; the lock lets
 # ``_take_await_step_tally`` read and empty it from any thread.
 _await_tally_lock = _threading.Lock()
@@ -641,14 +631,14 @@ def _set_await_step_tally(enabled: bool) -> None:
         _await_tally_state["enabled"] = bool(enabled)
 
 
-def _take_await_step_tally() -> tuple[_AwaitStepTally, ...]:
+def _take_await_step_tally() -> tuple[AwaitStepTally, ...]:
     """Return what the tally gathered, most CPU seconds first, and empty the book."""
     with _await_tally_lock:
         rows = dict(_await_tally_book)
         _await_tally_book.clear()
     return tuple(
         sorted(
-            (_AwaitStepTally(name, awaits, steps, cpu) for name, (awaits, steps, cpu) in rows.items()),
+            (AwaitStepTally(name, awaits, steps, cpu) for name, (awaits, steps, cpu) in rows.items()),
             key=lambda row: row.cpu_seconds,
             reverse=True,
         )
@@ -800,6 +790,23 @@ def _await_handler(effect: Await, k):
 
 
 await_handler: FormerFactoryHandler = _former_factory_handler(_await_handler, "await_handler")
+
+
+@do
+def _await_step_tally_handler(effect: OpenAwaitStepTally | CloseAwaitStepTally, k):
+    """Answers the effects that turn the Await bridge's per-coroutine step tally on and off
+    (``doeff_core_effects._await_tally_effects``). Stateless and needs no other handler: the book
+    and the switch are the process's, next to the bridge loop that fills them."""
+    if isinstance(effect, OpenAwaitStepTally):
+        _set_await_step_tally(True)
+        return (yield Transfer(k, AwaitStepTallyBook(take=_take_await_step_tally)))
+    if isinstance(effect, CloseAwaitStepTally):
+        _set_await_step_tally(False)
+        return (yield Transfer(k, None))
+    yield Pass(effect, k)
+
+
+await_step_tally_handler: ProgramHandler = _named_handler(_await_step_tally_handler, "await_step_tally_handler")
 
 
 def lazy_ask(env: Mapping[Any, Any] | None = None, *, strict: bool = False) -> ProgramHandler:  # noqa: PLR0915 - baseline cleanup keeps existing control flow unchanged
