@@ -6,13 +6,18 @@
 //! seconds on a land of a few hundred files, and `rev-parse` with an `ls-tree -r` of the whole base spent 230 ms of a 400 ms run on a repo of 28,806
 //! paths). Each object is read once: a second read of the same name is answered from memory. Only `cohesion --include-meso` lists the whole
 //! base (`paths`, one `ls-tree`). A comparison of two commits reads, for a move (`moves`), the entries of each dir a path was added to once at each side
-//! through the same batch (`listing`).
+//! through the same batch (`CommitTree::listing`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+mod commit_tree;
+
+pub(crate) use commit_tree::{CommitTree, EntryMode, TreeEntry};
+use commit_tree::tree_entries;
 
 /// A commit id checked to be 40 hex digits and to name a commit of the repo (the field is private: the only ways to make one are `CommitId::resolve` and the batch's
 /// `resolve`).
@@ -136,65 +141,6 @@ fn commit_id(reference: &str, id: &str) -> Result<CommitId, String> {
     }
 }
 
-/// One entry of a tree object: its name, its mode as git writes it (`100644`, `100755`, `120000`, `40000` for a dir, `160000` for a submodule) and the id of its
-/// object in hex.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TreeEntry {
-    name: String,
-    mode: String,
-    oid: String,
-}
-
-impl TreeEntry {
-    /// Whether the entry is a file of the tree (a blob of mode `100644` or `100755` — not a dir, a link or a submodule).
-    fn is_file(&self) -> bool {
-        self.mode == "100644" || self.mode == "100755"
-    }
-}
-
-/// The entries of one dir of a commit, read from its one tree object (`listing`).
-struct DirListing(Vec<TreeEntry>);
-
-impl DirListing {
-    /// The old file of `before` (the same dir at the base) that the file `name` of this listing was moved from, with the blob both name: None when the blob
-    /// is on more or fewer files than one on either side, the old file is still here, or the mode or the extension differs.
-    fn moved_from(&self, before: &DirListing, name: &str) -> Option<(String, String)> {
-        let added = self.0.iter().find(|e| e.name == name && e.is_file())?;
-        if self.0.iter().filter(|e| e.oid == added.oid).count() != 1 {
-            return None;
-        }
-        let mut same = before.0.iter().filter(|e| e.oid == added.oid);
-        let old = same.next().filter(|_| same.next().is_none())?;
-        let gone = !self.0.iter().any(|e| e.name == old.name);
-        let extension = |name: &str| Path::new(name).extension().map(|x| x.to_os_string());
-        let alike = old.is_file() && old.mode == added.mode && extension(&old.name) == extension(&added.name);
-        (gone && alike && old.name != added.name).then(|| (old.name.clone(), added.oid.clone()))
-    }
-}
-
-/// The mode git writes for a dir entry of a tree.
-const DIR: &str = "40000";
-/// The mode git writes for a submodule entry (neither file nor dir).
-const SUBMODULE: &str = "160000";
-
-/// The entries of a tree object (the body is `<mode> <name>\0<20-byte id>` per entry).
-fn tree_entries(body: &[u8]) -> Result<Vec<TreeEntry>, String> {
-    let mut entries = Vec::new();
-    let mut rest = body;
-    while !rest.is_empty() {
-        let space = rest.iter().position(|b| *b == b' ').ok_or("git cat-file: a tree entry has no mode")?;
-        let nul = rest.iter().position(|b| *b == 0).ok_or("git cat-file: a tree entry has no end")?;
-        if nul < space || rest.len() < nul + 21 {
-            return Err("git cat-file: a tree entry is cut short".to_string());
-        }
-        let oid = rest[nul + 1..nul + 21].iter().map(|b| format!("{:02x}", b)).collect();
-        let mode = String::from_utf8_lossy(&rest[..space]).into_owned();
-        entries.push(TreeEntry { name: String::from_utf8_lossy(&rest[space + 1..nul]).into_owned(), mode, oid });
-        rest = &rest[nul + 21..];
-    }
-    Ok(entries)
-}
-
 impl Batch {
     fn new() -> Batch {
         Batch { cat: RefCell::new(None), read: RefCell::new(HashMap::new()) }
@@ -227,14 +173,6 @@ impl Batch {
         read
     }
 
-    /// The entries of the dir `dir` at `commit` (`""` for the root — None if the commit has no such dir; one tree read).
-    fn listing(&self, repo: &Path, commit: &CommitId, dir: &str) -> Result<Option<DirListing>, String> {
-        match self.object(repo, &format!("{}:{}", commit.0, dir.trim_end_matches('/')))? {
-            Object::Found { kind, body, .. } if kind == "tree" => tree_entries(&body).map(|entries| Some(DirListing(entries))),
-            _ => Ok(None),
-        }
-    }
-
     /// The files under the dir `dir` at `commit`, in path order, read from the tree objects under it (empty if the commit has no such dir; a submodule is
     /// neither file nor dir and is left out).
     fn files_under(&self, repo: &Path, commit: &CommitId, dir: &str) -> Result<Vec<String>, String> {
@@ -245,12 +183,12 @@ impl Batch {
             if kind != "tree" {
                 continue;
             }
-            for entry in tree_entries(&body)?.into_iter().filter(|entry| entry.mode != SUBMODULE) {
-                let rel = if at.is_empty() { entry.name.clone() } else { format!("{}/{}", at, entry.name) };
-                if entry.mode == DIR {
-                    pending.push(rel);
-                } else {
-                    found.push(rel);
+            for entry in tree_entries(&body)? {
+                let rel = if at.is_empty() { entry.name } else { format!("{}/{}", at, entry.name) };
+                match entry.mode {
+                    EntryMode::Dir => pending.push(rel),
+                    EntryMode::Submodule => {}
+                    EntryMode::File | EntryMode::Executable | EntryMode::Symlink => found.push(rel),
                 }
             }
         }
@@ -293,10 +231,9 @@ impl BaseTree {
         self.blobs_read.get()
     }
 
-    /// The files under the dir `dir` of the base (`""` for the root), in path order, read from the tree objects under it through the batch (empty if the base has no
-    /// such dir).
-    pub(crate) fn files_under(&self, dir: &str) -> Result<Vec<String>, String> {
-        self.reader.files_under(&self.repo, &self.commit, dir)
+    /// The base as a commit tree (the declaration and the move are read through it).
+    pub(crate) fn as_commit(&self) -> CommitTree<'_> {
+        CommitTree::base(self)
     }
 
     /// The paths of the whole base's tree (one `ls-tree -r` — for `cohesion --include-meso`).
@@ -339,30 +276,12 @@ impl<'a> ChangedTree<'a> {
         }
     }
 
-    /// The commit the tree after the change is (None for the work tree and the index, whose entries are not compared as a move).
-    fn commit(&self) -> Option<&CommitId> {
+    /// The tree after the change as a commit tree (None for the work tree and the index, which are not compared as a move).
+    pub(crate) fn as_commit(&self) -> Option<CommitTree<'_>> {
         match &self.at {
-            ChangedAt::Commit(commit) => Some(commit),
+            ChangedAt::Commit(commit) => Some(CommitTree::head(self.base, commit)),
             ChangedAt::Worktree | ChangedAt::Index => None,
         }
-    }
-
-    /// Which of the files `names` the commit after the change added to the dir `dir` are a file of the base's same dir moved whole: the new name → the old
-    /// name and the blob (`DirListing::moved_from`). The dir is listed once at each commit; nothing for the work tree and the index, or a dir either commit
-    /// cannot list.
-    pub(crate) fn moved_in(&self, dir: &str, names: &[&str]) -> BTreeMap<String, (String, String)> {
-        let (base, reader) = (self.base, &self.base.reader);
-        let Some(commit) = self.commit() else { return BTreeMap::new() };
-        let (Ok(Some(before)), Ok(Some(after))) = (reader.listing(&base.repo, &base.commit, dir), reader.listing(&base.repo, commit, dir)) else {
-            return BTreeMap::new();
-        };
-        names.iter().filter_map(|name| after.moved_from(&before, name).map(|found| (name.to_string(), found))).collect()
-    }
-
-    /// The files under the dir `dir` of the commit after the change, in path order (Err for the work tree and the index).
-    pub(crate) fn files_under(&self, dir: &str) -> Result<Vec<String>, String> {
-        let commit = self.commit().ok_or("only a commit (--head) is listed")?;
-        self.base.reader.files_under(&self.base.repo, commit, dir)
     }
 
     /// Whether the tree after the change has the path (a path that cannot be read counts as there, so reading it fails closed).

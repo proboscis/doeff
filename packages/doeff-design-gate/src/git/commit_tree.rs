@@ -1,0 +1,106 @@
+//! One commit of a comparison read as a tree — the base, or the commit after the change (`--head`) — and the entries of one of its dirs. A reader that needs a
+//! commit (the move of a file, the declaration read at both sides) takes a `CommitTree`, so the work tree and the index never reach it: the narrowing is the one
+//! `as_commit` of `BaseTree` and `ChangedTree`. Everything is read through the base's one `git cat-file --batch`.
+
+use super::{BaseTree, CommitId, FileRead, Object};
+
+/// The kind of a tree entry, read from the mode git writes (`100644`, `100755`, `120000`, `40000`, `160000` — any other mode is a tree git did not write).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryMode {
+    File,
+    Executable,
+    Symlink,
+    Dir,
+    Submodule,
+}
+
+impl EntryMode {
+    /// The kind the mode `mode` names (Err for a mode git does not write).
+    fn of(mode: &[u8]) -> Result<EntryMode, String> {
+        match mode {
+            b"100644" => Ok(EntryMode::File),
+            b"100755" => Ok(EntryMode::Executable),
+            b"120000" => Ok(EntryMode::Symlink),
+            b"40000" => Ok(EntryMode::Dir),
+            b"160000" => Ok(EntryMode::Submodule),
+            other => Err(format!("git cat-file: a tree entry has the mode {:?}", String::from_utf8_lossy(other))),
+        }
+    }
+}
+
+/// One entry of a tree object: its name, its kind, and the id of its object in hex.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TreeEntry {
+    pub(crate) name: String,
+    pub(crate) mode: EntryMode,
+    pub(crate) oid: String,
+}
+
+/// The entries of a tree object (the body is `<mode> <name>\0<20-byte id>` per entry).
+pub(super) fn tree_entries(body: &[u8]) -> Result<Vec<TreeEntry>, String> {
+    let mut entries = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        let space = rest.iter().position(|b| *b == b' ').ok_or("git cat-file: a tree entry has no mode")?;
+        let nul = rest.iter().position(|b| *b == 0).ok_or("git cat-file: a tree entry has no end")?;
+        if nul < space || rest.len() < nul + 21 {
+            return Err("git cat-file: a tree entry is cut short".to_string());
+        }
+        let oid = rest[nul + 1..nul + 21].iter().map(|b| format!("{:02x}", b)).collect();
+        entries.push(TreeEntry { name: String::from_utf8_lossy(&rest[space + 1..nul]).into_owned(), mode: EntryMode::of(&rest[..space])?, oid });
+        rest = &rest[nul + 21..];
+    }
+    Ok(entries)
+}
+
+/// Which commit a `CommitTree` reads.
+enum At<'a> {
+    /// The base (its file reads are the base's, counted in `blobs_read`).
+    Base,
+    /// The commit after the change.
+    Head(&'a CommitId),
+}
+
+/// One commit of the comparison, read through the base's batch.
+pub(crate) struct CommitTree<'a> {
+    base: &'a BaseTree,
+    at: At<'a>,
+}
+
+impl<'a> CommitTree<'a> {
+    pub(super) fn base(base: &'a BaseTree) -> CommitTree<'a> {
+        CommitTree { base, at: At::Base }
+    }
+
+    pub(super) fn head(base: &'a BaseTree, commit: &'a CommitId) -> CommitTree<'a> {
+        CommitTree { base, at: At::Head(commit) }
+    }
+
+    fn commit(&self) -> &CommitId {
+        match self.at {
+            At::Base => &self.base.commit,
+            At::Head(commit) => commit,
+        }
+    }
+
+    /// A file of the commit: absent if it has no such path, unreadable if git fails or the bytes are not UTF-8.
+    pub(crate) fn read(&self, rel: &str) -> FileRead {
+        match self.at {
+            At::Base => self.base.read(rel),
+            At::Head(commit) => self.base.reader.read(&self.base.repo, &format!("{}:{}", commit.0, rel), rel, &format!("at {}", commit.0)),
+        }
+    }
+
+    /// The files under the dir `dir` of the commit (`""` for the root), in path order (empty if the commit has no such dir).
+    pub(crate) fn files_under(&self, dir: &str) -> Result<Vec<String>, String> {
+        self.base.reader.files_under(&self.base.repo, self.commit(), dir)
+    }
+
+    /// The entries of the dir `dir` of the commit (None if it has no such dir — one tree read).
+    pub(crate) fn listing(&self, dir: &str) -> Result<Option<Vec<TreeEntry>>, String> {
+        match self.base.reader.object(&self.base.repo, &format!("{}:{}", self.commit().0, dir.trim_end_matches('/')))? {
+            Object::Found { kind, body, .. } if kind == "tree" => tree_entries(&body).map(Some),
+            _ => Ok(None),
+        }
+    }
+}

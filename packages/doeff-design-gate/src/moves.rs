@@ -13,7 +13,7 @@
 //!   file can give it a layer, a population or an exemption of its own, so such a file's move is not one of the same standing; a comment is not read.
 //!
 //! Anything not read — a dir or a declaration that cannot be read, no declaration — holds no move (the measure stays what it was; nothing is let through).
-//! Each dir with an added path is listed once at each commit (`ChangedTree::moved_in`, through the one batch — no process per path and no body read); the declaration
+//! Each dir with an added path is listed once at each commit (`CommitTree::listing`, through the one batch — no process per path and no body read); the declaration
 //! is read only when a dir has a candidate.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use doeff_indexer::hy_index::reader::{Form, Node, Reader};
 use doeff_linter::project::paths::segments_match;
 
-use crate::declaration::{declaration_files, DeclaredTree};
-use crate::git::{BaseTree, ChangedTree};
+use crate::declaration::declaration_files;
+use crate::git::{CommitTree, EntryMode, TreeEntry};
 
 /// A path added by the change that is a file moved inside its dir: `from` = the old path (gone after the change), `oid` = the blob both name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,8 +45,32 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
-/// The candidates of `added` (paths absent at the base) read from the listing of each of their dirs at both commits (a dir that cannot be listed holds none).
-fn candidates(now: &ChangedTree, added: &[String]) -> BTreeMap<String, Moved> {
+/// Whether an entry is a file (a blob of a plain or an executable mode — not a link, a dir or a submodule).
+fn is_file(entry: &TreeEntry) -> bool {
+    match entry.mode {
+        EntryMode::File | EntryMode::Executable => true,
+        EntryMode::Symlink | EntryMode::Dir | EntryMode::Submodule => false,
+    }
+}
+
+/// The one old file of `before` (the dir at the base) that the file `name` of `after` (the same dir after the change) is moved from (None when the blob is on
+/// more or fewer files than one on either side, the old file is still there, or the mode or the extension differs).
+fn old_of<'e>(before: &'e [TreeEntry], after: &[TreeEntry], name: &str) -> Option<&'e TreeEntry> {
+    let added = after.iter().find(|e| e.name == name && is_file(e))?;
+    if after.iter().filter(|e| e.oid == added.oid).count() != 1 {
+        return None;
+    }
+    let mut same = before.iter().filter(|e| e.oid == added.oid);
+    let old = same.next().filter(|_| same.next().is_none())?;
+    let gone = !after.iter().any(|e| e.name == old.name);
+    let extension = |name: &str| std::path::Path::new(name).extension().map(|x| x.to_os_string());
+    let alike = is_file(old) && old.mode == added.mode && extension(&old.name) == extension(&added.name);
+    (gone && alike && old.name != added.name).then_some(old)
+}
+
+/// The candidates of `added` (paths absent at the base) read from the listing of each of their dirs at both commits, once per dir at each (a dir that cannot
+/// be listed holds none).
+fn candidates(base: &CommitTree, head: &CommitTree, added: &[String]) -> BTreeMap<String, Moved> {
     let mut by_dir: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for rel in added {
         let (dir, name) = split(rel);
@@ -54,8 +78,11 @@ fn candidates(now: &ChangedTree, added: &[String]) -> BTreeMap<String, Moved> {
     }
     let mut found = BTreeMap::new();
     for (dir, names) in by_dir {
-        for (name, (old, oid)) in now.moved_in(dir, &names) {
-            found.insert(join(dir, &name), Moved { from: join(dir, &old), oid });
+        let (Ok(Some(before)), Ok(Some(after))) = (base.listing(dir), head.listing(dir)) else { continue };
+        for name in names {
+            if let Some(old) = old_of(&before, &after, name) {
+                found.insert(join(dir, name), Moved { from: join(dir, &old.name), oid: old.oid.clone() });
+            }
         }
     }
     found
@@ -79,7 +106,7 @@ fn collect(source: &str, form: &Form, out: &mut Vec<String>) {
 }
 
 /// The literals of every declaration file of `tree` (None = no declaration, or one that cannot be read or parsed).
-fn literals_of(tree: &impl DeclaredTree) -> Option<Vec<Literals>> {
+fn literals_of(tree: &CommitTree) -> Option<Vec<Literals>> {
     let files = declaration_files(tree).ok()??;
     let mut read = Vec::new();
     for (rel, source) in &files {
@@ -136,14 +163,13 @@ fn globs_on(declaration: &[Literals], rel: &str) -> BTreeSet<String> {
     found
 }
 
-/// The added paths of a comparison of two commits (`added` — paths the base does not have) that are a file moved inside its dir, by the new path (empty for the
-/// work tree and the index).
-pub(crate) fn moved_paths(base: &BaseTree, now: &ChangedTree, added: &[String]) -> BTreeMap<String, Moved> {
-    let found = candidates(now, added);
+/// The added paths of a comparison of two commits (`added` — paths the base does not have) that are a file moved inside its dir, by the new path.
+pub(crate) fn moved_paths(base: &CommitTree, head: &CommitTree, added: &[String]) -> BTreeMap<String, Moved> {
+    let found = candidates(base, head, added);
     if found.is_empty() {
         return found;
     }
-    let (Some(before), Some(after)) = (literals_of(base), literals_of(now)) else { return BTreeMap::new() };
+    let (Some(before), Some(after)) = (literals_of(base), literals_of(head)) else { return BTreeMap::new() };
     found
         .into_iter()
         .filter(|(rel, moved)| !names(&before, &moved.from) && !names(&after, rel) && globs_on(&before, &moved.from) == globs_on(&after, rel))

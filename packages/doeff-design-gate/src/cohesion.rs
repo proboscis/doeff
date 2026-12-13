@@ -60,21 +60,45 @@ struct FileEntry {
 #[derive(Serialize)]
 struct ChangedEntry {
     path: String,
-    /// The measures after the change (None = the file is gone or cannot be read).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    after: Option<ModuleCohesion>,
-    /// The k_mod* and the counts at the base (None = the base has no such file, or it cannot be read).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    before: Option<BeforeCounts>,
+    /// The measure after the change, written flat: `after` with the base's `before` or `moved_from`, an `error`, or neither when the file is gone.
+    #[serde(flatten)]
+    measure: Measure,
     /// The entities the change touched: `<kind>:<name>` (the module is `module:<path>`).
     touched: Vec<String>,
     /// The findings on the touched entities that the base did not have (a count finding: only a k above the base's, or one the base had not).
     new_findings: Vec<Finding>,
-    /// The file this path was moved from inside its dir (None = no move held — `moves`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    moved_from: Option<MovedFrom>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
+}
+
+/// What a changed path is at the base: its text, the file of its dir it was moved from whole (`moves`), or nothing (absent, or unreadable — every entity is
+/// then touched: more findings, never fewer).
+enum BaseState<'c> {
+    Existing(&'c str),
+    Moved(&'c Moved),
+    Absent,
+}
+
+/// The measure of a changed path after the change: measured (with where its base came from), unparsable, or gone.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Measure {
+    Measured {
+        after: ModuleCohesion,
+        #[serde(flatten)]
+        origin: BaseOrigin,
+    },
+    Error {
+        error: String,
+    },
+    Gone {},
+}
+
+/// The base of a measured path: its k_mod* and counts, the file it was moved from, or none (no such file, or one that cannot be read or parsed).
+#[derive(Serialize)]
+#[serde(untagged)]
+enum BaseOrigin {
+    Existing { before: BeforeCounts },
+    Moved { moved_from: MovedFrom },
+    Absent {},
 }
 
 /// Where a moved path came from: `path` = the old path, `oid` = the blob both name, `existing` = the findings of `new_findings` the old body already had.
@@ -168,21 +192,20 @@ fn entity_texts(ir: &ModuleIr) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn changed_entry(change: &Change, moved: Option<&Moved>) -> ChangedEntry {
-    let rel = change.rel.as_str();
-    let mut entry =
-        ChangedEntry { path: rel.to_string(), after: None, before: None, touched: Vec::new(), new_findings: Vec::new(), moved_from: None, error: None };
-    let was = change.was.as_deref();
-    let before = was.and_then(|text| entity_cohesion::read(rel, text).ok());
-    let Some(now) = change.now.as_deref() else { return entry };
+/// The entry of the changed path `rel` from what it is at the base and its text after the change (None = gone).
+fn changed_entry(rel: &str, base: BaseState, now: Option<&str>) -> ChangedEntry {
+    let unmeasured = |measure: Measure| ChangedEntry { path: rel.to_string(), measure, touched: Vec::new(), new_findings: Vec::new() };
+    let Some(now) = now else { return unmeasured(Measure::Gone {}) };
     let after_ir = match entity_cohesion::read(rel, now) {
         Ok(ir) => ir,
-        Err(reason) => {
-            entry.error = Some(reason);
-            return entry;
-        }
+        Err(error) => return unmeasured(Measure::Error { error }),
     };
     let after = entity_cohesion::measure(&after_ir);
+    let was = match base {
+        BaseState::Existing(text) => Some(text),
+        BaseState::Moved(_) | BaseState::Absent => None,
+    };
+    let before = was.and_then(|text| entity_cohesion::read(rel, text).ok());
     let before_measures = before.as_ref().map(entity_cohesion::measure);
     let (was_texts, now_texts) = (before.as_ref().map(entity_texts).unwrap_or_default(), entity_texts(&after_ir));
     let mut touched: BTreeSet<String> = now_texts.iter().filter(|(k, t)| was_texts.get(*k) != Some(*t)).map(|(k, _)| k.clone()).collect();
@@ -191,17 +214,27 @@ fn changed_entry(change: &Change, moved: Option<&Moved>) -> ChangedEntry {
     }
     let old = before_measures.as_ref().map(findings).unwrap_or_default();
     let new: Vec<(Finding, Option<usize>)> = findings(&after).into_iter().filter(|(f, k)| touched.contains(&f.entity) && added(&old, f, *k)).collect();
-    entry.moved_from = moved.map(|moved| {
-        // A move holds only for the same blob, so the old body read under the new path is `after` itself.
-        let had = findings(&after);
-        let existing = new.iter().filter(|(f, k)| !added(&had, f, *k)).map(|(f, _)| f.clone()).collect();
-        MovedFrom { path: moved.from.clone(), oid: moved.oid.clone(), existing }
-    });
-    entry.new_findings = new.into_iter().map(|(f, _)| f).collect();
-    entry.before = before_measures.map(|m| BeforeCounts { k_mod_star: m.module.k_mod_star, counts: m.counts });
-    entry.touched = touched.into_iter().collect();
-    entry.after = Some(after);
-    entry
+    let origin = match (base, before_measures) {
+        (BaseState::Moved(moved), _) => {
+            // A move holds only for the same blob, so the old body read under the new path is `after` itself.
+            let had = findings(&after);
+            let existing = new.iter().filter(|(f, k)| !added(&had, f, *k)).map(|(f, _)| f.clone()).collect();
+            BaseOrigin::Moved { moved_from: MovedFrom { path: moved.from.clone(), oid: moved.oid.clone(), existing } }
+        }
+        (_, Some(m)) => BaseOrigin::Existing { before: BeforeCounts { k_mod_star: m.module.k_mod_star, counts: m.counts } },
+        (_, None) => BaseOrigin::Absent {},
+    };
+    let new_findings = new.into_iter().map(|(f, _)| f).collect();
+    ChangedEntry { path: rel.to_string(), measure: Measure::Measured { after, origin }, touched: touched.into_iter().collect(), new_findings }
+}
+
+/// What the changed path `change` is at the base, given the moves `moved` of the comparison.
+fn base_state<'c>(change: &'c Change, moved: &'c BTreeMap<String, Moved>) -> BaseState<'c> {
+    match (change.was.as_deref(), moved.get(&change.rel)) {
+        (Some(text), _) => BaseState::Existing(text),
+        (None, Some(moved)) => BaseState::Moved(moved),
+        (None, None) => BaseState::Absent,
+    }
 }
 
 fn text_of(read: FileRead) -> Result<Option<String>, String> {
@@ -286,9 +319,10 @@ fn run(repo: PathBuf, mode: Mode) -> Result<ExitCode, String> {
                 let was = text_of(at_base).unwrap_or(None);
                 changes.push(Change { rel: rel.clone(), was, now: text_of(now.read(rel))? });
             }
-            let moved = moved_paths(&tree, &now, &absent);
+            let moved = now.as_commit().map(|head| moved_paths(&tree.as_commit(), &head, &absent)).unwrap_or_default();
             eprintln!("doeff-design-gate cohesion: {} moved of {} added", moved.len(), absent.len());
-            let mut modules: Vec<ChangedEntry> = changes.iter().map(|change| changed_entry(change, moved.get(&change.rel))).collect();
+            let mut modules: Vec<ChangedEntry> =
+                changes.iter().map(|change| changed_entry(&change.rel, base_state(change, &moved), change.now.as_deref())).collect();
             if let Meso::Included = meso {
                 let mut found = meso::new_findings(&tree, &changes)?;
                 for entry in &mut modules {
