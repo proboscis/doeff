@@ -192,13 +192,24 @@ fn entity_texts(ir: &ModuleIr) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The entry of the changed path `rel` from what it is at the base and its text after the change (None = gone).
-fn changed_entry(rel: &str, base: BaseState, now: Option<&str>) -> ChangedEntry {
-    let unmeasured = |measure: Measure| ChangedEntry { path: rel.to_string(), measure, touched: Vec::new(), new_findings: Vec::new() };
-    let Some(now) = now else { return unmeasured(Measure::Gone {}) };
+/// The entry of a changed path that was not measured after the change (`measure` says why).
+fn unmeasured(rel: &str, measure: Measure) -> ChangedEntry {
+    ChangedEntry { path: rel.to_string(), measure, touched: Vec::new(), new_findings: Vec::new() }
+}
+
+/// The entry of the changed path `change` given the moves `moved` of the comparison (a path the change removed is gone).
+fn entry_of(change: &Change, moved: &BTreeMap<String, Moved>) -> ChangedEntry {
+    match change.now.as_deref() {
+        Some(now) => changed_entry(&change.rel, base_state(change, moved), now),
+        None => unmeasured(&change.rel, Measure::Gone {}),
+    }
+}
+
+/// The entry of the changed path `rel` from what it is at the base and its text `now` after the change.
+fn changed_entry(rel: &str, base: BaseState, now: &str) -> ChangedEntry {
     let after_ir = match entity_cohesion::read(rel, now) {
         Ok(ir) => ir,
-        Err(error) => return unmeasured(Measure::Error { error }),
+        Err(error) => return unmeasured(rel, Measure::Error { error }),
     };
     let after = entity_cohesion::measure(&after_ir);
     let was = match base {
@@ -321,8 +332,7 @@ fn run(repo: PathBuf, mode: Mode) -> Result<ExitCode, String> {
             }
             let moved = now.as_commit().map(|head| moved_paths(&tree.as_commit(), &head, &absent)).unwrap_or_default();
             eprintln!("doeff-design-gate cohesion: {} moved of {} added", moved.len(), absent.len());
-            let mut modules: Vec<ChangedEntry> =
-                changes.iter().map(|change| changed_entry(&change.rel, base_state(change, &moved), change.now.as_deref())).collect();
+            let mut modules: Vec<ChangedEntry> = changes.iter().map(|change| entry_of(change, &moved)).collect();
             if let Meso::Included = meso {
                 let mut found = meso::new_findings(&tree, &changes)?;
                 for entry in &mut modules {

@@ -28,7 +28,7 @@ impl EntryMode {
     }
 }
 
-/// One entry of a tree object: its name, its kind, and the id of its object in hex.
+/// One entry of a tree object (its name, its kind, the hex id of its object).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TreeEntry {
     pub(crate) name: String,
@@ -68,14 +68,17 @@ pub(crate) struct CommitTree<'a> {
 }
 
 impl<'a> CommitTree<'a> {
+    /// The base commit of `base`.
     pub(super) fn base(base: &'a BaseTree) -> CommitTree<'a> {
         CommitTree { base, at: At::Base }
     }
 
+    /// The commit `commit` after the change, read through `base`'s batch.
     pub(super) fn head(base: &'a BaseTree, commit: &'a CommitId) -> CommitTree<'a> {
         CommitTree { base, at: At::Head(commit) }
     }
 
+    /// The id of the commit read.
     fn commit(&self) -> &CommitId {
         match self.at {
             At::Base => &self.base.commit,

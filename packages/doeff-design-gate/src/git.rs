@@ -183,12 +183,12 @@ impl Batch {
             if kind != "tree" {
                 continue;
             }
-            for entry in tree_entries(&body)? {
-                let rel = if at.is_empty() { entry.name } else { format!("{}/{}", at, entry.name) };
-                match entry.mode {
-                    EntryMode::Dir => pending.push(rel),
-                    EntryMode::Submodule => {}
-                    EntryMode::File | EntryMode::Executable | EntryMode::Symlink => found.push(rel),
+            for entry in tree_entries(&body)?.into_iter().filter(|entry| entry.mode != EntryMode::Submodule) {
+                let rel = if at.is_empty() { entry.name.clone() } else { format!("{}/{}", at, entry.name) };
+                if entry.mode == EntryMode::Dir {
+                    pending.push(rel);
+                } else {
+                    found.push(rel);
                 }
             }
         }
