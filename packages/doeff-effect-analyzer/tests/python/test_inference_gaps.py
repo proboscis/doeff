@@ -928,3 +928,63 @@ def test_an_effect_without_answer_in_a_branch_handed_to_on_raise_is_a_gap(pkg: s
         assert report.residual.unresolved == (), name
         assert "Tick" in _types(report.effect_types), name
         assert "Tick" in _types(gap.effect for gap in check_coverage(report, env).gaps), name
+
+
+def test_a_slotted_instance_field_call_is_unbound_not_a_descriptor(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # On a slotted class (defrecord / dataclass(slots=True)), getattr_static returns a
+    # MemberDescriptorType for each slot.  Returning that descriptor made calling ``s.readiness()``
+    # report "neither an effect nor a Program function" instead of "not a module-level name", and
+    # kept __slots__ classes with ``self._handler = self.handle`` from reading __init__.
+    pkg = tmp_path / "slotted_probe"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "mods.py").write_text(
+        """\
+from collections.abc import Callable
+from dataclasses import dataclass
+from doeff import EffectBase, Program, do
+
+class Ping(EffectBase):
+    pass
+
+@dataclass(frozen=True, slots=True)
+class Serving:
+    readiness: Callable[[], Program] | None = None
+
+class SlottedRuntime:
+    __slots__ = ("_run",)
+    def __init__(self) -> None:
+        self._run = self.step
+    @do
+    def step(self):
+        yield Ping()
+
+@do
+def probe(serving: Serving):
+    if serving.readiness is None:
+        return True
+    return (yield serving.readiness())
+
+@do
+def call_field():
+    serving = Serving(readiness=None)
+    return (yield probe(serving))
+
+@do
+def call_init_slot():
+    rt = SlottedRuntime()
+    return (yield rt._run())
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.invalidate_caches()
+    field_report = analyze_program("slotted_probe.mods:call_field")
+    assert [u.reason for u in field_report.residual.unresolved] == [
+        "yielded a call whose target is not a module-level name"
+    ], field_report.residual.unresolved
+    init_report = analyze_program("slotted_probe.mods:call_init_slot")
+    assert init_report.residual.unresolved == (), init_report.residual.unresolved
+    assert _types(init_report.effect_types) == {"Ping"}

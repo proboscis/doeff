@@ -2405,7 +2405,7 @@ def _instance_attribute(instance: _Instance, attr: str) -> Imported:
     static = inspect.getattr_static(instance.cls, attr, _MISSING)
     if isinstance(static, (staticmethod, classmethod)):
         return static.__func__
-    if static is not _MISSING:
+    if static is not _MISSING and not isinstance(static, types.MemberDescriptorType):
         return static
     return _assigned_in_init(instance, attr)
 
