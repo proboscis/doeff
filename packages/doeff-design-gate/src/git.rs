@@ -9,7 +9,7 @@
 //! through the same batch (`listing`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -153,12 +153,12 @@ impl TreeEntry {
 }
 
 /// The entries of one dir of a commit, read from its one tree object (`listing`).
-pub(crate) struct DirListing(Vec<TreeEntry>);
+struct DirListing(Vec<TreeEntry>);
 
 impl DirListing {
     /// The old file of `before` (the same dir at the base) that the file `name` of this listing was moved from, with the blob both name: None when the blob
     /// is on more or fewer files than one on either side, the old file is still here, or the mode or the extension differs.
-    pub(crate) fn moved_from(&self, before: &DirListing, name: &str) -> Option<(String, String)> {
+    fn moved_from(&self, before: &DirListing, name: &str) -> Option<(String, String)> {
         let added = self.0.iter().find(|e| e.name == name && e.is_file())?;
         if self.0.iter().filter(|e| e.oid == added.oid).count() != 1 {
             return None;
@@ -299,11 +299,6 @@ impl BaseTree {
         self.reader.files_under(&self.repo, &self.commit, dir)
     }
 
-    /// The entries of the dir `dir` of the base (None if the base has no such dir — one tree read).
-    pub(crate) fn listing(&self, dir: &str) -> Result<Option<DirListing>, String> {
-        self.reader.listing(&self.repo, &self.commit, dir)
-    }
-
     /// The paths of the whole base's tree (one `ls-tree -r` — for `cohesion --include-meso`).
     pub(crate) fn paths(&self) -> Result<Vec<String>, String> {
         let out = git(&self.repo, &["ls-tree", "-r", "--name-only", &self.commit.0])?;
@@ -352,15 +347,16 @@ impl<'a> ChangedTree<'a> {
         }
     }
 
-    /// Whether the tree after the change is a commit (`--head`) — only a comparison of two commits is read for a move.
-    pub(crate) fn is_commit(&self) -> bool {
-        self.commit().is_some()
-    }
-
-    /// The entries of the dir `dir` of the commit after the change (None if it has no such dir; Err for the work tree and the index — one tree read).
-    pub(crate) fn listing(&self, dir: &str) -> Result<Option<DirListing>, String> {
-        let commit = self.commit().ok_or("only a commit (--head) is listed")?;
-        self.base.reader.listing(&self.base.repo, commit, dir)
+    /// Which of the files `names` the commit after the change added to the dir `dir` are a file of the base's same dir moved whole: the new name → the old
+    /// name and the blob (`DirListing::moved_from`). The dir is listed once at each commit; nothing for the work tree and the index, or a dir either commit
+    /// cannot list.
+    pub(crate) fn moved_in(&self, dir: &str, names: &[&str]) -> BTreeMap<String, (String, String)> {
+        let (base, reader) = (self.base, &self.base.reader);
+        let Some(commit) = self.commit() else { return BTreeMap::new() };
+        let (Ok(Some(before)), Ok(Some(after))) = (reader.listing(&base.repo, &base.commit, dir), reader.listing(&base.repo, commit, dir)) else {
+            return BTreeMap::new();
+        };
+        names.iter().filter_map(|name| after.moved_from(&before, name).map(|found| (name.to_string(), found))).collect()
     }
 
     /// The files under the dir `dir` of the commit after the change, in path order (Err for the work tree and the index).

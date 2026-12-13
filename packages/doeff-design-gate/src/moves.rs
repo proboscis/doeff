@@ -13,7 +13,7 @@
 //!   file can give it a layer, a population or an exemption of its own, so such a file's move is not one of the same standing; a comment is not read.
 //!
 //! Anything not read — a dir or a declaration that cannot be read, no declaration — holds no move (the measure stays what it was; nothing is let through).
-//! Each dir with an added path is listed once at each commit (`git::listing`, through the one batch — no process per path and no body read); the declaration
+//! Each dir with an added path is listed once at each commit (`ChangedTree::moved_in`, through the one batch — no process per path and no body read); the declaration
 //! is read only when a dir has a candidate.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,7 +46,7 @@ fn join(dir: &str, name: &str) -> String {
 }
 
 /// The candidates of `added` (paths absent at the base) read from the listing of each of their dirs at both commits (a dir that cannot be listed holds none).
-fn candidates(base: &BaseTree, now: &ChangedTree, added: &[String]) -> BTreeMap<String, Moved> {
+fn candidates(now: &ChangedTree, added: &[String]) -> BTreeMap<String, Moved> {
     let mut by_dir: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for rel in added {
         let (dir, name) = split(rel);
@@ -54,11 +54,8 @@ fn candidates(base: &BaseTree, now: &ChangedTree, added: &[String]) -> BTreeMap<
     }
     let mut found = BTreeMap::new();
     for (dir, names) in by_dir {
-        let (Ok(Some(before)), Ok(Some(after))) = (base.listing(dir), now.listing(dir)) else { continue };
-        for name in names {
-            if let Some((old, oid)) = after.moved_from(&before, name) {
-                found.insert(join(dir, name), Moved { from: join(dir, &old), oid });
-            }
+        for (name, (old, oid)) in now.moved_in(dir, &names) {
+            found.insert(join(dir, &name), Moved { from: join(dir, &old), oid });
         }
     }
     found
@@ -139,23 +136,10 @@ fn globs_on(declaration: &[Literals], rel: &str) -> BTreeSet<String> {
     found
 }
 
-/// How many dirs a comparison of two commits lists for `added` (each once at each commit — `cohesion` reports it; 0 for the work tree and the index).
-pub(crate) fn dirs_compared(now: &ChangedTree, added: &[String]) -> usize {
-    let dirs: BTreeSet<&str> = added.iter().map(|rel| split(rel).0).collect();
-    if now.is_commit() {
-        dirs.len()
-    } else {
-        0
-    }
-}
-
 /// The added paths of a comparison of two commits (`added` — paths the base does not have) that are a file moved inside its dir, by the new path (empty for the
 /// work tree and the index).
 pub(crate) fn moved_paths(base: &BaseTree, now: &ChangedTree, added: &[String]) -> BTreeMap<String, Moved> {
-    if !now.is_commit() || added.is_empty() {
-        return BTreeMap::new();
-    }
-    let found = candidates(base, now, added);
+    let found = candidates(now, added);
     if found.is_empty() {
         return found;
     }

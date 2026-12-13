@@ -92,7 +92,7 @@ fn a_file_moved_whole_inside_its_dir_names_the_old_path_the_blob_and_the_finding
     assert_eq!(moved["moved_from"]["path"], "pkg/core/rules.hy");
     assert_eq!(moved["moved_from"]["oid"], git(dir.path(), &["rev-parse", "HEAD:pkg/core/rules_entries.hy"]));
     assert_eq!(moved["moved_from"]["existing"], moved["new_findings"], "every finding of the same body is one the old file had");
-    assert!(stderr.contains("1 moved of 1 added, 1 dirs listed at each commit"), "one listing of the dir at each commit: {}", stderr);
+    assert!(stderr.contains("1 moved of 1 added"), "{}", stderr);
 }
 
 /// `moved_from` of `new` with the declaration at the base and `old` before the change `head`.
