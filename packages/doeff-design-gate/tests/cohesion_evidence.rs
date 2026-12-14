@@ -261,3 +261,20 @@ fn a_line_inside_a_string_that_starts_with_a_semicolon_is_not_a_comment_and_a_na
     assert_eq!(class_of("pkg/inside.hy").as_deref(), Some("docstring"), "{}", outcome["scope"]);
     assert_eq!(class_of("pkg/after_doc.hy").as_deref(), Some("unknown"), "{}", outcome["scope"]);
 }
+
+#[test]
+fn an_import_line_that_only_shares_words_with_the_moved_module_is_read_by_its_bindings_and_not_as_a_mention() {
+    let renamed = "(import pkg.types [Left :as Alpha])\n(defn use-it [] (Alpha \"a\"))\n";
+    let code_line = "(defn use-it [] (do (print \"pkg.types\") Alpha))\n";
+    let base = base_files();
+    let mut base: Vec<(&str, &str)> = base.iter().map(|(a, b)| (*a, b.as_str())).collect();
+    base.extend([("pkg/renamed.hy", renamed), ("pkg/code_line.hy", code_line)]);
+    let moved_to = format!("{HEADER}{ALPHA}\n{BETA}");
+    let kept = format!("{HEADER}{LEFT}");
+    let outcome = evidence(&base, &[("pkg/alpha_types.hy", &moved_to), ("pkg/types.hy", &kept), ("pkg/caller.hy", CALLER_AFTER)], &["pkg/types.hy", "pkg/alpha_types.hy", "pkg/caller.hy"]);
+    let mentioned = |path: &str| outcome["scope"]["mentions"].as_array().unwrap().iter().any(|m| m["path"] == path);
+    assert!(!mentioned("pkg/renamed.hy"), "an import form is read by its bindings: {}", outcome["scope"]);
+    assert!(mentioned("pkg/code_line.hy"), "a line of code that names the module and the name stays a mention: {}", outcome["scope"]);
+    let leftovers: Vec<&str> = outcome["scope"]["leftovers"].as_array().unwrap().iter().map(|l| l["path"].as_str().unwrap()).collect();
+    assert!(leftovers.is_empty(), "{}", outcome["scope"]);
+}
