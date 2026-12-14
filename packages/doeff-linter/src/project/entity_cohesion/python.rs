@@ -8,7 +8,8 @@ use std::collections::BTreeSet;
 use rustpython_ast::{Constant, Expr, Mod, Ranged, Stmt};
 use rustpython_parser::{parse, Mode};
 
-use super::ir::{Access, Def, DefaultValue, EntityKind, FunctionBody, Language, Lines, MesoFacts, Method, ModuleIr, Param, TypeShape, Unit, UnitKind, Visibility};
+use super::ir::{Access, Def, DefaultValue, EntityKind, FunctionBody, Language, MesoFacts, Method, ModuleIr, Param, TypeShape, Unit, UnitKind, Visibility};
+use super::lines::Lines;
 use super::python_expr::{is_carrier_source, reads, Mentions, Reads};
 
 /// Reads one Python module (Err = it does not parse).

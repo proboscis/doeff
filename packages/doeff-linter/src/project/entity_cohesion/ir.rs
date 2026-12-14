@@ -259,23 +259,3 @@ pub struct MesoFacts {
     /// The lines holding code outside inline modules (comments, attributes, and blank lines are not counted).
     pub impl_lines: usize,
 }
-
-/// The 1-based line of a byte offset.
-pub(crate) struct Lines {
-    starts: Vec<usize>,
-}
-
-impl Lines {
-    pub(crate) fn new(source: &str) -> Lines {
-        let mut starts = vec![0];
-        starts.extend(source.match_indices('\n').map(|(at, _)| at + 1));
-        Lines { starts }
-    }
-
-    pub(crate) fn line(&self, offset: usize) -> usize {
-        match self.starts.binary_search(&offset) {
-            Ok(i) => i + 1,
-            Err(i) => i,
-        }
-    }
-}

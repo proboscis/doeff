@@ -5,13 +5,14 @@
 //! last form in tail position returns, and any other form is an effect. `if` / `when` / `unless` / `cond` / `match` / `for` / `while` condition what they hold.
 //! The types (their fields and functions) are read by srp_metrics, so LCOM4 here is the number DOEFF217 judges.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use doeff_indexer::hy_index::reader::{Delim, Form, Node, Reader};
 
-use super::hy_effects::{effect_of, failure_record, join_effects, listing};
+use super::hy_effects::{effect_decls, effect_joins, effect_of, failure_record, join_effects, listing};
 use super::hy_expr::{head, is_carrier_source, live, normal, reads, text, Mentions, Reads};
-use super::ir::{Access, Branch, Def, DefaultValue, EntityKind, FunctionBody, Language, Lines, MesoFacts, ModuleIr, Param, Unit, UnitKind, Visibility};
+use super::ir::{Access, Branch, Def, DefaultValue, EntityKind, FunctionBody, Language, MesoFacts, ModuleIr, Param, Unit, UnitKind, Visibility};
+use super::lines::Lines;
 
 const FUNCTION_HEADS: &[&str] = &["defn", "defn/a", "defk", "deff", "defp", "defh", "defhandler"];
 const TYPE_HEADS: &[&str] = &["defrecord", "defclass", "defdataclass", "defeffect"];
@@ -40,8 +41,11 @@ pub(crate) fn read(rel: &str, source: &str, base: Option<&str>) -> Result<Module
         sites.extend(effect_of(source, form));
         failures.extend(failure_record(source, form));
     }
+    let failure_names: BTreeSet<String> = failures.into_iter().collect();
     let anchor = base.and_then(base_listing).unwrap_or_default();
-    ir.effects = join_effects(&mut ir.defs, &sites, &failures.into_iter().collect(), &anchor);
+    let joins = effect_joins(&sites, &failure_names, &anchor);
+    join_effects(&mut ir.defs, &joins);
+    ir.effects = effect_decls(&ir.defs, &joins);
     Ok(ir)
 }
 

@@ -10,7 +10,8 @@ use std::collections::BTreeSet;
 
 use super::super::design_evidence::{tokenize_rust, TokenKind};
 use super::format_captures::captured_names;
-use super::ir::{Def, EntityKind, FunctionBody, Language, Lines, MesoFacts, ModuleIr, TraitImpl, TraitOrigin, Visibility};
+use super::ir::{Def, EntityKind, FunctionBody, Language, MesoFacts, ModuleIr, TraitImpl, TraitOrigin, Visibility};
+use super::lines::Lines;
 use super::rust_body::{body_of, signature, Toks};
 
 const ITEM_KEYWORDS: &[&str] = &["fn", "struct", "enum", "trait", "type", "const", "static", "union"];

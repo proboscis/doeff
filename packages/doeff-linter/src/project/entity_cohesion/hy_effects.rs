@@ -39,6 +39,13 @@ pub(super) struct EffectSite {
     outcomes: BTreeSet<String>,
 }
 
+/// One effect's computed `:answer` sets (its joined types and declared types).
+pub(super) struct EffectJoin {
+    name: String,
+    joined: BTreeSet<String>,
+    declared: Vec<String>,
+}
+
 /// The effect a top-level form defines (None = not an effect).
 pub(super) fn effect_of(source: &str, form: &Form) -> Option<EffectSite> {
     let (head_name, items) = head(source, form)?;
@@ -115,33 +122,55 @@ pub(super) fn listing(sites: &[EffectSite]) -> BTreeMap<String, usize> {
     listed
 }
 
-/// Narrows each effect's `defs` entry to the non-shared `:answer` types it joins.
-///
-/// Returns an `EffectDecl` for each effect defined in `defs`. `failures` holds the module's failure records; `base` holds the base module's
-/// `listing` counts (empty when reading standalone).
-pub(super) fn join_effects(defs: &mut [Def], sites: &[EffectSite], failures: &BTreeSet<String>, base: &BTreeMap<String, usize>) -> Vec<EffectDecl> {
-    let listed = listing(sites);
-    let shared = |answer: &str| {
-        base.get(answer)
-            .copied()
-            .filter(|&was| was > 0)
-            .unwrap_or_else(|| listed.get(answer).copied().unwrap_or_default())
-            >= 2
-    };
-    let types: BTreeSet<String> = defs.iter().filter(|d| d.kind == EntityKind::Type && d.owner.is_none()).map(|d| d.name.clone()).collect();
-    let mut out = Vec::new();
-    for site in sites {
-        let joined: BTreeSet<String> = site
-            .answer
-            .iter()
-            .filter(|a| !site.outcomes.contains(*a) && !failures.contains(*a) && !shared(a.as_str()) && **a != site.name)
-            .cloned()
-            .collect();
-        let Some(def) = defs.iter_mut().find(|d| d.kind == EntityKind::Type && d.owner.is_none() && d.name == site.name) else { continue };
+/// Returns the `:answer` type names shared across two or more effects.
+fn shared_answers(listed: BTreeMap<String, usize>, base: &BTreeMap<String, usize>) -> BTreeSet<String> {
+    listed
+        .into_iter()
+        .filter(|(answer, now)| base.get(answer).copied().filter(|&was| was > 0).unwrap_or(*now) >= 2)
+        .map(|(answer, _)| answer)
+        .collect()
+}
+
+/// Computes the joined and declared `:answer` type sets for each effect in `sites`.
+pub(super) fn effect_joins(sites: &[EffectSite], failures: &BTreeSet<String>, base: &BTreeMap<String, usize>) -> Vec<EffectJoin> {
+    let shared = shared_answers(listing(sites), base);
+    sites
+        .iter()
+        .map(|site| {
+            let joined = site
+                .answer
+                .iter()
+                .filter(|a| !site.outcomes.contains(*a) && !failures.contains(*a) && !shared.contains(*a) && **a != site.name)
+                .cloned()
+                .collect();
+            EffectJoin { name: site.name.clone(), joined, declared: declared_types(&site.name, &site.answer, &site.outcomes) }
+        })
+        .collect()
+}
+
+/// Whether `def` is a top-level type definition.
+fn is_type_def(def: &Def) -> bool {
+    def.kind == EntityKind::Type && def.owner.is_none()
+}
+
+/// Rewrites each effect entry in `defs` so its `names` hold only its joined `:answer` types.
+pub(super) fn join_effects(defs: &mut [Def], joins: &[EffectJoin]) {
+    for join in joins {
+        let Some(def) = defs.iter_mut().find(|d| is_type_def(d) && d.name == join.name) else { continue };
         def.members.clear();
-        def.names = joined.clone();
-        let answer = joined.into_iter().filter(|a| types.contains(a)).collect();
-        out.push(EffectDecl { name: site.name.clone(), line: def.line, answer, declared: declared_types(&site.name, &site.answer, &site.outcomes) });
+        def.names = join.joined.clone();
     }
-    out
+}
+
+/// Builds `EffectDecl` records for defined effects in `defs` with their joined and declared `:answer` types.
+pub(super) fn effect_decls(defs: &[Def], joins: &[EffectJoin]) -> Vec<EffectDecl> {
+    let types: BTreeSet<&str> = defs.iter().filter(|d| is_type_def(d)).map(|d| d.name.as_str()).collect();
+    joins
+        .iter()
+        .filter_map(|join| {
+            let def = defs.iter().find(|d| is_type_def(d) && d.name == join.name)?;
+            let answer = join.joined.iter().filter(|a| types.contains(a.as_str())).cloned().collect();
+            Some(EffectDecl { name: join.name.clone(), line: def.line, answer, declared: join.declared.clone() })
+        })
+        .collect()
 }

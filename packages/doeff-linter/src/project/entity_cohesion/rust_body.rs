@@ -2,7 +2,8 @@
 
 use super::super::design_evidence::{Token, TokenKind};
 use super::format_captures::captured_names;
-use super::ir::{Access, Branch, CallSite, DefaultValue, FunctionBody, Lines, Param, Unit, UnitKind};
+use super::ir::{Access, Branch, CallSite, DefaultValue, FunctionBody, Param, Unit, UnitKind};
+use super::lines::Lines;
 
 /// The root a Rust program reads the process environment through (`std::env::var`).
 pub(super) const ENVIRON: &str = "env";

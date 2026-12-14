@@ -18,6 +18,7 @@ mod hy;
 mod hy_effects;
 mod hy_expr;
 pub mod ir;
+mod lines;
 pub mod meso;
 mod module;
 mod python;
