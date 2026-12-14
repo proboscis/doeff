@@ -5,7 +5,7 @@ use crate::git::{BaseTree, ChangedTree, FileRead};
 
 /// The name of the variable that declares a module (`tag_reading`'s `module_variable_hy`), from the settings at the base and after the change.
 pub(in crate::cohesion) struct ModuleVariable {
-    pub(in crate::cohesion) base: String,
+    pub(super) base: String,
     pub(super) head: String,
 }
 
@@ -25,6 +25,6 @@ fn variable_in(read: FileRead) -> Result<String, String> {
 }
 
 /// The declaration variable at the base and after the change.
-pub(in crate::cohesion) fn module_variable(tree: &BaseTree, now: &ChangedTree) -> Result<ModuleVariable, String> {
+pub(super) fn module_variable(tree: &BaseTree, now: &ChangedTree) -> Result<ModuleVariable, String> {
     Ok(ModuleVariable { base: variable_in(tree.read("pyproject.toml"))?, head: variable_in(now.read("pyproject.toml"))? })
 }

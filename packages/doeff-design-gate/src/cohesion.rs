@@ -33,7 +33,7 @@ use doeff_linter::project::entity_cohesion::{self, EntityKind, Language, ModuleC
 use serde::Serialize;
 
 use crate::git::{BaseTree, ChangedTree, FileRead, ReadSource};
-use evidence::{Evidence, Scope};
+use evidence::{Ask, Evidence, Reading, Scope};
 use crate::moves::{moved_paths, Moved};
 
 mod evidence;
@@ -259,15 +259,15 @@ fn unmeasured(rel: &str, measure: Measure) -> ChangedEntry {
 }
 
 /// The entry of the changed path `change` given the moves `moved` of the comparison (a path the change removed is gone).
-fn entry_of(change: &Change, moved: &BTreeMap<String, Moved>, variable: Option<&str>) -> ChangedEntry {
+fn entry_of(change: &Change, moved: &BTreeMap<String, Moved>, reading: &Reading) -> ChangedEntry {
     match change.now.as_deref() {
-        Some(now) => changed_entry(&change.rel, base_state(change, moved), now, variable),
+        Some(now) => changed_entry(&change.rel, base_state(change, moved), now, reading),
         None => unmeasured(&change.rel, Measure::Gone {}),
     }
 }
 
 /// The entry of the changed path `rel` from what it is at the base and its text `now` after the change.
-fn changed_entry(rel: &str, base: BaseState, now: &str, variable: Option<&str>) -> ChangedEntry {
+fn changed_entry(rel: &str, base: BaseState, now: &str, reading: &Reading) -> ChangedEntry {
     let was = match base {
         BaseState::Existing(text) => Some(text),
         BaseState::Moved(_) | BaseState::Absent => None,
@@ -315,7 +315,7 @@ fn changed_entry(rel: &str, base: BaseState, now: &str, variable: Option<&str>) 
     let new_findings = new.into_iter().map(|(f, _)| f).collect();
     let operations = operations(base_shape.as_ref().map(|b| b.effects.as_slice()), &after_ir);
     let island_shift = island_shift(base_shape.as_ref(), &after_ir, &after.module.islands);
-    let evidence = variable.map(|variable| evidence::evidence_of(rel, was, now, base_shape.as_ref().map(|b| b.islands.clone()), variable));
+    let evidence = reading.evidence_of(rel, was, now, base_shape.as_ref().map(|b| b.islands.clone()));
     let measure = Measure::Measured { after, origin, reshape: Reshape { operations, island_shift } };
     ChangedEntry { path: rel.to_string(), measure, touched: touched.into_iter().collect(), new_findings, evidence }
 }
@@ -372,13 +372,13 @@ enum Meso {
 
 enum Mode {
     Files(Vec<String>),
-    Change { base: String, source: ReadSource, paths: Vec<String>, meso: Meso, evidence: bool },
+    Change { base: String, source: ReadSource, paths: Vec<String>, meso: Meso, evidence: Ask },
 }
 
 fn parse(given: impl Iterator<Item = String>) -> Result<(PathBuf, Mode), String> {
     let (mut repo, mut base, mut source, mut files, mut paths) = (PathBuf::from("."), None, ReadSource::Worktree, None::<Vec<String>>, Vec::new());
     let mut meso = Meso::Left;
-    let mut evidence = false;
+    let mut evidence = Ask::Left;
     let mut given = given.peekable();
     while let Some(word) = given.next() {
         match word.as_str() {
@@ -387,7 +387,7 @@ fn parse(given: impl Iterator<Item = String>) -> Result<(PathBuf, Mode), String>
             "--index" => source = ReadSource::Index,
             "--head" => source = ReadSource::Commit(given.next().ok_or("--head needs a commit")?),
             "--include-meso" => meso = Meso::Included,
-            "--include-evidence" => evidence = true,
+            "--include-evidence" => evidence = Ask::Included,
             "--files" => files = Some(given.by_ref().collect()),
             "--paths" => paths.extend(given.by_ref()),
             other => return Err(format!("unknown argument {} ({})", other, USAGE)),
@@ -395,7 +395,7 @@ fn parse(given: impl Iterator<Item = String>) -> Result<(PathBuf, Mode), String>
     }
     match (files, base) {
         (Some(_), None) if matches!(meso, Meso::Included) => Err(format!("--include-meso needs --base ({})", USAGE)),
-        (Some(_), None) if evidence => Err(format!("--include-evidence needs --base ({})", USAGE)),
+        (Some(_), None) if matches!(evidence, Ask::Included) => Err(format!("--include-evidence needs --base ({})", USAGE)),
         (Some(files), None) => Ok((repo, Mode::Files(files))),
         (None, Some(base)) => Ok((repo, Mode::Change { base, source, paths, meso, evidence })),
         _ => Err(format!("give --files or --base, one of them ({})", USAGE)),
@@ -444,13 +444,10 @@ fn run(repo: PathBuf, mode: Mode) -> Result<ExitCode, String> {
             let moved = now.as_commit().map(|head| moved_paths(&tree.as_commit(), &head, &absent)).unwrap_or_default();
             eprintln!("doeff-design-gate cohesion: {} moved of {} added", moved.len(), absent.len());
             // The evidence names its module variable from the settings at the base and reads the tree after the change at a commit.
-            let variable = if evidence { Some(evidence::module_variable(&tree, &now)?) } else { None };
-            let mut modules: Vec<ChangedEntry> = changes.iter().map(|change| entry_of(change, &moved, variable.as_ref().map(|v| v.base.as_str()))).collect();
+            let reading = Reading::of(evidence, &tree, &now)?;
+            let mut modules: Vec<ChangedEntry> = changes.iter().map(|change| entry_of(change, &moved, &reading)).collect();
             let evidences: Vec<(&str, &Evidence)> = modules.iter().filter_map(|entry| entry.evidence.as_ref().map(|evidence| (entry.path.as_str(), evidence))).collect();
-            let scope = match &variable {
-                Some(variable) => Some(evidence::scope_of(&now, &evidences, variable)?),
-                None => None,
-            };
+            let scope = reading.scope_of(&evidences)?;
             if let Meso::Included = meso {
                 let mut found = meso::new_findings(&tree, &changes)?;
                 for entry in &mut modules {

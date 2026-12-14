@@ -10,7 +10,7 @@ use super::bindings::Target;
 use super::forms::FormFact;
 use super::Evidence;
 use super::variable::ModuleVariable;
-use crate::git::{grep_files, grep_lines, ChangedTree, FileRead, GrepHit};
+use crate::git::{grep_files, grep_lines, CommitTree, FileRead, GrepHit};
 
 /// Where a docstring goes (a `defwire` docstring only explains, being a JSON Schema description).
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -176,10 +176,7 @@ fn leftovers_of(path: &str, facts: &FileFacts, module_rel: &str, removed: &BTree
 }
 
 /// What the tree after the change still says about the modules whose evidence is `evidences` (each with its path), read at a commit.
-pub(in crate::cohesion) fn scope_of(now: &ChangedTree, evidences: &[(&str, &Evidence)], variable: &ModuleVariable) -> Result<Scope, String> {
-    if now.as_commit().is_none() {
-        return Err("--include-evidence reads the tree after the change at a commit (--head)".to_string());
-    }
+pub(super) fn scope_of(now: &CommitTree, evidences: &[(&str, &Evidence)], variable: &ModuleVariable) -> Result<Scope, String> {
     let mut scope = Scope::default();
     if variable.base != variable.head {
         scope.unresolved.push("the setting of the module's declaration variable differs between the base and the change".to_string());

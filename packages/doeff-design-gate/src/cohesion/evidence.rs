@@ -11,16 +11,19 @@
 
 use serde::Serialize;
 
+use crate::git::{BaseTree, ChangedTree, CommitTree};
+
 mod bindings;
 mod facts;
 mod forms;
 mod scope;
 mod variable;
 
-pub(super) use scope::{scope_of, Scope};
-pub(super) use variable::module_variable;
+pub(super) use scope::Scope;
 
 use facts::{file_facts, not_hy, FileFacts};
+use scope::scope_of;
+use variable::{module_variable, ModuleVariable};
 
 /// The evidence of one changed path.
 #[derive(Serialize)]
@@ -34,8 +37,45 @@ pub(super) struct Evidence {
     islands_before: Option<Vec<Vec<String>>>,
 }
 
-/// The evidence of the changed path `rel` from its text at the base (`was`) and after the change (`now`), with the base's components `islands_before`.
-pub(super) fn evidence_of(rel: &str, was: Option<&str>, now: &str, islands_before: Option<Vec<Vec<String>>>, variable: &str) -> Evidence {
-    let read = |text: &str| if rel.ends_with(".hy") { file_facts(rel, text, variable) } else { not_hy(rel) };
-    Evidence { before: was.map(read), after: Some(read(now)), islands_before }
+/// Whether `--include-evidence` was given.
+#[derive(Clone, Copy)]
+pub(super) enum Ask {
+    Left,
+    Included,
+}
+
+/// How the evidence is read: not at all, or with the declaration variable named at the base and the commit after the change.
+pub(super) enum Reading<'a> {
+    Left,
+    Included { variable: ModuleVariable, head: CommitTree<'a> },
+}
+
+impl<'a> Reading<'a> {
+    /// The reading `ask` asks for over `tree` and the tree after the change `now` (the evidence needs `now` at a commit: Err when it is not).
+    pub(super) fn of(ask: Ask, tree: &BaseTree, now: &'a ChangedTree) -> Result<Reading<'a>, String> {
+        match (ask, now.as_commit()) {
+            (Ask::Left, _) => Ok(Reading::Left),
+            (Ask::Included, Some(head)) => Ok(Reading::Included { variable: module_variable(tree, now)?, head }),
+            (Ask::Included, None) => Err("--include-evidence reads the tree after the change at a commit (--head)".to_string()),
+        }
+    }
+
+    /// The evidence of the changed path `rel` from its text at the base (`was`) and after the change (`now`), with the base's components `islands_before`.
+    pub(super) fn evidence_of(&self, rel: &str, was: Option<&str>, now: &str, islands_before: Option<Vec<Vec<String>>>) -> Option<Evidence> {
+        match self {
+            Reading::Left => None,
+            Reading::Included { variable, .. } => {
+                let read = |text: &str| if rel.ends_with(".hy") { file_facts(rel, text, &variable.base) } else { not_hy(rel) };
+                Some(Evidence { before: was.map(read), after: Some(read(now)), islands_before })
+            }
+        }
+    }
+
+    /// What the tree after the change still says about the modules whose evidence is `evidences` (each with its path).
+    pub(super) fn scope_of(&self, evidences: &[(&str, &Evidence)]) -> Result<Option<Scope>, String> {
+        match self {
+            Reading::Left => Ok(None),
+            Reading::Included { variable, head } => scope_of(head, evidences, variable).map(Some),
+        }
+    }
 }

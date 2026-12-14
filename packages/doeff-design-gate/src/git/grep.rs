@@ -1,8 +1,8 @@
-//! `git grep` over the tree after the change at a commit (the lines that hold a needle, or the files that do).
+//! `git grep` over a commit of the comparison (the lines that hold a needle, or the files that do).
 
 use std::process::{Command, Stdio};
 
-use super::{ChangedAt, ChangedTree};
+use super::commit_tree::CommitTree;
 
 /// One line of the tree after the change that holds a needle.
 pub(crate) struct GrepHit {
@@ -21,25 +21,40 @@ impl GrepHit {
 }
 
 /// The lines of the tree after the change that hold any of `needles` (`git grep -n -I -F` at the commit; empty when none).
-pub(crate) fn grep_lines(tree: &ChangedTree, needles: &[String]) -> Result<Vec<GrepHit>, String> {
-    let rows = grep_rows(tree, "-n", needles)?;
+pub(crate) fn grep_lines(tree: &CommitTree, needles: &[String]) -> Result<Vec<GrepHit>, String> {
+    let rows = grep_rows(tree, GrepMode::Lines, needles)?;
     Ok(rows.iter().filter_map(|row| GrepHit::of(row)).collect())
 }
 
 /// The paths of the files of the tree after the change that hold any of `needles` (`git grep -l -I -F` at the commit; empty when none).
-pub(crate) fn grep_files(tree: &ChangedTree, needles: &[String]) -> Result<Vec<String>, String> {
-    grep_rows(tree, "-l", needles)
+pub(crate) fn grep_files(tree: &CommitTree, needles: &[String]) -> Result<Vec<String>, String> {
+    grep_rows(tree, GrepMode::Files, needles)
 }
 
-/// The rows `git grep -I -F <mode> -e <needle>…` prints at the commit, without the `<commit>:` each starts with (only a commit is searched).
-fn grep_rows(tree: &ChangedTree, mode: &str, needles: &[String]) -> Result<Vec<String>, String> {
-    let ChangedAt::Commit(commit) = &tree.at else {
-        return Err("the tree after the change is searched only at a commit (--head)".to_string());
-    };
-    let mut args: Vec<&str> = vec!["grep", "-I", "-F", mode];
+/// What `git grep` prints: the matching lines with their numbers, or only the paths of the matching files.
+#[derive(Clone, Copy)]
+enum GrepMode {
+    Lines,
+    Files,
+}
+
+impl GrepMode {
+    /// The flag git takes for the mode.
+    fn flag(self) -> &'static str {
+        match self {
+            GrepMode::Lines => "-n",
+            GrepMode::Files => "-l",
+        }
+    }
+}
+
+/// The rows `git grep -I -F <mode> -e <needle>…` prints at the commit `tree`, without the `<commit>:` each starts with.
+fn grep_rows(tree: &CommitTree, mode: GrepMode, needles: &[String]) -> Result<Vec<String>, String> {
+    let commit = tree.commit();
+    let mut args: Vec<&str> = vec!["grep", "-I", "-F", mode.flag()];
     args.extend(needles.iter().flat_map(|needle| ["-e", needle.as_str()]));
     args.push(&commit.0);
-    let output = Command::new("git").args(&args).current_dir(&tree.base.repo).stdin(Stdio::null()).output().map_err(|e| format!("cannot start git: {}", e))?;
+    let output = Command::new("git").args(&args).current_dir(tree.repo()).stdin(Stdio::null()).output().map_err(|e| format!("cannot start git: {}", e))?;
     match output.status.code() {
         Some(0) => {}
         Some(1) => return Ok(Vec::new()),
