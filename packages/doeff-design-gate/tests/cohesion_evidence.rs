@@ -1,0 +1,164 @@
+//! `cohesion --include-evidence`: the forms of each changed Hy path at the base and after the change, classified with the digest of their own bytes, the names the
+//! imports bind, the base's components, and — for the names a change removed from a Hy file — the lines and the importers the tree after the change still has.
+
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::Value;
+
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git").args(args).current_dir(dir).output().unwrap();
+    assert!(output.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&output.stderr));
+}
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn commit(root: &Path, message: &str) {
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", message]);
+}
+
+/// The outcome of `--include-evidence` from the first commit to the second of a repo built by `base` and `change` (each writes files).
+fn evidence(base: &[(&str, &str)], change: &[(&str, &str)], paths: &[&str]) -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    base.iter().for_each(|(rel, text)| write(root, rel, text));
+    commit(root, "base");
+    change.iter().for_each(|(rel, text)| write(root, rel, text));
+    commit(root, "change");
+    let mut args = vec!["--base", "HEAD~1", "--head", "HEAD", "--include-evidence", "--paths"];
+    args.extend(paths);
+    let output = Command::new(env!("CARGO_BIN_EXE_doeff-design-gate")).arg("cohesion").arg("--repo").arg(root).args(&args).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn entry<'a>(outcome: &'a Value, path: &str) -> &'a Value {
+    outcome["modules"].as_array().unwrap().iter().find(|m| m["path"] == path).unwrap_or_else(|| panic!("no entry for {}", path))
+}
+
+fn forms(side: &Value) -> Vec<(String, String)> {
+    side["forms"].as_array().unwrap().iter().map(|f| (f["class"].as_str().unwrap().to_string(), f["name"].as_str().unwrap_or("").to_string())).collect()
+}
+
+const HEADER: &str = "(require doeff-hy.macros [val] doeff-hy.record [defrecord])\n(import dataclasses [dataclass])\n(import other.mod [Helper :as H])\n\n(val MODULE-TAGS {:context \"x\" :role \"type\"})\n\n";
+const ALPHA: &str = "(defrecord Alpha\n  \"One alpha.\"\n  (#^ str key))\n";
+const BETA: &str = ";; Beta is a pair with Alpha.\n(defrecord Beta\n  (#^ Alpha first)\n  (#^ int n))\n";
+const LEFT: &str = "(defrecord Left\n  \"Stays.\"\n  (#^ str key))\n";
+const CALLER: &str = "(import pkg.types [Alpha Beta])\n(defn use-it [] (Alpha \"a\"))\n";
+const CALLER_AFTER: &str = "(import pkg.alpha_types [Alpha Beta])\n(defn use-it [] (Alpha \"a\"))\n";
+
+fn base_files() -> Vec<(&'static str, String)> {
+    vec![("pkg/types.hy", format!("{HEADER}{ALPHA}\n{BETA}\n{LEFT}")), ("pkg/caller.hy", CALLER.to_string())]
+}
+
+#[test]
+fn a_changed_hy_path_carries_its_forms_classified_with_the_digest_of_their_bytes() {
+    let base = base_files();
+    let base: Vec<(&str, &str)> = base.iter().map(|(a, b)| (*a, b.as_str())).collect();
+    let moved_to = format!("{HEADER}{ALPHA}\n{BETA}");
+    let kept = format!("{HEADER}{LEFT}");
+    let outcome = evidence(&base, &[("pkg/alpha_types.hy", &moved_to), ("pkg/types.hy", &kept), ("pkg/caller.hy", CALLER_AFTER)], &["pkg/types.hy", "pkg/alpha_types.hy", "pkg/caller.hy"]);
+    let source = &entry(&outcome, "pkg/types.hy")["evidence"];
+    let kinds: Vec<(String, String)> = forms(&source["before"]);
+    assert_eq!(
+        kinds,
+        [("require", ""), ("import", ""), ("import", ""), ("decl", "MODULE_TAGS"), ("def", "Alpha"), ("def", "Beta"), ("def", "Left")].map(|(a, b)| (a.to_string(), b.to_string()))
+    );
+    assert_eq!(source["before"]["decl_count"], 1);
+    let target = &entry(&outcome, "pkg/alpha_types.hy")["evidence"];
+    assert!(target["before"].is_null(), "a new file has no base side");
+    let digest = |side: &Value, name: &str| side["forms"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap()["digest"].clone();
+    assert_eq!(digest(&source["before"], "Alpha"), digest(&target["after"], "Alpha"), "the same bytes give the same digest in another file");
+    assert_eq!(digest(&source["before"], "Beta"), digest(&target["after"], "Beta"));
+    let beta = target["after"]["forms"].as_array().unwrap().iter().find(|f| f["name"] == "Beta").unwrap();
+    assert_eq!(beta["spec"], "comment", "a type without a docstring has its spec in the comment above it");
+    assert!(beta["above"].is_string());
+    assert!(beta["reads"].as_array().unwrap().iter().any(|n| n == "Alpha") && beta["reads"].as_array().unwrap().iter().any(|n| n == "macro:defrecord"));
+    assert!(source["islands_before"].is_array());
+}
+
+#[test]
+fn the_imports_of_a_file_name_what_they_bind() {
+    let base = base_files();
+    let base: Vec<(&str, &str)> = base.iter().map(|(a, b)| (*a, b.as_str())).collect();
+    let outcome = evidence(&base, &[("pkg/caller.hy", CALLER_AFTER)], &["pkg/caller.hy"]);
+    let caller = &entry(&outcome, "pkg/caller.hy")["evidence"];
+    let names = |side: &Value| -> Vec<String> { side["bindings"].as_array().unwrap().iter().map(|b| format!("{}:{}", b["module"].as_str().unwrap(), b["name"].as_str().unwrap_or("-"))).collect() };
+    assert_eq!(names(&caller["before"]), ["pkg.types:Alpha", "pkg.types:Beta"]);
+    assert_eq!(names(&caller["after"]), ["pkg.alpha_types:Alpha", "pkg.alpha_types:Beta"]);
+}
+
+#[test]
+fn a_form_that_is_not_a_definition_import_or_declaration_is_other_and_a_space_inside_a_string_changes_the_digest() {
+    let one = "(defrecord A\n  \"a  b\"\n  (#^ str key))\n(do (print 1))\n(defmacro m [] 1)\n";
+    let two = "(defrecord A\n  \"a b\"\n  (#^ str key))\n(do (print 1))\n(defmacro m [] 1)\n";
+    let outcome = evidence(&[("a.hy", one)], &[("a.hy", two)], &["a.hy"]);
+    let side = &entry(&outcome, "a.hy")["evidence"];
+    assert_eq!(forms(&side["after"]).iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(), ["def", "other", "other"]);
+    assert_ne!(side["before"]["forms"][0]["digest"], side["after"]["forms"][0]["digest"]);
+}
+
+#[test]
+fn a_path_that_is_not_hy_is_unresolved() {
+    let outcome = evidence(&[("a.py", "x = 1\n")], &[("a.py", "x = 2\n")], &["a.py"]);
+    let side = &entry(&outcome, "a.py")["evidence"];
+    assert!(!side["after"]["unresolved"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_binding_of_the_declaration_variable_at_any_depth_is_counted() {
+    let text = "(val MODULE-TAGS {:context \"x\" :role \"type\"})\n(defn f [] (do (setv MODULE-TAGS {:context \"y\"})))\n";
+    let outcome = evidence(&[("a.hy", text)], &[("a.hy", &format!("{text};; changed\n"))], &["a.hy"]);
+    assert_eq!(entry(&outcome, "a.hy")["evidence"]["after"]["decl_count"], 2);
+}
+
+#[test]
+fn the_scope_names_what_the_tree_after_the_change_still_says_of_the_removed_names() {
+    let base = base_files();
+    let mut base: Vec<(&str, &str)> = base.iter().map(|(a, b)| (*a, b.as_str())).collect();
+    let stale = "(import pkg.types [Alpha])\n(defn other [] 1)\n";
+    let comment = ";; Alpha lives in pkg/types.hy\n(defn quiet [] 1)\n";
+    let doc = "(defwire Wire\n  \"Alpha of pkg.types\"\n  (#^ str key))\n";
+    let toml_value = "[[row]]\nwhere = \"pkg/types.hy\"\nwhat = \"Alpha\"\n";
+    let toml_key = "\"pkg/types.hy::Alpha\" = 1\n";
+    base.extend([("pkg/stale.hy", stale), ("pkg/comment.hy", comment), ("pkg/doc.hy", doc), ("map.toml", toml_value), ("keys.toml", toml_key)]);
+    let moved_to = format!("{HEADER}{ALPHA}\n{BETA}");
+    let kept = format!("{HEADER}{LEFT}");
+    let outcome = evidence(&base, &[("pkg/alpha_types.hy", &moved_to), ("pkg/types.hy", &kept), ("pkg/caller.hy", CALLER_AFTER)], &["pkg/types.hy", "pkg/alpha_types.hy", "pkg/caller.hy"]);
+    let scope = &outcome["scope"];
+    let leftovers: Vec<String> = scope["leftovers"].as_array().unwrap().iter().map(|l| l["path"].as_str().unwrap().to_string()).collect();
+    assert_eq!(leftovers, ["pkg/stale.hy"], "only the file that still takes a moved name from the module is left over: {}", scope);
+    let class_of = |path: &str| scope["mentions"].as_array().unwrap().iter().find(|m| m["path"] == path).map(|m| m["class"].as_str().unwrap().to_string());
+    assert_eq!(class_of("pkg/comment.hy").as_deref(), Some("comment"));
+    assert_eq!(class_of("pkg/doc.hy").as_deref(), Some("docstring"));
+    let doc_mention = scope["mentions"].as_array().unwrap().iter().find(|m| m["path"] == "pkg/doc.hy").unwrap();
+    assert_eq!((doc_mention["owner"].as_str(), doc_mention["sink"].as_str()), (Some("Wire"), Some("defwire-description")));
+    assert_eq!(class_of("keys.toml").as_deref(), Some("config_key"));
+    assert_eq!(class_of("map.toml").as_deref(), None, "a line must name the module together with the removed name");
+}
+
+#[test]
+fn the_flag_needs_a_commit_to_read_the_tree_after_the_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    write(root, "a.hy", "(defrecord A (#^ str key))\n");
+    commit(root, "base");
+    let output = Command::new(env!("CARGO_BIN_EXE_doeff-design-gate"))
+        .args(["cohesion", "--repo"])
+        .arg(root)
+        .args(["--base", "HEAD", "--include-evidence", "--paths", "a.hy"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stdout));
+}

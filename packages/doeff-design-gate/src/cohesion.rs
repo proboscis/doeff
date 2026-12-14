@@ -33,12 +33,14 @@ use doeff_linter::project::entity_cohesion::{self, EntityKind, Language, ModuleC
 use serde::Serialize;
 
 use crate::git::{BaseTree, ChangedTree, FileRead, ReadSource};
+use evidence::{Evidence, Scope};
 use crate::moves::{moved_paths, Moved};
 
+mod evidence;
 mod meso;
 
 const USAGE: &str =
-    "usage: doeff-design-gate cohesion [--repo <dir>] (--files <path>… | --base <commit> [--index | --head <commit>] [--include-meso] --paths <path>…)";
+    "usage: doeff-design-gate cohesion [--repo <dir>] (--files <path>… | --base <commit> [--index | --head <commit>] [--include-meso] [--include-evidence] --paths <path>…)";
 
 /// One finding of the measures on one entity.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -82,6 +84,9 @@ struct ChangedEntry {
     /// How the components behind k_mod* moved, with the added definitions no component holds (the module's head comment — None when nothing did).
     #[serde(skip_serializing_if = "Option::is_none")]
     island_shift: Option<IslandShift>,
+    /// With `--include-evidence`: the forms of the file at the base and after the change, classified, with the names its imports bind (src/cohesion/evidence.rs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence: Option<Evidence>,
 }
 
 /// One effect a change added: `effect` = its name, `answer` = the types of the same file its `defeffect` `:answer` joins it to (sorted).
@@ -170,6 +175,9 @@ struct ChangeOutcome {
     measure_version: u32,
     base: String,
     modules: Vec<ChangedEntry>,
+    /// With `--include-evidence`: what the tree after the change still says about the modules the change removed names from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<Scope>,
 }
 
 fn kind_name(kind: EntityKind) -> &'static str {
@@ -240,19 +248,19 @@ fn entity_texts(ir: &ModuleIr) -> BTreeMap<String, String> {
 
 /// The entry of a changed path that was not measured after the change (`measure` says why).
 fn unmeasured(rel: &str, measure: Measure) -> ChangedEntry {
-    ChangedEntry { path: rel.to_string(), measure, touched: Vec::new(), new_findings: Vec::new(), operations: Vec::new(), island_shift: None }
+    ChangedEntry { path: rel.to_string(), measure, touched: Vec::new(), new_findings: Vec::new(), operations: Vec::new(), island_shift: None, evidence: None }
 }
 
 /// The entry of the changed path `change` given the moves `moved` of the comparison (a path the change removed is gone).
-fn entry_of(change: &Change, moved: &BTreeMap<String, Moved>) -> ChangedEntry {
+fn entry_of(change: &Change, moved: &BTreeMap<String, Moved>, variable: Option<&str>) -> ChangedEntry {
     match change.now.as_deref() {
-        Some(now) => changed_entry(&change.rel, base_state(change, moved), now),
+        Some(now) => changed_entry(&change.rel, base_state(change, moved), now, variable),
         None => unmeasured(&change.rel, Measure::Gone {}),
     }
 }
 
 /// The entry of the changed path `rel` from what it is at the base and its text `now` after the change.
-fn changed_entry(rel: &str, base: BaseState, now: &str) -> ChangedEntry {
+fn changed_entry(rel: &str, base: BaseState, now: &str, variable: Option<&str>) -> ChangedEntry {
     let was = match base {
         BaseState::Existing(text) => Some(text),
         BaseState::Moved(_) | BaseState::Absent => None,
@@ -300,8 +308,9 @@ fn changed_entry(rel: &str, base: BaseState, now: &str) -> ChangedEntry {
     let new_findings = new.into_iter().map(|(f, _)| f).collect();
     let operations = operations(base_shape.as_ref().map(|b| b.effects.as_slice()), &after_ir);
     let island_shift = island_shift(base_shape.as_ref(), &after_ir, &after.module.islands);
+    let evidence = variable.map(|variable| evidence::evidence_of(rel, was, now, base_shape.as_ref().map(|b| b.islands.clone()), variable));
     let measure = Measure::Measured { after, origin };
-    ChangedEntry { path: rel.to_string(), measure, touched: touched.into_iter().collect(), new_findings, operations, island_shift }
+    ChangedEntry { path: rel.to_string(), measure, touched: touched.into_iter().collect(), new_findings, operations, island_shift, evidence }
 }
 
 /// The effects of `after` whose names the base's effects `base` (None = no base) do not have.
@@ -356,12 +365,13 @@ enum Meso {
 
 enum Mode {
     Files(Vec<String>),
-    Change { base: String, source: ReadSource, paths: Vec<String>, meso: Meso },
+    Change { base: String, source: ReadSource, paths: Vec<String>, meso: Meso, evidence: bool },
 }
 
 fn parse(given: impl Iterator<Item = String>) -> Result<(PathBuf, Mode), String> {
     let (mut repo, mut base, mut source, mut files, mut paths) = (PathBuf::from("."), None, ReadSource::Worktree, None::<Vec<String>>, Vec::new());
     let mut meso = Meso::Left;
+    let mut evidence = false;
     let mut given = given.peekable();
     while let Some(word) = given.next() {
         match word.as_str() {
@@ -370,6 +380,7 @@ fn parse(given: impl Iterator<Item = String>) -> Result<(PathBuf, Mode), String>
             "--index" => source = ReadSource::Index,
             "--head" => source = ReadSource::Commit(given.next().ok_or("--head needs a commit")?),
             "--include-meso" => meso = Meso::Included,
+            "--include-evidence" => evidence = true,
             "--files" => files = Some(given.by_ref().collect()),
             "--paths" => paths.extend(given.by_ref()),
             other => return Err(format!("unknown argument {} ({})", other, USAGE)),
@@ -377,8 +388,9 @@ fn parse(given: impl Iterator<Item = String>) -> Result<(PathBuf, Mode), String>
     }
     match (files, base) {
         (Some(_), None) if matches!(meso, Meso::Included) => Err(format!("--include-meso needs --base ({})", USAGE)),
+        (Some(_), None) if evidence => Err(format!("--include-evidence needs --base ({})", USAGE)),
         (Some(files), None) => Ok((repo, Mode::Files(files))),
-        (None, Some(base)) => Ok((repo, Mode::Change { base, source, paths, meso })),
+        (None, Some(base)) => Ok((repo, Mode::Change { base, source, paths, meso, evidence })),
         _ => Err(format!("give --files or --base, one of them ({})", USAGE)),
     }
 }
@@ -408,7 +420,7 @@ fn run(repo: PathBuf, mode: Mode) -> Result<ExitCode, String> {
                 .collect();
             Ok(write(&FilesOutcome { modules }))
         }
-        Mode::Change { base, source, paths, meso } => {
+        Mode::Change { base, source, paths, meso, evidence } => {
             let tree = BaseTree::open(&repo, &base)?;
             let now = ChangedTree::open(&tree, source)?;
             let mut changes = Vec::new();
@@ -424,14 +436,20 @@ fn run(repo: PathBuf, mode: Mode) -> Result<ExitCode, String> {
             }
             let moved = now.as_commit().map(|head| moved_paths(&tree.as_commit(), &head, &absent)).unwrap_or_default();
             eprintln!("doeff-design-gate cohesion: {} moved of {} added", moved.len(), absent.len());
-            let mut modules: Vec<ChangedEntry> = changes.iter().map(|change| entry_of(change, &moved)).collect();
+            // The evidence names its module variable from the settings at the base and reads the tree after the change at a commit.
+            let variable = if evidence { Some(evidence::module_variable(&tree, &now)?) } else { None };
+            let mut modules: Vec<ChangedEntry> = changes.iter().map(|change| entry_of(change, &moved, variable.as_ref().map(|v| v.base.as_str()))).collect();
+            let scope = match &variable {
+                Some(variable) => Some(evidence::scope_of(&now, &modules, variable)?),
+                None => None,
+            };
             if let Meso::Included = meso {
                 let mut found = meso::new_findings(&tree, &changes)?;
                 for entry in &mut modules {
                     entry.new_findings.extend(found.remove(&entry.path).unwrap_or_default());
                 }
             }
-            Ok(write(&ChangeOutcome { measure_version: MEASURE_VERSION, base, modules }))
+            Ok(write(&ChangeOutcome { measure_version: MEASURE_VERSION, base, modules, scope }))
         }
     }
 }

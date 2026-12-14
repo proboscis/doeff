@@ -55,6 +55,24 @@ pub(crate) struct ChangedTree<'a> {
     at: ChangedAt,
 }
 
+/// One line `git grep` found: the path, the line number (0 when only files were asked for), and the line.
+pub(crate) struct GrepHit {
+    pub(crate) path: String,
+    pub(crate) line: usize,
+    pub(crate) text: String,
+}
+
+impl GrepHit {
+    fn of(rest: &str, files_only: bool) -> Option<GrepHit> {
+        if files_only {
+            return Some(GrepHit { path: rest.to_string(), line: 0, text: String::new() });
+        }
+        let (path, tail) = rest.split_once(':')?;
+        let (line, text) = tail.split_once(':')?;
+        Some(GrepHit { path: path.to_string(), line: line.parse().ok()?, text: text.to_string() })
+    }
+}
+
 enum ChangedAt {
     Worktree,
     Index,
@@ -282,6 +300,26 @@ impl<'a> ChangedTree<'a> {
             ChangedAt::Commit(commit) => Some(CommitTree::head(self.base, commit)),
             ChangedAt::Worktree | ChangedAt::Index => None,
         }
+    }
+
+    /// The lines of the tree after the change that hold any of `needles` (`git grep -n -I -F` at the commit; empty when none). Only a commit is searched — the
+    /// work tree and the index are not (Err).
+    pub(crate) fn grep(&self, needles: &[String], files_only: bool) -> Result<Vec<GrepHit>, String> {
+        let ChangedAt::Commit(commit) = &self.at else {
+            return Err("the tree after the change is searched only at a commit (--head)".to_string());
+        };
+        let mut args: Vec<&str> = vec!["grep", "-I", "-F", if files_only { "-l" } else { "-n" }];
+        args.extend(needles.iter().flat_map(|needle| ["-e", needle.as_str()]));
+        args.push(&commit.0);
+        let output = Command::new("git").args(&args).current_dir(&self.base.repo).stdin(Stdio::null()).output().map_err(|e| format!("cannot start git: {}", e))?;
+        match output.status.code() {
+            Some(0) => {}
+            Some(1) => return Ok(Vec::new()),
+            _ => return Err(format!("git grep failed: {}", String::from_utf8_lossy(&output.stderr).trim())),
+        }
+        let prefix = format!("{}:", commit.0);
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        Ok(text.lines().filter_map(|line| line.strip_prefix(&prefix)).filter_map(|rest| GrepHit::of(rest, files_only)).collect())
     }
 
     /// Whether the tree after the change has the path (a path that cannot be read counts as there, so reading it fails closed).
