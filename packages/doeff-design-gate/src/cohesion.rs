@@ -83,7 +83,7 @@ struct ChangedEntry {
     added: Added,
 }
 
-/// What a change adds to the entry of a path, each only when it has it: its operations, the move of the components behind k_mod*, and the evidence.
+/// The optional parts of the entry of a path: its operations, the move of the components behind k_mod* and the evidence (each is written only when present).
 #[derive(Serialize, Default)]
 struct Added {
     /// The effects the change added (the module's head comment).

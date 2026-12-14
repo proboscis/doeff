@@ -12,6 +12,7 @@
 use serde::Serialize;
 
 mod facts;
+mod forms;
 mod scope;
 mod variable;
 

@@ -5,12 +5,13 @@ use std::collections::BTreeSet;
 use doeff_indexer::hy_index::reader::{Form, Node, Reader};
 use serde::Serialize;
 
-use super::facts::{file_facts, head, text, FileFacts, FormFact, Target};
+use super::facts::{file_facts, head, text, FileFacts};
+use super::forms::{FormFact, Target};
 use super::Evidence;
 use super::variable::ModuleVariable;
 use crate::git::{grep_files, grep_lines, ChangedTree, FileRead, GrepHit};
 
-/// Where a docstring goes: a `defwire` docstring is a JSON Schema description (it only explains); any other is of unknown use.
+/// Where a docstring goes (a `defwire` docstring only explains, being a JSON Schema description).
 #[derive(Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 enum DocSink {
@@ -132,7 +133,7 @@ fn names_removed(line: &str, needles: &[String], names: &BTreeSet<String>) -> bo
     needles.iter().any(|needle| line.contains(needle.as_str())) && names.iter().any(|name| has_word(line, name) || has_word(line, &name.replace('_', "-")))
 }
 
-/// The parent package, dotted, and the last component of the module (`a.b.types` → `a.b`, `types`).
+/// The dotted parent package and the last component of the module (`a.b.types` → `a.b`, `types`).
 fn dotted_parts(module_rel: &str) -> (String, String) {
     let dotted = module_rel.trim_end_matches(".hy").replace('/', ".");
     match dotted.rsplit_once('.') {
