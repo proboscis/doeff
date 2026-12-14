@@ -8,7 +8,7 @@ use serde::Serialize;
 use super::facts::{file_facts, head, text, FileFacts};
 use super::variable::ModuleVariable;
 use crate::cohesion::ChangedEntry;
-use crate::git::{ChangedTree, FileRead, GrepHit};
+use crate::git::{grep_files, grep_lines, ChangedTree, FileRead, GrepHit};
 
 /// One line of the tree after the change that names a moved module together with a name the change removed from it.
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -163,8 +163,8 @@ pub(in crate::cohesion) fn scope_of(now: &ChangedTree, modules: &[ChangedEntry],
         let (parent, last) = dotted_parts(rel);
         let attribute: Vec<String> = removed.iter().flat_map(|name| [format!("{}.{}", last, name), format!("{}.{}", last, name.replace('_', "-"))]).collect();
         let mut seen = BTreeSet::new();
-        let hits = now.grep_lines(&needles)?.into_iter().filter(|hit| names_removed(&hit.text, &needles, &removed));
-        for hit in hits.chain(now.grep_lines(&attribute)?) {
+        let hits = grep_lines(now, &needles)?.into_iter().filter(|hit| names_removed(&hit.text, &needles, &removed));
+        for hit in hits.chain(grep_lines(now, &attribute)?) {
             if !seen.insert((hit.path.clone(), hit.line)) {
                 continue;
             }
@@ -176,11 +176,11 @@ pub(in crate::cohesion) fn scope_of(now: &ChangedTree, modules: &[ChangedEntry],
             scope.mentions.push(Mention { path: hit.path, line: hit.line, class, owner, sink, module: rel.to_string(), text: hit.text.trim().chars().take(160).collect() });
         }
         let dotted = needles[0].clone();
-        for path in now.grep_files(std::slice::from_ref(&dotted))?.into_iter().filter(|path| path.ends_with(".py")) {
+        for path in grep_files(now, std::slice::from_ref(&dotted))?.into_iter().filter(|path| path.ends_with(".py")) {
             scope.leftovers.push(Leftover { path, module: dotted.clone(), why: "a Python file names the module: its imports are not read".to_string() });
         }
         let package = if parent.is_empty() { dotted.clone() } else { parent };
-        for path in now.grep_files(&[package])?.into_iter().filter(|path| path.ends_with(".hy")) {
+        for path in grep_files(now, &[package])?.into_iter().filter(|path| path.ends_with(".hy")) {
             if let FileRead::Present(text) = now.read(&path) {
                 scope.leftovers.extend(leftovers_of(&path, &file_facts(&path, &text, &variable.head), rel, &removed));
             }

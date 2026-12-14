@@ -1,4 +1,4 @@
-//! The facts of one Hy file: every top-level form classified in a closed way with the sha256 of its bytes, and the names its `import` and `require` forms bind.
+//! The facts of one Hy file (its top-level forms classified in a closed way with the sha256 of their bytes; the names its `import` and `require` forms bind).
 
 use std::collections::BTreeSet;
 

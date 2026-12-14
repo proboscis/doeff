@@ -19,7 +19,7 @@ mod grep;
 
 pub(crate) use commit_tree::{CommitTree, EntryMode, TreeEntry};
 use commit_tree::tree_entries;
-pub(crate) use grep::GrepHit;
+pub(crate) use grep::{grep_files, grep_lines, GrepHit};
 
 /// A commit id checked to be 40 hex digits and to name a commit of the repo (the field is private: the only ways to make one are `CommitId::resolve` and the batch's
 /// `resolve`).
