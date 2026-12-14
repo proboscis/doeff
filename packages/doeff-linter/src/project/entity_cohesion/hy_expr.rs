@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use doeff_indexer::hy_index::reader::{Form, Node};
+use doeff_indexer::hy_index::reader::{Form, Node, Reader, StrKind};
 
 use super::ir::{Access, CallSite};
 
@@ -129,8 +129,35 @@ fn walk(source: &str, form: &Form, out: &mut Reads) {
                 walk(source, target, out);
             }
         }
-        Node::Keyword | Node::Str { .. } | Node::Number | Node::Discarded => {}
+        Node::Str { .. } => {
+            for field in format_fields(source, form) {
+                walk(source, &field, out);
+            }
+        }
+        Node::Keyword | Node::Number | Node::Discarded => {}
     }
+}
+
+/// The forms of an f-string's replacement fields (`f"{(f x)} {p:.2f} {q !r}"` → `(f x)`, `p`, `q`), read with the same reader the bare-call rule uses; a plain
+/// string and an escaped `{{…}}` have none. A field that is one symbol with its format spec or conversion written against it (`p:.2f`, `p!r`) is the symbol alone.
+fn format_fields(source: &str, form: &Form) -> Vec<Form> {
+    let Node::Str { kind: StrKind::Format | StrKind::FormatBracket, body } = &form.node else { return Vec::new() };
+    Reader::format_fields(source, body.start, body.end)
+        .into_iter()
+        .filter_map(|(start, end)| {
+            let first = Reader::new(source, start, end).read_all().into_iter().next()?;
+            if !matches!(first.node, Node::Symbol) {
+                return Some(first);
+            }
+            let symbol = text(source, &first);
+            let spec = symbol.char_indices().skip(1).find(|(_, c)| *c == ':').map(|(at, _)| at);
+            let conversion = ["!r", "!s", "!a"].iter().find(|c| symbol.ends_with(**c)).map(|_| symbol.len() - 2);
+            match spec.or(conversion).filter(|at| *at > 0) {
+                Some(at) => Reader::new(source, first.span.start, first.span.start + at).read_all().into_iter().next(),
+                None => Some(first),
+            }
+        })
+        .collect()
 }
 
 /// Reads a `( … )` form that is a keyed read or a call (false = a special form or a bare sequence, read item by item).
@@ -272,7 +299,12 @@ impl Mentions {
                     self.form(source, part);
                 }
             }
-            Node::Str { .. } | Node::Number | Node::Discarded => {}
+            Node::Str { .. } => {
+                for field in format_fields(source, form) {
+                    self.form(source, &field);
+                }
+            }
+            Node::Number | Node::Discarded => {}
         }
     }
 }

@@ -79,3 +79,58 @@ fn a_string_that_is_not_a_capture_reads_nothing() {
     let split: Vec<(&str, usize)> = not_captures.iter().map(|(what, argument)| (*what, split_functions_with(argument))).collect();
     assert!(split.iter().all(|(_, n)| *n == 1), "split functions per case: {split:?}");
 }
+
+// The Hy counterpart: the replacement fields of an f-string (`f"{(helper x)}"`, `f"{p}"`, `f"{p:.2f}"`) are forms the Hy reading reads, so a function called
+// only inside one and a local read only inside one are reads like any other; a plain string and an escaped `{{…}}` read nothing.
+
+fn measured_hy(source: &str) -> ModuleCohesion {
+    analyze("sample.hy", source).expect("a Hy source")
+}
+
+/// The reported shape of a false island (moneta's receipt_photo.hy): a helper called only inside an f-string's replacement field.
+const HELPER_CALLED_IN_FSTRING: &str = r#";;; Describes a photo.
+
+(defn photo-size [photo]
+  "Returns the size of the photo."
+  (len photo))
+
+(defn describe [photo]
+  "Returns the line that describes the photo."
+  f"size {(photo-size photo)}")
+"#;
+
+#[test]
+fn a_hy_function_called_only_inside_an_fstring_joins_its_caller() {
+    let measured = measured_hy(HELPER_CALLED_IN_FSTRING);
+    assert_eq!((measured.module.k_mod_star, measured.counts.module_islands), (1, 0), "{:?}", measured.module);
+}
+
+#[test]
+fn a_hy_name_inside_an_escaped_brace_or_a_plain_string_does_not_join_the_functions() {
+    for (what, body) in [("an escaped brace", r#"f"size {{(photo-size photo)}}""#), ("a plain string", r#""size {(photo-size photo)}""#)] {
+        let source = HELPER_CALLED_IN_FSTRING.replace(r#"f"size {(photo-size photo)}""#, body);
+        assert_eq!(measured_hy(&source).module.k_mod_star, 2, "{what}");
+    }
+}
+
+/// The two outputs of the Hy function — the effect on `out` and the returned call — share `p` only when the replacement field in `argument` reads it.
+fn hy_split_functions_with(argument: &str) -> usize {
+    let source = format!(
+        ";;; Runs.\n\n(defn run [p r out]\n  \"Pushes the name and asks the helper about the rest.\"\n  (.append out p)\n  (helper r {argument}))\n"
+    );
+    measured_hy(&source).counts.split_functions
+}
+
+#[test]
+fn a_hy_local_read_only_inside_an_fstring_joins_the_outputs_that_share_it() {
+    let fields = [r#"f"{p}""#, r#"f"{p:.2f}""#, r#"f"{p :>4}""#, r#"f"{p !r}""#, r#"f"<{(str p)}>""#, r#"f"{(.upper p)}""#, r#"#[f[{p}]f]"#];
+    let split: Vec<(&str, usize)> = fields.iter().map(|argument| (*argument, hy_split_functions_with(argument))).collect();
+    assert!(split.iter().all(|(_, n)| *n == 0), "split functions per field: {split:?}");
+}
+
+#[test]
+fn a_hy_string_that_is_not_a_replacement_field_reads_nothing() {
+    let not_fields = [("a plain string", r#""{p}""#), ("an escaped brace", r#"f"{{p}}""#), ("a bracket string that is not formatted", r#"#[[{p}]]"#)];
+    let split: Vec<(&str, usize)> = not_fields.iter().map(|(what, argument)| (*what, hy_split_functions_with(argument))).collect();
+    assert!(split.iter().all(|(_, n)| *n == 1), "split functions per case: {split:?}");
+}
