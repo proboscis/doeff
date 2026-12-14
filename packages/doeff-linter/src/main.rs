@@ -165,6 +165,12 @@ struct Args {
     #[arg(long)]
     split_rules: bool,
 
+    /// Prints as JSON, and exits, what the staged change is compared from -- {"baseline": {"kind": "head" | "main_merge", "rev"}, "paths" (the staged paths from that baseline),
+    /// "declaration_changed", "why" (why a merge in progress is still compared from HEAD, or null)}. Read-only: the one place the commit hook's baseline is decided, for a caller
+    /// that builds a copy of the stage (a merge commit of main is compared from the merged commit when it is the one commit on origin/main)
+    #[arg(long)]
+    print_commit_baseline: bool,
+
     /// Prints as JSON with distances, and exits, the test files that directly or indirectly import (for Hy, also require) the changed paths (from the repo root; multiple)
     /// (the entry before registration adds them after the contract tests and the changed tests). Requires --test-pattern
     #[arg(long, num_args = 1.., value_name = "PATH")]
@@ -781,7 +787,7 @@ fn main() -> ExitCode {
     // Heavy modes take one of the machine's check slots before working (hand itself over via exec to the canonical command's wrapper -- if handed over, it does not return).
     check_slot::enter(check_slot::weight(check_slot::Mode {
         list_rules: args.list_rules,
-        split_rules: args.split_rules,
+        split_rules: args.split_rules || args.print_commit_baseline,
         affected_tests: args.affected_tests.is_some(),
         stdin: args.stdin,
         hook: args.hook,
@@ -789,7 +795,7 @@ fn main() -> ExitCode {
         editor_json: matches!(OutputFormat::parse(&args.output_format), OutputFormat::EditorJson),
     }));
 
-    if args.commit_hook || args.split_rules {
+    if args.commit_hook || args.split_rules || args.print_commit_baseline {
         return run_commit_hook(&args);
     }
 
@@ -913,6 +919,15 @@ fn run_commit_hook(args: &Args) -> ExitCode {
         };
         options.overlay = doeff_linter::commit_hook::baseline_overlay(&message, &options.declarations);
         options.message = Some(cwd.join(file));
+    }
+    if args.print_commit_baseline {
+        return match doeff_linter::commit_hook::baseline_answer(&options) {
+            Ok(answer) => {
+                println!("{}", answer);
+                ExitCode::SUCCESS
+            }
+            Err(reason) => fail(reason),
+        };
     }
     if args.split_rules {
         // The gate's interface: treat the path arguments as changed paths and output the same split of judgments as the hook (the default . is not a changed path).
