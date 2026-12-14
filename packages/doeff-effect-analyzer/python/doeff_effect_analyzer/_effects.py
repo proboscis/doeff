@@ -223,8 +223,7 @@ def effect_analysis(*, result_cache: bool = False) -> ProgramHandler:
 
 
 def _coverage(effect: CheckCoverage, *, result_cache: bool) -> Coverage:
-    """A coverage check, by the kind of its Program: one read before is run through the env; one read
-    here is read first (from the result cache when asked for)."""
+    """The coverage of the Program ``effect`` checks, by its kind (read before / read here)."""
     match effect.program:
         case ProgramEffects() as report:
             return check_coverage(report, effect.env, include=effect.fold, supplied=effect.supplied)
@@ -237,9 +236,9 @@ def _coverage(effect: CheckCoverage, *, result_cache: bool) -> Coverage:
 def _coverage_read_here(
     asked: AnalyzeProgram, effect: CheckCoverage, *, result_cache: bool
 ) -> Coverage:
-    """Read the Program ``asked`` names, with its table (the one found for it when left out), and run
-    its effects through the env — the answer kept by the result cache when asked for and ``asked``'s
-    target and bindings can be named."""
+    """The coverage of the Program ``asked`` names, read here with its port-builders table (the one
+    found for it when left out) — from the result cache when asked for (``asked``'s target and
+    bindings named by their import names)."""
     target = resolve_target(asked.target) if isinstance(asked.target, str) else asked.target
     table = _table_of(target) if asked.port_builders is None else asked.port_builders
 
