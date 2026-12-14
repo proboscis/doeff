@@ -5,6 +5,9 @@
 //! no other name: the types of its input fields (a deadline every effect carries), its docstring, and the names it resembles join nothing. A `defclass`
 //! effect declares no answer, so it joins nothing and stands as its own island.
 //!
+//! Beside the types it joins, an effect names every type its `:answer` declares (`EffectDecl::declared` — the names, not the types the module defines):
+//! a type written in another file, or one two effects answer with, cannot join a node of this file, yet it is still what the operation answers with.
+//!
 //! Three kinds of answer types join nothing, because they are shared failures rather than the answer of one operation:
 //! - the members the effect itself lists under `:absent` or `:failure` (they leave `<-` as Absent or Raise);
 //! - a `defrecord` that declares itself a failure value (`{:failure True}` in its head dict — ADR-DOE-HY-007 R10);
@@ -26,6 +29,8 @@ const RECORD_HEAD: &str = "defrecord";
 const EFFECT_BASE: &str = "EffectBase";
 /// The keys of a `defeffect` contract whose members are not the success of the answer.
 const OUTCOME_KEYS: &[&str] = &[":absent", ":failure"];
+/// The words of a type form that name no type: the union operator and the absent value.
+const NOT_A_TYPE: &[&str] = &["|", "None"];
 
 /// One effect as its definition declares it: the types its `:answer` names, and those it lists under `:absent` / `:failure`.
 pub(super) struct EffectSite {
@@ -94,6 +99,12 @@ fn mentioned(source: &str, form: &Form) -> BTreeSet<String> {
     mentions.names
 }
 
+/// The types the `:answer` of `site` declares: every name it writes, in this file or another, less the members listed under `:absent` / `:failure`, the
+/// words that name no type and the effect itself (sorted — empty for a `defclass` effect, which declares no answer).
+fn declared_types(site: &EffectSite) -> Vec<String> {
+    site.answer.iter().filter(|a| !site.outcomes.contains(*a) && !NOT_A_TYPE.contains(&a.as_str()) && **a != site.name).cloned().collect()
+}
+
 /// How many of the effects `sites` list each type in their `:answer`.
 pub(super) fn listing(sites: &[EffectSite]) -> BTreeMap<String, usize> {
     let mut listed: BTreeMap<String, usize> = BTreeMap::new();
@@ -126,7 +137,8 @@ pub(super) fn join_effects(defs: &mut [Def], sites: &[EffectSite], failures: &BT
         let Some(def) = defs.iter_mut().find(|d| d.kind == EntityKind::Type && d.owner.is_none() && d.name == site.name) else { continue };
         def.members.clear();
         def.names = joined.clone();
-        out.push(EffectDecl { name: site.name.clone(), line: def.line, answer: joined.into_iter().filter(|a| types.contains(a)).collect() });
+        let answer = joined.into_iter().filter(|a| types.contains(a)).collect();
+        out.push(EffectDecl { name: site.name.clone(), line: def.line, answer, declared: declared_types(site) });
     }
     out
 }
