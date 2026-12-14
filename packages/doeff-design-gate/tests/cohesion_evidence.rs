@@ -295,3 +295,27 @@ fn an_effects_form_carries_every_type_its_answer_names_even_the_shared_ones_that
     assert!(!strings(&form("ReadTwo")["reads"]).contains(&"Shared".to_string()), "reads joins only the private types: {}", form("ReadTwo"));
     assert!(form("Hit").get("answers").is_none(), "only an effect has answers: {}", form("Hit"));
 }
+
+#[test]
+fn an_importer_in_the_same_dir_that_writes_the_module_relatively_is_left_over() {
+    let reader = "(import .types [Alpha])\n(defn use-it [] 1)\n";
+    let (leftovers, scope) = leftovers_after_move("pkg/model", HEADER, &[("pkg/model/rows.hy", reader)]);
+    assert_eq!(leftovers, ["pkg/model/rows.hy"], "{}", scope);
+}
+
+#[test]
+fn an_importer_in_a_sibling_dir_that_writes_the_module_with_two_dots_is_left_over() {
+    let reader = "(import ..model.types [Alpha])\n(defn use-it [] 1)\n";
+    let (leftovers, scope) = leftovers_after_move("pkg/model", HEADER, &[("pkg/tests/rows.hy", reader)]);
+    assert_eq!(leftovers, ["pkg/tests/rows.hy"], "{}", scope);
+    let other = "(import ..model.other [Alpha])\n(import ..elsewhere.types [Alpha])\n(defn use-it [] 1)\n";
+    let (leftovers, scope) = leftovers_after_move("pkg/model", HEADER, &[("pkg/tests/rows.hy", other)]);
+    assert!(leftovers.is_empty(), "a relative spelling of another module is not this one: {}", scope);
+}
+
+#[test]
+fn a_relative_importer_that_takes_the_module_as_a_name_is_left_over() {
+    let reader = "(import . [types])\n(defn use-it [] types.Alpha)\n";
+    let (leftovers, scope) = leftovers_after_move("pkg/model", HEADER, &[("pkg/model/rows.hy", reader)]);
+    assert_eq!(leftovers, ["pkg/model/rows.hy"], "{}", scope);
+}
