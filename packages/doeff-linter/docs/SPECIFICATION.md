@@ -15,6 +15,7 @@ the editor (doeff-runner) only displays this output and does not make judgments 
 | `--root <dir>` | The repo root. Layer locations, the registry, and key paths are relative to it |
 | `doeff-linter --output-format editor-json --baseline-report <file> [<path>…]` | Compares against the editor-json output `<file>` produced at the baseline (the tip of main), and emits criticals not present at the baseline in `new_critical` (see "Comparison with the baseline" below) |
 | `doeff-linter --commit-hook --report-out <file>` | Runs the commit hook (section 3, "Scope the commit hook applies to"), and writes the two measurements, the HEAD version and the staged paths (the list of measured paths, editor-json violations, and judged rules), as one JSON to `<file>` (section 3, "Commit hook report"). The blocking decision, exit code, and stderr text are the same as when there are no arguments |
+| `doeff-linter --print-commit-baseline` | Read-only. Prints as one JSON what the staged change is compared from (section 3, "What the commit hook compares from"): `{"baseline": {"kind": "head" \| "main_merge", "rev": "HEAD" \| <sha>}, "paths": [<the staged paths from that baseline>], "declaration_changed": <bool>, "why": <null \| the line saying why a merge in progress is still compared from HEAD>}`. A caller that builds a copy of the stage takes the rev and the paths from here instead of deciding them itself |
 
 - Order of searching for settings: `--config` if given. Otherwise search upward from the current dir for a pyproject.toml that has `[tool.doeff-linter]`.
 - Repo root: `--root` if given. Otherwise the settings' `root = "<path relative to the settings file's dir>"` (for a monorepo,
@@ -232,6 +233,14 @@ The linter that fires `--commit-hook` is the one built once on the machine from 
 `packages/doeff-linter/scripts/linter_snapshot.py` (`uv run --script <path> <doeff checkout> <commit>` prints the path of the binary in the store;
 if it cannot build, it ends with 1 and the caller falls back to its own environment's linter). Repos do not keep a copy of the build.
 
+### What the commit hook compares from
+
+The hook compares the staged change from one baseline, decided in one place (`commit_hook::baseline_of`); the staged paths, the version measured as the baseline, the kept answers, the whole-repo comparison, the report, and `--print-commit-baseline` all read it.
+
+- A plain commit is compared from HEAD (the first commit has no baseline and is measured as the staged files only).
+- A merge commit of main into a branch (`git merge --no-commit`) is compared from the merged commit (`MERGE_HEAD`) when `MERGE_HEAD` names exactly one commit and that commit is an ancestor of `origin/main` (`kind` is `main_merge`). The staged paths are then the changes from that commit (the branch's own changes and the resolution of conflicts), so what main already has is not counted as new. The baseline is that one commit, not the two parents together: an error the branch committed earlier in a file the merged commit does not have is judged again.
+- Every other merge in progress is compared from HEAD, and the hook says why on stderr before it measures: a merge of a commit that is not on `origin/main`, an octopus merge (`MERGE_HEAD` names two or more commits), or no `origin/main` to tell by. The same rule applies when `MERGE_HEAD` cannot be read.
+
 ### Scope the commit hook applies to
 
 For source-only commits, `--commit-hook` applies the enabled rules decided from one file plus settings to staged paths and their HEAD versions (including deleted paths). Rules that need the whole repo remain deferred to repo-wide verification.
@@ -277,6 +286,7 @@ the current dir). A conversation's commit hook sends this report, with the conve
 {
   "root": "/abs/repo",            // root of the tip (the root of violation paths)
   "code": 1,                      // the hook's exit code (see "When not judged" below)
+  "baseline": { "kind": "head", "rev": "HEAD" },   // what the stage was compared from ("main_merge" with the merged commit's sha for a merge of main — "What the commit hook compares from")
   "measurements": [
     { "target": "HEAD",  "paths": ["app/x.hy"], "violations": [ /* editor-json violations (section 2) */ ], "judged_rules": ["DOEFF016", "NOQA001"] },
     { "target": "stage", "paths": ["app/x.hy"], "violations": [ /* same */ ], "judged_rules": ["DOEFF016", "NOQA001"] }
@@ -290,7 +300,7 @@ the current dir). A conversation's commit hook sends this report, with the conve
   `judged_rules` = the child linter's editor-json `judged_rules` (single-file rules on the staged paths; for a declaration change also the promoted rules, whose whole-repo run adds `.` to `paths`).
 - **Measurements that fire no child** (empty stage, no rules to apply, no paths the linter reads, the HEAD version of a first commit or only-new files): that measurement's
   `paths`, `violations`, and `judged_rules` are empty. There are still two measurements, HEAD and stage.
-- **When not judged**: when cut off at the limit (exit code 1) or when git or the linter did not run (exit code 2), `measurements` is empty.
+- **When not judged**: when cut off at the limit (exit code 1) or when git or the linter did not run (exit code 2), `measurements` is empty and `baseline` is null.
 - **Unchanged**: the blocking decision, exit code, and stderr text (the same as when there are no arguments). The editor-json version (the child's output fields are carried as they are).
 - **When it cannot be written**: one line is added to stderr, `doeff-linter commit-hook: cannot write report <file> (exit code unchanged): <reason>`, and the exit code is
   unchanged (recording diagnostics does not block the commit).
