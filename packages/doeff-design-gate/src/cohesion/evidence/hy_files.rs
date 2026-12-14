@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use doeff_indexer::hy_index::reader::{Form, Reader};
 
 use super::bindings::{file_bindings, Binding};
+use super::facts::head;
 use crate::git::{CommitTree, FileRead};
 
 /// A Hy file of the tree after the change, read once: its text, its top-level forms, the bindings of its imports and what could not be read.
@@ -19,6 +20,16 @@ pub(super) struct HyFile {
 }
 
 impl HyFile {
+    /// Whether the whole line `line` (1-based) sits inside one top-level `import` or `require` form while the file was read whole (the bindings say what such a line says).
+    pub(super) fn holds_line_in_binding_form(&self, line: usize) -> bool {
+        let source = self.source.as_str();
+        let line_start: usize = source.split_inclusive('\n').take(line.saturating_sub(1)).map(str::len).sum();
+        let text = source[line_start..].split('\n').next().unwrap_or("");
+        let (first, last) = (line_start + text.len() - text.trim_start().len(), line_start + text.trim_end().len());
+        let Some(form) = self.forms.iter().find(|f| f.span.start <= first && first < f.span.end) else { return false };
+        self.clean && last <= form.span.end && head(source, form).is_some_and(|(name, _)| name == "import" || name == "require")
+    }
+
     /// The file `path` of the tree `tree` read and parsed (what cannot be read is left in `unresolved`).
     fn read(tree: &CommitTree, path: &str) -> HyFile {
         let source = match tree.read(path) {
