@@ -142,7 +142,7 @@ fn the_scope_names_what_the_tree_after_the_change_still_says_of_the_removed_name
     let doc_mention = scope["mentions"].as_array().unwrap().iter().find(|m| m["path"] == "pkg/doc.hy").unwrap();
     assert_eq!((doc_mention["owner"].as_str(), doc_mention["sink"].as_str()), (Some("Wire"), Some("defwire-description")));
     assert_eq!(class_of("keys.toml").as_deref(), Some("config_key"));
-    assert_eq!(class_of("map.toml").as_deref(), None, "a line must name the module together with the removed name");
+    assert_eq!(class_of("map.toml").as_deref(), Some("config_value"), "a registry row that writes the module and the removed name on lines of their own is a mention");
 }
 
 #[test]
@@ -219,4 +219,30 @@ fn a_name_the_base_imports_and_the_change_drops_is_removed_from_the_module() {
     );
     let leftovers: Vec<&str> = outcome["scope"]["leftovers"].as_array().unwrap().iter().map(|l| l["path"].as_str().unwrap()).collect();
     assert_eq!(leftovers, ["pkg/reader.hy"], "{}", outcome["scope"]);
+}
+
+#[test]
+fn a_config_row_that_names_the_module_with_no_removed_name_near_it_is_not_a_mention() {
+    let far = format!("[[row]]\nwhere = \"pkg/types.hy\"\n{}what = \"Alpha\"\n", "# filler\n".repeat(12));
+    let base = base_files();
+    let mut base: Vec<(&str, &str)> = base.iter().map(|(a, b)| (*a, b.as_str())).collect();
+    base.push(("far.toml", far.as_str()));
+    let moved_to = format!("{HEADER}{ALPHA}\n{BETA}");
+    let kept = format!("{HEADER}{LEFT}");
+    let outcome = evidence(&base, &[("pkg/alpha_types.hy", &moved_to), ("pkg/types.hy", &kept), ("pkg/caller.hy", CALLER_AFTER)], &["pkg/types.hy", "pkg/alpha_types.hy", "pkg/caller.hy"]);
+    let mentions: Vec<&str> = outcome["scope"]["mentions"].as_array().unwrap().iter().map(|m| m["path"].as_str().unwrap()).collect();
+    assert!(!mentions.contains(&"far.toml"), "{}", outcome["scope"]);
+}
+
+#[test]
+fn the_names_a_definition_reads_include_the_heads_of_calls_in_its_body() {
+    let text = "(require doeff-hy.record [defrecord] other.macros [shout])\n(defrecord A\n  (#^ str key)\n  (defn method [self] (shout self.key)))\n";
+    let outcome = evidence(&[("a.hy", "(defrecord Z (#^ str key))\n")], &[("a.hy", text)], &["a.hy"]);
+    let reads: Vec<String> = entry(&outcome, "a.hy")["evidence"]["after"]["forms"].as_array().unwrap().iter().find(|f| f["name"] == "A").unwrap()["reads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap().to_string())
+        .collect();
+    assert!(reads.contains(&"shout".to_string()), "{:?}", reads);
 }

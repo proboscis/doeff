@@ -271,13 +271,26 @@ impl Lost {
         self.removed.iter().flat_map(|name| [format!("{}.{}", last, name), format!("{}.{}", last, name.replace('_', "-"))]).collect()
     }
 
+    /// Whether a line of a file that is neither Hy nor Python (a config, a document) names the module while a removed name stands within a few lines of it
+    /// (a registry row writes the module and the name on lines of their own).
+    fn named_nearby(&self, hit: &GrepHit, files: &mut HyFiles) -> bool {
+        const WINDOW: usize = 6;
+        if hit.path.ends_with(".hy") || hit.path.ends_with(".py") || !self.module.needles().iter().any(|needle| hit.text.contains(needle.as_str())) {
+            return false;
+        }
+        let Some(text) = files.text(&hit.path) else { return false };
+        let lines: Vec<&str> = text.lines().collect();
+        let (from, to) = (hit.line.saturating_sub(1 + WINDOW), (hit.line + WINDOW).min(lines.len()));
+        lines[from.min(to)..to].iter().any(|line| self.removed.iter().any(|name| Module::has_word(line, name) || Module::has_word(line, &name.replace('_', "-"))))
+    }
+
     /// What the lines `hits` of the tree say of this module: the mentions with a removed name, the Python files that name it, the Hy files that still read it.
     fn read_hits(&self, hits: &[GrepHit], files: &mut HyFiles, scope: &mut Scope) {
         let (needles, attributes) = (self.module.needles(), self.attributes());
         let dotted = self.module.dotted_needles();
         let (mut python, mut hy) = (BTreeSet::new(), BTreeSet::new());
         for hit in hits {
-            if self.module.names_one_of(&hit.text, &self.removed) || attributes.iter().any(|a| hit.text.contains(a.as_str())) {
+            if self.module.names_one_of(&hit.text, &self.removed) || attributes.iter().any(|a| hit.text.contains(a.as_str())) || self.named_nearby(hit, files) {
                 let carrier = classify(hit, files, &needles);
                 scope.mentions.push(Mention { path: hit.path.clone(), line: hit.line, carrier, module: self.module.rel.clone(), text: hit.text.trim().chars().take(160).collect() });
             }
