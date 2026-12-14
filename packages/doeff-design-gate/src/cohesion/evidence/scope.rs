@@ -111,37 +111,104 @@ fn string_at(form: &Form, at: usize) -> Option<(usize, usize)> {
     }
 }
 
-/// A moved module as the tree after the change spells it.
+/// A moved module as the tree after the change spells it. An import names a module by a suffix of its path (the root a package is imported from is not the repo's
+/// root), with `-` read as `_`, so a spelling names the module when it is the whole path or a suffix of it at a segment boundary.
 struct Module {
     /// The path of the `.hy` file.
     rel: String,
-    /// The dotted spelling (`a.b.types`).
-    dotted: String,
-    /// The dotted parent package (`a.b`; empty at the top).
-    parent: String,
-    /// The last component (`types`).
-    last: String,
+    /// The segments of the path without `.hy`, `-` read as `_` (`a`, `b`, `types`).
+    segments: Vec<String>,
 }
 
 impl Module {
-    /// The module of the `.hy` path `rel`, spelled the ways the tree after the change names it.
+    /// The module of the `.hy` path `rel`.
     fn of(rel: &str) -> Module {
-        let dotted = rel.trim_end_matches(".hy").replace('/', ".");
-        let (parent, last) = match dotted.rsplit_once('.') {
-            Some((parent, last)) => (parent.to_string(), last.to_string()),
-            None => (String::new(), dotted.clone()),
-        };
-        Module { rel: rel.to_string(), dotted, parent, last }
+        let segments = rel.trim_end_matches(".hy").split('/').map(|s| s.replace('-', "_")).collect();
+        Module { rel: rel.to_string(), segments }
     }
 
-    /// The needles a line must carry to name the module: the dotted and slash spellings.
+    /// The dotted spelling of the whole path (`a.b.types`).
+    fn dotted(&self) -> String {
+        self.segments.join(".")
+    }
+
+    /// The last component (`types`).
+    fn last(&self) -> &str {
+        self.segments.last().map_or("", String::as_str)
+    }
+
+    /// The segments of the parent package (empty at the top).
+    fn parent(&self) -> &[String] {
+        &self.segments[..self.segments.len().saturating_sub(1)]
+    }
+
+    /// Whether the dotted `spelling` (`-` already read as `_`) names the module: the whole path, or a suffix of it with at least two components
+    /// (one component names a top-level module only when the path has just that one).
+    fn spelled_by(&self, spelling: &str) -> bool {
+        Self::suffix_of(&self.segments, spelling)
+    }
+
+    /// Whether the dotted `spelling` names the module's parent package, with the same rule.
+    fn parent_spelled_by(&self, spelling: &str) -> bool {
+        !self.parent().is_empty() && Self::suffix_of(self.parent(), spelling)
+    }
+
+    /// Whether `spelling` is `segments` or a suffix of them at a segment boundary (a single component only when it is all of `segments`).
+    fn suffix_of(segments: &[String], spelling: &str) -> bool {
+        if spelling.is_empty() || spelling.starts_with('.') {
+            return false;
+        }
+        let parts: Vec<&str> = spelling.split('.').collect();
+        match parts.len() {
+            1 => segments.len() == 1 && segments[0] == parts[0],
+            n => n <= segments.len() && segments[segments.len() - n..].iter().map(String::as_str).eq(parts.iter().copied()),
+        }
+    }
+
+    /// The spellings of a path segment a line may carry: as the path writes it, with `_`, and with `-`.
+    fn variants(&self, at: usize) -> Vec<String> {
+        let normal = self.segments[at].clone();
+        let raw: Vec<&str> = self.rel.trim_end_matches(".hy").split('/').collect();
+        let mut out = vec![normal.clone(), normal.replace('_', "-"), raw[at].to_string()];
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The needles a line must carry to name the module: its last two components (`p.l` and `p/l`, each in its spellings; the last one alone at the top),
+    /// whatever root the importer counts from.
     fn needles(&self) -> Vec<String> {
-        vec![self.dotted.clone(), self.rel.trim_end_matches(".hy").to_string()]
+        let n = self.segments.len();
+        let lasts = self.variants(n - 1);
+        if n == 1 {
+            return lasts;
+        }
+        let mut out: Vec<String> = Vec::new();
+        for parent in self.variants(n - 2) {
+            for last in &lasts {
+                out.push(format!("{}.{}", parent, last));
+                out.push(format!("{}/{}", parent, last));
+            }
+        }
+        out
     }
 
-    /// The package whose Hy files may import the module (its parent, or the module itself at the top).
-    fn package(&self) -> &str {
-        if self.parent.is_empty() { &self.dotted } else { &self.parent }
+    /// The needles of the dotted spellings only.
+    fn dotted_needles(&self) -> Vec<String> {
+        self.needles().into_iter().filter(|needle| !needle.contains('/')).collect()
+    }
+
+    /// The needles that find the Hy files that may import the module (the parent package's last component, or the module itself at the top).
+    fn reader_needles(&self) -> Vec<String> {
+        let n = self.segments.len();
+        if n == 1 { self.variants(0) } else { self.variants(n - 2) }
+    }
+
+    /// Whether the Hy line may be an importer of the module (it carries a word of `reader_needles`, `-` read as `_`).
+    fn may_import(&self, line: &str) -> bool {
+        let line = line.replace('-', "_");
+        let n = self.segments.len();
+        Self::has_word(&line, &self.segments[if n == 1 { 0 } else { n - 2 }])
     }
 
     /// Whether the line names the module together with one of the removed names `names` (as whole words).
@@ -179,43 +246,50 @@ impl Lost {
         (!removed.is_empty()).then(|| Lost { module: Module::of(rel), removed })
     }
 
-    /// The names the base's Hy file defines that the Hy file after the change does not (normalized).
+    /// The names the base's Hy file binds that the Hy file after the change does not (normalized): defined and declared names, and the names its `import` and
+    /// `require` forms bind (a name the file re-exports, being importable from it).
     fn removed(before: &FileFacts, after: &FileFacts) -> BTreeSet<String> {
-        let defined = |facts: &FileFacts| -> BTreeSet<String> {
+        let bound = |facts: &FileFacts| -> BTreeSet<String> {
             let name = |form: &FormFact| match form {
                 FormFact::Def(defined) | FormFact::Decl(defined) => Some(defined.ident.name.clone()),
                 FormFact::Import(_) | FormFact::Require(_) | FormFact::Other { .. } => None,
             };
-            facts.forms.iter().filter_map(name).collect()
+            let imported = |binding: &Binding| match (&binding.target, &binding.alias) {
+                (_, Some(alias)) => Some(alias.clone()),
+                (Target::Name(name), None) => Some(name.clone()),
+                (Target::Module | Target::All, None) => None,
+            };
+            facts.forms.iter().filter_map(name).chain(facts.bindings.iter().filter_map(imported)).collect()
         };
-        let kept = defined(after);
-        defined(before).into_iter().filter(|name| !kept.contains(name)).collect()
+        let kept = bound(after);
+        bound(before).into_iter().filter(|name| !kept.contains(name)).collect()
     }
 
     /// The spellings `<last>.<name>` of the removed names (a module taken as a name, then its attribute).
     fn attributes(&self) -> Vec<String> {
-        let last = &self.module.last;
+        let last = self.module.last();
         self.removed.iter().flat_map(|name| [format!("{}.{}", last, name), format!("{}.{}", last, name.replace('_', "-"))]).collect()
     }
 
     /// What the lines `hits` of the tree say of this module: the mentions with a removed name, the Python files that name it, the Hy files that still read it.
     fn read_hits(&self, hits: &[GrepHit], files: &mut HyFiles, scope: &mut Scope) {
-        let (needles, attributes, package) = (self.module.needles(), self.attributes(), self.module.package());
+        let (needles, attributes) = (self.module.needles(), self.attributes());
+        let dotted = self.module.dotted_needles();
         let (mut python, mut hy) = (BTreeSet::new(), BTreeSet::new());
         for hit in hits {
             if self.module.names_one_of(&hit.text, &self.removed) || attributes.iter().any(|a| hit.text.contains(a.as_str())) {
                 let carrier = classify(hit, files, &needles);
                 scope.mentions.push(Mention { path: hit.path.clone(), line: hit.line, carrier, module: self.module.rel.clone(), text: hit.text.trim().chars().take(160).collect() });
             }
-            if hit.path.ends_with(".py") && hit.text.contains(self.module.dotted.as_str()) {
+            if hit.path.ends_with(".py") && dotted.iter().any(|needle| hit.text.contains(needle.as_str())) {
                 python.insert(hit.path.as_str());
             }
-            if hit.path.ends_with(".hy") && hit.text.contains(package) {
+            if hit.path.ends_with(".hy") && self.module.may_import(&hit.text) {
                 hy.insert(hit.path.as_str());
             }
         }
         for path in python {
-            scope.leftovers.push(Leftover { path: path.to_string(), module: self.module.dotted.clone(), why: "a Python file names the module: its imports are not read".to_string() });
+            scope.leftovers.push(Leftover { path: path.to_string(), module: self.module.dotted(), why: "a Python file names the module: its imports are not read".to_string() });
         }
         for path in hy {
             let file = files.get(path);
@@ -236,21 +310,21 @@ fn leftovers_of(path: &str, bindings: &[Binding], module: &Module, removed: &BTr
             Target::Module | Target::All => true,
             Target::Name(name) => removed.contains(name),
         };
-        let why = if binding.module == module.dotted && takes_removed {
+        let why = if module.spelled_by(&binding.module) && takes_removed {
             let what = match target {
                 Target::Module => "the module itself",
                 Target::All => "*",
                 Target::Name(name) => name.as_str(),
             };
-            Some(format!("{} of {} takes {}", via, module.dotted, what))
-        } else if !module.parent.is_empty() && binding.module == module.parent && *target == Target::Name(module.last.clone()) {
-            Some(format!("{} takes the module {} as a name", via, module.dotted))
+            Some(format!("{} of {} takes {}", via, module.dotted(), what))
+        } else if module.parent_spelled_by(&binding.module) && *target == Target::Name(module.last().to_string()) {
+            Some(format!("{} takes the module {} as a name", via, module.dotted()))
         } else if binding.module.starts_with('.') && same_dir {
             Some(format!("relative {} `{}` in the module's dir is not resolved", via, binding.module))
         } else {
             None
         };
-        out.extend(why.map(|why| Leftover { path: path.to_string(), module: module.dotted.clone(), why }));
+        out.extend(why.map(|why| Leftover { path: path.to_string(), module: module.dotted(), why }));
     }
     out
 }
@@ -270,7 +344,7 @@ pub(super) fn scope_of(head: &CommitTree, evidences: &[(&str, &Evidence)]) -> Re
     if lost.is_empty() {
         return Ok(scope);
     }
-    let needles: Vec<String> = lost.iter().flat_map(|l| l.module.needles().into_iter().chain([l.module.package().to_string()]).chain(l.attributes())).collect();
+    let needles: Vec<String> = lost.iter().flat_map(|l| l.module.needles().into_iter().chain(l.module.reader_needles()).chain(l.attributes())).collect();
     let hits = grep_lines(head, &needles)?;
     let mut files = HyFiles::new(head);
     for module in &lost {

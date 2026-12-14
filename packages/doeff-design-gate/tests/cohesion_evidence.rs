@@ -162,3 +162,61 @@ fn the_flag_needs_a_commit_to_read_the_tree_after_the_change() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stdout));
 }
+
+/// The leftover paths of the scope (and the whole scope for a failure message) when `Alpha` and `Beta` move out of `<dir>/types.hy` into `<dir>/alpha_types.hy`
+/// while `others` (path, text) stay as they are in the tree after the change.
+fn leftovers_after_move(dir: &str, header: &str, others: &[(&str, &str)]) -> (Vec<String>, Value) {
+    let (types, moved, kept) = (format!("{dir}/types.hy"), format!("{dir}/alpha_types.hy"), format!("{header}{LEFT}"));
+    let whole = format!("{header}{ALPHA}\n{BETA}\n{LEFT}");
+    let mut base: Vec<(&str, &str)> = vec![(types.as_str(), whole.as_str())];
+    base.extend(others.iter().copied());
+    let moved_to = format!("{header}{ALPHA}\n{BETA}");
+    let outcome = evidence(&base, &[(moved.as_str(), moved_to.as_str()), (types.as_str(), kept.as_str())], &[types.as_str(), moved.as_str()]);
+    let scope = outcome["scope"].clone();
+    (scope["leftovers"].as_array().unwrap().iter().map(|l| l["path"].as_str().unwrap().to_string()).collect(), scope)
+}
+
+#[test]
+fn an_importer_that_counts_from_a_root_below_the_repo_root_is_still_left_over() {
+    let reader = "(import agora_cli.foo.types [Alpha])\n(defn use-it [] 1)\n";
+    let (leftovers, scope) = leftovers_after_move("agent-env/cli/agora_cli/foo", HEADER, &[("agent-env/cli/agora_cli/bar/use.hy", reader)]);
+    assert_eq!(leftovers, ["agent-env/cli/agora_cli/bar/use.hy"], "{}", scope);
+}
+
+#[test]
+fn an_importer_that_writes_a_parent_component_with_a_dash_is_still_left_over() {
+    let reader = "(import agora_cli.land-notice.types [Alpha])\n(defn use-it [] 1)\n";
+    let (leftovers, scope) = leftovers_after_move("agent-env/cli/agora_cli/land_notice", HEADER, &[("agent-env/cli/agora_cli/bar/use.hy", reader)]);
+    assert_eq!(leftovers, ["agent-env/cli/agora_cli/bar/use.hy"], "{}", scope);
+}
+
+#[test]
+fn an_importer_that_takes_the_module_as_a_name_from_a_root_below_the_repo_root_is_left_over() {
+    let reader = "(import agora_cli.foo [types])\n(defn use-it [] types.Alpha)\n";
+    let (leftovers, scope) = leftovers_after_move("agent-env/cli/agora_cli/foo", HEADER, &[("agent-env/cli/agora_cli/bar/use.hy", reader)]);
+    assert_eq!(leftovers, ["agent-env/cli/agora_cli/bar/use.hy"], "{}", scope);
+}
+
+#[test]
+fn an_importer_of_a_module_that_only_shares_the_last_component_is_not_left_over() {
+    let other = "(import other_pkg.types [Alpha])\n(import types [Alpha])\n(defn use-it [] 1)\n";
+    let rewritten = "(import agora_cli.foo.alpha_types [Alpha])\n(defn use-it [] 1)\n";
+    let (leftovers, scope) = leftovers_after_move("agent-env/cli/agora_cli/foo", HEADER, &[("agent-env/cli/agora_cli/bar/other.hy", other), ("agent-env/cli/agora_cli/bar/ok.hy", rewritten)]);
+    assert!(leftovers.is_empty(), "{}", scope);
+}
+
+#[test]
+fn a_name_the_base_imports_and_the_change_drops_is_removed_from_the_module() {
+    let header = "(require doeff-hy.macros [val] doeff-hy.record [defrecord])\n(import dataclasses [dataclass])\n(import ids [CardId])\n\n(val MODULE-TAGS {:context \"x\" :role \"type\"})\n\n";
+    let kept_header = "(require doeff-hy.macros [val] doeff-hy.record [defrecord])\n(import dataclasses [dataclass])\n\n(val MODULE-TAGS {:context \"x\" :role \"type\"})\n\n";
+    let reader = "(import pkg.types [CardId])\n(defn use-it [] 1)\n";
+    let (types, moved) = ("pkg/types.hy", "pkg/alpha_types.hy");
+    let whole = format!("{header}{ALPHA}\n{LEFT}");
+    let outcome = evidence(
+        &[(types, whole.as_str()), ("pkg/reader.hy", reader)],
+        &[(moved, format!("{header}{ALPHA}").as_str()), (types, format!("{kept_header}{LEFT}").as_str())],
+        &[types, moved],
+    );
+    let leftovers: Vec<&str> = outcome["scope"]["leftovers"].as_array().unwrap().iter().map(|l| l["path"].as_str().unwrap()).collect();
+    assert_eq!(leftovers, ["pkg/reader.hy"], "{}", outcome["scope"]);
+}
