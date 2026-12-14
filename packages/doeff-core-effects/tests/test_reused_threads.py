@@ -135,3 +135,37 @@ def test_on_start_runs_once_per_thread_before_its_first_call() -> None:
     idents = {pool.submit(threading.get_ident).result(SETTLE_SECONDS) for _ in range(20)}
 
     assert started_on == list(idents), (started_on, idents)
+
+
+def test_retiring_the_idle_threads_ends_them_now_and_lets_go_of_what_they_hold() -> None:
+    # A thread holds its thread-local values until it ends, and an idle one ends only at its idle
+    # limit. retire_idle ends every idle thread now and hands them back to join.
+    pool = ReusedThreads(idle_seconds=60.0)
+    held = threading.local()
+
+    def hold() -> weakref.ref[object]:
+        held.value = Future()
+        return weakref.ref(held.value)
+
+    kept = pool.submit(hold).result(SETTLE_SECONDS)
+    threads = pool.retire_idle()
+    for thread in threads:
+        thread.join(SETTLE_SECONDS)
+
+    assert len(threads) == 1 and not threads[0].is_alive(), threads
+    assert kept() is None, "the retired thread's thread-local value is still alive"
+    assert pool.idle == 0
+    assert pool.submit(threading.get_ident).result(SETTLE_SECONDS) not in {t.ident for t in threads}
+    assert pool.started == 2
+
+
+def test_a_retired_thread_is_not_handed_a_later_call() -> None:
+    pool = ReusedThreads(idle_seconds=60.0)
+    pool.submit(lambda: None).result(SETTLE_SECONDS)
+
+    (retired,) = pool.retire_idle()
+
+    assert pool.submit(lambda: 7).result(SETTLE_SECONDS) == 7
+    retired.join(SETTLE_SECONDS)
+    assert not retired.is_alive()
+    assert pool.started == 2

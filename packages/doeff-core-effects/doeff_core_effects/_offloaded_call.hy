@@ -23,6 +23,11 @@
 ;;;     idle limit, so none ended: a service kept 74 to 116 idle driver threads for hours, and under the free-threaded build each thread keeps its own allocator
 ;;;     heap, so its idle RSS grew with the thread count (about 4 MB per thread, 170 MB at 9 threads to 590 MB at 116). With the last idle thread taking the call, a
 ;;;     trickle runs on one thread and the rest of the burst ends after _IDLE-SECONDS.
+;;;     What a thread holds until it ends is let go when it ends, not when its call ends: its thread-local values, and under the free-threaded build every object it made
+;;;     whose last reference another thread dropped (biased reference counting queues that object to the thread that made it, and an idle thread blocked on its inbox frees
+;;;     it only when it runs again, when it ends, or when the gc runs). So a burst of idle threads lets go of such things together _IDLE-SECONDS after the burst, inside
+;;;     whatever runs then. retire-idle (one pool) and retire-idle-threads (every pool of the process, POOLS) end the idle threads now and hand them back to join, for a
+;;;     caller that measures what the process holds (open fds) and needs that moment to fall before its window, not inside it.
 ;;;   - ThreadStarter = the one thread that starts the threads of both Executors, so that submit never waits for a thread to start. Thread.start returns only after the new
 ;;;     thread has run its first lines (it sets an event from inside the new thread), and the caller of submit is the scheduler's thread, so that wait stopped every task of the
 ;;;     scheduler. In a host process with 140 threads, whose file reads, child processes and transcript reads each start a thread, the main loop's ready report came 55 to 83 seconds
@@ -36,6 +41,7 @@
 (import os)
 (import queue [Empty SimpleQueue])
 (import threading)
+(import weakref)
 (import doeff [PyVM])
 (import doeff_core_effects._scheduler [CreateExternalPromise Wait TaskCancelledError])
 
@@ -43,6 +49,8 @@
 (val NOT-DELIVERED (object))
 ;; Seconds an idle thread of ReusedThreads waits for the next call (it ends when passed - header comment).
 (val _IDLE-SECONDS 60.0)
+;; Every ReusedThreads of the process (weak - a pool nobody holds goes away), so retire-idle-threads can reach the idle threads of all of them.
+(val POOLS (weakref.WeakSet))
 
 
 (defclass Delivered []
@@ -175,8 +183,10 @@
           self.idle-seconds idle-seconds
           self.idle-lock (threading.Lock)
           self.waiters []
+          self.idle-threads {}
           self.idle 0
-          self.started 0))
+          self.started 0)
+    (.add POOLS self))
 
   (deff submit [self call #* args]  ; cannot be a defk: Executor's entry (a concurrent.futures promise - outside the VM)
     {:pre [(: self ReusedThreads) (: call "callable (args) -> value") (: args tuple)] :post [(: % Future)]}
@@ -189,7 +199,8 @@
             fresh (is inbox None))
       (if fresh
           (setv self.started (+ self.started 1))
-          (setv self.idle (- self.idle 1))))
+          (do (.pop self.idle-threads (id inbox) None)
+              (setv self.idle (- self.idle 1)))))
     ;; A new thread gets the call through its own inbox too, not as an argument of Thread: Thread keeps its arguments until the thread ends, and they would
     ;; keep the Future and its answer alive while the thread is idle (header comment).
     (when fresh
@@ -225,6 +236,7 @@
             args None)
       (with [_ self.idle-lock]
         (.append self.waiters inbox)
+        (setv (get self.idle-threads (id inbox)) (threading.current-thread))
         (setv self.idle (+ self.idle 1)))
       (cond
         (not ran) None
@@ -242,11 +254,34 @@
               (setv taken (not (any (gfor waiter self.waiters (is waiter inbox)))))
               (when (not taken)
                 (.remove self.waiters inbox)
+                (.pop self.idle-threads (id inbox) None)
                 (setv self.idle (- self.idle 1))))
             (when taken
               (.get inbox)))))
       (when (is job None)
-        (return None)))))
+        (return None))))
+
+  (deff retire-idle [self]  ; cannot be a defk: lock entry of a resource class (the idle threads wait outside the VM)
+    {:pre [(: self ReusedThreads)] :post [(: % list)]}
+    "To end every thread that is idle now instead of at the end of its idle wait, and return those threads (the caller joins them). What a thread holds until it ends (its
+     thread-local values, and under the free-threaded build the objects it made that another thread dropped last) is let go when it ends, so this moves that moment to now (header comment).
+     A retired thread is taken off the idle stack under the lock, so a call submitted at the same moment starts a new thread and is not handed to it."
+    (with [_ self.idle-lock]
+      (setv inboxes self.waiters
+            threads (lfor inbox inboxes (.pop self.idle-threads (id inbox)))
+            self.waiters []
+            self.idle (- self.idle (len inboxes))))
+    (for [inbox inboxes]
+      (.put inbox None))
+    threads))
+
+
+(defn #^ int retire-idle-threads [#^ float timeout]
+  "To end the idle threads of every ReusedThreads of the process and wait at most timeout seconds for them to end (header comment). Returns the number of threads ended."
+  (setv threads (lfor pool (list POOLS) thread (.retire-idle pool) thread))
+  (for [thread threads]
+    (.join thread timeout))
+  (len threads))
 
 
 (defclass Handoff []

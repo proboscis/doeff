@@ -38,7 +38,7 @@
 (import doeff_core_effects._process_exit :as process-exit-module)
 (import doeff_core_effects._pidfd_exit [pidfd-of])
 (import doeff_core_effects._os_process [STARTED-CHILDREN])
-(import doeff_core_effects._offloaded_call [ReusedThreads])
+(import doeff_core_effects._offloaded_call [ReusedThreads retire-idle-threads])
 (import pytest)
 
 ;; The waits in this file are about real time (what they cover is in this file's row of the roster tests/realtime_tests.toml) - the test-sleep rule
@@ -241,6 +241,8 @@
   "To count this process's open fds before and after a raced-away wait on pid (with a never-awaited coroutine an error): #(before after).
    The count covers the whole process, so the window is measured from a settled state: no ReusedThreads thread is idle (one left idle by an earlier test would otherwise
    end at its idle limit inside the window and let go of what it holds then - the 12-13 daily run's (29, 25)), and nothing is left for the gc (after is counted after one)."
+  (retire-idle-threads 5.0)
+  (gc.collect)
   (setv before (open-descriptors))
   (with [_ (warnings.catch-warnings)]
     (warnings.simplefilter "error" RuntimeWarning)
