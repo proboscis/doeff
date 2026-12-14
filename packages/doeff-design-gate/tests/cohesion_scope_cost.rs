@@ -129,7 +129,8 @@ fn a_removed_name_with_regular_expression_signs_is_looked_for_as_written() {
     let scope = &forward["scope"];
     let mentions: Vec<(String, u64)> =
         scope["mentions"].as_array().unwrap().iter().map(|m| (m["path"].as_str().unwrap().to_string(), m["line"].as_u64().unwrap())).collect();
-    let expected = [("notes/mentions.txt", 1), ("notes/mentions.txt", 2), ("notes/mentions.txt", 3), ("scripts/user.hy", 1)];
+    // The importer's line is read by its bindings (a leftover below), not as a mention.
+    let expected = [("notes/mentions.txt", 1), ("notes/mentions.txt", 2), ("notes/mentions.txt", 3)];
     assert_eq!(mentions, expected.map(|(path, line)| (path.to_string(), line)), "{}", scope);
     let leftovers: Vec<&str> = scope["leftovers"].as_array().unwrap().iter().map(|l| l["path"].as_str().unwrap()).collect();
     assert_eq!(leftovers, ["scripts/user.hy"], "{}", scope);
@@ -157,11 +158,11 @@ fn many_removed_names_with_repeated_spellings_and_a_common_package_word_end_with
     let expected = [
         ("notes/many.txt", 1),
         ("notes/many.txt", 2),
+        // a line that names the module within a few lines of a removed name is a mention too
+        ("notes/many.txt", 3),
         ("notes/mentions.txt", 1),
         ("notes/mentions.txt", 2),
         ("notes/mentions.txt", 3),
-        ("scripts/user.hy", 1),
-        ("scripts/user2.hy", 1),
     ];
     assert_eq!(mentions, expected.map(|(path, line)| (path.to_string(), line)), "{}", forward["scope"]);
     assert_eq!(leftovers, ["scripts/user.hy", "scripts/user2.hy"], "{}", forward["scope"]);
