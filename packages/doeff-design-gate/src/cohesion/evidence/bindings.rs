@@ -1,7 +1,10 @@
 //! The names an `import` or `require` form binds, as they are written to the evidence.
 
+use doeff_indexer::hy_index::reader::{Delim, Form, Node};
 use serde::ser::SerializeMap;
 use serde::Serialize;
+
+use super::facts::{live, normal, text};
 
 /// How a form binds names: by `import` or by `require` (a `require` name is a macro).
 #[derive(Serialize, Clone, Copy, PartialEq, Eq)]
@@ -56,3 +59,60 @@ pub(super) struct Binding {
     pub(super) alias: Option<String>,
 }
 
+/// The bindings of an `import` or `require` form whose live items are `items` (the head first) with the diagnoses of what it cannot read: `(import a.b [X :as Y] c.d)`.
+pub(super) fn bindings_of(source: &str, via: Via, items: &[&Form]) -> (Vec<Binding>, Vec<String>) {
+    let (mut bound, mut unresolved) = (Vec::new(), Vec::new());
+    let out = &mut bound;
+    let mut pending: Option<String> = None;
+    let mut rest = items.iter().skip(1).peekable();
+    let flush = |pending: &mut Option<String>, out: &mut Vec<Binding>| {
+        if let Some(module) = pending.take() {
+            out.push(Binding { via, module, target: Target::Module, alias: None });
+        }
+    };
+    while let Some(item) = rest.next() {
+        match &item.node {
+            Node::Symbol if text(source, item) == "*" => match pending.take() {
+                Some(module) => out.push(Binding { via, module, target: Target::All, alias: None }),
+                None => unresolved.push(format!("{} `*` without a module", via.word())),
+            },
+            Node::Symbol => {
+                flush(&mut pending, out);
+                pending = Some(normal(text(source, item)));
+            }
+            Node::Seq { delim: Delim::Bracket, items: names } => match pending.take() {
+                Some(module) => {
+                    let names = live(names);
+                    let mut at = names.iter().peekable();
+                    while let Some(name) = at.next() {
+                        if !matches!(name.node, Node::Symbol) {
+                            unresolved.push(format!("{} of {}: a name that is not a symbol", via.word(), module));
+                            continue;
+                        }
+                        let alias = match at.peek() {
+                            Some(next) if matches!(next.node, Node::Keyword) && text(source, next) == ":as" => {
+                                at.next();
+                                at.next().filter(|a| matches!(a.node, Node::Symbol)).map(|a| normal(text(source, a)))
+                            }
+                            _ => None,
+                        };
+                        out.push(Binding { via, module: module.clone(), target: Target::Name(normal(text(source, name))), alias });
+                    }
+                }
+                None => unresolved.push(format!("{} names without a module", via.word())),
+            },
+            Node::Keyword if text(source, item) == ":as" => match (pending.take(), rest.next()) {
+                (Some(module), Some(alias)) if matches!(alias.node, Node::Symbol) => {
+                    out.push(Binding { via, module, target: Target::Module, alias: Some(normal(text(source, alias))) })
+                }
+                _ => unresolved.push(format!("{} :as that is not read", via.word())),
+            },
+            _ => {
+                flush(&mut pending, out);
+                unresolved.push(format!("{} form with a part that is not read: {}", via.word(), text(source, item)));
+            }
+        }
+    }
+    flush(&mut pending, out);
+    (bound, unresolved)
+}

@@ -78,23 +78,20 @@ struct ChangedEntry {
     touched: Vec<String>,
     /// The findings on the touched entities that the base did not have (a count finding: only a k above the base's, or one the base had not).
     new_findings: Vec<Finding>,
-    /// What the change added beyond the findings, written flat.
-    #[serde(flatten)]
-    added: Added,
+    /// With `--include-evidence`: the forms of the file at the base and after the change, classified, with the names its imports bind (src/cohesion/evidence.rs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence: Option<Evidence>,
 }
 
-/// The optional parts of the entry of a path: its operations, the move of the components behind k_mod* and the evidence (each is written only when present).
-#[derive(Serialize, Default)]
-struct Added {
+/// How the shape of a measured path changed (each part only when it did): the effects added and the move of the components behind k_mod*.
+#[derive(Serialize)]
+struct Reshape {
     /// The effects the change added (the module's head comment).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     operations: Vec<Operation>,
     /// How the components behind k_mod* moved, with the added definitions no component holds (the module's head comment — None when nothing did).
     #[serde(skip_serializing_if = "Option::is_none")]
     island_shift: Option<IslandShift>,
-    /// With `--include-evidence`: the forms of the file at the base and after the change, classified, with the names its imports bind (src/cohesion/evidence.rs).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    evidence: Option<Evidence>,
 }
 
 /// One effect a change added: `effect` = its name, `answer` = the types of the same file its `defeffect` `:answer` joins it to (sorted).
@@ -137,6 +134,8 @@ enum Measure {
         after: ModuleCohesion,
         #[serde(flatten)]
         origin: BaseOrigin,
+        #[serde(flatten)]
+        reshape: Reshape,
     },
     Error {
         error: String,
@@ -256,7 +255,7 @@ fn entity_texts(ir: &ModuleIr) -> BTreeMap<String, String> {
 
 /// The entry of a changed path that was not measured after the change (`measure` says why).
 fn unmeasured(rel: &str, measure: Measure) -> ChangedEntry {
-    ChangedEntry { path: rel.to_string(), measure, touched: Vec::new(), new_findings: Vec::new(), added: Added::default() }
+    ChangedEntry { path: rel.to_string(), measure, touched: Vec::new(), new_findings: Vec::new(), evidence: None }
 }
 
 /// The entry of the changed path `change` given the moves `moved` of the comparison (a path the change removed is gone).
@@ -317,8 +316,8 @@ fn changed_entry(rel: &str, base: BaseState, now: &str, variable: Option<&str>) 
     let operations = operations(base_shape.as_ref().map(|b| b.effects.as_slice()), &after_ir);
     let island_shift = island_shift(base_shape.as_ref(), &after_ir, &after.module.islands);
     let evidence = variable.map(|variable| evidence::evidence_of(rel, was, now, base_shape.as_ref().map(|b| b.islands.clone()), variable));
-    let measure = Measure::Measured { after, origin };
-    ChangedEntry { path: rel.to_string(), measure, touched: touched.into_iter().collect(), new_findings, added: Added { operations, island_shift, evidence } }
+    let measure = Measure::Measured { after, origin, reshape: Reshape { operations, island_shift } };
+    ChangedEntry { path: rel.to_string(), measure, touched: touched.into_iter().collect(), new_findings, evidence }
 }
 
 /// The effects of `after` whose names the base's effects `base` (None = no base) do not have.
@@ -447,7 +446,7 @@ fn run(repo: PathBuf, mode: Mode) -> Result<ExitCode, String> {
             // The evidence names its module variable from the settings at the base and reads the tree after the change at a commit.
             let variable = if evidence { Some(evidence::module_variable(&tree, &now)?) } else { None };
             let mut modules: Vec<ChangedEntry> = changes.iter().map(|change| entry_of(change, &moved, variable.as_ref().map(|v| v.base.as_str()))).collect();
-            let evidences: Vec<(&str, &Evidence)> = modules.iter().filter_map(|entry| entry.added.evidence.as_ref().map(|evidence| (entry.path.as_str(), evidence))).collect();
+            let evidences: Vec<(&str, &Evidence)> = modules.iter().filter_map(|entry| entry.evidence.as_ref().map(|evidence| (entry.path.as_str(), evidence))).collect();
             let scope = match &variable {
                 Some(variable) => Some(evidence::scope_of(&now, &evidences, variable)?),
                 None => None,

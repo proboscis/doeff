@@ -2,13 +2,13 @@
 
 use std::collections::BTreeSet;
 
-use doeff_indexer::hy_index::reader::{Delim, Form, Node, Reader};
+use doeff_indexer::hy_index::reader::{Form, Node, Reader};
 use doeff_linter::project::entity_cohesion::ir::Def;
 use doeff_linter::project::entity_cohesion::{self, EntityKind};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::bindings::{Binding, Target, Via};
+use super::bindings::{bindings_of, Binding, Via};
 use super::forms::{DefKind, Defined, FormFact, Header, Ident, Spec};
 
 /// One side (base or after) of a Hy file.
@@ -37,7 +37,7 @@ pub(super) fn text<'a>(source: &'a str, form: &Form) -> &'a str {
 }
 
 /// The items that are not discarded (`#_`).
-fn live(items: &[Form]) -> Vec<&Form> {
+pub(super) fn live(items: &[Form]) -> Vec<&Form> {
     items.iter().filter(|f| !matches!(f.node, Node::Discarded)).collect()
 }
 
@@ -75,64 +75,6 @@ fn count_binding(source: &str, form: &Form, variable: &str, out: &mut usize) {
         Node::Annotated { annotation, target } => [annotation, target].into_iter().flatten().for_each(|part| count_binding(source, part, variable, out)),
         _ => {}
     }
-}
-
-/// The bindings of an `import` or `require` form whose live items are `items` (the head first) with the diagnoses of what it cannot read: `(import a.b [X :as Y] c.d)`.
-fn bindings_of(source: &str, via: Via, items: &[&Form]) -> (Vec<Binding>, Vec<String>) {
-    let (mut bound, mut unresolved) = (Vec::new(), Vec::new());
-    let out = &mut bound;
-    let mut pending: Option<String> = None;
-    let mut rest = items.iter().skip(1).peekable();
-    let flush = |pending: &mut Option<String>, out: &mut Vec<Binding>| {
-        if let Some(module) = pending.take() {
-            out.push(Binding { via, module, target: Target::Module, alias: None });
-        }
-    };
-    while let Some(item) = rest.next() {
-        match &item.node {
-            Node::Symbol if text(source, item) == "*" => match pending.take() {
-                Some(module) => out.push(Binding { via, module, target: Target::All, alias: None }),
-                None => unresolved.push(format!("{} `*` without a module", via.word())),
-            },
-            Node::Symbol => {
-                flush(&mut pending, out);
-                pending = Some(normal(text(source, item)));
-            }
-            Node::Seq { delim: Delim::Bracket, items: names } => match pending.take() {
-                Some(module) => {
-                    let names = live(names);
-                    let mut at = names.iter().peekable();
-                    while let Some(name) = at.next() {
-                        if !matches!(name.node, Node::Symbol) {
-                            unresolved.push(format!("{} of {}: a name that is not a symbol", via.word(), module));
-                            continue;
-                        }
-                        let alias = match at.peek() {
-                            Some(next) if matches!(next.node, Node::Keyword) && text(source, next) == ":as" => {
-                                at.next();
-                                at.next().filter(|a| matches!(a.node, Node::Symbol)).map(|a| normal(text(source, a)))
-                            }
-                            _ => None,
-                        };
-                        out.push(Binding { via, module: module.clone(), target: Target::Name(normal(text(source, name))), alias });
-                    }
-                }
-                None => unresolved.push(format!("{} names without a module", via.word())),
-            },
-            Node::Keyword if text(source, item) == ":as" => match (pending.take(), rest.next()) {
-                (Some(module), Some(alias)) if matches!(alias.node, Node::Symbol) => {
-                    out.push(Binding { via, module, target: Target::Module, alias: Some(normal(text(source, alias))) })
-                }
-                _ => unresolved.push(format!("{} :as that is not read", via.word())),
-            },
-            _ => {
-                flush(&mut pending, out);
-                unresolved.push(format!("{} form with a part that is not read: {}", via.word(), text(source, item)));
-            }
-        }
-    }
-    flush(&mut pending, out);
-    (bound, unresolved)
 }
 
 /// The facts of one Hy text for the declaration variable `variable`.

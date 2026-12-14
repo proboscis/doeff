@@ -101,13 +101,12 @@ fn hy_carrier(hit: &GrepHit, source: &str) -> Carrier {
     let Some(string) = string_at(form, at) else { return Carrier::Unknown };
     let Some((head_name, items)) = head(source, form) else { return Carrier::Str };
     let docstring = items.iter().skip(1).find(|f| matches!(f.node, Node::Str { .. }));
-    let is_doc = docstring.is_some_and(|d| d.span.start == string.0 && d.span.end == string.1);
+    let is_doc = head_name.starts_with("def") && docstring.is_some_and(|d| d.span.start == string.0 && d.span.end == string.1);
     match (is_doc, items.get(1).filter(|f| matches!(f.node, Node::Symbol))) {
         (true, Some(owner)) => {
             let sink = if head_name == "defwire" { DocSink::DefwireDescription } else { DocSink::Other };
             Carrier::Docstring { owner: Some(text(source, owner).to_string()), sink }
         }
-        (true, None) => Carrier::Docstring { owner: None, sink: DocSink::Other },
         _ => Carrier::Str,
     }
 }
