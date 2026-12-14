@@ -37,6 +37,15 @@ pub(super) struct EffectSite {
     name: String,
     answer: BTreeSet<String>,
     outcomes: BTreeSet<String>,
+    /// Every type the `:answer` declares (`declared_types`), fixed when the site is read.
+    declared: Vec<String>,
+}
+
+impl EffectSite {
+    fn new(name: String, answer: BTreeSet<String>, outcomes: BTreeSet<String>) -> Self {
+        let declared = declared_types(&name, &answer, &outcomes);
+        EffectSite { name, answer, outcomes, declared }
+    }
 }
 
 /// The effect a top-level form defines (None = not an effect).
@@ -65,11 +74,7 @@ fn declared_effect(source: &str, items: &[&Form]) -> Option<EffectSite> {
     let name = items.get(1).filter(|f| matches!(f.node, Node::Symbol))?;
     let contract = items.iter().skip(2).find(|f| f.is_brace());
     let names_of = |key: &str| contract.and_then(|c| contract_value(source, c, key)).map(|v| mentioned(source, v)).unwrap_or_default();
-    Some(EffectSite {
-        name: normal(text(source, name)),
-        answer: names_of(":answer"),
-        outcomes: OUTCOME_KEYS.iter().flat_map(|key| names_of(key)).collect(),
-    })
+    Some(EffectSite::new(normal(text(source, name)), names_of(":answer"), OUTCOME_KEYS.iter().flat_map(|key| names_of(key)).collect()))
 }
 
 /// `(defclass [decorators]? Name [… EffectBase …] …)` — an effect with no declared answer.
@@ -78,7 +83,7 @@ fn class_effect(source: &str, items: &[&Form]) -> Option<EffectSite> {
     let name = items.get(at).filter(|f| matches!(f.node, Node::Symbol))?;
     let bases = items.get(at + 1).filter(|f| is_bracket(f))?.bracket_items()?;
     let on_effect_base = live(bases).iter().any(|base| text(source, base).rsplit('.').next() == Some(EFFECT_BASE));
-    on_effect_base.then(|| EffectSite { name: normal(text(source, name)), answer: BTreeSet::new(), outcomes: BTreeSet::new() })
+    on_effect_base.then(|| EffectSite::new(normal(text(source, name)), BTreeSet::new(), BTreeSet::new()))
 }
 
 fn is_bracket(form: &Form) -> bool {
@@ -99,10 +104,10 @@ fn mentioned(source: &str, form: &Form) -> BTreeSet<String> {
     mentions.names
 }
 
-/// The types the `:answer` of `site` declares: every name it writes, in this file or another, less the members listed under `:absent` / `:failure`, the
-/// words that name no type and the effect itself (sorted — empty for a `defclass` effect, which declares no answer).
-fn declared_types(site: &EffectSite) -> Vec<String> {
-    site.answer.iter().filter(|a| !site.outcomes.contains(*a) && !NOT_A_TYPE.contains(&a.as_str()) && **a != site.name).cloned().collect()
+/// The types the `:answer` of the effect `name` declares: every name it writes, in this file or another, less the members listed under `:absent` /
+/// `:failure`, the words that name no type and the effect itself (sorted — empty for a `defclass` effect, which declares no answer).
+fn declared_types(name: &str, answer: &BTreeSet<String>, outcomes: &BTreeSet<String>) -> Vec<String> {
+    answer.iter().filter(|a| !outcomes.contains(*a) && !NOT_A_TYPE.contains(&a.as_str()) && a.as_str() != name).cloned().collect()
 }
 
 /// How many of the effects `sites` list each type in their `:answer`.
@@ -138,7 +143,7 @@ pub(super) fn join_effects(defs: &mut [Def], sites: &[EffectSite], failures: &BT
         def.members.clear();
         def.names = joined.clone();
         let answer = joined.into_iter().filter(|a| types.contains(a)).collect();
-        out.push(EffectDecl { name: site.name.clone(), line: def.line, answer, declared: declared_types(site) });
+        out.push(EffectDecl { name: site.name.clone(), line: def.line, answer, declared: site.declared.clone() });
     }
     out
 }
