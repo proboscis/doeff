@@ -102,6 +102,7 @@ from doeff_effect_analyzer._chunk_build import (
     adopt_dispatch,
 )
 from doeff_effect_analyzer._hy_expansion import _expansion
+from doeff_effect_analyzer._port_builders import table_for
 
 if TYPE_CHECKING:
     from doeff_effect_analyzer._field_calls import FieldCall
@@ -4369,6 +4370,9 @@ def analyze_program(
     if function is None:
         raise TypeError(f"{target!r} is not a Program function (@do / defk / generator)")
     bound = bindings_for(function, positional=positional, keywords={**keywords, **(bindings or {})})
+    # ``_field_calls`` reads this module's names, so it is imported when first needed.
+    from doeff_effect_analyzer._field_calls import ports_reader
+
     table = table_for(function) if port_builders is None else port_builders
     return _report(
         ports_reader(table),
@@ -4514,7 +4518,3 @@ def _walk(
     reader.keep_report(kept)
     return kept
 
-
-# Imported last: ``_field_calls`` reads this module's names (the reader asks it about ``x.f(…)``).
-from doeff_effect_analyzer._field_calls import ports_reader  # noqa: E402
-from doeff_effect_analyzer._port_builders import table_for  # noqa: E402
