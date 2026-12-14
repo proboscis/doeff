@@ -93,6 +93,7 @@ import builtins
 import collections
 import contextlib
 import dataclasses
+import dis
 import enum
 import functools
 import importlib
@@ -1165,10 +1166,8 @@ class _Classifier:
                 found = next(
                     (
                         _Breach(PLAIN_FUNCTION, function.__qualname__, name)
-                        for name in sorted(_code_names(function.__code__))
-                        if self._goes_past_a_conversion(
-                            name, function.__globals__.get(name, _MISSING)
-                        )
+                        for name, value in _read_values(function)
+                        if self._goes_past_a_conversion(name, value)
                     ),
                     None,
                 )
@@ -1219,9 +1218,8 @@ class _Classifier:
         if key not in self._body_breaches:
             breaches = (
                 _Breach(form, function.__qualname__, name)
-                for name in sorted(_code_names(function.__code__))
-                if (form := self._breach_form(name, function.__globals__.get(name, _MISSING)))
-                is not None
+                for name, value in _read_values(function)
+                if (form := self._breach_form(name, value)) is not None
             )
             self._body_breaches[key] = _Read(function, next(breaches, None))
         return self._body_breaches[key].answer
@@ -1501,17 +1499,54 @@ class _Breach:
     name: str
 
 
-def _code_names(code: types.CodeType) -> frozenset[str]:
-    """The global and attribute names a code object reads, with those of the code defined inside it."""
-    inner = (
-        _code_names(constant) for constant in code.co_consts if isinstance(constant, types.CodeType)
-    )
-    return frozenset(code.co_names).union(*inner)
+_GLOBAL_READS = frozenset({"LOAD_GLOBAL", "LOAD_NAME"})
+
+
+@dataclass(frozen=True)
+class _CodeReads:
+    """The names a code object reads, told apart by how they are read.
+
+    ``variables`` are the names read as a global variable (``state``): judged by the value the module
+    holds under the name. ``attributes`` are every other name the code gives (``seen.state``, a stored
+    attribute, an imported module or member): an attribute is no global of the module, so it is judged
+    by its name alone and never by the global value of the same name.
+    """
+
+    variables: frozenset[str]
+    attributes: frozenset[str]
+
+    def judged(self) -> Iterator[tuple[str, bool]]:
+        """Each ``(name, is_variable)`` read, in name order, a name read both ways first as a variable."""
+        both = [(name, True) for name in self.variables] + [(name, False) for name in self.attributes]
+        yield from sorted(both, key=lambda read: (read[0], not read[1]))
+
+
+def _code_reads(code: types.CodeType) -> _CodeReads:
+    """The global-variable and the attribute names a code object reads, with those of the code defined inside it."""
+    variables: set[str] = set()
+    attributes: set[str] = set()
+    for instruction in dis.get_instructions(code):
+        if instruction.opcode in dis.hasname:
+            (variables if instruction.opname in _GLOBAL_READS else attributes).add(
+                str(instruction.argval)
+            )
+    for constant in code.co_consts:
+        if isinstance(constant, types.CodeType):
+            inner = _code_reads(constant)
+            variables |= inner.variables
+            attributes |= inner.attributes
+    return _CodeReads(frozenset(variables), frozenset(attributes))
+
+
+def _read_values(function: types.FunctionType) -> Iterator[tuple[str, object]]:
+    """Each name a body reads with what it is judged by: a global variable by its value, an attribute (``_MISSING``) by its name."""
+    for name, is_variable in _code_reads(function.__code__).judged():
+        yield name, function.__globals__.get(name, _MISSING) if is_variable else _MISSING
 
 
 def _read_functions(function: types.FunctionType, package: str) -> Iterator[types.FunctionType]:
     """The functions of ``package`` (the top-level import name) a function's body reads by a global name."""
-    for name in sorted(_code_names(function.__code__)):
+    for name in sorted(_code_reads(function.__code__).variables):
         value = function.__globals__.get(name, _MISSING)
         inner = _definition(value) if value is not _MISSING else _MISSING
         if (

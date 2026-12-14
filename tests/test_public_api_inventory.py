@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 import inventory_other
+import doeff
 from doeff import DoExpr, EffectBase, Pass, Resume, WithHandlerType, do, handler, with_handlers
 from doeff.program import ProgramHandler
 
@@ -90,6 +91,18 @@ def raw_ping(effect, k):
 @do
 def flow():
     yield ping()
+
+
+@do
+def flow_reading_attribute(seen):
+    yield ping()
+    return seen.ping_handler
+
+
+@do
+def flow_answering_by_attribute():
+    yield ping()
+    return doeff.Resume
 
 
 def helper(x):
@@ -311,6 +324,8 @@ def sample(tmp_path: Path) -> Iterator[ModuleType]:
         ("ping_handler_untyped", "handler", "function returning a handler"),
         ("raw_ping", "handler", "bare handler function"),
         ("flow", "other", "program helper"),
+        ("flow_reading_attribute", "other", "program helper"),
+        ("flow_answering_by_attribute", "other", "function returning a program that answers an effect"),
         ("flow_handled", "other", "function returning a program that installs a handler"),
         ("flow_wrapped", "other", "function returning a program that installs a handler"),
         ("flow_answering", "other", "function returning a program that answers an effect"),
@@ -401,6 +416,35 @@ def test_a_program_function_says_whether_it_is_a_helper(
     """
     verdict = tool._Classifier().classify(sample.__dict__[name], name)
     assert said in verdict.reason
+
+
+def test_an_attribute_is_not_read_as_the_global_of_the_same_name(sample: ModuleType) -> None:
+    """``seen.ping_handler`` reads the attribute ``ping_handler``, not the module's handler ``ping_handler`` (ADR-DOE-API-001 R18).
+
+    A body that only reads an attribute named like a global handler stays a program helper; the attribute is
+    still judged by its name (``doeff.Resume`` answers an effect).
+    """
+    reading = tool._code_reads(sample.flow_reading_attribute.__wrapped__.__code__)
+    assert "ping_handler" in reading.attributes
+    assert "ping_handler" not in reading.variables
+    assert "ping" in reading.variables
+    breach = tool._Classifier()._body_breach(sample.flow_reading_attribute.__wrapped__)
+    assert breach is None
+
+
+def test_code_reads_tell_variables_from_attributes_through_nested_code() -> None:
+    """A global read in code defined inside is a variable; an attribute read anywhere is an attribute; a name read both ways is both."""
+
+    def outer(seen):
+        def inner():
+            return seen.state, state  # noqa: F821
+
+        return [seen.run for _ in inner()], seen.state
+
+    reading = tool._code_reads(outer.__code__)
+    assert reading.variables == {"state"}
+    assert reading.attributes == {"state", "run"}
+    assert list(reading.judged())[:2] == [("run", False), ("state", True)]
 
 
 @pytest.mark.parametrize("name", ["flow_given", "flow_elsewhere"])
