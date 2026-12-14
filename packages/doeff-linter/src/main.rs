@@ -650,8 +650,7 @@ struct CommitBaselineCli {
     root: Option<PathBuf>,
 }
 
-/// Runs `commit-baseline`: prints the baseline the commit hook reads, the staged paths from it, whether they touch a declaration, and why a merge is still compared from HEAD.
-/// Exit code 0 = printed, 2 = git or config error.
+/// Runs `commit-baseline`: prints the one JSON line of baseline_answer (read-only). Exit code 0 = printed, 2 = git or config error.
 fn run_commit_baseline(argv: &[String]) -> ExitCode {
     let cli = CommitBaselineCli::parse_from(argv.iter().skip(1));
     let fail = |reason: String| {
