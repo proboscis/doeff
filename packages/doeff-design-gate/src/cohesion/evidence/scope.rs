@@ -65,21 +65,18 @@ pub(in crate::cohesion) struct Scope {
     mentions: Vec<Mention>,
     leftovers: Vec<Leftover>,
     unresolved: Vec<String>,
-    /// What the computation read and how long each stage took (for stderr — not part of the output).
-    #[serde(skip)]
-    stats: ScopeStats,
 }
 
-/// What the computation of a scope read, and the milliseconds of its stages.
+/// What the computation of a scope read, with the milliseconds of its stages (for stderr, not part of the output).
 #[derive(Default)]
-struct ScopeStats {
-    /// The `git grep` runs (one, or none when no module lost a name), the lines it found, and the lines no module's reading had to look at closely.
+pub(in crate::cohesion) struct ScopeStats {
+    /// The `git grep` runs (one, or none when no module lost a name), the lines it found, then the lines no module's reading had to look at closely.
     git_greps: usize,
     hits: usize,
     hits_unread: usize,
-    /// The Hy files read and parsed (`hy_parsed` counts the parses and `hy_unique` the files: they are the same number when no file is parsed twice), the asks for a
-    /// parsed file answered from memory, the files of other kinds read, and the workers that read the Hy files that may still read a moved module.
+    /// The Hy files read and parsed: the parses and the files are the same number when no file is parsed twice, and the asks for a parsed file are answered from memory.
     hy: HyReads,
+    /// The files of other kinds that were read.
     texts: usize,
     grep_ms: u128,
     hits_ms: u128,
@@ -87,10 +84,10 @@ struct ScopeStats {
     finish_ms: u128,
 }
 
-impl Scope {
+impl ScopeStats {
     /// What the computation read, as the one JSON object the gate writes on stderr.
-    pub(in crate::cohesion) fn stats_line(&self) -> String {
-        let s = &self.stats;
+    pub(in crate::cohesion) fn line(&self) -> String {
+        let s = self;
         serde_json::json!({
             "git_greps": s.git_greps, "grep_hits": s.hits, "grep_hits_not_read": s.hits_unread,
             "hy_parsed": s.hy.parsed, "hy_unique": s.hy.unique, "hy_answered_from_memory": s.hy.answered, "hy_read_workers": s.hy.workers, "text_files_read": s.texts,
@@ -354,10 +351,8 @@ impl Lost {
             lost: self,
             needles: self.module.needles(),
             dotted: self.module.dotted_needles(),
-            attribute_head: format!("{}.", self.module.last()),
-            longest: forms.iter().map(String::len).max().unwrap_or(0),
+            attributes: Attributes::of(self.module.last(), forms.clone()),
             words: NameIndex::of(&forms),
-            forms,
             python: BTreeSet::new(),
             hy: BTreeSet::new(),
             named: Vec::new(),
@@ -425,6 +420,7 @@ struct Seen {
 }
 
 impl Seen {
+    /// Notes that finding a string with the mark `mark` shows this about the module.
     fn mark(&mut self, mark: Mark) {
         match mark {
             Mark::Needle => self.needle = true,
@@ -503,15 +499,35 @@ impl LineScan {
     }
 }
 
+/// The attributes a module taken as a name can have: `<last>.` followed by a removed name.
+struct Attributes {
+    /// `<last>.`, the head of an attribute.
+    head: String,
+    forms: BTreeSet<String>,
+    longest: usize,
+}
+
+impl Attributes {
+    /// The attributes of the module whose last component is `last` and whose removed names are written `forms`.
+    fn of(last: &str, forms: BTreeSet<String>) -> Attributes {
+        Attributes { head: format!("{}.", last), longest: forms.iter().map(String::len).max().unwrap_or(0), forms }
+    }
+
+    /// Whether `line` has the head followed by the start of a removed name.
+    fn in_line(&self, line: &str) -> bool {
+        line.match_indices(self.head.as_str()).any(|(at, head)| {
+            let rest = &line[at + head.len()..];
+            rest.char_indices().map(|(end, _)| end).chain(std::iter::once(rest.len())).take_while(|end| *end <= self.longest).any(|end| self.forms.contains(&rest[..end]))
+        })
+    }
+}
+
 /// A moved module read over the lines of the tree: what the lines say of it, kept until every line has been read.
 struct Reading<'a> {
     lost: &'a Lost,
     needles: Vec<String>,
     dotted: Vec<String>,
-    /// `<last>.` — the head of an attribute of the module taken as a name.
-    attribute_head: String,
-    forms: BTreeSet<String>,
-    longest: usize,
+    attributes: Attributes,
     words: NameIndex,
     python: BTreeSet<String>,
     hy: BTreeSet<String>,
@@ -521,22 +537,13 @@ struct Reading<'a> {
 }
 
 impl Reading<'_> {
-    /// Whether `line` has `<last>.` followed by the start of a removed name.
-    fn has_attribute(&self, line: &str) -> bool {
-        line.match_indices(self.attribute_head.as_str()).any(|(at, head)| {
-            let rest = &line[at + head.len()..];
-            rest.char_indices().map(|(end, _)| end).chain(std::iter::once(rest.len())).take_while(|end| *end <= self.longest).any(|end| self.forms.contains(&rest[..end]))
-        })
-    }
-
-    /// Reads the line `hit`, the `at`-th of the lines of the tree (`seen` = what the line shows of this module and `norm` = the line with `-` read as `_`, both made once
-    /// for all modules): a line that names the module together with a removed name, or takes a removed name as an attribute of the module (`<last>.<name>`), is kept to be
-    /// told a mention (`mention`); a Python line that holds a dotted needle and a Hy line with the importer word are files that may still read the module.
+    /// Reads the line `hit`, the `at`-th of the lines of the tree, given what the line shows of this module (`seen`) and the line with `-` read as `_` (`norm`).
+    /// A line that names the module with a removed name is kept to be told a mention, a Python line with a dotted needle is a file that names the module, and a Hy line with the importer word is a file that may import it.
     fn read(&mut self, at: usize, hit: &GrepHit, seen: Seen, norm: &str, texts: &mut FileTexts) {
         if !(seen.needle || seen.head || seen.importer) {
             return;
         }
-        let named = (seen.needle && self.words.in_line(&hit.text)) || (seen.head && self.has_attribute(&hit.text)) || self.lost.named_nearby(hit, seen.needle, &self.words, texts);
+        let named = (seen.needle && self.words.in_line(&hit.text)) || (seen.head && self.attributes.in_line(&hit.text)) || self.lost.named_nearby(hit, seen.needle, &self.words, texts);
         if named {
             self.named.push(at);
         }
@@ -548,8 +555,7 @@ impl Reading<'_> {
         }
     }
 
-    /// The Hy files that may still read the module, and the Hy files of the lines `hits` that name it with a removed name (all of them are read for the leftovers and
-    /// the mentions).
+    /// The Hy files that may import the module together with the Hy files of the lines `hits` kept as naming it, which are all read for the leftovers and the mentions.
     fn hy_files<'h>(&'h self, hits: &'h [GrepHit]) -> impl Iterator<Item = &'h str> {
         let named = self.named.iter().map(|at| hits[*at].path.as_str()).filter(|path| path.ends_with(".hy"));
         self.hy.iter().map(String::as_str).chain(named)
@@ -627,18 +633,18 @@ impl Scope {
 
 /// The scope of the change read at the commit `head` for the modules of `evidences` (each with its path) that lost names — the lines that name them with such a name,
 /// the files that still read them and what of those could not be read — or Err when `git grep` fails.
-pub(super) fn scope_of(head: &CommitTree, evidences: &[(&str, &Evidence)]) -> Result<Scope, String> {
-    let mut scope = Scope::default();
+pub(super) fn scope_of(head: &CommitTree, evidences: &[(&str, &Evidence)]) -> Result<(Scope, ScopeStats), String> {
+    let (mut scope, mut stats) = (Scope::default(), ScopeStats::default());
     let lost: Vec<Lost> = evidences.iter().filter_map(|(rel, evidence)| Lost::of(rel, evidence)).collect();
     if lost.is_empty() {
-        return Ok(scope);
+        return Ok((scope, stats));
     }
     let needles: Vec<String> = lost.iter().flat_map(|l| l.module.needles().into_iter().chain(l.module.reader_needles()).chain(l.attributes())).collect();
     let started = std::time::Instant::now();
     let hits = grep_lines(head, &needles)?;
-    scope.stats.git_greps = 1;
-    scope.stats.hits = hits.len();
-    scope.stats.grep_ms = started.elapsed().as_millis();
+    stats.git_greps = 1;
+    stats.hits = hits.len();
+    stats.grep_ms = started.elapsed().as_millis();
     let (mut files, mut texts) = (HyFiles::new(head), FileTexts::new(head));
     let mut readings: Vec<Reading> = lost.iter().map(Lost::reading).collect();
     let scan = LineScan::of(&readings)?;
@@ -648,16 +654,16 @@ pub(super) fn scope_of(head: &CommitTree, evidences: &[(&str, &Evidence)]) -> Re
         let norm = if hit.path.ends_with(".hy") { hit.text.replace('-', "_") } else { String::new() };
         scan.look(hit, &norm, &mut seen);
         if seen.iter().all(|seen| !(seen.needle || seen.head || seen.importer)) {
-            scope.stats.hits_unread += 1;
+            stats.hits_unread += 1;
         }
         for (reading, seen) in readings.iter_mut().zip(&seen) {
             reading.read(at, hit, *seen, &norm, &mut texts);
         }
     }
-    scope.stats.hits_ms = started.elapsed().as_millis();
+    stats.hits_ms = started.elapsed().as_millis();
     let started = std::time::Instant::now();
     files.read_ahead(&readings.iter().flat_map(|reading| reading.hy_files(&hits)).collect());
-    scope.stats.read_ms = started.elapsed().as_millis();
+    stats.read_ms = started.elapsed().as_millis();
     let started = std::time::Instant::now();
     for reading in &mut readings {
         reading.mention(&hits, &mut files);
@@ -665,8 +671,8 @@ pub(super) fn scope_of(head: &CommitTree, evidences: &[(&str, &Evidence)]) -> Re
     for reading in readings {
         reading.finish(&mut files, &mut scope);
     }
-    scope.stats.finish_ms = started.elapsed().as_millis();
-    scope.stats.hy = files.reads();
-    scope.stats.texts = texts.len();
-    Ok(scope)
+    stats.finish_ms = started.elapsed().as_millis();
+    stats.hy = files.reads();
+    stats.texts = texts.len();
+    Ok((scope, stats))
 }

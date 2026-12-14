@@ -21,7 +21,7 @@ mod hy_files;
 mod scope;
 mod variable;
 
-pub(super) use scope::Scope;
+pub(super) use scope::{Scope, ScopeStats};
 
 use facts::{file_facts, not_hy, FileFacts};
 use scope::scope_of;
@@ -73,16 +73,16 @@ impl<'a> Reading<'a> {
         }
     }
 
-    /// What the tree after the change still says about the modules whose evidence is `evidences` (each with its path).
-    pub(super) fn scope_of(&self, evidences: &[(&str, &Evidence)]) -> Result<Option<Scope>, String> {
+    /// What the tree after the change still says about the modules whose evidence is `evidences` (each with its path), with what the computation read.
+    pub(super) fn scope_of(&self, evidences: &[(&str, &Evidence)]) -> Result<Option<(Scope, ScopeStats)>, String> {
         match self {
             Reading::Left => Ok(None),
             Reading::Included { variable, head } => {
-                let mut scope = scope_of(head, evidences)?;
+                let (mut scope, stats) = scope_of(head, evidences)?;
                 if variable.base != variable.head {
                     scope.leave_unresolved("the setting of the module's declaration variable differs between the base and the change");
                 }
-                Ok(Some(scope))
+                Ok(Some((scope, stats)))
             }
         }
     }
