@@ -85,14 +85,15 @@ import textwrap
 import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
 from types import MappingProxyType
 from typing import TypeVar
 
-from doeff_hy._carry_members import attribute_names, implicit, member_name, split_class
+from doeff_hy._carry_members import member_name, split_class
+from doeff_hy._carry_reads import attribute_names, implicit
 
 #: Version of the carry document and of how inputs are decided (raise it when the decision changes: it enters the fingerprint, so everything carried from the previous run is checked again).
 CARRY_VERSION = 2
@@ -980,10 +981,13 @@ class Statement:
 
 @dataclass(frozen=True)
 class ClassParts:
-    """A module-level class split for the carry (doeff_hy._carry_members.split_class): head = the class without its members (decorators, bases, keywords, the
-    other body statements); bases = the chains of the base expressions (a reader of the whole class reads its bases as a whole); statements = the member
-    statements; members = member name -> indexes into statements (a method that assigns self attributes is under each of those names too); built = the members
-    a construction reads (fields and class values, __init__, __new__ -- a dataclass builds its constructor from the fields)."""
+    """A module-level class split for the carry (doeff_hy._carry_members.split_class).
+
+    head is the class without its members (decorators, bases, keywords, the other body statements). bases are the chains of the base expressions: a reader
+    of the whole class reads its bases as a whole. statements are the member statements. members map a member name to indexes into statements, and a
+    method that assigns self attributes is under each of those names too. built are the members a construction reads: fields and class values, __init__
+    and __new__, since a dataclass builds its constructor from the fields.
+    """
 
     head: Statement
     bases: tuple[tuple[str, ...], ...]
@@ -1131,11 +1135,12 @@ def _reads_of(statement: ast.stmt) -> Iterator[_Read]:
     reduced = _reduce(statement, method=False)  # the tree is used only by this reading, so reduce it in place
     scan = _scan(reduced)
     surface = ast.dump(reduced)
-    parts = (
+    class_parts = (
         _class_parts(reduced)
         if isinstance(reduced, ast.ClassDef) and not scan.walrus and not declared
         else None
     )
+    parts = (reduced.name, class_parts) if isinstance(reduced, ast.ClassDef) and class_parts is not None else None
     yield _Read(
         Statement(surface, scan.chains, scan.imports, binds, _surface_reads(reduced, parts is None)),
         targets | declared | scan.walrus,
@@ -1163,7 +1168,7 @@ def _part_statement(tree: ast.AST) -> Statement:
     return Statement(ast.dump(tree), scan.chains, scan.imports, {}, attribute_names(tree))
 
 
-def _class_parts(reduced: ast.ClassDef) -> tuple[str, ClassParts] | None:
+def _class_parts(reduced: ast.ClassDef) -> ClassParts | None:
     """Split one reduced module-level class (None when it is read as a whole: doeff_hy._carry_members)."""
     split = split_class(reduced)
     if split is None:
@@ -1171,7 +1176,7 @@ def _class_parts(reduced: ast.ClassDef) -> tuple[str, ClassParts] | None:
     order = tuple(dict.fromkeys(id(statement) for _, statement in split.members))
     by_id = {id(statement): statement for _, statement in split.members}
     position = {key: index for index, key in enumerate(order)}
-    return reduced.name, ClassParts(
+    return ClassParts(
         _part_statement(split.head),
         tuple(chain for base in split.bases for chain in _scan(base).chains),
         tuple(_part_statement(by_id[key]) for key in order),
@@ -1626,7 +1631,7 @@ class _Reads:
 
 @dataclass(frozen=True)
 class _Expanded:
-    """The digest of the contents of one node (local), the nodes its surface uses (successors), the members it offers, and the member names its surfaces read."""
+    """What expanding one node gives: the digest of its contents (local), the nodes its surface uses (successors), the members it offers and the names it reads."""
 
     local: str
     successors: tuple[_Node, ...]
@@ -1670,6 +1675,7 @@ def _imported_from_list(row: object) -> Imported:
 
 
 def _statement_to_list(st: Statement) -> list[object]:
+    """One statement as the JSON row the facts cache stores."""
     return [
         st.surface,
         [list(c) for c in st.chains],
@@ -1680,6 +1686,7 @@ def _statement_to_list(st: Statement) -> list[object]:
 
 
 def _statement_from_list(row: object) -> Statement:
+    """One statement from the JSON row the facts cache stores (the inverse of _statement_to_list)."""
     assert isinstance(row, list) and len(row) == 5
     return Statement(
         str(row[0]),
@@ -1744,8 +1751,11 @@ def _facts_from_json(raw: str) -> Facts | None:
 
 @dataclass(frozen=True)
 class FactsCacheCount:
-    """What the facts cache did in one run: read = readings found in the cache; parsed = modules parsed (not found, or unreadable rows); trouble = why the
-    cache stopped being used (None = it was usable). Printed as one line so a cache that stops working is seen, not only felt as a slower run."""
+    """What the facts cache did in one run.
+
+    read counts the readings found in the cache. parsed counts the modules parsed because the cache had none or could not read its row. trouble says why the
+    cache stopped being used (None when it was usable). It is printed as one line, so a cache that stops working is seen and not only felt as a slower run.
+    """
 
     read: int
     parsed: int
@@ -1763,27 +1773,28 @@ class _FactsCache:
     def __init__(self, cache_dir: Path) -> None:
         self._db_path = cache_dir / _FACTS_CACHE_FILE
         self._mut_conn: sqlite3.Connection | None = None
-        self._mut_disabled = False
         self._mut_pending: dict[str, str] = {}
-        self._mut_read = 0
-        self._mut_parsed = 0
-        self._mut_trouble: str | None = None
+        self._mut_count = FactsCacheCount(0, 0, None)
 
     def count(self) -> FactsCacheCount:
         """The counts of this run so far."""
-        return FactsCacheCount(self._mut_read, self._mut_parsed, self._mut_trouble)
+        return self._mut_count
 
     def parsed(self) -> None:
         """Note one module parsed because the cache had no usable reading of it."""
-        self._mut_parsed += 1
+        self._mut_count = replace(self._mut_count, parsed=self._mut_count.parsed + 1)
+
+    def _disabled(self) -> bool:
+        """Whether the cache stopped being used, which is when it has a trouble to tell."""
+        return self._mut_count.trouble is not None
 
     def _disable(self, why: str) -> None:
-        self._mut_disabled = True
-        if self._mut_trouble is None:
-            self._mut_trouble = why
+        """Stop using the cache for the rest of the run and keep the first reason."""
+        if self._mut_count.trouble is None:
+            self._mut_count = replace(self._mut_count, trouble=why)
 
     def _open(self) -> sqlite3.Connection | None:
-        if self._mut_disabled:
+        if self._disabled():
             return None
         if self._mut_conn is not None:
             return self._mut_conn
@@ -1812,15 +1823,15 @@ class _FactsCache:
             return None
         found = _facts_from_json(row[0]) if row is not None and isinstance(row[0], str) else None
         if found is not None:
-            self._mut_read += 1
+            self._mut_count = replace(self._mut_count, read=self._mut_count.read + 1)
         return found
 
     def put(self, key: str, facts: Facts) -> None:
-        if not self._mut_disabled and not facts.volatile:
+        if not self._disabled() and not facts.volatile:
             self._mut_pending[key] = _facts_to_json(facts)
 
     def flush(self) -> None:
-        if self._mut_pending and not self._mut_disabled:
+        if self._mut_pending and not self._disabled():
             conn = self._open()
             if conn is not None:
                 try:
@@ -1876,7 +1887,7 @@ class InputGraph:
         self._mut_reached: dict[str, frozenset[str]] = {}
 
     def flush_cache(self) -> FactsCacheCount | None:
-        """Persist any newly parsed module_facts entries to cache_dir and close the DB handle; the counts of the cache in this run (None without a cache)."""
+        """Persist the newly parsed module_facts entries, close the DB handle and give the counts of this run (None without a cache)."""
         if self._facts_cache is None:
             return None
         self._facts_cache.flush()
@@ -2170,15 +2181,17 @@ class InputGraph:
         part: str | None,
         bases: Mapping[tuple[str, ...], str | None] = MappingProxyType({}),
     ) -> Iterator[_Piece]:
-        """The pieces of one statement read by a node: its surface, the member names it reads, and the nodes it uses."""
+        """The pieces of one statement read by a node: its surface, the member names it reads and the nodes it uses."""
         yield statement.surface
         yield _Reads(statement.attrs)
         yield from self._statement_nodes(path, resolution, facts, statement, name, part, bases)
 
     def _class_pieces(self, path: str, node: _Node, facts: Facts, parts: ClassParts) -> Iterator[_Piece]:
-        """The pieces of a split class read by a node: a member node reads that member; a whole node reads the head, the bases as a whole and every member;
-        a used node reads the head, the bases as used and the members a construction reads, and offers the others; a reference reads the head and offers the
-        members."""
+        """The pieces of a split class read by a node.
+
+        A member node reads that member. A whole node reads the head, the bases as a whole and every member. A used node reads the head, the bases as used
+        and the members a construction reads, and offers the others. A reference reads the head and offers the members.
+        """
         assert node.name is not None
         if node.part is not None and node.part.startswith(MEMBER):
             for index in parts.members.get(node.part[len(MEMBER) :], ()):
@@ -2198,7 +2211,7 @@ class InputGraph:
                 yield _Offer(member, member_node)
 
     def _pieces(self, node: _Node) -> Iterator[_Piece]:
-        """The digest material of one node's contents, the nodes its surface uses, the members it offers, and the member names it reads."""
+        """The pieces of one node's contents: digest material, the nodes its surface uses, the members it offers and the member names it reads."""
         yield json.dumps([node.name, node.part, self._spelled(node.resolution)], ensure_ascii=False)
         contents = tuple(self._contents(node.resolution))
         for path, facts in contents:
@@ -2255,8 +2268,11 @@ class InputGraph:
         return expanded
 
     def _walk(self, roots: Iterable[_Node], read: frozenset[str]) -> tuple[_Node, ...]:
-        """The nodes one file reaches: from its roots, every node a reached surface uses, and the members offered by reached classes whose name is a dunder or is
-        read by the file (read) or by a reached surface, or that pyright reads implicitly (operators and the like), (the names grow as the walk reaches surfaces; an offer waits for its name)."""
+        """The nodes one file reaches from its roots.
+
+        Every node a reached surface uses is reached. A member offered by a reached class is reached when pyright reads it implicitly (operators and the
+        like) or when its name is read by the file (read) or by a reached surface. The names grow as the walk reaches surfaces, so an offer waits for its name.
+        """
         names = set(read)
         seen: dict[_Node, None] = {}
         waiting: dict[str, list[_Node]] = {}
