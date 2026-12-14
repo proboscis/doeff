@@ -298,6 +298,7 @@ if TYPE_CHECKING:
     from doeff_core_effects._memo_policy import Lifecycle as Lifecycle
     from doeff_core_effects._memo_policy import MemoPolicy as MemoPolicy
     from doeff_core_effects._memo_policy import RecomputeCost as RecomputeCost
+    from doeff_core_effects._memory_file import MemoryFileStore as MemoryFileStore
     from doeff_core_effects._memory_file import memory_file_handler as memory_file_handler
     from doeff_core_effects._memory_latest import memory_latest_handler as memory_latest_handler
     from doeff_core_effects._memory_meter import memory_meter_handler as memory_meter_handler
@@ -673,6 +674,7 @@ _LAZY_EXPORTS = {
     "offloaded_lock_handler": "doeff_core_effects._os_file",
     "offloaded_tree_handler": "doeff_core_effects._os_file",
     "os_file_handler": "doeff_core_effects._os_file",
+    "MemoryFileStore": "doeff_core_effects._memory_file",
     "memory_file_handler": "doeff_core_effects._memory_file",
     "rooted_file_handler": "doeff_core_effects._rooted_file",
     "MemoDelete": "doeff_core_effects._memo_effects",
