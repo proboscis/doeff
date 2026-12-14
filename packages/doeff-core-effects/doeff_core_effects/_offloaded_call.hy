@@ -91,7 +91,7 @@
 
 (defclass ThreadStarter []
   "The thread that starts the threads of the Executors in the order they were handed over (header comment). It is a resource handler, so not a value type.
-   pending = the threads not started yet, each with the Future of its first call. thread = the starter thread (None before the first hand-over)."
+   pending = the threads not started yet, each with a weak reference to the Future of its first call. thread = the starter thread (None before the first hand-over)."
 
   (deff __init__ [self]  ; cannot be a defk: initialization of a resource class
     {:pre [(: self ThreadStarter)] :post [(: % "None")]}
@@ -104,7 +104,9 @@
     {:pre [(: self ThreadStarter) (: thread threading.Thread) (: future Future)] :post [(: % "None")]}
     "To put a thread that is not started on the queue, and start the starter thread when it is not running (the first hand-over of the process, and the first in the child of a fork).
      Only that one start waits on the caller's thread."
-    (.put self.pending #(thread future))
+    ;; Weak: the new thread can answer its first call before Thread.start returns on the starter, and a strong reference held across that start kept the answer alive
+    ;; after the caller had let go of it. The caller holds the Future until it reads the answer, so a Future gone before a failed start has no one to tell.
+    (.put self.pending #(thread (weakref.ref future)))
     (when (not (self.running))
       (with [_ self.lock]
         (when (not (self.running))
@@ -119,16 +121,17 @@
   (deff serve [self]  ; cannot be a defk: the starter thread's body (outside the VM)
     {:pre [(: self ThreadStarter)] :post [(: % "None")]}
     "To start the handed threads one at a time for as long as the process runs. A thread that cannot be started fails the Future of its call, unless the Future was cancelled first.
-     It drops its references to the thread and the Future before waiting for the next (a waiting starter does not keep a finished call's answer alive)."
+     It holds the Future only weakly (see hand), and drops its reference to the thread before waiting for the next."
     (while True
-      (setv #(thread future) (.get self.pending))
+      (setv #(thread handed) (.get self.pending))
       (try
         (.start thread)
         (except [error Exception]
-          (when (.set-running-or-notify-cancel future)
-            (.set-exception future error))))
-      (setv thread None
-            future None)))
+          (setv future (handed))
+          (when (and (is-not future None) (.set-running-or-notify-cancel future))
+            (.set-exception future error))
+          (setv future None)))
+      (setv thread None)))
 
   (deff forget [self]  ; cannot be a defk: the after-fork entry of os.register_at_fork (outside the VM)
     {:pre [(: self ThreadStarter)] :post [(: % "None")]}
