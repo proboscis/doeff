@@ -16,7 +16,7 @@
 ;;; answer from together: what one thread writes, the others read. MemoryFiles stays an immutable value (the initial contents and the copy ReadMemoryFiles answers):
 ;;; the store holds the current MemoryFiles and replaces it on each write. The owner of the store's invariants (the contents and the lock waiters) is
 ;;; MemoryFileStore, so it also holds the lock (an RLock made by make-lock -- the same shape as doeff-records' MemoryStore):
-;;;   - A change computes the new contents from the contents it read, then swaps them in under the lock only when no other write came in between (written --
+;;;   - A change computes the new contents from the contents it read, then swaps them in under the lock only when no other write came in between (written-shared --
 ;;;     otherwise it reads again and recomputes). The lock is never held across a step of the VM, so a thread never waits on another thread's program.
 ;;;   - A held lock (AcquireLock) waits on an external promise (CreateExternalPromise) put in the store's waiters; ReleaseLock on any thread hands the lock to
 ;;;     the first waiter and completes its promise, which wakes the waiting thread's scheduler (ExternalPromise.complete is thread-safe). The wait parks
@@ -393,57 +393,12 @@
   (PathStat :kind kind :real-path path :size size :modified 0.0 :flags flags))
 
 
-;; --- the shared store (header comment) ------------------------------------------------------------------------------------------------
-
-(deff new-file-store-lock []  ; cannot be a defk: a synchronous call that builds a store (MemoryFileStore's construction -- a lock is an agreement between threads, not an effect)
-  {:pre [] :post [(: % (get AbstractContextManager #(bool None)))] :tags {:context "file" :role "foundation"}}
-  "To make the lock of one shared store (an RLock -- the same thread may nest). Only this function touches threading: MemoryFileStore does not make it, it takes
-   it as make-lock (this is the default -- the same shape as doeff-records' new-store-lock)."
-  (threading.RLock))
-
-
-(defclass MemoryFileStore []
-  "A mutable file store shared by the memory-file-handlers of several threads (header comment): files = the current contents (an immutable MemoryFiles,
-   replaced on each write) / waiters = the lock waiters (a tuple of #(path ExternalPromise), in waiting order -- not part of the contents, so not in
-   MemoryFiles) / lock = the lock that makes each read and swap of files and waiters one at a time (an RLock made by make-lock) / make-lock = how the lock is
-   made (a function of no arguments -- the default new-file-store-lock).
-   Why a class and not a value: the threads must see one place whose contents change (MemoryFiles stays the immutable value a reader holds -- a check that
-   read ReadMemoryFiles does not see later writes). Why it takes make-lock: a class does not touch threading itself (DOEFF119 -- the same as MemoryStore)."
-  (defn #^ None __init__ [self #^ MemoryFiles initial #^ (get Callable #([] (get AbstractContextManager #(bool None)))) [make-lock new-file-store-lock]]
-    (setv #^ (get Callable #([] (get AbstractContextManager #(bool None)))) self.make-lock make-lock)
-    (setv #^ (get AbstractContextManager #(bool None)) self.lock (make-lock))
-    (setv #^ MemoryFiles self.files initial)
-    (setv #^ (get tuple #((get tuple #(str (get ExternalPromise None))) ...)) self.waiters #())))
-
+;; --- what one file effect does to the contents (both kinds of store answer through these) ------------------------------------------------
 
 (defrecord Written
-  "The outcome of one change of the store (written): files = the contents after it (None = nothing is written) / answer = what the effect answers."
+  "The outcome of one change of the contents (changed): files = the contents after it (None = nothing is written) / answer = what the effect answers."
   (#^ (| MemoryFiles None) files)
   (#^ object answer))
-
-
-(deff shared-files [shared]  ; cannot be a defk: a synchronous read under the store's lock
-  {:pre [(: shared MemoryFileStore)] :post [(: % MemoryFiles)] :tags {:context "file" :role "foundation"}}
-  "To read the current contents of a shared store."
-  (with [shared.lock]
-    (setv files shared.files))
-  files)
-
-
-(deff files-now [initial store]  ; cannot be a defk: a synchronous read called in the handler's clauses
-  {:pre [(: initial (| MemoryFiles MemoryFileStore)) (: store MemoryFiles)] :post [(: % MemoryFiles)] :tags {:context "file" :role "foundation"}}
-  "To read the contents the handler answers from: the shared store's current contents when it was given one, else the session value store."
-  (if (isinstance initial MemoryFileStore) (shared-files initial) store))
-
-
-(deff files-swapped [shared before after]  ; cannot be a defk: a synchronous swap under the store's lock
-  {:pre [(: shared MemoryFileStore) (: before MemoryFiles) (: after MemoryFiles)] :post [(: % bool)] :tags {:context "file" :role "foundation"}}
-  "To put the contents after in the shared store only when they still are before (no other write came in between -- True), else to leave them (False)."
-  (with [shared.lock]
-    (setv swapped (is shared.files before))
-    (when swapped
-      (setv shared.files after)))
-  swapped)
 
 
 (deff written-of [answer]  ; cannot be a defk: a synchronous reading of an operation's result
@@ -454,41 +409,67 @@
         True (Written :files answer :answer None)))
 
 
-(defk written [initial store op]
-  {:pre [(: initial (| MemoryFiles MemoryFileStore)) (: store MemoryFiles) (: op Callable)] :post [(: % Written)] :tags {:context "file" :role "foundation"}}
-  "To perform one change op (contents -> new contents, a refusal or a Written) on the contents the handler answers from. On a shared store it swaps the
-   result in only when no other write came in between, and otherwise reads the contents again and recomputes (the lock is not held while op runs --
-   header comment). The caller keeps the result in its session value too (the contents of a handler without a shared store)."
-  (if (isinstance initial MemoryFileStore)
-      (while True
-        (val before (shared-files initial))
-        (<- answer (op before))
-        (val outcome (written-of answer))
-        (when (or (is outcome.files None) (files-swapped initial before outcome.files))
-          (return outcome)))
-      (do (<- answer (op store))
-          (written-of answer))))
+;; The file effects that only read the contents (read-of answers them) and the ones that change them (changed computes the change): closed sums. The
+;; handlers of both kinds of store give each of these effects a clause that hands it to read-of or changed, so what an effect does to the contents is
+;; written once, and the handlers differ only in where the contents live (FileStoreSource).
+(val FileRead (| StatPath ReadText ReadBytes SyncDirectory ListDirectory WalkTree StatTree MeasureTree ReadDiskFree ReadDiskUsage ReadMemoryFiles))
+(val FileChange (| WriteText WriteBytes AppendText AppendBytes TruncateFile MakeDirectory CopyFile CompilePythonSources MakeSymlink LinkFile LinkFiles
+                   CopyTree RenamePath RemoveTree TryLock))
 
 
-(deff lock-queued [shared at promise]  ; cannot be a defk: a synchronous check and queueing under the store's lock
-  {:pre [(: shared MemoryFileStore) (: at str) (: promise (get ExternalPromise None))] :post [(: % bool)] :tags {:context "file" :role "foundation"}}
-  "To queue promise as a waiter for the lock at, only while the lock is still held (True). False = it was released after the try, so the caller tries again."
-  (with [shared.lock]
-    (setv held (in at shared.files.locks))
-    (when held
-      (setv shared.waiters (+ shared.waiters #(#(at promise))))))
-  held)
+(defk read-of [files read]
+  {:pre [(: files MemoryFiles) (: read FileRead)] :post [(: % (| ANSWER DiskUsage))] :tags {:context "file" :role "foundation"}}
+  "To answer one reading file effect from the contents files."
+  ;; A sync of a dir has nowhere to be flushed to, so its answer is only whether the dir exists (not a dir refuses, as the real O_DIRECTORY open does).
+  (match read
+    (StatPath) (do (<- stat (on-path files read.path read.follow-symlinks stat-in)) stat)
+    (ReadText) (do (<- content (on-path files read.path True content-of))
+                   (if (isinstance content bytes) (.decode content "utf-8" "replace") content))
+    (ReadBytes) (do (<- content (on-path files read.path True content-of))
+                    (if (isinstance content bytes) (cut content read.offset (if (is read.limit None) None (+ read.offset read.limit))) content))
+    (SyncDirectory) (do (<- refusal (on-path files read.path True dir-refusal)) refusal)
+    (ListDirectory) (do (<- listed (on-path files read.path True list-in)) listed)
+    (WalkTree) (do (<- walked (on-path files read.path True walk-in)) walked)
+    (StatTree) (do (<- stats (on-path files read.path True stats-in)) stats)
+    (MeasureTree) (do (<- measured (on-path files read.path True measured-in)) measured)
+    (ReadDiskFree) files.free
+    (ReadDiskUsage) (DiskUsage :total files.total :free files.free)
+    (ReadMemoryFiles) files))
 
 
-(deff lock-handed [shared path]  ; cannot be a defk: a synchronous hand-over under the store's lock
-  {:pre [(: shared MemoryFileStore) (: path str)] :post [(: % (| (get ExternalPromise None) None))] :tags {:context "file" :role "foundation"}}
-  "To release the lock at path in a shared store, answering the promise of the first waiter (the lock stays in locks for it) or None (the lock leaves locks)."
-  (with [shared.lock]
-    (setv waiting (next (gfor w shared.waiters :if (= (get w 0) path) w) None))
-    (if (is waiting None)
-        (setv shared.files (with-fields shared.files :locks (tuple (gfor p shared.files.locks :if (!= p path) p))))
-        (setv shared.waiters (tuple (gfor w shared.waiters :if (is-not w waiting) w)))))
-  (if (is waiting None) None (get waiting 1)))
+(defk changed [files change]
+  {:pre [(: files MemoryFiles) (: change FileChange)] :post [(: % Written)] :tags {:context "file" :role "foundation"}}
+  "To compute the change one file effect makes to the contents files, as the contents after it and the effect's answer."
+  ;; Whether to follow a path's symlinks depends on the effect (header comment): reads, writes and locks follow to the end (on-path True), while operations that
+  ;; act on the link itself follow only the part along the way (False). A replacing write (replace = True) writes to a temporary name and does os.replace, as
+  ;; the real thing does, so it replaces a link with a file without following the last link. A write sync has nowhere to flush to, so it is not read.
+  (<- answer (match change
+               (WriteText) (on-path files change.path (not change.replace) (fn [s at] (with-file s at (.encode change.text "utf-8") change.mode)))
+               (WriteBytes) (on-path files change.path (not change.replace) (fn [s at] (with-file s at change.content change.mode)))
+               (AppendText) (on-path files change.path True (fn [s at] (appended-in s at change.text)))
+               (AppendBytes) (bytes-appended files change.path change.content)
+               (TruncateFile) (on-path files change.path True (fn [s at] (truncated-in s at change.size)))
+               (MakeDirectory) (on-path files change.path True with-dirs)
+               (CopyFile) (copied-in files change.source change.target)
+               (CompilePythonSources) (compiled-change files change.tree change.items)
+               (MakeSymlink) (on-path files change.path False (fn [s at] (symlink-in s at change.target)))
+               (LinkFile) (on-pair files change.source change.target False link-in)
+               (LinkFiles) (links-in files change.pairs)
+               (CopyTree) (on-pair files change.source change.target True copy-tree-in)
+               (RenamePath) (on-pair files change.source change.target False rename-in)
+               (RemoveTree) (on-path files change.path False remove-in)
+               (TryLock) (lock-tried files change.path)))
+  (written-of answer))
+
+
+(defk bytes-appended [files path content]
+  {:pre [(: files MemoryFiles) (: path str) (: content bytes)] :post [(: % Written)] :tags {:context "file" :role "foundation"}}
+  "To append content to the file at path (AppendBytes), answering Appended with the size of the file after the append and 0.0 seconds of sync (nowhere to flush to), or the refusal."
+  (<- answer (on-path files path True (fn [s at] (appended-in s at content))))
+  (if (isinstance answer FileFailed)
+      (Written :files None :answer answer)
+      (do (<- stat (| PathStat FileFailed) (on-path answer path True stat-in))
+          (Written :files answer :answer (Appended :size stat.size :synced-seconds 0.0)))))
 
 
 (defk lock-tried [store path]
@@ -506,21 +487,6 @@
       (Written :files None :answer made)
       (do (val locked (with-fields made :locks (+ made.locks #(at))))
           (Written :files locked :answer (LockHeld :path at :token (len locked.locks))))))
-
-
-(defk shared-lock-waited [shared at]
-  {:pre [(: shared MemoryFileStore) (: at str)] :post [(: % (| LockHeld FileFailed))] :tags {:context "file" :role "foundation"}}
-  "To wait for the held lock at (a followed path) of a shared store through an external promise in its waiters (header comment), answering the lock taken."
-  (while True
-    (<- promise (get ExternalPromise None) (CreateExternalPromise))
-    (if (lock-queued shared at promise)
-        (do (<- (Wait promise.future :priority TaskPriority.IDLE))
-            (return (LockHeld :path at :token (len (. (shared-files shared) locks)))))
-        ;; The promise nobody waits on is ended at once (it would stay an open external promise of the run).
-        (do (.complete promise None)
-            (<- again Written (written shared (shared-files shared) (fn [s] (lock-tried s at))))
-            (when (not (isinstance again.answer LockBusy))
-              (return again.answer))))))
 
 
 (defk copied-in [store source target]
@@ -562,151 +528,212 @@
   (Written :files current :answer refusal))
 
 
-(defhandler memory-file-handler [#^ (| MemoryFiles MemoryFileStore) initial]
-  "A mock responder that answers the file system effects with a memory store: INITIAL = the initial contents (kept in this handler's session values) or a
-   shared store MemoryFileStore (answered together with the handlers of other threads -- header comment). The current contents can be read with ReadMemoryFiles."
+;; --- the contents in this VM's session values (MemoryFiles) -----------------------------------------------------------------------------
+
+(defhandler local-file-handler [#^ MemoryFiles initial]
+  "The memory-file-handler given initial contents MemoryFiles: the contents and the lock waiters are this handler's session values, answered in the one VM
+   that runs it."
+  ;; The current contents (a change that writes nothing leaves them as they are).
+  (session var store initial)
+  ;; The waiters for locks (a list of #(path Promise), in waiting order). Not part of the store contents, so it is not put in MemoryFiles.
+  (session var waiters #())
+  (StatPath [] (<- answer (read-of store effect)) (resume answer))
+  (ReadText [] (<- answer (read-of store effect)) (resume answer))
+  (ReadBytes [] (<- answer (read-of store effect)) (resume answer))
+  (SyncDirectory [] (<- answer (read-of store effect)) (resume answer))
+  (ListDirectory [] (<- answer (read-of store effect)) (resume answer))
+  (WalkTree [] (<- answer (read-of store effect)) (resume answer))
+  (StatTree [] (<- answer (read-of store effect)) (resume answer))
+  (MeasureTree [] (<- answer (read-of store effect)) (resume answer))
+  (ReadDiskFree [] (<- answer (read-of store effect)) (resume answer))
+  (ReadDiskUsage [] (<- answer (read-of store effect)) (resume answer))
+  (ReadMemoryFiles [] (<- answer (read-of store effect)) (resume answer))
+  (WriteText [] (<- done Written (changed store effect)) (when (is-not done.files None) (:= store done.files)) (resume done.answer))
+  (WriteBytes [] (<- done Written (changed store effect)) (when (is-not done.files None) (:= store done.files)) (resume done.answer))
+  (AppendText [] (<- done Written (changed store effect)) (when (is-not done.files None) (:= store done.files)) (resume done.answer))
+  (AppendBytes [] (<- done Written (changed store effect)) (when (is-not done.files None) (:= store done.files)) (resume done.answer))
+  (TruncateFile [] (<- done Written (changed store effect)) (when (is-not done.files None) (:= store done.files)) (resume done.answer))
+  (MakeDirectory [] (<- done Written (changed store effect)) (when (is-not done.files None) (:= store done.files)) (resume done.answer))
+  (CopyFile [] (<- done Written (changed store effect)) (when (is-not done.files None) (:= store done.files)) (resume done.answer))
+  (CompilePythonSources [] (<- done Written (changed store effect)) (when (is-not done.files None) (:= store done.files)) (resume done.answer))
+  (MakeSymlink [] (<- done Written (changed store effect)) (when (is-not done.files None) (:= store done.files)) (resume done.answer))
+  (LinkFile [] (<- done Written (changed store effect)) (when (is-not done.files None) (:= store done.files)) (resume done.answer))
+  (LinkFiles [] (<- done Written (changed store effect)) (when (is-not done.files None) (:= store done.files)) (resume done.answer))
+  (CopyTree [] (<- done Written (changed store effect)) (when (is-not done.files None) (:= store done.files)) (resume done.answer))
+  (RenamePath [] (<- done Written (changed store effect)) (when (is-not done.files None) (:= store done.files)) (resume done.answer))
+  (RemoveTree [] (<- done Written (changed store effect)) (when (is-not done.files None) (:= store done.files)) (resume done.answer))
+  ;; The same lock as AcquireLock, but a held lock answers LockBusy at once instead of waiting (it never joins the waiters).
+  (TryLock [] (<- done Written (changed store effect)) (when (is-not done.files None) (:= store done.files)) (resume done.answer))
+  (AcquireLock [path]
+    ;; A held lock waits on the scheduler's Promise until released, as the real flock does (a free lock answers immediately without touching the
+    ;; scheduler). The releasing side (ReleaseLock) hands it to the next waiter while leaving the lock in locks, so the woken waiter becomes the owner as is.
+    (<- done Written (lock-tried store path))
+    (when (is-not done.files None) (:= store done.files))
+    (if (isinstance done.answer LockBusy)
+        (do (<- promise (CreatePromise))
+            (:= waiters (+ waiters #(#(done.answer.path promise))))
+            (<- (Wait promise.future))
+            (resume (LockHeld :path done.answer.path :token (len store.locks))))
+        (resume done.answer)))
+  (ReleaseLock [held]
+    (val waiting (lfor #(p promise) waiters :if (= p held.path) promise))
+    (if waiting
+        ;; If there is a waiter, hand the lock to the one who waited first while leaving it in locks (no cutting in line).
+        (do (val handed (get waiting 0))
+            (:= waiters (tuple (gfor w waiters :if (is-not (get w 1) handed) w)))
+            (<- (CompletePromise handed None))
+            (resume None))
+        (do (:= store (with-fields store :locks (tuple (gfor p store.locks :if (!= p held.path) p))))
+            (resume None)))))
+
+
+;; --- the shared store (MemoryFileStore -- header comment) --------------------------------------------------------------------------------
+
+(deff new-file-store-lock []  ; cannot be a defk: a synchronous call that builds a store (MemoryFileStore's construction -- a lock is an agreement between threads, not an effect)
+  {:pre [] :post [(: % (get AbstractContextManager #(bool None)))] :tags {:context "file" :role "foundation"}}
+  "To make the lock of one shared store (an RLock -- the same thread may nest). Only this function touches threading: MemoryFileStore does not make it, it takes
+   it as make-lock (this is the default -- the same shape as doeff-records' new-store-lock)."
+  (threading.RLock))
+
+
+(defclass MemoryFileStore []
+  "A mutable file store shared by the memory-file-handlers of several threads (header comment): files = the current contents (an immutable MemoryFiles,
+   replaced on each write) / waiters = the lock waiters (a tuple of #(path ExternalPromise), in waiting order -- not part of the contents, so not in
+   MemoryFiles) / lock = the lock that makes each read and swap of files and waiters one at a time (an RLock made by make-lock) / make-lock = how the lock is
+   made (a function of no arguments -- the default new-file-store-lock).
+   Why a class and not a value: the threads must see one place whose contents change (MemoryFiles stays the immutable value a reader holds -- a check that
+   read ReadMemoryFiles does not see later writes). Why it takes make-lock: a class does not touch threading itself (DOEFF119 -- the same as MemoryStore)."
+  (defn #^ None __init__ [self #^ MemoryFiles initial #^ (get Callable #([] (get AbstractContextManager #(bool None)))) [make-lock new-file-store-lock]]
+    (setv #^ (get Callable #([] (get AbstractContextManager #(bool None)))) self.make-lock make-lock)
+    (setv #^ (get AbstractContextManager #(bool None)) self.lock (make-lock))
+    (setv #^ MemoryFiles self.files initial)
+    (setv #^ (get tuple #((get tuple #(str (get ExternalPromise None))) ...)) self.waiters #())))
+
+
+(deff shared-files [shared]  ; cannot be a defk: a synchronous read under the store's lock
+  {:pre [(: shared MemoryFileStore)] :post [(: % MemoryFiles)] :tags {:context "file" :role "foundation"}}
+  "To read the current contents of a shared store."
+  (with [shared.lock]
+    (setv files shared.files))
+  files)
+
+
+(deff files-swapped [shared before after]  ; cannot be a defk: a synchronous swap under the store's lock
+  {:pre [(: shared MemoryFileStore) (: before MemoryFiles) (: after MemoryFiles)] :post [(: % bool)] :tags {:context "file" :role "foundation"}}
+  "To put the contents after in the shared store only when they still are before (no other write came in between -- True), else to leave them (False)."
+  (with [shared.lock]
+    (setv swapped (is shared.files before))
+    (when swapped
+      (setv shared.files after)))
+  swapped)
+
+
+(defk written-shared [shared op]
+  {:pre [(: shared MemoryFileStore) (: op Callable)] :post [(: % Written)] :tags {:context "file" :role "foundation"}}
+  "To perform one change op (contents -> Written) on a shared store, swapping its result in only when no other write came in between and otherwise reading
+   the contents again and recomputing (the lock is not held while op runs -- header comment)."
+  (while True
+    (val before (shared-files shared))
+    (<- outcome Written (op before))
+    (when (or (is outcome.files None) (files-swapped shared before outcome.files))
+      (return outcome))))
+
+
+(deff lock-queued [shared at promise]  ; cannot be a defk: a synchronous check and queueing under the store's lock
+  {:pre [(: shared MemoryFileStore) (: at str) (: promise (get ExternalPromise None))] :post [(: % bool)] :tags {:context "file" :role "foundation"}}
+  "To queue promise as a waiter for the lock at, only while the lock is still held (True). False = it was released after the try, so the caller tries again."
+  (with [shared.lock]
+    (setv held (in at shared.files.locks))
+    (when held
+      (setv shared.waiters (+ shared.waiters #(#(at promise))))))
+  held)
+
+
+(deff lock-handed [shared path]  ; cannot be a defk: a synchronous hand-over under the store's lock
+  {:pre [(: shared MemoryFileStore) (: path str)] :post [(: % (| (get ExternalPromise None) None))] :tags {:context "file" :role "foundation"}}
+  "To release the lock at path in a shared store, answering the promise of the first waiter (the lock stays in locks for it) or None (the lock leaves locks)."
+  (with [shared.lock]
+    (setv waiting (next (gfor w shared.waiters :if (= (get w 0) path) w) None))
+    (if (is waiting None)
+        (setv shared.files (with-fields shared.files :locks (tuple (gfor p shared.files.locks :if (!= p path) p))))
+        (setv shared.waiters (tuple (gfor w shared.waiters :if (is-not w waiting) w)))))
+  (if (is waiting None) None (get waiting 1)))
+
+
+(defk shared-lock-waited [shared at]
+  {:pre [(: shared MemoryFileStore) (: at str)] :post [(: % (| LockHeld FileFailed))] :tags {:context "file" :role "foundation"}}
+  "To wait for the held lock at (a followed path) of a shared store through an external promise in its waiters (header comment), answering the lock taken, or the FileFailed refusal of the path when the try after a release refuses it."
+  (while True
+    (<- promise (get ExternalPromise None) (CreateExternalPromise))
+    (if (lock-queued shared at promise)
+        (do (<- (Wait promise.future :priority TaskPriority.IDLE))
+            (return (LockHeld :path at :token (len (. (shared-files shared) locks)))))
+        ;; The promise nobody waits on is ended at once (it would stay an open external promise of the run).
+        (do (.complete promise None)
+            (<- again Written (written-shared shared (fn [s] (lock-tried s at))))
+            (when (not (isinstance again.answer LockBusy))
+              (return again.answer))))))
+
+
+(defhandler shared-file-handler [#^ MemoryFileStore shared]
+  "The memory-file-handler given a shared store MemoryFileStore: each clause reads and changes the store itself, so the handlers of other threads answer
+   from the same contents (header comment)."
+  (StatPath [] (<- answer (read-of (shared-files shared) effect)) (resume answer))
+  (ReadText [] (<- answer (read-of (shared-files shared) effect)) (resume answer))
+  (ReadBytes [] (<- answer (read-of (shared-files shared) effect)) (resume answer))
+  (SyncDirectory [] (<- answer (read-of (shared-files shared) effect)) (resume answer))
+  (ListDirectory [] (<- answer (read-of (shared-files shared) effect)) (resume answer))
+  (WalkTree [] (<- answer (read-of (shared-files shared) effect)) (resume answer))
+  (StatTree [] (<- answer (read-of (shared-files shared) effect)) (resume answer))
+  (MeasureTree [] (<- answer (read-of (shared-files shared) effect)) (resume answer))
+  (ReadDiskFree [] (<- answer (read-of (shared-files shared) effect)) (resume answer))
+  (ReadDiskUsage [] (<- answer (read-of (shared-files shared) effect)) (resume answer))
+  (ReadMemoryFiles [] (<- answer (read-of (shared-files shared) effect)) (resume answer))
+  (WriteText [] (<- done Written (written-shared shared (fn [s] (changed s effect)))) (resume done.answer))
+  (WriteBytes [] (<- done Written (written-shared shared (fn [s] (changed s effect)))) (resume done.answer))
+  (AppendText [] (<- done Written (written-shared shared (fn [s] (changed s effect)))) (resume done.answer))
+  (AppendBytes [] (<- done Written (written-shared shared (fn [s] (changed s effect)))) (resume done.answer))
+  (TruncateFile [] (<- done Written (written-shared shared (fn [s] (changed s effect)))) (resume done.answer))
+  (MakeDirectory [] (<- done Written (written-shared shared (fn [s] (changed s effect)))) (resume done.answer))
+  (CopyFile [] (<- done Written (written-shared shared (fn [s] (changed s effect)))) (resume done.answer))
+  (CompilePythonSources [] (<- done Written (written-shared shared (fn [s] (changed s effect)))) (resume done.answer))
+  (MakeSymlink [] (<- done Written (written-shared shared (fn [s] (changed s effect)))) (resume done.answer))
+  (LinkFile [] (<- done Written (written-shared shared (fn [s] (changed s effect)))) (resume done.answer))
+  (LinkFiles [] (<- done Written (written-shared shared (fn [s] (changed s effect)))) (resume done.answer))
+  (CopyTree [] (<- done Written (written-shared shared (fn [s] (changed s effect)))) (resume done.answer))
+  (RenamePath [] (<- done Written (written-shared shared (fn [s] (changed s effect)))) (resume done.answer))
+  (RemoveTree [] (<- done Written (written-shared shared (fn [s] (changed s effect)))) (resume done.answer))
+  (TryLock [] (<- done Written (written-shared shared (fn [s] (changed s effect)))) (resume done.answer))
+  (AcquireLock [path]
+    ;; A held lock waits on an external promise in the store's waiters (shared-lock-waited -- header comment); a free lock answers at once.
+    (<- done Written (written-shared shared (fn [s] (lock-tried s path))))
+    (if (isinstance done.answer LockBusy)
+        (do (<- got (| LockHeld FileFailed) (shared-lock-waited shared done.answer.path))
+            (resume got))
+        (resume done.answer)))
+  (ReleaseLock [held]
+    ;; The store hands the lock over (or drops it) under its lock; the woken waiter's promise is completed outside it (thread-safe).
+    (val woken (lock-handed shared held.path))
+    (when (is-not woken None)
+      (.complete woken None))
+    (resume None)))
+
+
+;; --- the entry: which kind of store holds the contents ----------------------------------------------------------------------------------
+
+;; Where the contents a memory-file-handler answers from live: a closed sum of the initial contents MemoryFiles (kept in this VM's session values --
+;; local-file-handler) and a shared store MemoryFileStore (answered together with the handlers of other threads -- shared-file-handler).
+(val FileStoreSource (| MemoryFiles MemoryFileStore))
+
+
+(deff memory-file-handler [initial]  ; cannot be a defk: it builds the responder the caller installs (choosing it is not an effect)
+  {:pre [(: initial FileStoreSource)] :post [(: % Callable)] :tags {:context "file" :role "foundation"}}
+  "To build the mock responder that answers the file system effects from the memory store initial (a FileStoreSource), whose current contents ReadMemoryFiles reads."
   ;; Reason it stays an argument: the initial contents are a value that differs per scenario (not configuration but the mock world itself), and the shared store
   ;; is the place several threads' handlers answer from (a resource the caller makes once).
-  ;; The contents of a handler without a shared store. With one, the clauses read the shared store (files-now) and this only keeps this handler's last write.
-  (session var store (if (isinstance initial MemoryFileStore) (shared-files initial) initial))
-  ;; The waiters for locks of a handler without a shared store (a list of #(path Promise), in waiting order). Not part of the store contents, so it is not put
-  ;; in MemoryFiles. A shared store keeps its own (MemoryFileStore.waiters).
-  (session var waiters #())
-  ;; Whether to follow a path's symlinks depends on the effect (see the header comment): reads, writes, listings, walks and locks follow to the end (on-path True), while operations that act on the link itself
-  ;; follow only the part along the way (False). Refusals are answered with the passed path. A change goes through written (header comment); its result is kept
-  ;; in the session value too.
-  (StatPath [path follow-symlinks]
-    ;; Do not name it answer: all clauses expand into a single function, so a typed answer would declare even the answers of other clauses as PathStat.
-    (<- stat (| PathStat FileFailed) (on-path (files-now initial store) path follow-symlinks stat-in))
-    (resume stat))
-  (ReadText [path]
-    (<- answer (on-path (files-now initial store) path True content-of))
-    (resume (if (isinstance answer bytes) (.decode answer "utf-8" "replace") answer)))
-  (ReadBytes [path limit offset]
-    (<- answer (on-path (files-now initial store) path True content-of))
-    (resume (if (isinstance answer bytes) (cut answer offset (if (is limit None) None (+ offset limit))) answer)))
-  ;; A write sync has nowhere to flush to, so it is not read (the answer is the same as the real thing -- see the header comment of file_effects.hy). A replacing write (replace = True) writes to a temporary name and does os.replace, as the real thing does,
-  ;; so it replaces a link with a file without following the last link.
-  (WriteText [path text mode replace]
-    (<- done Written (written initial store (fn [s] (on-path s path (not replace) (fn [s2 at] (with-file s2 at (.encode text "utf-8") mode))))))
-    (when (is-not done.files None) (:= store done.files))
-    (resume done.answer))
-  (WriteBytes [path content mode replace]
-    (<- done Written (written initial store (fn [s] (on-path s path (not replace) (fn [s2 at] (with-file s2 at content mode))))))
-    (when (is-not done.files None) (:= store done.files))
-    (resume done.answer))
-  (AppendText [path text]
-    (<- done Written (written initial store (fn [s] (on-path s path True (fn [s2 at] (appended-in s2 at text))))))
-    (when (is-not done.files None) (:= store done.files))
-    (resume done.answer))
-  ;; The sync of appended bytes also has nowhere to flush to, so it is not read, and the seconds spent in fsync are always 0.0 (header comment). The answered size is the size of the file after the append.
-  (AppendBytes [path content]
-    (<- done Written (written initial store (fn [s] (on-path s path True (fn [s2 at] (appended-in s2 at content))))))
-    (if (is done.files None)
-        (resume done.answer)
-        (do (:= store done.files)
-            (<- stat (| PathStat FileFailed) (on-path done.files path True stat-in))
-            (resume (Appended :size stat.size :synced-seconds 0.0)))))
-  (TruncateFile [path size]
-    (<- done Written (written initial store (fn [s] (on-path s path True (fn [s2 at] (truncated-in s2 at size))))))
-    (when (is-not done.files None) (:= store done.files))
-    (resume done.answer))
-  ;; A dir change has nowhere to be flushed to, so the answer is only whether the dir exists (if it is not a dir it refuses, as the real O_DIRECTORY open does).
-  (SyncDirectory [path]
-    (<- refusal (on-path (files-now initial store) path True dir-refusal))
-    (resume refusal))
-  (MakeDirectory [path mode]
-    (<- done Written (written initial store (fn [s] (on-path s path True with-dirs))))
-    (when (is-not done.files None) (:= store done.files))
-    (resume done.answer))
-  (ListDirectory [path]
-    (<- answer (on-path (files-now initial store) path True list-in))
-    (resume answer))
-  (WalkTree [path]
-    (<- answer (on-path (files-now initial store) path True walk-in))
-    (resume answer))
-  (StatTree [path]
-    (<- answer (on-path (files-now initial store) path True stats-in))
-    (resume answer))
-  (CopyFile [source target]
-    (<- done Written (written initial store (fn [s] (copied-in s source target))))
-    (when (is-not done.files None) (:= store done.files))
-    (resume done.answer))
-  (CompilePythonSources [tree items jobs roots]
-    (<- done Written (written initial store (fn [s] (compiled-change s tree items))))
-    (when (is-not done.files None) (:= store done.files))
-    (resume done.answer))
-  (MakeSymlink [path target]
-    (<- done Written (written initial store (fn [s] (on-path s path False (fn [s2 at] (symlink-in s2 at target))))))
-    (when (is-not done.files None) (:= store done.files))
-    (resume done.answer))
-  (LinkFile [source target]
-    (<- done Written (written initial store (fn [s] (on-pair s source target False link-in))))
-    (when (is-not done.files None) (:= store done.files))
-    (resume done.answer))
-  (LinkFiles [pairs]
-    (<- done Written (written initial store (fn [s] (links-in s pairs))))
-    (when (is-not done.files None) (:= store done.files))
-    (resume done.answer))
-  (CopyTree [source target]
-    (<- done Written (written initial store (fn [s] (on-pair s source target True copy-tree-in))))
-    (when (is-not done.files None) (:= store done.files))
-    (resume done.answer))
-  (RenamePath [source target]
-    (<- done Written (written initial store (fn [s] (on-pair s source target False rename-in))))
-    (when (is-not done.files None) (:= store done.files))
-    (resume done.answer))
-  (RemoveTree [path]
-    (<- done Written (written initial store (fn [s] (on-path s path False remove-in))))
-    (when (is-not done.files None) (:= store done.files))
-    (resume done.answer))
-  (AcquireLock [path]
-    ;; A held lock waits until released, as the real flock does (a free lock answers immediately without touching the scheduler). The releasing side
-    ;; (ReleaseLock) hands it to the next waiter while leaving the lock in locks, so the woken waiter becomes the owner as is. Without a shared store the
-    ;; wait is the scheduler's Promise; with one, an external promise in the store's waiters (shared-lock-waited -- header comment).
-    (<- done Written (written initial store (fn [s] (lock-tried s path))))
-    (when (is-not done.files None) (:= store done.files))
-    (cond
-      (not (isinstance done.answer LockBusy)) (resume done.answer)
-      (isinstance initial MemoryFileStore)
-      (do (<- got (| LockHeld FileFailed) (shared-lock-waited initial done.answer.path))
-          (resume got))
-      True
-      (do (<- promise (CreatePromise))
-          (:= waiters (+ waiters #(#(done.answer.path promise))))
-          (<- (Wait promise.future))
-          (resume (LockHeld :path done.answer.path :token (len store.locks))))))
-  (TryLock [path]
-    ;; The same lock as AcquireLock, but a held lock answers LockBusy at once instead of waiting (it never joins the waiters).
-    (<- done Written (written initial store (fn [s] (lock-tried s path))))
-    (when (is-not done.files None) (:= store done.files))
-    (resume done.answer))
-  (ReleaseLock [held]
-    (if (isinstance initial MemoryFileStore)
-        ;; The store hands the lock over (or drops it) under its lock; the woken waiter's promise is completed outside it (thread-safe).
-        (do (val woken (lock-handed initial held.path))
-            (when (is-not woken None)
-              (.complete woken None))
-            (resume None))
-        (do (val waiting (lfor #(p promise) waiters :if (= p held.path) promise))
-            (if waiting
-                ;; If there is a waiter, hand the lock to the one who waited first while leaving it in locks (no cutting in line).
-                (do (val handed (get waiting 0))
-                    (:= waiters (tuple (gfor w waiters :if (is-not (get w 1) handed) w)))
-                    (<- (CompletePromise handed None))
-                    (resume None))
-                (do (:= store (with-fields store :locks (tuple (gfor p store.locks :if (!= p held.path) p))))
-                    (resume None))))))
-  (ReadDiskFree [path]
-    (resume (. (files-now initial store) free)))
-  (ReadDiskUsage [path]
-    (val now (files-now initial store))
-    (resume (DiskUsage :total now.total :free now.free)))
-  (MeasureTree [path]
-    (<- answer (on-path (files-now initial store) path True measured-in))
-    (resume answer))
-  (ReadMemoryFiles []
-    (resume (files-now initial store))))
+  (if (isinstance initial MemoryFileStore)
+      (shared-file-handler initial)
+      (local-file-handler initial)))
 
 
 (defk on-path [store path follow-last op]

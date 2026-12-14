@@ -39,7 +39,9 @@
 ;; The foundation vocabulary and its defhandler-made responders (derived from __doeff_body__ without annotation - D6).
 (import doeff_core_effects [StatPath ReadText ReadBytes WriteText WriteBytes AppendText AppendBytes TruncateFile SyncDirectory MakeDirectory ListDirectory WalkTree StatTree RemoveTree RenamePath CopyFile CopyTree AcquireLock TryLock ReleaseLock ReadDiskFree ReadDiskUsage MeasureTree LinkFile LinkFiles MakeSymlink CompilePythonSources ReadMemoryFiles])
 (import doeff_core_effects [os-file-handler])
-(import doeff_core_effects [memory-file-handler])
+;; memory-file-handler is a plain function that picks one of these two by the kind of store it is given (MemoryFiles or MemoryFileStore), so it
+;; carries no structural information - the defhandlers are listed from the implementation module, as with http / memo.
+(import doeff_core_effects._memory-file [local-file-handler shared-file-handler])
 (import doeff_core_effects [rooted-file-handler])
 (import doeff_core_effects [HttpListen HttpNextRequest HttpTakeQueued HttpReadBody HttpRespond HttpForward HttpShutdown HttpStopListening WsAccept WsSendText WsSendTextEach WsForward WsClose TakeWsSendReport AppendHttpScript ReadHttpServed])
 (import doeff_core_effects [aiohttp-http-server])
@@ -237,9 +239,9 @@
             CopyFile CopyTree AcquireLock TryLock ReleaseLock ReadDiskFree
             ReadDiskUsage MeasureTree LinkFile LinkFiles MakeSymlink CompilePythonSources
             ReadMemoryFiles]
-  :handlers [os-file-handler memory-file-handler rooted-file-handler]
+  :handlers [os-file-handler local-file-handler shared-file-handler rooted-file-handler]
   :adrs ["ADR-DOE-DOMAIN-001"]
-  :docs "os-file-handler (real) and memory-file-handler (no I/O) answer; rooted-file-handler moves paths under a single dir and re-fires them at the outer responder. ReadMemoryFiles is an effect that reads the storage of memory-file-handler, and only memory-file-handler answers it.")
+  :docs "os-file-handler (real) and memory-file-handler (no I/O - local-file-handler for MemoryFiles, shared-file-handler for a MemoryFileStore) answer; rooted-file-handler moves paths under a single dir and re-fires them at the outer responder. ReadMemoryFiles is an effect that reads the storage of memory-file-handler, and only memory-file-handler answers it.")
 
 
 (defdomain doeff-http-server

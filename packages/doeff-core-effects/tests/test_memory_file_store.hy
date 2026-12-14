@@ -12,7 +12,6 @@
 (import doeff_core_effects [scheduled state])
 (import doeff_core_effects [FileFailed LockHeld LockBusy TryLock MemoryFiles MemoryFileStore ReadMemoryFiles ReadText WriteText AcquireLock ReleaseLock
                             memory-file-handler])
-(import doeff_core_effects._memory_file [files-swapped])
 
 ;; The type of the answer of the program that on runs (differs per scenario).
 (val T (TypeVar "T"))
@@ -33,6 +32,18 @@
                             :daemon True)))
 
 
+(defn #^ None in-threads-at-once [#^ MemoryFileStore shared #^ (get list Program) programs #^ queue.SimpleQueue box]
+  "To run each of programs on its own thread (its own VM), all starting together, and put each answer (or exception) in box."
+  (setv start (threading.Barrier (len programs)))
+  (for [program programs]
+    (.start (threading.Thread :target (fn [[program program]]
+                                        (.wait start PATIENCE)
+                                        (try (.put box (on shared program))
+                                             (except [error BaseException]
+                                               (.put box error))))
+                              :daemon True))))
+
+
 (defk written-then-read [path text]
   {:pre [(: path str) (: text str)] :post [(: % (| str FileFailed))] :tags {:context "file-system" :role "program"}}
   "To write text at path and read it back."
@@ -50,6 +61,22 @@
   (if (isinstance wrote FileFailed) wrote held))
 
 
+(defk announced-then-waited [mark lock path]
+  {:pre [(: mark str) (: lock str) (: path str)] :post [(: % (| LockHeld FileFailed))] :tags {:context "file-system" :role "program"}}
+  "To write mark (the sign that this thread has started), then take the lock, write path and release it as waited-then-wrote does."
+  (<- (WriteText mark "started"))
+  (<- got (| LockHeld FileFailed) (waited-then-wrote lock path))
+  got)
+
+
+(defk wrote-each [paths]
+  {:pre [(: paths tuple)] :post [(: % None)] :tags {:context "file-system" :role "program"}}
+  "To write each of paths, with the path itself as its text."
+  (for [path paths]
+    (<- (WriteText path path)))
+  None)
+
+
 (defn #^ None test-threads-read-what-other-threads-wrote []
   ;; A write on one thread is read on another, both ways, and the creator of the store reads both.
   (setv shared (MemoryFileStore (MemoryFiles :dirs #("/r"))))
@@ -60,7 +87,7 @@
   (assert (= (on shared (written-then-read "/r/from-main" "main")) "main"))
   (in-thread shared (ReadText "/r/from-main") box)
   (assert (= (.get box :timeout PATIENCE) "main"))
-  (assert (= (sorted (gfor f shared.files.files f.path)) ["/r/from-main" "/r/from-thread"])))
+  (assert (= (sorted (gfor f (. (on shared (ReadMemoryFiles)) files) f.path)) ["/r/from-main" "/r/from-thread"])))
 
 
 (defn #^ None test-a-copy-read-from-the-shared-store-does-not-change []
@@ -80,31 +107,44 @@
 
 
 (defn [pytest.mark.realtime] #^ None test-a-lock-held-on-one-thread-makes-another-thread-wait-until-released []
-  ;; The main thread holds the lock; the other thread's AcquireLock waits in the store's waiters (it neither refuses nor takes it), writes nothing while
+  ;; The main thread holds the lock; the other thread's AcquireLock waits (it neither refuses nor takes it: the thread does not finish), writes nothing while
   ;; waiting, and goes on when the main thread releases it -- the release on one thread wakes the other thread's scheduler.
   (setv shared (MemoryFileStore (MemoryFiles :dirs #("/r"))))
   (setv held (on shared (AcquireLock "/r/lock")))
   (assert (isinstance held LockHeld) held)
   (setv box (queue.SimpleQueue))
-  (in-thread shared (waited-then-wrote "/r/lock" "/r/after") box)
+  (in-thread shared (announced-then-waited "/r/started" "/r/lock" "/r/after") box)
   (setv deadline (+ (time.monotonic) PATIENCE))
-  (while (and (not shared.waiters) (< (time.monotonic) deadline))
+  (while (and (isinstance (on shared (ReadText "/r/started")) FileFailed) (< (time.monotonic) deadline))
     (time.sleep 0.01))
-  (assert (= (lfor w shared.waiters (get w 0)) ["/r/lock"]) shared.waiters)
+  (assert (= (on shared (ReadText "/r/started")) "started"))
+  ;; The other thread has started and stays unfinished while the lock is held.
+  (with [(pytest.raises queue.Empty)]
+    (.get box :timeout 0.2))
   (assert (isinstance (on shared (ReadText "/r/after")) FileFailed))
   (assert (= (on shared (TryLock "/r/lock")) (LockBusy :path "/r/lock")))
   (on shared (ReleaseLock held))
   (setv got (.get box :timeout PATIENCE))
   (assert (isinstance got LockHeld) got)
   (assert (= (on shared (ReadText "/r/after")) "after the wait"))
-  ;; The other thread released it too: the lock is free and nobody waits.
-  (assert (= #(shared.files.locks shared.waiters) #(#() #())) #(shared.files.locks shared.waiters)))
+  ;; The other thread released it too: the lock is free (TryLock takes it), and nobody waits for it (its release leaves no lock behind).
+  (setv again (on shared (TryLock "/r/lock")))
+  (assert (isinstance again LockHeld) again)
+  (on shared (ReleaseLock again))
+  (assert (= (. (on shared (ReadMemoryFiles)) locks) #()) (on shared (ReadMemoryFiles))))
 
 
-(defn #^ None test-a-swap-is-refused-when-another-write-came-in-between []
-  ;; A change is put in only over the contents it was computed from (memory_file.hy header comment -- the writer reads again and recomputes otherwise).
-  (setv start (MemoryFiles :dirs #("/r")))
-  (setv shared (MemoryFileStore start))
-  (on shared (WriteText "/r/a" "a"))
-  (assert (not (files-swapped shared start (MemoryFiles :dirs #("/r" "/lost")))))
-  (assert (= (lfor f shared.files.files f.path) ["/r/a"]) shared.files))
+(defn #^ None test-writes-from-several-threads-at-once-are-all-kept []
+  ;; Threads that write the same store at the same time lose none of each other's writes (memory_file.hy header comment -- a change is put in only over the
+  ;; contents it was computed from, and the writer reads again and recomputes otherwise): every file each thread wrote is read back afterwards.
+  (setv shared (MemoryFileStore (MemoryFiles :dirs #("/r"))))
+  (setv per-thread (lfor t (range 4) (tuple (gfor i (range 25) (.format "/r/t{}-{}" t i)))))
+  (setv box (queue.SimpleQueue))
+  (in-threads-at-once shared (lfor paths per-thread (wrote-each paths)) box)
+  (for [_ per-thread]
+    (setv answer (.get box :timeout PATIENCE))
+    (assert (is answer None) answer))
+  (setv expected (sorted (gfor paths per-thread path paths path)))
+  (assert (= (sorted (gfor f (. (on shared (ReadMemoryFiles)) files) f.path)) expected))
+  (for [path expected]
+    (assert (= (on shared (ReadText path)) path))))
