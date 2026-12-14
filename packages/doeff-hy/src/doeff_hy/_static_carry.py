@@ -7,12 +7,17 @@ A file for which all of these are the same as in the previous run reuses the pre
 
 Inputs (digest per file: InputGraph.inputs_of):
 - The file itself: the .hy source, the expanded Python, and the position map (a diagnostic position is mapped back to the .hy position through the expansion and the map).
-- The declaration of each name the file uses (one module name: _Node), and the declarations of the names its surface uses (all of them, transitively). Surface = the part pyright reads on the caller side
-  to decide the type of that name:
+- The declaration of each name the file uses (one module name: _Node), and the declarations of the names its surface uses, transitively (InputGraph._walk). Surface = the part pyright reads on the caller side
+  to decide the type of that name. A class is split into its head and its members (doeff_hy._carry_members): a class the file uses directly is an input as a
+  whole (with its bases as a whole); a class a surface only refers to (a field type, a parameter type) is an input by its head, and each of its members only
+  when the member is a dunder or its name is read by the file or by a surface the walk reached (attribute names, keyword names, class pattern keywords,
+  identifier strings). A Protocol, TypedDict, NamedTuple, Enum or a class with keywords is read as a whole, and its member names count as read (a structural
+  check compares members by name). Before, every member of every class reached was an input: one new field in a leaf record re-checked every file that
+  reached the record through any chain of annotations.
   - A function whose types are all declared (arguments and result) = decorators and signature. If the body is empty (`...`, `pass`, or a raise of NotImplementedError) it is kept as is;
     if it is only a docstring it becomes a mark, and any other body is replaced by a single mark (an empty method of a Protocol counts as a method with no implementation, so whether the body is empty is part of the surface).
-  - A class = the whole class (methods are reduced by the rule for functions above; but a method that assigns to an attribute of self / cls keeps its whole body, since pyright
-    infers the attribute type from there).
+  - A class = its head and its members (methods are reduced by the rule for functions above; but a method that assigns to an attribute of self / cls keeps its whole body, since pyright
+    infers the attribute type from there, and it is also a member under each attribute it assigns).
   - A function without type declarations, a function with global / nonlocal, a variable, a type alias, etc. = the whole statement (pyright infers the type from the value and the body). At module level,
     import statements are split per name.
   - Docstrings are dropped and line numbers are not looked at (ast.dump without positions): rewriting a description or moving lines is not passed on to the users.
@@ -84,10 +89,13 @@ from dataclasses import dataclass
 from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
+from types import MappingProxyType
 from typing import TypeVar
 
+from doeff_hy._carry_members import attribute_names, dunder, member_name, split_class
+
 #: Version of the carry document and of how inputs are decided (raise it when the decision changes: it enters the fingerprint, so everything carried from the previous run is checked again).
-CARRY_VERSION = 1
+CARRY_VERSION = 2
 #: Default refresh period (runs): even a file with unchanged inputs is checked again once within this number of runs (agora-controllers: 6 daily runs / day over 2 days).
 DEFAULT_REFRESH_RUNS = 12
 #: Words for the reason a file is checked (keys of the summary's reasons): absent = no carry file (first run); unreadable = the carry file cannot be read;
@@ -964,6 +972,23 @@ class Statement:
     chains: tuple[tuple[str, ...], ...]
     imports: Mapping[str, tuple[Imported, ...]]
     binds: Mapping[str, tuple[Imported, ...]]
+    #: The member names the surface may read (doeff_hy._carry_members.attribute_names): a reader that reaches this surface also reads those members.
+    attrs: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class ClassParts:
+    """A module-level class split for the carry (doeff_hy._carry_members.split_class): head = the class without its members (decorators, bases, keywords, the
+    other body statements); bases = the chains of the base expressions (a reader of the whole class reads its bases as a whole); statements = the member
+    statements; members = member name -> indexes into statements (a method that assigns self attributes is under each of those names too)."""
+
+    head: Statement
+    bases: tuple[tuple[str, ...], ...]
+    statements: tuple[Statement, ...]
+    members: Mapping[str, tuple[int, ...]]
+
+
+_NO_CLASSES: Mapping[str, "ClassParts"] = MappingProxyType({})
 
 
 @dataclass(frozen=True)
@@ -981,6 +1006,8 @@ class Facts:
     exported: frozenset[str] | None
     module_imports: Mapping[str, tuple[Imported, ...]]
     volatile: bool = False
+    #: Class name -> its split, for a class bound by exactly one module-level class statement that can be split (other classes are read as a whole).
+    classes: Mapping[str, ClassParts] = _NO_CLASSES
 
 
 _VOLATILE = Facts((), {}, frozenset(), (), "", None, {}, volatile=True)
@@ -1004,6 +1031,8 @@ class _Read:
     defined: frozenset[str]
     stars: tuple[Imported, ...]
     header: str | None
+    #: The class name and split of a module-level class statement (None for other statements and classes read as a whole).
+    parts: tuple[str, ClassParts] | None = None
 
 
 @dataclass(frozen=True)
@@ -1027,9 +1056,10 @@ def module_facts(text: str) -> Facts:
     body = tree.body[1:] if tree.body and _is_docstring(tree.body[0]) else tree.body
     grouped = tuple((statement, tuple(_reads_of(statement))) for statement in body)
     reads = tuple(read for _, group in grouped for read in group)
+    bound = _grouped((name, index) for index, read in enumerate(reads) for name in sorted(read.names))
     return Facts(
         tuple(read.statement for read in reads),
-        _grouped((name, index) for index, read in enumerate(reads) for name in sorted(read.names)),
+        bound,
         frozenset(name for read in reads for name in read.defined),
         tuple(star for read in reads for star in read.stars),
         "\n".join(read.header for read in reads if read.header is not None),
@@ -1046,6 +1076,12 @@ def module_facts(text: str) -> Facts:
             for name, targets in read.statement.binds.items()
             for target in targets
         ),
+        False,
+        {
+            read.parts[0]: read.parts[1]
+            for index, read in enumerate(reads)
+            if read.parts is not None and bound.get(read.parts[0]) == (index,)
+        },
     )
 
 
@@ -1091,12 +1127,51 @@ def _reads_of(statement: ast.stmt) -> Iterator[_Read]:
     reduced = _reduce(statement, method=False)  # the tree is used only by this reading, so reduce it in place
     scan = _scan(reduced)
     surface = ast.dump(reduced)
+    parts = (
+        _class_parts(reduced)
+        if isinstance(reduced, ast.ClassDef) and not scan.walrus and not declared
+        else None
+    )
     yield _Read(
-        Statement(surface, scan.chains, scan.imports, binds),
+        Statement(surface, scan.chains, scan.imports, binds, _surface_reads(reduced, parts is None)),
         targets | declared | scan.walrus,
         defined_targets | declared | scan.walrus,
         stars,
         surface if scan.mentions_all else None,
+        parts,
+    )
+
+
+def _surface_reads(reduced: ast.stmt, whole: bool) -> frozenset[str]:
+    """The member names a module-level surface reads. A class read as a whole (a Protocol: compared structurally by member name) also reads the names of its
+    own members, so the same members of the classes checked against it are followed."""
+    names = attribute_names(reduced)
+    if whole and isinstance(reduced, ast.ClassDef):
+        names |= frozenset(
+            name for inner in reduced.body if (name := member_name(inner)) is not None and not dunder(name)
+        )
+    return names
+
+
+def _part_statement(tree: ast.AST) -> Statement:
+    """The surface of one part of a split class (its head or one member statement)."""
+    scan = _scan(tree)
+    return Statement(ast.dump(tree), scan.chains, scan.imports, {}, attribute_names(tree))
+
+
+def _class_parts(reduced: ast.ClassDef) -> tuple[str, ClassParts] | None:
+    """Split one reduced module-level class (None when it is read as a whole: doeff_hy._carry_members)."""
+    split = split_class(reduced)
+    if split is None:
+        return None
+    order = tuple(dict.fromkeys(id(statement) for _, statement in split.members))
+    by_id = {id(statement): statement for _, statement in split.members}
+    position = {key: index for index, key in enumerate(order)}
+    return reduced.name, ClassParts(
+        _part_statement(split.head),
+        tuple(chain for base in split.bases for chain in _scan(base).chains),
+        tuple(_part_statement(by_id[key]) for key in order),
+        _grouped((name, position[id(statement)]) for name, statement in split.members),
     )
 
 
@@ -1506,22 +1581,48 @@ def _pattern_names(node: ast.AST) -> Iterator[str]:
 
 @dataclass(frozen=True)
 class _Node:
-    """A dependency node: the declaration of one name of the module it resolves to (name = None means all names of the module: a reference that uses the module as a value, or a star import)."""
+    """A dependency node: the declaration of one name of the module it resolves to (name = None means all names of the module: a reference that uses the module as a value, or a star import).
+    part = how much of it: None = the whole declaration (a name the file or a whole class uses directly); REFERENCE = a name a surface refers to (for a split
+    class, its head and the offer of each member -- the members are read only when something reads their name; for anything else, the whole declaration);
+    MEMBER + name = one member of the split class `name` (doeff_hy._carry_members)."""
 
     resolution: Resolution
     name: str | None
+    part: str | None = None
+
+
+#: The part of a node referred to by a surface, and the prefix of the part of a member node.
+REFERENCE = "<reference>"
+MEMBER = "."
+
+
+@dataclass(frozen=True)
+class _Offer:
+    """One member a split class offers to the walk: read when member is a dunder or a name some reached surface (or the file) reads."""
+
+    member: str
+    node: _Node
+
+
+@dataclass(frozen=True)
+class _Reads:
+    """The member names read by the surfaces of one node (they release the offers of those names)."""
+
+    names: frozenset[str]
 
 
 @dataclass(frozen=True)
 class _Expanded:
-    """The digest of the contents of one node (local) and the nodes its surface uses (successors)."""
+    """The digest of the contents of one node (local), the nodes its surface uses (successors), the members it offers, and the member names its surfaces read."""
 
     local: str
     successors: tuple[_Node, ...]
+    offers: tuple[_Offer, ...]
+    reads: frozenset[str]
 
 
-#: One piece of the reading of a node's contents: either digest material (str) or a node the surface uses.
-_Piece = str | _Node
+#: One piece of the reading of a node's contents: digest material (str), a node the surface uses, a member offered, or member names read.
+_Piece = str | _Node | _Offer | _Reads
 
 #: Suffixes of module files and package __init__, and the kind of each candidate (in search order: pyright reads .pyi first).
 _SOURCE_SUFFIXES = ((".pyi", "pyi"), (".py", "py"), (".hy", "hy"))
@@ -1538,8 +1639,8 @@ def _join(base: str, *parts: str) -> str:
     return "/".join((base.rstrip("/"), *parts)) if parts else base
 
 
-_FACTS_CACHE_VERSION = 1
-_FACTS_CACHE_FILE = "carry-facts-v1.sqlite3"
+_FACTS_CACHE_VERSION = 2
+_FACTS_CACHE_FILE = "carry-facts-v2.sqlite3"
 
 
 def _imported_to_list(imp: Imported) -> list[object]:
@@ -1555,17 +1656,39 @@ def _imported_from_list(row: object) -> Imported:
     return Imported(mod, lvl, name, whole)
 
 
+def _statement_to_list(st: Statement) -> list[object]:
+    return [
+        st.surface,
+        [list(c) for c in st.chains],
+        {k: [_imported_to_list(i) for i in v] for k, v in st.imports.items()},
+        {k: [_imported_to_list(i) for i in v] for k, v in st.binds.items()},
+        sorted(st.attrs),
+    ]
+
+
+def _statement_from_list(row: object) -> Statement:
+    assert isinstance(row, list) and len(row) == 5
+    return Statement(
+        str(row[0]),
+        tuple(tuple(str(x) for x in chain) for chain in row[1]),
+        {str(k): tuple(_imported_from_list(i) for i in v) for k, v in row[2].items()},
+        {str(k): tuple(_imported_from_list(i) for i in v) for k, v in row[3].items()},
+        frozenset(str(x) for x in row[4]),
+    )
+
+
 def _facts_to_json(facts: Facts) -> str:
     payload = {
-        "s": [
-            [
-                st.surface,
-                [list(c) for c in st.chains],
-                {k: [_imported_to_list(i) for i in v] for k, v in st.imports.items()},
-                {k: [_imported_to_list(i) for i in v] for k, v in st.binds.items()},
+        "s": [_statement_to_list(st) for st in facts.statements],
+        "c": {
+            name: [
+                _statement_to_list(parts.head),
+                [list(c) for c in parts.bases],
+                [_statement_to_list(st) for st in parts.statements],
+                {k: list(v) for k, v in parts.members.items()},
             ]
-            for st in facts.statements
-        ],
+            for name, parts in facts.classes.items()
+        },
         "b": {k: list(v) for k, v in facts.bound.items()},
         "d": sorted(facts.defined),
         "r": [_imported_to_list(i) for i in facts.stars],
@@ -1582,15 +1705,16 @@ def _facts_from_json(raw: str) -> Facts | None:
         data: object = json.loads(raw)
         if not isinstance(data, dict):
             return None
-        stmts = tuple(
-            Statement(
-                str(row[0]),
+        stmts = tuple(_statement_from_list(row) for row in data["s"])
+        classes = {
+            str(name): ClassParts(
+                _statement_from_list(row[0]),
                 tuple(tuple(str(x) for x in chain) for chain in row[1]),
-                {str(k): tuple(_imported_from_list(i) for i in v) for k, v in row[2].items()},
-                {str(k): tuple(_imported_from_list(i) for i in v) for k, v in row[3].items()},
+                tuple(_statement_from_list(st) for st in row[2]),
+                {str(k): tuple(int(x) for x in v) for k, v in row[3].items()},
             )
-            for row in data["s"]
-        )
+            for name, row in data["c"].items()
+        }
         bound = {str(k): tuple(int(x) for x in v) for k, v in data["b"].items()}
         defined = frozenset(str(x) for x in data["d"])
         stars = tuple(_imported_from_list(i) for i in data["r"])
@@ -1598,7 +1722,7 @@ def _facts_from_json(raw: str) -> Facts | None:
         raw_exp = data["e"]
         exported = frozenset(str(x) for x in raw_exp) if isinstance(raw_exp, list) else None
         mod_imports = {str(k): tuple(_imported_from_list(i) for i in v) for k, v in data["m"].items()}
-        return Facts(stmts, bound, defined, stars, header, exported, mod_imports, bool(data["v"]))
+        return Facts(stmts, bound, defined, stars, header, exported, mod_imports, bool(data["v"]), classes)
     except (ValueError, KeyError, TypeError, AssertionError, IndexError):
         return None
 
@@ -1697,10 +1821,9 @@ class InputGraph:
         self._mut_resolved: dict[tuple[str, str, int], Resolution] = {}
         self._mut_local_dirs: dict[str, tuple[str, ...]] = {}
         self._mut_expanded: dict[_Node, _Expanded] = {}
-        self._mut_deep: dict[_Node, str] = {}
         self._mut_markers: dict[str, str] = {}
         self._distributions = dict(environment.distributions)
-        self._mut_roots: dict[str, tuple[_Node, ...]] = {}
+        self._mut_reached: dict[str, frozenset[str]] = {}
 
     def flush_cache(self) -> None:
         """Persist any newly parsed module_facts entries to cache_dir and close the DB handle."""
@@ -1921,9 +2044,10 @@ class InputGraph:
     # nodes -------------------------------------------------------------------------------------------------------------------
 
     def _imported_nodes(
-        self, importer: str, targets: Sequence[Imported], chain: tuple[str, ...]
+        self, importer: str, targets: Sequence[Imported], chain: tuple[str, ...], part: str | None
     ) -> Iterator[_Node]:
-        """The nodes used by a chain headed by the name chain[0] bound by an import (targets = all the destinations of the imports that bound that name)."""
+        """The nodes used by a chain headed by the name chain[0] bound by an import (targets = all the destinations of the imports that bound that name; part = None
+        when the file uses the name, REFERENCE when a surface refers to it)."""
         prefixes = {
             ".".join(parts[:i])
             for target in targets
@@ -1934,15 +2058,17 @@ class InputGraph:
         for target in targets:
             if target.name is not None:  # from m import n [as x]
                 yield _Node(
-                    self.resolve(importer, Imported(target.module, target.level)), target.name
+                    self.resolve(importer, Imported(target.module, target.level)), target.name, part
                 )
             elif target.whole is not None:  # import a.b.c (binds the root name a)
-                yield from self._walked_chain(importer, chain, prefixes)
+                yield from self._walked_chain(importer, chain, prefixes, part)
             else:  # import a.b as x
-                yield _Node(self.resolve(importer, target), chain[1] if len(chain) > 1 else None)
+                yield _Node(
+                    self.resolve(importer, target), chain[1] if len(chain) > 1 else None, part
+                )
 
     def _walked_chain(
-        self, importer: str, chain: tuple[str, ...], prefixes: set[str]
+        self, importer: str, chain: tuple[str, ...], prefixes: set[str], part: str | None
     ) -> Iterator[_Node]:
         """The nodes obtained by following a chain a.b.c.x from a bound by `import a.b.c` up to the spelling of the imported module (also same-name declarations of intermediate packages
         — a name in a package's __init__ hides the module below)."""
@@ -1951,9 +2077,9 @@ class InputGraph:
             len(chain),
         )
         for i in range(1, depth):
-            yield _Node(self.resolve(importer, Imported(".".join(chain[:i]), 0)), chain[i])
+            yield _Node(self.resolve(importer, Imported(".".join(chain[:i]), 0)), chain[i], part)
         module = self.resolve(importer, Imported(".".join(chain[:depth]), 0))
-        yield _Node(module, chain[depth] if depth < len(chain) else None)
+        yield _Node(module, chain[depth] if depth < len(chain) else None, part)
 
     def _statement_nodes(
         self,
@@ -1962,47 +2088,92 @@ class InputGraph:
         facts: Facts,
         statement: Statement,
         name: str | None,
+        part: str | None,
+        whole_chains: frozenset[tuple[str, ...]] = frozenset(),
     ) -> Iterator[_Node]:
         """The nodes used by the surface of one module-level statement (the chains in the surface are resolved by imports inside the statement, module-level imports, module-level names, and star targets)
-        and the destinations of the names that statement binds through import (name; None means all)."""
+        and the destinations of the names that statement binds through import (name; None means all). A chain is a reference (REFERENCE) unless it is one of
+        whole_chains (the bases of a class read as a whole); a re-export keeps the part of the node being read (part)."""
         for chain in statement.chains:
+            used = None if chain in whole_chains else REFERENCE
             head = chain[0]
             hits = (*statement.imports.get(head, ()), *facts.module_imports.get(head, ()))
-            yield from self._imported_nodes(path, hits, chain)
+            yield from self._imported_nodes(path, hits, chain, used)
             if head in facts.defined:
-                yield _Node(resolution, head)
+                yield _Node(resolution, head, used)
             elif not hits:
-                yield from (_Node(self.resolve(path, star), head) for star in facts.stars)
+                yield from (_Node(self.resolve(path, star), head, used) for star in facts.stars)
         for bound, targets in statement.binds.items():
             if name is None or bound == name:
-                yield from self._imported_nodes(path, targets, (bound,))
+                yield from self._imported_nodes(path, targets, (bound,), part)
+
+    def _surface(
+        self,
+        path: str,
+        resolution: Resolution,
+        facts: Facts,
+        statement: Statement,
+        name: str | None,
+        part: str | None,
+        whole_chains: frozenset[tuple[str, ...]] = frozenset(),
+    ) -> Iterator[_Piece]:
+        """The pieces of one statement read by a node: its surface, the member names it reads, and the nodes it uses."""
+        yield statement.surface
+        yield _Reads(statement.attrs)
+        yield from self._statement_nodes(path, resolution, facts, statement, name, part, whole_chains)
+
+    def _class_pieces(self, path: str, node: _Node, facts: Facts, parts: ClassParts) -> Iterator[_Piece]:
+        """The pieces of a split class read by a node: a member node reads that member; a whole node reads the head, the bases as a whole and every member;
+        a reference reads the head and offers the members."""
+        assert node.name is not None
+        if node.part is not None and node.part.startswith(MEMBER):
+            for index in parts.members.get(node.part[len(MEMBER) :], ()):
+                yield from self._surface(path, node.resolution, facts, parts.statements[index], None, REFERENCE)
+            return
+        whole = node.part is None
+        bases = frozenset(parts.bases) if whole else frozenset()
+        yield from self._surface(path, node.resolution, facts, parts.head, node.name, node.part, bases)
+        if whole:
+            for statement in parts.statements:
+                yield from self._surface(path, node.resolution, facts, statement, None, REFERENCE)
+            return
+        for member in parts.members:
+            yield _Offer(member, _Node(node.resolution, node.name, MEMBER + member))
 
     def _pieces(self, node: _Node) -> Iterator[_Piece]:
-        """The digest material of one node's contents and the nodes its surface uses."""
-        yield json.dumps([node.name, self._spelled(node.resolution)], ensure_ascii=False)
+        """The digest material of one node's contents, the nodes its surface uses, the members it offers, and the member names it reads."""
+        yield json.dumps([node.name, node.part, self._spelled(node.resolution)], ensure_ascii=False)
         contents = tuple(self._contents(node.resolution))
         for path, facts in contents:
             if facts.volatile:
                 yield f"volatile:{uuid.uuid4()}"
                 continue
+            parts = facts.classes.get(node.name) if node.name is not None else None
+            if node.part is not None and node.part.startswith(MEMBER):
+                if parts is not None:
+                    yield from self._class_pieces(path, node, facts, parts)
+                continue
             if node.name is None or facts.exported is None:
                 yield facts.header
             else:
                 yield f"in __all__: {node.name in facts.exported}"
+            if parts is not None:
+                yield from self._class_pieces(path, node, facts, parts)
+                continue
             indexes = (
                 range(len(facts.statements))
                 if node.name is None
                 else facts.bound.get(node.name, ())
             )
             for index in indexes:
-                statement = facts.statements[index]
-                yield statement.surface
-                yield from self._statement_nodes(path, node.resolution, facts, statement, node.name)
+                yield from self._surface(
+                    path, node.resolution, facts, facts.statements[index], node.name, node.part
+                )
             if node.name is None:
                 yield from (_Node(self.resolve(path, star), None) for star in facts.stars)
             elif not indexes:
                 yield "no such name"
-                yield from (_Node(self.resolve(path, star), node.name) for star in facts.stars)
+                yield from (_Node(self.resolve(path, star), node.name, node.part) for star in facts.stars)
                 if "__getattr__" in facts.bound:
                     yield _Node(node.resolution, "__getattr__")
         if node.name is not None and not any(node.name in facts.bound for _, facts in contents):
@@ -2012,7 +2183,7 @@ class InputGraph:
                 yield _Node(below, None)
 
     def _expand(self, node: _Node) -> _Expanded:
-        """Build the digest of one node's contents and the nodes its surface uses, once within one run."""
+        """Build the digest of one node's contents, the nodes its surface uses, its offers and the member names it reads, once within one run."""
         known = self._mut_expanded.get(node)
         if known is not None:
             return known
@@ -2020,80 +2191,35 @@ class InputGraph:
         expanded = _Expanded(
             _digest(p for p in pieces if isinstance(p, str)),
             tuple(dict.fromkeys(p for p in pieces if isinstance(p, _Node))),
+            tuple(dict.fromkeys(p for p in pieces if isinstance(p, _Offer))),
+            frozenset(name for p in pieces if isinstance(p, _Reads) for name in p.names),
         )
         self._mut_expanded[node] = expanded
         return expanded
 
-    def _deep(self, root: _Node) -> str:
-        """Build the transitive digest of a node (the contents of the node and of all nodes reachable from it). Cycles are grouped per strongly connected component: Tarjan's algorithm, driven by hand so deep dependencies do not hit
-        the recursion limit."""
-        known = self._mut_deep.get(root)
-        if known is not None:
-            return known
-        index: dict[_Node, int] = {}
-        low: dict[_Node, int] = {}
-        stack: list[_Node] = []
-        on_stack: set[_Node] = set()
-        work: list[tuple[_Node, Iterator[_Node]]] = []
-
-        def visit(node: _Node) -> None:
-            index[node] = low[node] = len(index)
-            stack.append(node)
-            on_stack.add(node)
-            work.append((node, iter(self._expand(node).successors)))
-
-        visit(root)
-        while work:
-            node, successors = work[-1]
-            pending = self._next_unvisited(node, successors, index, low, on_stack)
-            if pending is not None:
-                visit(pending)
+    def _walk(self, roots: Iterable[_Node], read: frozenset[str]) -> tuple[_Node, ...]:
+        """The nodes one file reaches: from its roots, every node a reached surface uses, and the members offered by reached classes whose name is a dunder or is
+        read by the file (read) or by a reached surface (the names grow as the walk reaches surfaces; an offer waits for its name)."""
+        names = set(read)
+        seen: dict[_Node, None] = {}
+        waiting: dict[str, list[_Node]] = {}
+        pending = list(roots)
+        while pending:
+            node = pending.pop()
+            if node in seen:
                 continue
-            work.pop()
-            if work:
-                parent = work[-1][0]
-                low[parent] = min(low[parent], low[node])
-            if low[node] == index[node]:
-                self._close(node, stack, on_stack)
-        return self._mut_deep[root]
-
-    def _next_unvisited(
-        self,
-        node: _Node,
-        successors: Iterator[_Node],
-        index: dict[_Node, int],
-        low: dict[_Node, int],
-        on_stack: set[_Node],
-    ) -> _Node | None:
-        """Advance a node's successors until reaching one not yet visited (skip visited or closed successors, and lower low by successors on the stack): one step of Tarjan's
-        algorithm. There is one successor iterator per node, and on return it continues from where it left off (proportional to the number of edges)."""
-        for successor in successors:
-            if successor in self._mut_deep:
-                continue
-            if successor not in index:
-                return successor
-            if successor in on_stack:
-                low[node] = min(low[node], index[successor])  # noqa: DOEFF007 - the Tarjan search updates its own work table
-        return None
-
-    def _close(self, head: _Node, stack: list[_Node], on_stack: set[_Node]) -> None:
-        """Close one strongly connected component (from the stack head up) and give the same transitive digest to all nodes of the component."""
-        start = len(stack) - 1 - stack[::-1].index(head)
-        members = tuple(stack[start:])
-        del stack[start:]  # noqa: DOEFF007 - the Tarjan search updates its own work table
-        on_stack.difference_update(members)  # noqa: DOEFF007 - the Tarjan search updates its own work table
-        inside = set(members)
-        locals_ = sorted(self._expand(m).local for m in members)
-        outside = sorted(
-            {
-                self._mut_deep[s]
-                for m in members
-                for s in self._expand(m).successors
-                if s not in inside
-            }
-        )
-        digest = _digest(("scc", *locals_, "→", *outside))
-        self._mut_deep.update(dict.fromkeys(members, digest))
+            seen[node] = None  # noqa: DOEFF007 - the walk keeps its own visited table
+            expanded = self._expand(node)
+            for name in expanded.reads - names:
+                names.add(name)  # noqa: DOEFF007 - the walk keeps its own name set
+                pending.extend(waiting.pop(name, ()))  # noqa: DOEFF007 - the walk keeps its own work list
+            pending.extend(expanded.successors)  # noqa: DOEFF007 - the walk keeps its own work list
+            for offer in expanded.offers:
+                if offer.member in names or dunder(offer.member):
+                    pending.append(offer.node)  # noqa: DOEFF007 - the walk keeps its own work list
+                else:
+                    waiting.setdefault(offer.member, []).append(offer.node)  # noqa: DOEFF007 - the walk keeps its own table
+        return tuple(seen)
 
     def inputs_of(self, source: Path, own: str) -> str:
         """Build the input digest of one .hy under the root (own = the digest of the file itself: own_digest). If the expansion cannot be read, use a different digest on every run
@@ -2112,7 +2238,7 @@ class InputGraph:
             node
             for chain in scan.chains
             if chain[0] in scan.imports
-            for node in self._imported_nodes(path, scan.imports[chain[0]], chain)
+            for node in self._imported_nodes(path, scan.imports[chain[0]], chain, None)
         )
         # All from-import names (including unused ones: whether a name exists in the module appears in that file's diagnostics) and star targets.
         named = (
@@ -2128,30 +2254,23 @@ class InputGraph:
                 for target in (*imported, *scan.stars)
             }
         )
-        roots = tuple(dict.fromkeys((*used, *named, *stars)))
-        self._mut_roots[path] = roots
-        deep = sorted({self._deep(node) for node in roots})
-        return _digest(("target", self._environment.fingerprint, own, *resolutions, "→", *deep))
+        reached = self._walk(dict.fromkeys((*used, *named, *stars)), attribute_names(tree))
+        self._mut_reached[path] = frozenset(
+            self._environment.places.spell(candidate.path).removeprefix("@root/")
+            for node in reached
+            for candidate in node.resolution
+            if candidate.kind in ("pyi", "py", "hy") or candidate.kind.startswith("dist:")
+        )
+        local = sorted(self._expand(node).local for node in reached)
+        return _digest(("target", self._environment.fingerprint, own, *resolutions, "→", *local))
 
     def modules_reached(self, sources: Iterable[Path]) -> frozenset[str]:
         """The modules whose declarations pyright resolves to check the files `sources` together (the module files and installed distributions of every node
-        reachable from the files' used names -- header comment "groups"). Files whose inputs were not built in this run reach nothing. Spelled relative to
+        the files' walks reached -- header comment "groups"). Files whose inputs were not built in this run reach nothing. Spelled relative to
         the root, or with the place marks outside it."""
-        pending = [node for source in sources for node in self._mut_roots.get(str(source), ())]
-        seen: set[_Node] = set()
-        modules: set[str] = set()
-        while pending:
-            node = pending.pop()
-            if node in seen:
-                continue
-            seen.add(node)  # noqa: DOEFF007 - the walk keeps its own visited set
-            modules.update(  # noqa: DOEFF007 - the walk collects into its own set
-                self._environment.places.spell(candidate.path).removeprefix("@root/")
-                for candidate in node.resolution
-                if candidate.kind in ("pyi", "py", "hy") or candidate.kind.startswith("dist:")
-            )
-            pending.extend(self._expand(node).successors)  # noqa: DOEFF007 - the walk keeps its own work list
-        return frozenset(modules)
+        return frozenset(
+            module for source in sources for module in self._mut_reached.get(str(source), frozenset())
+        )
 
 
 @dataclass(frozen=True)

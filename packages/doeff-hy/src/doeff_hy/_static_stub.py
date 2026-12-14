@@ -41,6 +41,7 @@ from pathlib import Path
 
 from doeff_hy_bytecode_guard._records import GENERATED_NAME_PREFIX
 
+from doeff_hy._carry_members import member_name as _member_name
 from doeff_hy._static_cache import default_cache_dir
 from doeff_hy._static_check import (
     CompileFailure,
@@ -548,17 +549,6 @@ def _given_default(annotated: ast.stmt, following: ast.stmt | None) -> ast.AnnAs
             ast.Assign(targets=[ast.Name(id=assigned)], value=value),
         ) if assigned == name:
             return ast.AnnAssign(target=target, annotation=annotation, value=value, simple=1)
-        case _:
-            return None
-
-
-def _member_name(member: ast.stmt) -> str | None:
-    """Names bound by one class-body declaration (so fields of __init__ are not declared again on top)."""
-    match member:
-        case ast.AnnAssign(target=ast.Name(id=name)) | ast.Assign(targets=[ast.Name(id=name)]):
-            return name
-        case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
-            return name
         case _:
             return None
 

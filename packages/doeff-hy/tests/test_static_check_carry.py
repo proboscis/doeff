@@ -351,7 +351,9 @@ def test_only_the_declarations_a_file_uses_are_its_inputs(tree: _Tree) -> None:
 
 
 def test_a_declaration_reached_through_a_signature_is_an_input(tree: _Tree) -> None:
-    """Changing a type read by the signature of a used name (a class in another module) changes the input -- a declaration reached transitively."""
+    """Changing a type read by the signature of a used name (a class in another module) changes the input when the file reads that member -- a declaration
+    reached transitively; changing the head of the class (its bases) changes it too."""
+    tree.target = "from pkg.impl import used\n\ndef go() -> int:\n    return used(1).n\n"
     tree.write("pkg/__init__.py", "")
     tree.write("pkg/kinds.py", "class Size:\n    n: int\n")
     tree.write(
@@ -360,12 +362,16 @@ def test_a_declaration_reached_through_a_signature_is_an_input(tree: _Tree) -> N
     )
     first = tree.digest()
     tree.write("pkg/kinds.py", "class Size:\n    n: str\n")
-    assert tree.digest() != first
+    second = tree.digest()
+    assert second != first
+    tree.write("pkg/kinds.py", "class Size(int):\n    n: str\n")
+    assert tree.digest() != second
 
 
 def test_a_cycle_of_declarations_still_carries_a_change_across_it(tree: _Tree) -> None:
-    """Even if declarations form a cycle (the signature of a.used reads b.Size and a method of b.Size calls a.used), changes to declarations in the cycle propagate to consumers, and
-        a body-only change of a function in the cycle does not."""
+    """Even if declarations form a cycle (the signature of a.used reads b.Size and a method of b.Size calls a.used), changes to declarations in the cycle propagate to consumers
+        that read them, and a body-only change of a function in the cycle does not."""
+    tree.target = "from pkg.impl import used\nfrom pkg.kinds import Size\n\ndef go(s: Size) -> int:\n    return used(s) + s.n\n"
     tree.write("pkg/__init__.py", "")
     tree.write(
         "pkg/impl.py", "from pkg.kinds import Size\n\ndef used(x: 'Size') -> int:\n    return 1\n"
@@ -405,6 +411,134 @@ def test_a_re_export_through_a_package_init_reaches_the_declaration(tree: _Tree)
         "def used(x: str) -> int:\n    return 0\n\ndef other() -> str:\n    return ''\n",
     )
     assert tree.digest() != first
+
+
+_CHAIN = (
+    "from dataclasses import dataclass\n\n"
+    "@dataclass(frozen=True)\nclass Measure:\n    ceiling: float | None\n    other: int\n{extra}\n"
+    "@dataclass(frozen=True)\nclass Requirement:\n    measure: Measure\n\n"
+    "@dataclass(frozen=True)\nclass Goal:\n    requirements: tuple[Requirement, ...]\n\n"
+    "def make() -> Goal:\n    ...\n"
+)
+
+
+def _chain_tree(tree: _Tree, target: str) -> None:
+    tree.target = target
+    tree.write("pkg/__init__.py", "")
+    tree.write("pkg/kinds.py", _CHAIN.format(extra=""))
+
+
+def test_a_member_read_down_a_chain_of_classes_is_an_input(tree: _Tree) -> None:
+    """A file that reads goal.requirements[0].measure.ceiling (a member three classes away from the name it imports) depends on that member: changing its type
+    changes the input."""
+    _chain_tree(tree, "from pkg.kinds import make\n\ndef go() -> float:\n    return make().requirements[0].measure.ceiling or 0.0\n")
+    first = tree.digest()
+    tree.write("pkg/kinds.py", _CHAIN.format(extra="").replace("ceiling: float | None", "ceiling: str"))
+    assert tree.digest() != first
+
+
+def test_a_member_no_one_reads_down_a_chain_of_classes_is_not_an_input(tree: _Tree) -> None:
+    """The same file does not depend on the members it never reads in the classes down the chain: changing the type of another field, or adding a method,
+    keeps the input (before, every member of every class reached was an input)."""
+    _chain_tree(tree, "from pkg.kinds import make\n\ndef go() -> float:\n    return make().requirements[0].measure.ceiling or 0.0\n")
+    first = tree.digest()
+    tree.write("pkg/kinds.py", _CHAIN.format(extra="").replace("other: int", "other: str"))
+    assert tree.digest() == first
+    tree.write("pkg/kinds.py", _CHAIN.format(extra="\n    def widen(self) -> 'Measure':\n        ...\n"))
+    assert tree.digest() == first
+
+
+def test_a_member_read_by_a_reached_surface_is_an_input(tree: _Tree) -> None:
+    """A member read inside a surface the file reaches (the kept body of a function without a declared result) is an input of the file, even when the file
+    never spells it."""
+    tree.target = "from pkg.impl import used\n\ndef go() -> int:\n    return used()\n"
+    tree.write("pkg/__init__.py", "")
+    tree.write("pkg/kinds.py", "class Size:\n    n: int\n    m: int\n")
+    tree.write("pkg/impl.py", "from pkg.kinds import Size\n\ndef make() -> Size:\n    ...\n\ndef used():\n    return make().n\n")
+    first = tree.digest()
+    tree.write("pkg/kinds.py", "class Size:\n    n: int\n    m: str\n")
+    assert tree.digest() == first
+    tree.write("pkg/kinds.py", "class Size:\n    n: str\n    m: str\n")
+    assert tree.digest() != first
+
+
+def test_dunders_protocols_and_attributes_assigned_by_methods_are_followed(tree: _Tree) -> None:
+    """Members read without being spelled stay inputs: a dunder (operators), the members of a Protocol the class is checked against (structurally), and a
+    method that assigns the attribute the file reads (pyright infers the attribute from it)."""
+    tree.target = (
+        "from pkg.impl import make, need\n\ndef go() -> int:\n    s = make()\n    need(s)\n    return (s + s).x\n"
+    )
+    tree.write("pkg/__init__.py", "")
+    kinds = (
+        "from typing import Protocol\n\nclass Sized(Protocol):\n    size: int\n\n"
+        "class Size:\n    size: int\n    def __add__(self, other: 'Size') -> 'Size':\n        ...\n"
+        "    def reset(self):\n        self.x = 1\n"
+    )
+    tree.write("pkg/kinds.py", kinds)
+    tree.write("pkg/impl.py", "from pkg.kinds import Size, Sized\n\ndef make() -> Size:\n    ...\n\ndef need(s: Sized) -> None:\n    ...\n")
+    first = tree.digest()
+    for changed in (
+        kinds.replace("-> 'Size':\n        ...", "-> int:\n        ..."),
+        kinds.replace("class Size:\n    size: int", "class Size:\n    size: str"),
+        kinds.replace("self.x = 1", "self.x = ''"),
+    ):
+        tree.write("pkg/kinds.py", changed)
+        assert tree.digest() != first, changed
+    tree.write("pkg/kinds.py", kinds)
+    assert tree.digest() == first
+
+
+def test_a_class_the_file_uses_directly_is_whole_with_its_bases(tree: _Tree) -> None:
+    """A class the file names is an input as a whole, and so are its bases (positional construction reads the fields of the bases)."""
+    tree.target = "from pkg.kinds import Child\n\nc = Child(1, 2)\n"
+    tree.write("pkg/__init__.py", "")
+    kinds = (
+        "from dataclasses import dataclass\n\n@dataclass\nclass Base:\n    a: int\n\n"
+        "@dataclass\nclass Child(Base):\n    b: int\n"
+    )
+    tree.write("pkg/kinds.py", kinds)
+    first = tree.digest()
+    tree.write("pkg/kinds.py", kinds.replace("a: int", "a: str"))
+    assert tree.digest() != first
+
+
+def test_module_facts_split_a_class_into_its_head_and_members() -> None:
+    """A plain class is split (head and one entry per member, a method assigning self attributes also under those names); a Protocol, an Enum and a class
+    with a metaclass keyword are read as a whole."""
+    facts = static_carry.module_facts(
+        "from typing import Protocol\nfrom enum import Enum\n\n"
+        "class Plain:\n    a: int\n    def reset(self) -> None:\n        self.b = 1\n\n"
+        "class P(Protocol):\n    a: int\n\nclass E(Enum):\n    A = 1\n\nclass M(metaclass=type):\n    a: int\n"
+    )
+    assert set(facts.classes) == {"Plain"}
+    assert set(facts.classes["Plain"].members) == {"a", "reset", "b"}
+
+
+def test_one_run_reads_each_module_and_expands_each_node_once(tree: _Tree, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Within one run every module is read once and every node expanded once, however many files reach them; a second run on the same tree with the facts
+    cache reads no module again."""
+    _chain_tree(tree, "")
+    staged = {
+        tree.root / f"t{i}.hy": "from pkg.kinds import make\n\nx = make().requirements[0].measure.ceiling\n"
+        for i in range(3)
+    }
+    env = Environment("fingerprint", (), places_of(tree.root))
+    read: list[str] = []
+    real = static_carry.module_facts
+    monkeypatch.setattr(static_carry, "module_facts", lambda text: read.append(text) or real(text))
+    expanded: list[object] = []
+    real_pieces = InputGraph._pieces
+    monkeypatch.setattr(InputGraph, "_pieces", lambda self, node: expanded.append(node) or real_pieces(self, node))
+    cache_dir = tmp_path / "facts-cache"
+    graph = InputGraph(tree.root, [tree.root], tree.root / "typings", env, staged, (), cache_dir=cache_dir)
+    first = [graph.inputs_of(path, "own") for path in staged]
+    graph.flush_cache()
+    assert read and len(read) == len(set(read))
+    assert len(expanded) == len(set(expanded))
+    read.clear()
+    again = InputGraph(tree.root, [tree.root], tree.root / "typings", env, staged, (), cache_dir=cache_dir)
+    assert [again.inputs_of(path, "own") for path in staged] == first
+    assert read == []
 
 
 def test_a_new_file_that_resolves_an_import_changes_the_inputs(tree: _Tree) -> None:
@@ -891,7 +1025,7 @@ def test_facts_disk_cache_matches_uncached_input_graph_and_persists(tree: _Tree,
     got1 = first.inputs_of(tree.root / "app.hy", "own-1")
     first.flush_cache()
     assert got1 == expected
-    assert (cache_dir / "carry-facts-v1.sqlite3").is_file()
+    assert (cache_dir / "carry-facts-v2.sqlite3").is_file()
 
     second = InputGraph(tree.root, [tree.root], tree.root / "typings", env, staged, (), cache_dir=cache_dir)
     got2 = second.inputs_of(tree.root / "app.hy", "own-1")
