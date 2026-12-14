@@ -170,8 +170,26 @@ impl Lost {
     /// The module of `rel` when its evidence has both sides and the change removed names from it.
     fn of(rel: &str, evidence: &Evidence) -> Option<Lost> {
         let (before, after) = (evidence.before.as_ref()?, evidence.after.as_ref()?);
-        let removed = removed_names(before, after);
+        let removed = Lost::removed(before, after);
         (!removed.is_empty()).then(|| Lost { module: Module::of(rel), removed })
+    }
+
+    /// The names the base's Hy file defines that the Hy file after the change does not (normalized).
+    fn removed(before: &FileFacts, after: &FileFacts) -> BTreeSet<String> {
+        let defined = |facts: &FileFacts| -> BTreeSet<String> {
+            let name = |form: &FormFact| match form {
+                FormFact::Def(defined) | FormFact::Decl(defined) => Some(defined.ident.name.clone()),
+                FormFact::Import(_) | FormFact::Require(_) | FormFact::Other { .. } => None,
+            };
+            facts.forms.iter().filter_map(name).collect()
+        };
+        let kept = defined(after);
+        defined(before).into_iter().filter(|name| !kept.contains(name)).collect()
+    }
+
+    /// Whether the line names the module (one of `needles`) together with one of the removed names.
+    fn names(&self, line: &str, needles: &[String]) -> bool {
+        needles.iter().any(|needle| line.contains(needle.as_str())) && self.removed.iter().any(|name| has_word(line, name) || has_word(line, &name.replace('_', "-")))
     }
 
     /// The spellings `<last>.<name>` of the removed names (a module taken as a name, then its attribute).
@@ -185,7 +203,7 @@ impl Lost {
         let (needles, attributes, package) = (self.module.needles(), self.attributes(), self.module.package());
         let (mut python, mut hy) = (BTreeSet::new(), BTreeSet::new());
         for hit in hits {
-            if names_removed(&hit.text, &needles, &self.removed) || attributes.iter().any(|a| hit.text.contains(a.as_str())) {
+            if self.names(&hit.text, &needles) || attributes.iter().any(|a| hit.text.contains(a.as_str())) {
                 let carrier = classify(hit, files, &needles);
                 scope.mentions.push(Mention { path: hit.path.clone(), line: hit.line, carrier, module: self.module.rel.clone(), text: hit.text.trim().chars().take(160).collect() });
             }
@@ -205,11 +223,6 @@ impl Lost {
             scope.unresolved.extend(std::mem::take(&mut file.unresolved).into_iter().map(|why| format!("{}: {}", path, why)));
         }
     }
-}
-
-/// Whether the line names the module (one needle) together with one of the removed names.
-fn names_removed(line: &str, needles: &[String], names: &BTreeSet<String>) -> bool {
-    needles.iter().any(|needle| line.contains(needle.as_str())) && names.iter().any(|name| has_word(line, name) || has_word(line, &name.replace('_', "-")))
 }
 
 /// The leftovers the bindings of a Hy file after the change show for the moved module and its removed names: bindings that still take a removed name from it,
@@ -264,17 +277,4 @@ pub(super) fn scope_of(head: &CommitTree, evidences: &[(&str, &Evidence)]) -> Re
         module.read_hits(&hits, &mut files, &mut scope);
     }
     Ok(scope)
-}
-
-/// The names the base's Hy file defines that the Hy file after the change does not (normalized).
-fn removed_names(before: &FileFacts, after: &FileFacts) -> BTreeSet<String> {
-    let defined = |facts: &FileFacts| -> BTreeSet<String> {
-        let name = |form: &FormFact| match form {
-            FormFact::Def(defined) | FormFact::Decl(defined) => Some(defined.ident.name.clone()),
-            FormFact::Import(_) | FormFact::Require(_) | FormFact::Other { .. } => None,
-        };
-        facts.forms.iter().filter_map(name).collect()
-    };
-    let kept = defined(after);
-    defined(before).into_iter().filter(|name| !kept.contains(name)).collect()
 }
