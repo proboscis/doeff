@@ -28,6 +28,7 @@ from doeff_effect_analyzer._handler_effects import (
     analyze_handler,
     check_coverage,
 )
+from doeff_effect_analyzer._port_builders import PortBuilder, table_digest, table_for
 from doeff_effect_analyzer._program_effects import (
     HandlerEffects,
     ProgramEffects,
@@ -38,7 +39,6 @@ from doeff_effect_analyzer._program_effects import (
     resolve_target,
     runs_where_performed,
 )
-from doeff_effect_analyzer._port_builders import PortBuilder, table_digest, table_for
 from doeff_effect_analyzer._read_summaries import open_session
 from doeff_effect_analyzer._result_cache import cached_result, importable_name
 

@@ -1,4 +1,4 @@
-"""The table of port-record builders a repo declares, and where the analysis finds it.
+"""The port-record builders table a repo declares in its pyproject.toml.
 
 A composition root builds a record of ports (``HostPorts(turn_desk=partial(turn_desk, sink), …)``) and
 the core calls a field of a record it was handed (``ports.turn_desk()`` / ``desk.hand(event)``).  The
@@ -67,6 +67,7 @@ def table_for(function: types.FunctionType) -> tuple[PortBuilder, ...]:
 
 
 def _table_above(directory: Path) -> tuple[PortBuilder, ...]:
+    """The table of the nearest pyproject.toml from ``directory`` up to the repo's root that has one."""
     for place in (directory, *directory.parents):
         candidate = place / "pyproject.toml"
         if candidate.is_file():

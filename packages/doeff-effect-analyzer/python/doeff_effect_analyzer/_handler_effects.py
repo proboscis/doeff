@@ -75,6 +75,7 @@ from doeff_effect_analyzer._chunk_build import (
     _region,
     _yielded_call_on,
 )
+from doeff_effect_analyzer._field_calls import ports_reader
 from doeff_effect_analyzer._program_effects import (
     _NO_BINDINGS,
     UNBOUND,
@@ -291,7 +292,7 @@ def _read_function(
     if isinstance(located, Unresolved):
         return _unread(label, located)
     root, scope, filename = located.node, located.scope, located.filename
-    reader = _Reader(_HANDLERS_TABLE.get())
+    reader = ports_reader(_HANDLERS_TABLE.get())
     read = _clauses_in(root, scope, filename, label, reader)
     if read.clauses:
         return HandlerEffects(label, read.clauses, read.unresolved, Basis.CLAUSES)
@@ -726,7 +727,7 @@ def _inline_handler(
             _scope_of(node, scope.module, parent=scope),
             filename,
             label,
-            _Reader(_HANDLERS_TABLE.get()),
+            ports_reader(_HANDLERS_TABLE.get()),
         )
     finally:
         _READING.reset(token)

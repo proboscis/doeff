@@ -104,6 +104,7 @@ from doeff_effect_analyzer._chunk_build import (
 from doeff_effect_analyzer._hy_expansion import _expansion
 
 if TYPE_CHECKING:
+    from doeff_effect_analyzer._field_calls import FieldCall
     from doeff_effect_analyzer._port_builders import PortBuilder
     from doeff_hy_bytecode_guard._definition_split import Definitions
 
@@ -3416,24 +3417,17 @@ def _read_install(
     from doeff_effect_analyzer import _handler_effects as handler_effects
 
     with handler_effects.handlers_reading(port_builders_table):
-        return _install_handlers(form, scope, filename, handler_effects)
-
-
-def _install_handlers(
-    form: _InstallForm, scope: _Scope, filename: str, handler_effects: Any
-) -> list[HandlerEffects]:
-    """The handlers of ``form``, read by the handler side."""
-    match form.kind:
-        case _InstallKind.STACK:
-            return handler_effects.stack_of(form.handlers, scope, filename)
-        case _InstallKind.RAW:
-            handler = _bound_handler(form.handlers, scope)
-            text = ast.unparse(handler)
-            line = getattr(handler, "lineno", 0)
-            label = text if len(text) <= _MAX_LABEL else f"inline handler at {filename}:{line}"
-            return [handler_effects.raw_handler_of(handler, scope, filename, label)]
-        case _InstallKind.VALUE:
-            return [handler_effects.element_of(form.handlers, scope, filename)]
+        match form.kind:
+            case _InstallKind.STACK:
+                return handler_effects.stack_of(form.handlers, scope, filename)
+            case _InstallKind.RAW:
+                handler = _bound_handler(form.handlers, scope)
+                text = ast.unparse(handler)
+                line = getattr(handler, "lineno", 0)
+                label = text if len(text) <= _MAX_LABEL else f"inline handler at {filename}:{line}"
+                return [handler_effects.raw_handler_of(handler, scope, filename, label)]
+            case _InstallKind.VALUE:
+                return [handler_effects.element_of(form.handlers, scope, filename)]
 
 
 def _bound_handler(handler: ast.expr, scope: _Scope) -> ast.expr:
@@ -3462,9 +3456,7 @@ class _Reader:
     """Reads function bodies into facts, once per function and bindings, and keeps the reports
     walked from them (``_walk``)."""
 
-    def __init__(self, port_builders: "tuple[PortBuilder, ...]" = ()) -> None:
-        # The port-builders table of the analysis this reader reads for (``_port_builders``).
-        self.port_builders = port_builders
+    def __init__(self) -> None:
         self._facts: dict[_ReadKey, _Facts] = {}
         # Local functions being read (a local function calling itself is read once).
         self._local_reads: set[_Identity] = set()
@@ -3475,6 +3467,16 @@ class _Reader:
         # facts another thread had placed but not yet read.
         self.lock = threading.RLock()
         self._mut_absent: HandlerEffects | None = None
+
+    def port_table(self) -> "tuple[PortBuilder, ...]":
+        """The port-builders table of the analysis this reader reads for: none for a plain reader
+        (``_field_calls.PortsReader`` holds one)."""
+        return ()
+
+    def port_field(self, call: ast.Call, scope: "_Scope") -> "FieldCall | None":
+        """``x.f(…)`` read as the call of the function the field holds in its record's builder:
+        none for a plain reader (``_field_calls.PortsReader`` reads it)."""
+        return None
 
     def absent_receiver(self) -> HandlerEffects:
         """The ``:absent`` receiver this reader's binds are read under, read once per reader.
@@ -3668,7 +3670,7 @@ class _Reader:
             return
         form = _install_form(call, scope)
         if form is not None:
-            handlers = _read_install(form, scope, filename, self.port_builders)
+            handlers = _read_install(form, scope, filename, self.port_table())
             self._handled(handlers, form.body, scope, filename, facts, location)
             return
         block = _do_block(call, scope)
@@ -3696,9 +3698,7 @@ class _Reader:
             # A parameter left at its default None (``_defaulted``): the call raises TypeError
             # where it runs and performs nothing — the body calls it only on a path where it is set.
             pass
-        elif target is UNBOUND and (
-            field := field_call(call, scope, self.port_builders)
-        ) is not None:
+        elif target is UNBOUND and (field := self.port_field(call, scope)) is not None:
             # ``x.f(…)`` of a record whose type's builder the repo declares (``_port_builders``):
             # the call of the function the field holds there.
             self._program_call(
@@ -4371,7 +4371,7 @@ def analyze_program(
     bound = bindings_for(function, positional=positional, keywords={**keywords, **(bindings or {})})
     table = table_for(function) if port_builders is None else port_builders
     return _report(
-        _Reader(table),
+        ports_reader(table),
         function,
         bound,
         label=str(target) if isinstance(target, str) else qualified_name(function),
@@ -4516,5 +4516,5 @@ def _walk(
 
 
 # Imported last: ``_field_calls`` reads this module's names (the reader asks it about ``x.f(…)``).
-from doeff_effect_analyzer._field_calls import field_call  # noqa: E402
+from doeff_effect_analyzer._field_calls import ports_reader  # noqa: E402
 from doeff_effect_analyzer._port_builders import table_for  # noqa: E402

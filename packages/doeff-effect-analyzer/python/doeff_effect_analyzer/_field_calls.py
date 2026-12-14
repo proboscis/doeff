@@ -31,17 +31,39 @@ from doeff_effect_analyzer._program_effects import (
     _is_effect_class,
     _locate,
     _mangle,
+    _Reader,
     _Scope,
     _WrittenArgument,
 )
 
 
+class PortsReader(_Reader):
+    """A reader that reads for an analysis with a port-builders table."""
+
+    def __init__(self, table: tuple[PortBuilder, ...]) -> None:
+        """A reader for an analysis whose port-builders table is ``table``."""
+        super().__init__()
+        self._table = table
+
+    def port_table(self) -> tuple[PortBuilder, ...]:
+        """The table the analysis was given."""
+        return self._table
+
+    def port_field(self, call: ast.Call, scope: _Scope) -> "FieldCall | None":
+        """The call of the function the field ``call`` names holds, when the table says."""
+        return field_call(call, scope, self._table)
+
+
+def ports_reader(table: tuple[PortBuilder, ...]) -> _Reader:
+    """The reader for an analysis with ``table``."""
+    return PortsReader(table)
+
 
 @dataclass(frozen=True)
 class FieldCall:
     """``x.f(c…)`` read as the call of the function the field holds, written with the arguments the
-    builder applied first (names bound in ``scope`` to what the builder's body gives them) and then
-    the caller's ``c…``, in the caller's scope extended with those names."""
+    builder applied first (names bound in ``scope`` to what the builder's body gives them) followed
+    by the caller's ``c…``, in the caller's scope extended with those names."""
 
     target: Imported
     function: types.FunctionType
