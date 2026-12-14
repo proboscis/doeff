@@ -138,7 +138,7 @@ fn walk(source: &str, form: &Form, out: &mut Reads) {
     }
 }
 
-/// The forms of an f-string's replacement fields (`f"{(f x)} {p:.2f} {q !r}"` → `(f x)`, `p`, `q`), read with the same reader the bare-call rule uses; a plain
+/// The forms of an f-string's replacement fields (`f"{(f x)} {p:.2f} {q !r}"` → `(f x)`, `p`, `q`), read with the same reader the bare-call rule uses. A plain
 /// string and an escaped `{{…}}` have none.
 fn format_fields(source: &str, form: &Form) -> Vec<Form> {
     let Node::Str { kind: StrKind::Format | StrKind::FormatBracket, body } = &form.node else { return Vec::new() };
@@ -156,6 +156,7 @@ enum Suffix {
 }
 
 impl Suffix {
+    /// The suffix written after the first character of a symbol: a `:` starts a format spec, a trailing `!r`, `!s` or `!a` is a conversion.
     fn of(symbol: &str) -> Suffix {
         if let Some((at, _)) = symbol.char_indices().skip(1).find(|(_, c)| *c == ':') {
             return Suffix::Spec(at);
