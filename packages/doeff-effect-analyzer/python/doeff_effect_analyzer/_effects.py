@@ -109,42 +109,68 @@ class FoldCarried:
         )
 
 
-@dataclass(frozen=True)
+#: The fold a ``CheckCoverage`` takes when none is given: every carried Program runs elsewhere.
+_FOLD_NONE = FoldCarried()
+
+
+@dataclass(frozen=True, init=False)
 class CheckCoverage(EffectBase[Coverage]):
     """Whether ``env`` (outermost first) and the handlers ``program`` installs itself answer every
     effect it performs: ``yield CheckCoverage(report)`` → ``Coverage`` (``complete`` = no gap, every
     handler on the way read and every place followed).
 
-    ``program`` = a ``ProgramEffects`` read before (``AnalyzeProgram``), or a Program function /
-    ``functools.partial`` / ``"module:attr"`` read here with ``bindings`` — only this form can be
-    kept by the result cache (a ``ProgramEffects`` names its Program by a label only).  ``env`` =
-    handlers read before (``AnalyzeHandler`` / ``AnalyzeEnv``).  ``fold`` = the carried Programs
+    ``program`` = a ``ProgramEffects`` read before, or an ``AnalyzeProgram`` read here (its
+    ``bindings`` and ``port_builders`` go with it) — only this form can be kept by the result cache
+    (a ``ProgramEffects`` names its Program by a label only).  A Program function /
+    ``functools.partial`` / ``"module:attr"``, with the keyword ``bindings``, is the same as
+    ``AnalyzeProgram(program, bindings=bindings)``; ``bindings`` with a Program read before or an
+    ``AnalyzeProgram`` is refused (``TypeError`` — they would bind nothing, or bind twice).  ``env``
+    = handlers read before (``AnalyzeHandler`` / ``AnalyzeEnv``).  ``fold`` = the carried Programs
     counted where they are performed.  ``supplied`` = declarations for handlers that cannot be read:
     such a handler is read from its declaration where it is placed, and is not named in
-    ``unknown_handlers``.  ``port_builders`` = as ``AnalyzeProgram.port_builders``, for a Program
-    read here."""
+    ``unknown_handlers``."""
 
-    program: ProgramEffects | Callable[..., object] | str
-    env: tuple[HandlerEffects, ...] = ()
-    #: ``program``'s keyword arguments when it is read here — as ``AnalyzeProgram.bindings``.
-    bindings: Mapping[str, object] | None = None
-    fold: FoldCarried = FoldCarried()
-    supplied: tuple[SuppliedDeclaration, ...] = ()
-    port_builders: tuple[PortBuilder, ...] | None = None
+    program: ProgramEffects | AnalyzeProgram
+    env: tuple[HandlerEffects, ...]
+    fold: FoldCarried
+    supplied: tuple[SuppliedDeclaration, ...]
 
-    def __post_init__(self) -> None:
-        """Refuse bindings or a port-builders table for a Program read before: they would bind or
-        read nothing, silently."""
-        if isinstance(self.program, ProgramEffects) and self.bindings is not None:
+    def __init__(
+        self,
+        program: ProgramEffects | AnalyzeProgram | Callable[..., object] | str,
+        env: tuple[HandlerEffects, ...] = (),
+        bindings: Mapping[str, object] | None = None,
+        fold: FoldCarried = _FOLD_NONE,
+        supplied: tuple[SuppliedDeclaration, ...] = (),
+    ) -> None:
+        """Hold the Program to check as one of the two kinds (read before / read here)."""
+        object.__setattr__(self, "program", _coverage_target(program, bindings))
+        object.__setattr__(self, "env", env)
+        object.__setattr__(self, "fold", fold)
+        object.__setattr__(self, "supplied", supplied)
+
+
+def _coverage_target(
+    program: ProgramEffects | AnalyzeProgram | Callable[..., object] | str,
+    bindings: Mapping[str, object] | None,
+) -> ProgramEffects | AnalyzeProgram:
+    """The Program a ``CheckCoverage`` checks: a report or an ``AnalyzeProgram`` as given (without
+    ``bindings``), any other target as ``AnalyzeProgram(program, bindings=bindings)``."""
+    match program:
+        case ProgramEffects() if bindings is not None:
             raise TypeError(
                 "CheckCoverage: bindings bind a Program function read here; "
-                f"{self.program.target} was read already"
+                f"{program.target} was read already"
             )
-        if isinstance(self.program, ProgramEffects) and self.port_builders is not None:
+        case AnalyzeProgram() if bindings is not None:
             raise TypeError(
-                "CheckCoverage: port_builders are read with a Program function read here; "
-                f"{self.program.target} was read already"
+                "CheckCoverage: bindings of an AnalyzeProgram are its own; "
+                f"pass them to AnalyzeProgram({program.target!r})"
             )
+        case ProgramEffects() | AnalyzeProgram():
+            return program
+        case _:
+            return AnalyzeProgram(program, bindings=bindings)
 
 
 #: What a target that cannot be analyzed raises (a name that does not import or resolve, a value that
@@ -197,23 +223,34 @@ def effect_analysis(*, result_cache: bool = False) -> ProgramHandler:
 
 
 def _coverage(effect: CheckCoverage, *, result_cache: bool) -> Coverage:
-    """A coverage check, from the result cache when asked for and its arguments can be named."""
+    """A coverage check, by the kind of its Program: one read before is run through the env; one read
+    here is read first (from the result cache when asked for)."""
+    match effect.program:
+        case ProgramEffects() as report:
+            return check_coverage(report, effect.env, include=effect.fold, supplied=effect.supplied)
+        case AnalyzeProgram() as asked:
+            return _coverage_read_here(asked, effect, result_cache=result_cache)
+        case _:
+            assert_never(effect.program)
 
-    if isinstance(effect.program, ProgramEffects):
-        return check_coverage(
-            effect.program, effect.env, include=effect.fold, supplied=effect.supplied
-        )
-    target = resolve_target(effect.program) if isinstance(effect.program, str) else effect.program
-    table = _table_of(target) if effect.port_builders is None else effect.port_builders
+
+def _coverage_read_here(
+    asked: AnalyzeProgram, effect: CheckCoverage, *, result_cache: bool
+) -> Coverage:
+    """Read the Program ``asked`` names, with its table (the one found for it when left out), and run
+    its effects through the env — the answer kept by the result cache when asked for and ``asked``'s
+    target and bindings can be named."""
+    target = resolve_target(asked.target) if isinstance(asked.target, str) else asked.target
+    table = _table_of(target) if asked.port_builders is None else asked.port_builders
 
     def compute() -> Coverage:
         """Read the Program and run its effects through the env."""
-        report = analyze_program(effect.program, bindings=effect.bindings, port_builders=table)
+        report = analyze_program(asked.target, bindings=asked.bindings, port_builders=table)
         return check_coverage(report, effect.env, include=effect.fold, supplied=effect.supplied)
 
     if not result_cache or effect.env:
         return compute()
-    bound = dict(effect.bindings or {})
+    bound = dict(asked.bindings or {})
     digest = table_digest(table)
     return cached_result(
         _identity(target, bound, effect.fold, effect.supplied, digest),

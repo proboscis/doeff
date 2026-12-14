@@ -49,10 +49,10 @@ run(effect_analysis()(board_is_covered()))
 
 | Effect | Answer |
 |---|---|
-| `AnalyzeProgram(target, bindings=None)` | `ProgramEffects` — what a Program function performs |
+| `AnalyzeProgram(target, bindings=None, port_builders=None)` | `ProgramEffects` — what a Program function performs (`port_builders` = the builders of the port records whose fields it calls; None = the `[tool.doeff-effect-analyzer.port-builders]` table of the nearest pyproject.toml) |
 | `AnalyzeHandler(target, name=None)` | `HandlerEffects` — what a handler answers and its clauses perform |
 | `AnalyzeEnv(builder, bindings=None)` | `tuple[HandlerEffects, ...]` — an env builder's handlers, outermost first |
-| `CheckCoverage(program, env=(), bindings=None, fold=FoldCarried(), supplied=())` | `Coverage` — the gaps, the handlers that could not be read and the places not followed |
+| `CheckCoverage(program, env=(), bindings=None, fold=FoldCarried(), supplied=())` | `Coverage` — the gaps, the handlers that could not be read and the places not followed (`program` = a `ProgramEffects` read before or an `AnalyzeProgram` read here; a function or `"module:attr"` with `bindings` is `AnalyzeProgram(program, bindings=bindings)`) |
 
 `effect_analysis(result_cache=True)` keeps a `CheckCoverage` answer of a Program
 function read there on disk, reused while every module file it depends on has

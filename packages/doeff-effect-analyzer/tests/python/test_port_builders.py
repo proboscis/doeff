@@ -555,7 +555,9 @@ def test_the_effects_take_the_table_and_find_it_when_left_out(pkg: str, cache_di
         assert left_out.unresolved == (), result_cache
         assert {g.effect.__name__ for g in left_out.gaps} == {"Ask", "Handed"}, result_cache
         explicit = run(
-            effect_analysis(result_cache=result_cache)(CheckCoverage(core.asks_desk, port_builders=alt))
+            effect_analysis(result_cache=result_cache)(
+                CheckCoverage(AnalyzeProgram(core.asks_desk, port_builders=alt))
+            )
         )
         assert {g.effect.__name__ for g in explicit.gaps} == {"Ask", "AltHanded"}, result_cache
 
@@ -667,37 +669,52 @@ def test_a_changed_table_is_read_again_by_both_caches(
 
 
 def test_the_read_summaries_are_kept_per_table(pkg: str, cache_dir: Path) -> None:
-    from doeff_effect_analyzer._port_builders import table_digest
-
-    first = rs.open_session(table_digest(table_of(pkg)))
-    second = rs.open_session(table_digest(table_of(pkg, ALT_TABLE)))
-    assert first is not None and second is not None
-    assert first.root != second.root
-    assert rs.open_session(table_digest(table_of(pkg))).root == first.root
+    """With the whole-check answers dropped before each check, a check under one table is answered
+    from the reads kept under that table only: the two tables, given in turn, keep their own gaps
+    (a summary kept under the other table would bring its field's effect)."""
+    core = importlib.import_module(f"{pkg}.core")
+    tables = (
+        (table_of(pkg), {"Handed", "Ran", "Guarded"}),
+        (table_of(pkg, ALT_TABLE), {"AltHanded", "Ran", "Guarded"}),
+    )
+    for _round in range(2):
+        for table, expected in tables:
+            forget_answers(cache_dir)
+            asked = CheckCoverage(
+                AnalyzeProgram(core.uses_ports, port_builders=table),
+                fold=FoldCarried(declared=True),
+            )
+            assert gap_names(run(effect_analysis(result_cache=True)(asked))) == expected
 
 
 def test_a_changed_builder_file_is_read_again_by_both_caches(
     cache_dir: Path, pkg: str, reads: Reads
 ) -> None:
-    cached_check(pkg)
+    assert gap_names(cached_check(pkg)) == {"Handed", "Ran", "Guarded"}
     reads.restart()
-    cached_check(pkg)
+    assert gap_names(cached_check(pkg)) == {"Handed", "Ran", "Guarded"}
     assert reads["core.uses_ports"] == 0
 
+    # The builder now puts another function in the field the core calls.
     entry = Path(importlib.import_module(f"{pkg}.entry").__file__)
-    entry.write_text(entry.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8")
+    source = entry.read_text(encoding="utf-8")
+    built = "hand=partial(hand_to, bus), guard=guarded)"
+    entry.write_text(
+        source.replace(built, "hand=partial(alt_hand_to, bus), guard=guarded)"), encoding="utf-8"
+    )
 
-    # The result cache: the builder's file is among the answer's files.
+    # The result cache: the builder's file is among the answer's files, so the answer follows it.
     reads.restart()
-    cached_check(pkg)
+    assert gap_names(cached_check(pkg)) == {"AltHanded", "Ran", "Guarded"}
     assert reads["core.uses_ports"] >= 1
     assert rs.last_tally() is not None
 
     # The read summaries: the read of the core function took the builder's source, so it is read
-    # again when only that file changed (not restored from the summary kept before the change).
-    entry.write_text(entry.read_text(encoding="utf-8") + "\n# changed again\n", encoding="utf-8")
+    # again when only that file changed (not restored from the summary kept before the change).  It
+    # holds the first function again, in a file unlike both before it.
+    entry.write_text(source + "\n# changed again\n", encoding="utf-8")
     forget_answers(cache_dir)
     reads.restart()
-    cached_check(pkg)
+    assert gap_names(cached_check(pkg)) == {"Handed", "Ran", "Guarded"}
     assert reads["core.uses_ports"] >= 1
     assert rs.last_tally().restored > 0  # the reads that do not take the builder are restored
