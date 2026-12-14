@@ -39,10 +39,18 @@ const USER: &str = "(import scripts.tool [step-1 keep-me])\n(defn use-it [] (ste
 
 /// A repo whose base has the module and whose head removes all of its names but one; with `common` lines that name only the package word.
 fn repo(root: &Path, common: usize) -> (String, String) {
+    repo_of(root, 40, common, &[])
+}
+
+/// The repo of `repo` with a module of `names` step names and the extra files `more` (path, text) in the base.
+fn repo_of(root: &Path, names: usize, common: usize, more: &[(&str, &str)]) -> (String, String) {
     git(root, &["init", "-q", "-b", "main"]);
     git(root, &["config", "user.email", "t@example.com"]);
     git(root, &["config", "user.name", "t"]);
-    write(root, "scripts/tool.hy", &tool(40));
+    write(root, "scripts/tool.hy", &tool(names));
+    for (rel, text) in more {
+        write(root, rel, text);
+    }
     write(root, "scripts/user.hy", USER);
     write(root, "notes/mentions.txt", MENTIONS);
     if common > 0 {
@@ -60,13 +68,9 @@ fn repo(root: &Path, common: usize) -> (String, String) {
 }
 
 /// One run of the gate binary, killed at the limit: its stdout as JSON, or Err with how long it ran when it did not end within the limit.
-fn run(root: &Path, args: &[&str], path: Option<&str>) -> Result<Value, Duration> {
+fn run(root: &Path, args: &[&str]) -> Result<Value, Duration> {
     let started = Instant::now();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_doeff-design-gate"));
-    if let Some(path) = path {
-        command.env("PATH", path);
-    }
-    let mut child = command
+    let mut child = Command::new(env!("CARGO_BIN_EXE_doeff-design-gate"))
         .args(args)
         .current_dir(root)
         .stdout(Stdio::piped())
@@ -95,16 +99,11 @@ fn run(root: &Path, args: &[&str], path: Option<&str>) -> Result<Value, Duration
 
 /// The three runs of a review over the change of the repo at `root` (the same words as the review's caller), each within the limit.
 fn three_runs(root: &Path, base: &str, head: &str) -> [Value; 3] {
-    three_runs_on(root, base, head, None)
-}
-
-/// The three runs with `PATH` = `path` when given.
-fn three_runs_on(root: &Path, base: &str, head: &str, path: Option<&str>) -> [Value; 3] {
     let root_arg = root.to_str().unwrap();
     let gate = ["--base", base, "--repo", root_arg, "--head", head, "--format", "json", "--classify-trigger", "--undeclared", "--paths", "scripts/tool.hy"];
     let forward = ["cohesion", "--repo", root_arg, "--base", base, "--head", head, "--include-meso", "--include-evidence", "--paths", "scripts/tool.hy"];
     let reverse = ["cohesion", "--repo", root_arg, "--base", head, "--head", base, "--paths", "scripts/tool.hy"];
-    [&gate[..], &forward[..], &reverse[..]].map(|args| run(root, args, path).unwrap_or_else(|ran| panic!("{:?} ran {:?}, past the limit of {:?}", args[0], ran, LIMIT)))
+    [&gate[..], &forward[..], &reverse[..]].map(|args| run(root, args).unwrap_or_else(|ran| panic!("{:?} ran {:?}, past the limit of {:?}", args[0], ran, LIMIT)))
 }
 
 #[test]
@@ -136,70 +135,64 @@ fn a_removed_name_with_regular_expression_signs_is_looked_for_as_written() {
     assert_eq!(leftovers, ["scripts/user.hy"], "{}", scope);
 }
 
-/// A `git` first on `PATH` that writes the words of each `git grep` to `log` and runs the git of the given `PATH`: the `PATH` to give.
-fn logging_git(dir: &Path, log: &Path) -> String {
-    let path = std::env::var("PATH").unwrap();
-    let real = String::from_utf8(Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap().trim().to_string();
-    let script = format!("#!/bin/sh\nif [ \"$1\" = grep ]; then printf '%s\\n' \"$*\" >> '{}'; fi\nexec '{}' \"$@\"\n", log.display(), real);
-    let bin = dir.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(bin.join("git"), script).unwrap();
-    let mut permissions = std::fs::metadata(bin.join("git")).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(bin.join("git"), permissions).unwrap();
-    format!("{}:{}", bin.display(), path)
+/// The `path:line` of each mention of the forward run's scope, and the path of each leftover.
+fn mentions_and_leftovers(forward: &Value) -> (Vec<(String, u64)>, Vec<String>) {
+    let scope = &forward["scope"];
+    let mentions = scope["mentions"].as_array().unwrap().iter().map(|m| (m["path"].as_str().unwrap().to_string(), m["line"].as_u64().unwrap())).collect();
+    let leftovers = scope["leftovers"].as_array().unwrap().iter().map(|l| l["path"].as_str().unwrap().to_string()).collect();
+    (mentions, leftovers)
 }
 
+/// Pins that many removed names, repeated spellings and a common package word still end within the limit with the scope of the tree.
 #[test]
-fn the_three_runs_read_the_tree_with_one_git_grep_of_one_pattern_of_the_needles_each_once() {
+fn many_removed_names_with_repeated_spellings_and_a_common_package_word_end_within_the_limit_with_the_mentions_and_leftovers_of_the_tree() {
     let dir = tempfile::tempdir().unwrap();
-    let (base, head) = repo(dir.path(), 0);
-    let tools = tempfile::tempdir().unwrap();
-    let log = tools.path().join("grep.log");
-    three_runs_on(dir.path(), &base, &head, Some(&logging_git(tools.path(), &log)));
-    let calls: Vec<String> = std::fs::read_to_string(&log).unwrap().lines().map(str::to_string).collect();
-    assert_eq!(calls.len(), 1, "one git grep over the three runs: {:?}", calls);
-    let words: Vec<&str> = calls[0].split(' ').collect();
-    assert_eq!(words.iter().filter(|w| **w == "-e").count(), 1, "{}", calls[0]);
-    assert!(words.contains(&"-E") && !words.contains(&"-F"), "{}", calls[0]);
-    let pattern = words[words.iter().position(|w| *w == "-e").unwrap() + 1];
-    let needles: Vec<&str> = pattern.split('|').collect();
-    let mut once = needles.clone();
-    once.sort();
-    once.dedup();
-    assert_eq!(once.len(), needles.len(), "each needle once: {}", pattern);
-    assert!(needles.contains(&r"tool\.ready\?") && needles.contains(&"scripts"), "{}", pattern);
+    // 300 removed names (ready?, add+ and all* spelled the same with `_` and `-`, so their needles repeat), the package word on 120,000 lines, and
+    // mentions and an importer of names far down the module.
+    let many = "scripts.tool.step_299 is gone, and scripts.tool.step_7 with it\ntool.step-150 moved\nscripts.tool.keep_me stays\n";
+    let importer = "(import scripts.tool [step-299])\n";
+    let (base, head) = repo_of(dir.path(), 300, 60_000, &[("notes/many.txt", many), ("scripts/user2.hy", importer)]);
+    let [_, forward, _] = three_runs(dir.path(), &base, &head);
+    let (mentions, leftovers) = mentions_and_leftovers(&forward);
+    let expected = [
+        ("notes/many.txt", 1),
+        ("notes/many.txt", 2),
+        ("notes/mentions.txt", 1),
+        ("notes/mentions.txt", 2),
+        ("notes/mentions.txt", 3),
+        ("scripts/user.hy", 1),
+        ("scripts/user2.hy", 1),
+    ];
+    assert_eq!(mentions, expected.map(|(path, line)| (path.to_string(), line)), "{}", forward["scope"]);
+    assert_eq!(leftovers, ["scripts/user.hy", "scripts/user2.hy"], "{}", forward["scope"]);
 }
 
+/// Pins that no removed name gives an empty scope and that an unreadable tree fails the run with its reason.
 #[test]
-fn a_change_that_removes_no_name_starts_no_git_grep_and_a_failed_git_grep_fails_the_run() {
+fn a_change_that_removes_no_name_has_an_empty_scope_and_a_tree_that_cannot_be_read_fails_the_run() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (base, _) = repo(root, 0);
-    let tools = tempfile::tempdir().unwrap();
-    let log = tools.path().join("grep.log");
-    let path = logging_git(tools.path(), &log);
-    let forward = |head: &str, path: &str| {
+    let (base, head) = repo(root, 0);
+    let forward = |head: &str| {
         Command::new(env!("CARGO_BIN_EXE_doeff-design-gate"))
-            .env("PATH", path)
             .args(["cohesion", "--repo", root.to_str().unwrap(), "--base", &base, "--head", head, "--include-evidence", "--paths", "scripts/tool.hy"])
             .output()
             .unwrap()
     };
-    // The base against itself removes no name: no needle, no git grep.
-    let same = forward(&base, &path);
+    // The base against itself removes no name: the run succeeds with a scope that names nothing.
+    let same = forward(&base);
     assert!(same.status.success(), "{}", String::from_utf8_lossy(&same.stderr));
-    assert!(!log.exists(), "{:?}", std::fs::read_to_string(&log));
-    // A git grep that fails makes the run fail with its reason, not an empty scope.
-    let failing = tools.path().join("failing");
-    std::fs::create_dir_all(failing.join("bin")).unwrap();
-    let real = String::from_utf8(Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap().trim().to_string();
-    std::fs::write(failing.join("bin/git"), format!("#!/bin/sh\nif [ \"$1\" = grep ]; then echo broken >&2; exit 2; fi\nexec '{}' \"$@\"\n", real)).unwrap();
-    let mut permissions = std::fs::metadata(failing.join("bin/git")).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(failing.join("bin/git"), permissions).unwrap();
-    let head = git(root, &["rev-parse", "HEAD"]);
-    let broken = forward(&head, &format!("{}:{}", failing.join("bin").display(), std::env::var("PATH").unwrap()));
+    let scope = serde_json::from_slice::<Value>(&same.stdout).unwrap()["scope"].clone();
+    assert_eq!((&scope["mentions"], &scope["leftovers"], &scope["unresolved"]), (&Value::Array(vec![]), &Value::Array(vec![]), &Value::Array(vec![])), "{}", scope);
+    // A file of the tree after the change that cannot be read (its object damaged) fails the run with git's reason, never an empty scope.
+    let blob = git(root, &["rev-parse", &format!("{}:notes/mentions.txt", head)]);
+    let object = root.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+    let mut permissions = std::fs::metadata(&object).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o644);
+    std::fs::set_permissions(&object, permissions).unwrap();
+    std::fs::write(&object, b"not a git object").unwrap();
+    let broken = forward(&head);
     assert_eq!(broken.status.code(), Some(2), "{}", String::from_utf8_lossy(&broken.stdout));
-    assert!(String::from_utf8_lossy(&broken.stderr).contains("git grep failed: broken"), "{}", String::from_utf8_lossy(&broken.stderr));
+    assert!(serde_json::from_slice::<Value>(&broken.stdout).is_err(), "{}", String::from_utf8_lossy(&broken.stdout));
+    assert!(String::from_utf8_lossy(&broken.stderr).contains(&blob), "{}", String::from_utf8_lossy(&broken.stderr));
 }

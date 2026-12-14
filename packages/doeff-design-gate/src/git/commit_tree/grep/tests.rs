@@ -1,9 +1,10 @@
-//! The bounds of `grep_lines`: the needles as one alternation without repeats or empty needles, no git without a needle, a failed git as an error.
+//! The bounds of `grep_lines`: each needle matched as written whatever its signs, a line hit once however many needles it holds, an empty needle holding
+//! nothing, no git without a needle, a failed git as an error.
 
 use std::path::Path;
 use std::process::Command;
 
-use super::{alternation, grep_lines};
+use super::grep_lines;
 use crate::git::BaseTree;
 
 /// Runs one git command in `dir`, failing the test when git exits non-zero.
@@ -37,11 +38,20 @@ fn hits(text: &str, needles: &[&str]) -> Result<Vec<String>, String> {
     grep_lines(&base.as_commit(), &words(needles)).map(|hits| hits.iter().map(|h| format!("{}:{}", h.path, h.line)).collect())
 }
 
-/// Pins that `alternation` writes each needle once as an escaped literal, leaving out the empty one.
+/// Pins that a needle with any sign of a regular expression holds only the lines that hold it as written (not the lines its signs would match as an
+/// expression), that a needle given twice hits its line once, and that an empty needle among them does not hit every line.
 #[test]
-fn the_needles_are_one_alternation_of_literals_each_once_without_the_empty_one() {
-    assert_eq!(alternation(&words(&["a.b", "", "a.b", "x?+*()[]{}|^$\\", "a-b"])), r"a\.b|x\?\+\*\(\)\[\]\{\}\|\^\$\\|a-b");
-    assert_eq!(alternation(&words(&["", ""])), "");
+fn every_sign_of_a_needle_is_matched_as_written_and_a_repeated_or_empty_needle_adds_no_hit() {
+    let as_written = ["a.b", "c+", "d*e", "f?g", "(h)", "[ij]", "k{2}", "l|m", "^n", "o$", r"p\q"];
+    // Each line below holds no needle as written but is matched by one of them read as an expression (`a.b` by aXb, `d*e` by dde, `^n` by n, …).
+    let as_expression = ["aXb", "cc", "dde", "g", "h", "i", "kk", "m", "n", "o", "pq"];
+    let text: String = as_written.iter().chain(&as_expression).map(|line| format!("{}\n", line)).collect();
+    let mut needles = vec!["", "a.b"];
+    needles.extend(as_written);
+    needles.push("");
+    let expected: Vec<String> = (1..=as_written.len()).map(|line| format!("notes.txt:{}", line)).collect();
+    assert_eq!(hits(&text, &needles).unwrap(), expected);
+    assert_eq!(hits(&text, &["", ""]).unwrap(), Vec::<String>::new());
 }
 
 /// Pins that a line holding a needle as written is a hit.
