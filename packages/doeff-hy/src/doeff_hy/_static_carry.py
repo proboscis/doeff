@@ -2291,7 +2291,7 @@ class InputGraph:
             yield from self._surface(path, node.resolution, facts, statement, None, _REFERENCE)
 
     def _used_class_pieces(self, path: str, node: _Node, facts: ParsedFacts, parts: ClassParts) -> Iterator[_Piece]:
-        """A split class the file uses gives its head, its bases as used and the members a construction reads, and offers the other members."""
+        """A split class the file uses gives its head, its bases as used and its construction members (fields, class values, __init__, __new__) while offering the rest."""
         assert node.name is not None
         bases = dict.fromkeys(parts.bases, _USED)
         yield from self._surface(path, node.resolution, facts, parts.head, node.name, _USED, bases)
