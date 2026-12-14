@@ -232,11 +232,15 @@ impl Module {
         if n == 1 { self.variants(0) } else { self.variants(n - 2) }
     }
 
-    /// Whether the Hy line (`norm` = the line with `-` read as `_`) may be an importer of the module: it has the parent package's name (the module's own name at the
-    /// top) as a whole word.
-    fn may_import(&self, norm: &str) -> bool {
+    /// The word the Hy files that may import the module carry: the parent package's name (the module's own name at the top).
+    fn importer_word(&self) -> &str {
         let n = self.segments.len();
-        Self::has_word(norm, &self.segments[if n == 1 { 0 } else { n - 2 }])
+        &self.segments[if n == 1 { 0 } else { n - 2 }]
+    }
+
+    /// Whether the Hy line (`norm` = the line with `-` read as `_`) may be an importer of the module: it has `importer_word` as a whole word.
+    fn may_import(&self, norm: &str) -> bool {
+        Self::has_word(norm, self.importer_word())
     }
 
     /// Whether `c` goes on a Hy name (letters, digits, `-` and `_`).
@@ -368,44 +372,100 @@ impl NameIndex {
     }
 }
 
-/// The needles of all the moved modules, found in a line by one pass over it (each module's own list would be searched for in every line).
-struct NeedleScan {
-    automaton: AhoCorasick,
-    /// For each needle (as the automaton numbers them), the readings that have it.
-    owners: Vec<Vec<usize>>,
+/// What finding a string in a line shows of a moved module.
+#[derive(Clone, Copy, PartialEq)]
+enum Mark {
+    Needle,
+    Head,
+    Importer,
 }
 
-impl NeedleScan {
-    /// The scan for the needles of `readings`.
-    fn of(readings: &[Reading]) -> Result<NeedleScan, String> {
+/// What a line shows of a moved module before its reading looks at the line closely.
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    /// The line holds one of the module's needles.
+    needle: bool,
+    /// The line holds `<last>.`, the head of an attribute of the module.
+    head: bool,
+    /// The (normalized) line holds the word the module's importers carry, as a substring.
+    importer: bool,
+}
+
+impl Seen {
+    fn mark(&mut self, mark: Mark) {
+        match mark {
+            Mark::Needle => self.needle = true,
+            Mark::Head => self.head = true,
+            Mark::Importer => self.importer = true,
+        }
+    }
+}
+
+/// Strings found in a line by one pass, each with the readings that look for it.
+struct Finder {
+    automaton: AhoCorasick,
+    /// For each string (as the automaton numbers them), the readings that have it and what finding it shows of them.
+    owners: Vec<Vec<(usize, Mark)>>,
+}
+
+impl Finder {
+    /// The finder of the strings `wanted` (a reading, the string, what finding it sets).
+    fn of(wanted: Vec<(usize, &str, Mark)>) -> Result<Finder, String> {
         let mut ids: HashMap<&str, usize> = HashMap::new();
-        let mut owners: Vec<Vec<usize>> = Vec::new();
-        for (at, reading) in readings.iter().enumerate() {
-            for needle in &reading.needles {
-                let id = *ids.entry(needle.as_str()).or_insert_with(|| {
-                    owners.push(Vec::new());
-                    owners.len() - 1
-                });
-                if !owners[id].contains(&at) {
-                    owners[id].push(at);
-                }
+        let mut owners: Vec<Vec<(usize, Mark)>> = Vec::new();
+        for (reading, string, mark) in wanted {
+            let id = *ids.entry(string).or_insert_with(|| {
+                owners.push(Vec::new());
+                owners.len() - 1
+            });
+            if !owners[id].contains(&(reading, mark)) {
+                owners[id].push((reading, mark));
             }
         }
         let mut patterns: Vec<&str> = vec![""; ids.len()];
-        for (needle, id) in &ids {
-            patterns[*id] = needle;
+        for (string, id) in &ids {
+            patterns[*id] = string;
         }
-        let automaton = AhoCorasick::new(patterns).map_err(|e| format!("cannot build the needle scan: {}", e))?;
-        Ok(NeedleScan { automaton, owners })
+        let automaton = AhoCorasick::new(patterns).map_err(|e| format!("cannot build the line scan: {}", e))?;
+        Ok(Finder { automaton, owners })
     }
 
-    /// Sets `held[r]` to whether `line` holds one of the needles of reading `r` (every needle a match may overlap another is found).
-    fn hold(&self, line: &str, held: &mut [bool]) {
-        held.fill(false);
+    /// Marks in `seen` what every string found in `line` shows (all the matches are found, those that overlap another too).
+    fn find(&self, line: &str, seen: &mut [Seen]) {
         for found in self.automaton.find_overlapping_iter(line) {
-            for reading in &self.owners[found.pattern().as_usize()] {
-                held[*reading] = true;
+            for (reading, mark) in &self.owners[found.pattern().as_usize()] {
+                seen[*reading].mark(*mark);
             }
+        }
+    }
+}
+
+/// The strings of all the moved modules, found in a line by one pass each over its text and over its normalized form (each module's own strings would be searched for
+/// in every line).
+struct LineScan {
+    text: Finder,
+    normalized: Finder,
+}
+
+impl LineScan {
+    /// The scan for the needles, the attribute heads and the importer words of `readings`.
+    fn of(readings: &[Reading]) -> Result<LineScan, String> {
+        let mut text: Vec<(usize, &str, Mark)> = Vec::new();
+        let mut normalized: Vec<(usize, &str, Mark)> = Vec::new();
+        for (at, reading) in readings.iter().enumerate() {
+            text.extend(reading.needles.iter().map(|needle| (at, needle.as_str(), Mark::Needle)));
+            text.push((at, reading.attribute_head.as_str(), Mark::Head));
+            normalized.push((at, reading.lost.module.importer_word(), Mark::Importer));
+        }
+        Ok(LineScan { text: Finder::of(text)?, normalized: Finder::of(normalized)? })
+    }
+
+    /// What the line `hit` shows of each reading (`norm` = the line with `-` read as `_`, empty for a line that is not Hy).
+    fn look(&self, hit: &GrepHit, norm: &str, seen: &mut [Seen]) {
+        seen.fill(Seen::default());
+        self.text.find(&hit.text, seen);
+        if !norm.is_empty() {
+            self.normalized.find(norm, seen);
         }
     }
 }
@@ -426,11 +486,6 @@ struct Reading<'a> {
 }
 
 impl Reading<'_> {
-    /// Whether `line` (`named` = it holds one of the module's needles) names the module together with a removed name, or takes a removed name as an attribute of the module (`<last>.<name>`).
-    fn names_removed(&self, line: &str, named: bool) -> bool {
-        (named && self.words.in_line(line)) || self.has_attribute(line)
-    }
-
     /// Whether `line` has `<last>.` followed by the start of a removed name.
     fn has_attribute(&self, line: &str) -> bool {
         line.match_indices(self.attribute_head.as_str()).any(|(at, head)| {
@@ -439,19 +494,29 @@ impl Reading<'_> {
         })
     }
 
-    /// Reads the line `hit` (`named` = it holds one of this module's needles and `norm` = the line with `-` read as `_`, both made once for all modules).
-    fn read(&mut self, hit: &GrepHit, named: bool, norm: &str, files: &mut HyFiles, texts: &mut FileTexts) {
-        let named_with_removed = self.names_removed(&hit.text, named) || self.lost.named_nearby(hit, named, &self.words, texts);
-        if named_with_removed && !(hit.path.ends_with(".hy") && files.get(&hit.path).holds_line_in_binding_form(hit.line)) {
+    /// Reads the line `hit` (`seen` = what the line shows of this module and `norm` = the line with `-` read as `_`, both made once for all modules): whether it names
+    /// the module together with a removed name, or takes a removed name as an attribute of the module (`<last>.<name>`), is a mention; a Python line that holds a dotted
+    /// needle and a Hy line with the importer word are files that may still read the module.
+    fn read(&mut self, hit: &GrepHit, seen: Seen, norm: &str, files: &mut HyFiles, texts: &mut FileTexts) {
+        if !(seen.needle || seen.head || seen.importer) {
+            return;
+        }
+        let named = (seen.needle && self.words.in_line(&hit.text)) || (seen.head && self.has_attribute(&hit.text)) || self.lost.named_nearby(hit, seen.needle, &self.words, texts);
+        if named && !(hit.path.ends_with(".hy") && files.get(&hit.path).holds_line_in_binding_form(hit.line)) {
             let carrier = classify(hit, files, &self.needles);
             self.mentions.push(Mention { path: hit.path.clone(), line: hit.line, carrier, module: self.lost.module.rel.clone(), text: hit.text.trim().chars().take(160).collect() });
         }
-        if hit.path.ends_with(".py") && self.dotted.iter().any(|needle| hit.text.contains(needle.as_str())) {
+        if seen.needle && hit.path.ends_with(".py") && !self.python.contains(hit.path.as_str()) && self.dotted.iter().any(|needle| hit.text.contains(needle.as_str())) {
             self.python.insert(hit.path.clone());
         }
-        if hit.path.ends_with(".hy") && self.lost.module.may_import(norm) {
+        if seen.importer && hit.path.ends_with(".hy") && !self.hy.contains(hit.path.as_str()) && self.lost.module.may_import(norm) {
             self.hy.insert(hit.path.clone());
         }
+    }
+
+    /// The Hy files that may still read the module.
+    fn importers(&self) -> impl Iterator<Item = &str> {
+        self.hy.iter().map(String::as_str)
     }
 
     /// Puts what was read into `scope`: the mentions, the Python files that name the module, the Hy files that still read it.
@@ -523,15 +588,16 @@ pub(super) fn scope_of(head: &CommitTree, evidences: &[(&str, &Evidence)]) -> Re
     let hits = grep_lines(head, &needles)?;
     let (mut files, mut texts) = (HyFiles::new(head), FileTexts::new(head));
     let mut readings: Vec<Reading> = lost.iter().map(Lost::reading).collect();
-    let scan = NeedleScan::of(&readings)?;
-    let mut held = vec![false; readings.len()];
+    let scan = LineScan::of(&readings)?;
+    let mut seen = vec![Seen::default(); readings.len()];
     for hit in &hits {
         let norm = if hit.path.ends_with(".hy") { hit.text.replace('-', "_") } else { String::new() };
-        scan.hold(&hit.text, &mut held);
-        for (reading, named) in readings.iter_mut().zip(&held) {
-            reading.read(hit, *named, &norm, &mut files, &mut texts);
+        scan.look(hit, &norm, &mut seen);
+        for (reading, seen) in readings.iter_mut().zip(&seen) {
+            reading.read(hit, *seen, &norm, &mut files, &mut texts);
         }
     }
+    files.read_ahead(&readings.iter().flat_map(Reading::importers).collect());
     for reading in readings {
         reading.finish(&mut files, &mut scope);
     }

@@ -141,6 +141,18 @@ fn commit_id(reference: &str, id: &str) -> Result<CommitId, String> {
     }
 }
 
+/// The file an object read gives: absent if git says it is missing, unreadable if git fails, it is not a file, or the bytes are not UTF-8 (`rel` and `at` name it in the reason).
+fn file_of(object: Result<Object, String>, rel: &str, at: &str) -> FileRead {
+    match object {
+        Ok(Object::Missing) => FileRead::Absent,
+        Ok(Object::Found { kind, body, .. }) if kind == "blob" => {
+            String::from_utf8(body).map(FileRead::Present).unwrap_or_else(|_| FileRead::Unreadable(format!("{} {} is not UTF-8", rel, at)))
+        }
+        Ok(Object::Found { kind, .. }) => FileRead::Unreadable(format!("{} {} is a {}, not a file", rel, at, kind)),
+        Err(reason) => FileRead::Unreadable(reason),
+    }
+}
+
 impl Batch {
     fn new() -> Batch {
         Batch { cat: RefCell::new(None), read: RefCell::new(HashMap::new()) }
@@ -161,14 +173,7 @@ impl Batch {
         if let Some(known) = self.read.borrow().get(name) {
             return known.clone();
         }
-        let read = match self.object(repo, name) {
-            Ok(Object::Missing) => FileRead::Absent,
-            Ok(Object::Found { kind, body, .. }) if kind == "blob" => {
-                String::from_utf8(body).map(FileRead::Present).unwrap_or_else(|_| FileRead::Unreadable(format!("{} {} is not UTF-8", rel, at)))
-            }
-            Ok(Object::Found { kind, .. }) => FileRead::Unreadable(format!("{} {} is a {}, not a file", rel, at, kind)),
-            Err(reason) => FileRead::Unreadable(reason),
-        };
+        let read = file_of(self.object(repo, name), rel, at);
         self.read.borrow_mut().insert(name.to_string(), read.clone());
         read
     }
