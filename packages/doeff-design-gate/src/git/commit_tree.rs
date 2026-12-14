@@ -2,9 +2,11 @@
 //! commit (the move of a file, the declaration read at both sides) takes a `CommitTree`, so the work tree and the index never reach it: the narrowing is the one
 //! `as_commit` of `BaseTree` and `ChangedTree`. Everything is read through the base's one `git cat-file --batch`.
 
-use std::path::Path;
-
 use super::{BaseTree, CommitId, FileRead, Object};
+
+mod grep;
+
+pub(crate) use grep::{grep_lines, GrepHit};
 
 /// The kind of a tree entry, read from the mode git writes (`100644`, `100755`, `120000`, `40000`, `160000` — any other mode is a tree git did not write).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,16 +83,11 @@ impl<'a> CommitTree<'a> {
     }
 
     /// The id of the commit read.
-    pub(super) fn commit(&self) -> &CommitId {
+    fn commit(&self) -> &CommitId {
         match self.at {
             At::Base => &self.base.commit,
             At::Head(commit) => commit,
         }
-    }
-
-    /// The dir of the repo the commit is read in.
-    pub(super) fn repo(&self) -> &Path {
-        &self.base.repo
     }
 
     /// A file of the commit: absent if it has no such path, unreadable if git fails or the bytes are not UTF-8.

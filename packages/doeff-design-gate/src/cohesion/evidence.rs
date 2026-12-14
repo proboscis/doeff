@@ -16,6 +16,7 @@ use crate::git::{BaseTree, ChangedTree, CommitTree};
 mod bindings;
 mod facts;
 mod forms;
+mod hy_files;
 mod scope;
 mod variable;
 

@@ -2,7 +2,7 @@
 
 use std::process::{Command, Stdio};
 
-use super::commit_tree::CommitTree;
+use super::CommitTree;
 
 /// One line of the tree after the change that holds a needle.
 pub(crate) struct GrepHit {
@@ -26,7 +26,7 @@ pub(crate) fn grep_lines(tree: &CommitTree, needles: &[String]) -> Result<Vec<Gr
     let mut args: Vec<&str> = vec!["grep", "-I", "-F", "-n"];
     args.extend(needles.iter().flat_map(|needle| ["-e", needle.as_str()]));
     args.push(&commit.0);
-    let output = Command::new("git").args(&args).current_dir(tree.repo()).stdin(Stdio::null()).output().map_err(|e| format!("cannot start git: {}", e))?;
+    let output = Command::new("git").args(&args).current_dir(&tree.base.repo).stdin(Stdio::null()).output().map_err(|e| format!("cannot start git: {}", e))?;
     match output.status.code() {
         Some(0) => {}
         Some(1) => return Ok(Vec::new()),

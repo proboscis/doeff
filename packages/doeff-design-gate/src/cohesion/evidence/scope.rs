@@ -1,15 +1,16 @@
 //! The scope of a change: what the tree after the change still says about the modules the change removed names from.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use doeff_indexer::hy_index::reader::{Form, Node, Reader};
+use doeff_indexer::hy_index::reader::{Form, Node};
 use serde::Serialize;
 
-use super::bindings::{file_bindings, Binding, Target};
+use super::bindings::{Binding, Target};
 use super::facts::{head, text, FileFacts};
 use super::forms::FormFact;
+use super::hy_files::{HyFile, HyFiles};
 use super::Evidence;
-use crate::git::{grep_lines, CommitTree, FileRead, GrepHit};
+use crate::git::{grep_lines, CommitTree, GrepHit};
 
 /// Where a docstring goes (a `defwire` docstring only explains, being a JSON Schema description).
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -74,52 +75,6 @@ fn has_word(line: &str, name: &str) -> bool {
     })
 }
 
-/// A Hy file of the tree after the change, read once: its text, its top-level forms, the bindings of its imports and what could not be read.
-#[derive(Default)]
-struct HyFile {
-    source: String,
-    forms: Vec<Form>,
-    bindings: Vec<Binding>,
-    unresolved: Vec<String>,
-}
-
-impl HyFile {
-    /// The file `path` of the tree `tree` read and parsed (what cannot be read is left in `unresolved`).
-    fn read(tree: &CommitTree, path: &str) -> HyFile {
-        let source = match tree.read(path) {
-            FileRead::Present(text) => text,
-            FileRead::Absent => return HyFile { unresolved: vec!["the file is absent".to_string()], ..HyFile::default() },
-            FileRead::Unreadable(reason) => return HyFile { unresolved: vec![format!("the file cannot be read: {}", reason)], ..HyFile::default() },
-        };
-        let mut reader = Reader::new(&source, 0, source.len());
-        let forms = reader.read_all();
-        let readable = reader.issues.is_empty();
-        if !readable {
-            return HyFile { source, forms, unresolved: vec!["the Hy reader cannot read the file".to_string()], ..HyFile::default() };
-        }
-        let (bindings, unresolved) = file_bindings(&source, &forms);
-        HyFile { source, forms, bindings, unresolved }
-    }
-}
-
-/// The Hy files of the tree after the change, each read and parsed at most once.
-struct HyFiles<'a, 'c> {
-    tree: &'a CommitTree<'c>,
-    read: BTreeMap<String, HyFile>,
-}
-
-impl<'a, 'c> HyFiles<'a, 'c> {
-    fn new(tree: &'a CommitTree<'c>) -> Self {
-        HyFiles { tree, read: BTreeMap::new() }
-    }
-
-    /// The file `path`, read on the first call.
-    fn get(&mut self, path: &str) -> &mut HyFile {
-        let tree = self.tree;
-        self.read.entry(path.to_string()).or_insert_with(|| HyFile::read(tree, path))
-    }
-}
-
 /// What carries the match on the line `hit` (its extension decides: a Hy line is read as code to tell a docstring from another string).
 fn classify(hit: &GrepHit, files: &mut HyFiles, needles: &[String]) -> Carrier {
     let trimmed = hit.text.trim_start();
@@ -179,6 +134,7 @@ struct Module {
 }
 
 impl Module {
+    /// The module of the `.hy` path `rel`, spelled the ways the tree after the change names it.
     fn of(rel: &str) -> Module {
         let dotted = rel.trim_end_matches(".hy").replace('/', ".");
         let (parent, last) = match dotted.rsplit_once('.') {
@@ -293,8 +249,8 @@ impl Scope {
     }
 }
 
-/// The scope of the change read at the commit `head`: for each module of `evidences` (each with its path) that lost names, the lines that name it with such a name,
-/// the files that still read it and what of them could not be read; Err when `git grep` fails.
+/// The scope of the change read at the commit `head` for the modules of `evidences` (each with its path) that lost names — the lines that name them with such a name,
+/// the files that still read them and what of those could not be read — or Err when `git grep` fails.
 pub(super) fn scope_of(head: &CommitTree, evidences: &[(&str, &Evidence)]) -> Result<Scope, String> {
     let mut scope = Scope::default();
     let lost: Vec<Lost> = evidences.iter().filter_map(|(rel, evidence)| Lost::of(rel, evidence)).collect();
