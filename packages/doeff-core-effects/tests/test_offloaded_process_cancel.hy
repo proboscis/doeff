@@ -26,6 +26,7 @@
 (require doeff-hy.macros [defhandler defk deff deftest <- val var])
 (require doeff-hy.record [defrecord])
 (import contextlib)
+(import gc)
 (import dataclasses [dataclass])
 (import math)
 (import os)
@@ -503,6 +504,89 @@
   (assert (= #(seen.terminated seen.killed) #(0.0 0.0)) seen)
   (val lines (lfor record caplog.records :if (= record.name process-module.__name__) (.getMessage record)))
   (assert (and (= (len lines) 1) (in "could not stop" (get lines 0)) (in "'sleep'" (get lines 0))) lines))
+
+
+;; (g) The read ends of the cancelled child's pipes close without the cyclic GC: on the run-watched path (process-group) the cancelled run's frame and error can stay in a
+;; reference cycle, so a pipe stream that only its owner's death closes stays open until the next gc.collect (the 12-14 daily run: the 4 fds left by (c)[True] and (e)[True]
+;; were closed by a later test's gc.collect, and its descriptor count went red). With the cyclic GC turned off, after the child and grandchild are gone and the readers have read EOF,
+;; no fd of this process is still one of the pipes the child wrote its stdout and stderr to. Counterexample = the reader that returns at EOF without closing its stream
+;; (before the fix) leaves both fds open and the test goes red at gone-grace. Linux only (the pipe is named by /proc/<pid>/fd).
+
+(defn #^ frozenset pipe-names [#^ str fd-dir #^ tuple fds]
+  "The names (pipe:[inode]) of the pipes among fds in fd-dir (/proc/<pid>/fd) - an fd that is not a pipe or is gone is left out."
+  (frozenset (gfor fd fds
+                   :setv target (try (os.readlink (os.path.join fd-dir fd)) (except [OSError] ""))
+                   :if (.startswith target "pipe:")
+                   target)))
+
+
+(defn #^ frozenset held-pipe-names [#^ frozenset names]
+  "Which of the pipe names an fd of this process still holds."
+  (& names (pipe-names "/proc/self/fd" (tuple (os.listdir "/proc/self/fd")))))
+
+
+(defk held-until [names deadline]
+  {:pre [(: names frozenset) (: deadline float)] :post [(: % frozenset)]
+   :tags {:context "process-test" :role "program"}}
+  "To ask every POLL seconds until no fd of this process holds the pipes names, and answer those still held past deadline (monotonic seconds)."
+  (val held (held-pipe-names names))
+  (if (and held (< (time.monotonic) deadline))
+      (do (time.sleep POLL)
+          (<- later frozenset (held-until names deadline))
+          later)
+      held))
+
+
+(defrecord ClosedPipes
+  "What scenario (g) saw: output-pipes = the names of the pipes the child's stdout and stderr were (read while it ran); survivors = the child and grandchild pids still alive
+   after the grace; held = the output pipes an fd of this process still held after the grace."
+  (#^ frozenset output-pipes)
+  (#^ (get tuple #(int ...)) survivors)
+  (#^ frozenset held))
+
+
+(defk cancelled-group-pipes [fifo budgets]
+  {:pre [(: fifo str) (: budgets CancelBudgets)] :post [(: % ClosedPipes)]
+   :tags {:context "process-test" :role "program"}}
+  "Scenario (g): cancel a process-group child with no time limit (the (c) child) after reading which pipes its stdout and stderr are, and see whether this process still holds
+   them past cancel-grace and gone-grace. Pids remaining after the grace are stopped with SIGKILL as test cleanup."
+  (<- seen-pids (CreateExternalPromise))
+  (os.mkfifo fifo)
+  (.start (threading.Thread :target report-pids :args #(fifo seen-pids) :name "doeff-pid-reader" :daemon True))
+  (<- script str (unbounded-script budgets.unbounded-sleep-seconds True False))
+  (<- task (Spawn (RunProcess :argv #("/bin/sh" "-c" script "sh" fifo) :process-group True :stop-grace budgets.cancel-grace)))
+  (<- pids tuple (Wait seen-pids.future))
+  (val output-pipes (pipe-names (.format "/proc/{}/fd" (get pids 0)) #("1" "2")))
+  (val cancelled-at (time.monotonic))
+  (<- (Cancel task))
+  (<- _ bool (ended-by-cancel task))
+  (val deadline (+ cancelled-at budgets.cancel-grace budgets.gone-grace))
+  (<- left tuple (survivors pids deadline))
+  (for [pid left]
+    (with [(contextlib.suppress ProcessLookupError PermissionError)]
+      (os.kill pid signal.SIGKILL)))
+  (<- held frozenset (held-until output-pipes deadline))
+  (ClosedPipes :output-pipes output-pipes :survivors left :held held))
+
+
+(deftest test-a-cancelled-group-run-closes-its-output-pipes-without-the-cyclic-gc [tmp-path deadline-scale-factor]
+  {:skip-if (not (os.path.isdir "/proc/self/fd")) :skip-reason "the pipe is named by /proc/<pid>/fd (Linux)"}
+  ;; (g) (note above).
+  (<- budgets CancelBudgets (cancel-budgets deadline-scale-factor))
+  (val fifo (str (/ tmp-path "pid.fifo")))
+  (val collecting (gc.isenabled))
+  (gc.collect)
+  (gc.disable)
+  (try
+    (<- seen ClosedPipes (settled-within (cancelled-group-pipes fifo budgets)
+                                         "cancel of a process-group child"
+                                         budgets.scenario-limit))
+    (finally
+      (when collecting
+        (gc.enable))))
+  (assert (= (len seen.output-pipes) 2) seen)
+  (assert (= seen.survivors #()) seen)
+  (assert (= seen.held (frozenset)) (.format "the read ends of the cancelled child's output pipes {} stay open without gc.collect" (sorted seen.held))))
 
 
 (deftest test-oracle-invariants-at-max-scale
