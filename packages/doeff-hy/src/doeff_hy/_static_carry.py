@@ -10,7 +10,7 @@ Inputs (digest per file: InputGraph.inputs_of):
 - The declaration of each name the file uses (one module name: _Node), and the declarations of the names its surface uses, transitively (InputGraph._walk). Surface = the part pyright reads on the caller side
   to decide the type of that name. A class is split into its head and its members (doeff_hy._carry_members): a class the file uses directly is an input as a
   whole (with its bases as a whole); a class a surface only refers to (a field type, a parameter type) is an input by its head, and each of its members only
-  when the member is a dunder or its name is read by the file or by a surface the walk reached (attribute names, keyword names, class pattern keywords,
+  when the member is a dunder pyright reads implicitly (operators, iteration, calls) or its name is read by the file or by a surface the walk reached (attribute names, keyword names, class pattern keywords,
   identifier strings). A Protocol, TypedDict, NamedTuple, Enum or a class with keywords is read as a whole, and its member names count as read (a structural
   check compares members by name). Before, every member of every class reached was an input: one new field in a leaf record re-checked every file that
   reached the record through any chain of annotations.
@@ -92,7 +92,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TypeVar
 
-from doeff_hy._carry_members import attribute_names, dunder, member_name, split_class
+from doeff_hy._carry_members import attribute_names, implicit, member_name, split_class
 
 #: Version of the carry document and of how inputs are decided (raise it when the decision changes: it enters the fingerprint, so everything carried from the previous run is checked again).
 CARRY_VERSION = 2
@@ -1150,7 +1150,7 @@ def _surface_reads(reduced: ast.stmt, whole: bool) -> frozenset[str]:
     names = attribute_names(reduced)
     if whole and isinstance(reduced, ast.ClassDef):
         names |= frozenset(
-            name for inner in reduced.body if (name := member_name(inner)) is not None and not dunder(name)
+            name for inner in reduced.body if (name := member_name(inner)) is not None
         )
     return names
 
@@ -1600,7 +1600,7 @@ MEMBER = "."
 
 @dataclass(frozen=True)
 class _Offer:
-    """One member a split class offers to the walk: read when member is a dunder or a name some reached surface (or the file) reads."""
+    """One member a split class offers to the walk: read when the member is an implicit dunder or a name some reached surface (or the file) reads."""
 
     member: str
     node: _Node
@@ -2239,7 +2239,7 @@ class InputGraph:
 
     def _walk(self, roots: Iterable[_Node], read: frozenset[str]) -> tuple[_Node, ...]:
         """The nodes one file reaches: from its roots, every node a reached surface uses, and the members offered by reached classes whose name is a dunder or is
-        read by the file (read) or by a reached surface (the names grow as the walk reaches surfaces; an offer waits for its name)."""
+        read by the file (read) or by a reached surface, or that pyright reads implicitly (operators and the like), (the names grow as the walk reaches surfaces; an offer waits for its name)."""
         names = set(read)
         seen: dict[_Node, None] = {}
         waiting: dict[str, list[_Node]] = {}
@@ -2255,7 +2255,7 @@ class InputGraph:
                 pending.extend(waiting.pop(name, ()))  # noqa: DOEFF007 - the walk keeps its own work list
             pending.extend(expanded.successors)  # noqa: DOEFF007 - the walk keeps its own work list
             for offer in expanded.offers:
-                if offer.member in names or dunder(offer.member):
+                if offer.member in names or implicit(offer.member):
                     pending.append(offer.node)  # noqa: DOEFF007 - the walk keeps its own work list
                 else:
                     waiting.setdefault(offer.member, []).append(offer.node)  # noqa: DOEFF007 - the walk keeps its own table

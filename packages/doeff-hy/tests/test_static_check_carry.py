@@ -439,14 +439,16 @@ def test_a_member_read_down_a_chain_of_classes_is_an_input(tree: _Tree) -> None:
 
 
 def test_a_member_no_one_reads_down_a_chain_of_classes_is_not_an_input(tree: _Tree) -> None:
-    """The same file does not depend on the members it never reads in the classes down the chain: changing the type of another field, or adding a method,
-    keeps the input (before, every member of every class reached was an input)."""
+    """The same file does not depend on the members it never reads in the classes down the chain: changing the type of another field, adding a method, or
+    adding a __post_init__ check keeps the input (before, every member of every class reached was an input)."""
     _chain_tree(tree, "from pkg.kinds import make\n\ndef go() -> float:\n    return make().requirements[0].measure.ceiling or 0.0\n")
     first = tree.digest()
     tree.write("pkg/kinds.py", _CHAIN.format(extra="").replace("other: int", "other: str"))
     assert tree.digest() == first
     tree.write("pkg/kinds.py", _CHAIN.format(extra="\n    def widen(self) -> 'Measure':\n        ...\n"))
     assert tree.digest() == first
+    tree.write("pkg/kinds.py", _CHAIN.format(extra="\n    def __post_init__(self):\n        assert self.other >= 0\n"))
+    assert tree.digest() == first  # a check written into __post_init__ is not read by the users of the class
 
 
 def test_a_member_read_by_a_reached_surface_is_an_input(tree: _Tree) -> None:
