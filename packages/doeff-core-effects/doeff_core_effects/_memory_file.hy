@@ -483,7 +483,7 @@
 (deff lock-handed [shared path]  ; cannot be a defk: a synchronous hand-over under the store's lock
   {:pre [(: shared MemoryFileStore) (: path str)] :post [(: % (| (get ExternalPromise None) None))] :tags {:context "file" :role "foundation"}}
   "To release the lock at path in a shared store: with a waiter, the lock stays in locks and goes to the one who waited first (its promise is returned for
-   the caller to complete outside the lock -- no cutting in line); without one, the lock leaves locks (None)."
+   the caller to complete outside the lock, so nobody cuts in line), and without one the lock leaves locks (None)."
   (with [shared.lock]
     (setv waiting (next (gfor w shared.waiters :if (= (get w 0) path) w) None))
     (if (is waiting None)
@@ -495,7 +495,7 @@
 (defk lock-tried [store path]
   {:pre [(: store MemoryFiles) (: path str)] :post [(: % Written)] :tags {:context "file" :role "foundation"}}
   "To try to take the lock at path in store once (TryLock, and the first step of AcquireLock): a free lock is taken (the file is made when missing) and
-   answers LockHeld; a held lock answers LockBusy at once and writes nothing; a path that cannot be followed answers its refusal."
+   answers LockHeld, a held lock answers LockBusy at once and writes nothing, and a path that cannot be followed answers its refusal."
   (<- asked str (normal path))
   (<- at (| str FileFailed) (resolved store asked True))
   (when (isinstance at FileFailed)
@@ -513,7 +513,7 @@
 (defk shared-lock-waited [shared at]
   {:pre [(: shared MemoryFileStore) (: at str)] :post [(: % (| LockHeld FileFailed))] :tags {:context "file" :role "foundation"}}
   "To wait for the held lock at (a followed path) of a shared store: an external promise is queued in the store's waiters and the wait parks until the
-   releasing thread completes it (header comment); the lock is then this task's. When it was released between the try and the queueing, it tries again."
+   releasing thread completes it (header comment), and the lock is then this task's. When it was released between the try and the queueing, it tries again."
   (while True
     (<- promise (get ExternalPromise None) (CreateExternalPromise))
     (if (lock-queued shared at promise)
@@ -546,7 +546,7 @@
 
 (defk links-in [store pairs]
   {:pre [(: store MemoryFiles) (: pairs tuple)] :post [(: % Written)] :tags {:context "file" :role "foundation"}}
-  "To make the links of LinkFiles as one change: the same steps as MakeDirectory of the parent and LinkFile, in order; the links made before the first refusal
+  "To make the links of LinkFiles as one change: the same steps as MakeDirectory of the parent and LinkFile, in order, where the links made before the first refusal
    stay (the same as the real one) and the refusal (or None) is the answer."
   (var current store)
   (var refusal None)

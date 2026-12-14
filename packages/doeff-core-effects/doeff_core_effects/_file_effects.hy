@@ -2,8 +2,7 @@
 ;;; at the same level as HttpRequest (http_effects.hy). The handler is swapped per mechanism:
 ;;;   os-file-handler      the real file system (os_file.hy)
 ;;;   memory-file-handler  No I/O -- a file store held in a session value (memory_file.hy). It refuses in the same places as the real one (missing parent dir, mixing up
-;;;                        file and dir, rename onto a non-empty dir). It also holds symlinks (MakeSymlink). Given a MemoryFileStore instead of the initial
-;;;                        contents, the handlers of several threads answer from one mutable store (memory_file.hy header comment).
+;;;                        file and dir, rename onto a non-empty dir). It also holds symlinks (MakeSymlink).
 ;;;
 ;;; A failure is answered as a value (FileFailed -- path and reason), not raised (the caller reads it by type). The success answer per effect:
 ;;;   StatPath       The kind, real path, size, and mtime of a path. Answer = PathStat (a missing path is kind MISSING -- not a failure). follow-symlinks = False

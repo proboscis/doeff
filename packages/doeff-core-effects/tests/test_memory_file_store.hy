@@ -4,6 +4,7 @@
 ;;; contents per VM as before (test_process_file_effects.hy).
 (require doeff-hy.macros [defk <- val])
 (import threading)
+(import pytest)
 (import time)
 (import queue)
 (import typing [TypeVar])
@@ -41,12 +42,12 @@
 
 
 (defk waited-then-wrote [lock path]
-  {:pre [(: lock str) (: path str)] :post [(: % LockHeld)] :tags {:context "file-system" :role "program"}}
-  "To take the lock (waiting while another thread holds it), write path while holding it, and release it."
+  {:pre [(: lock str) (: path str)] :post [(: % (| LockHeld FileFailed))] :tags {:context "file-system" :role "program"}}
+  "To take the lock (waiting while another thread holds it), write path while holding it, release it, and answer the lock taken (or the refusal of the write)."
   (<- held LockHeld (AcquireLock lock))
-  (<- (WriteText path "after the wait"))
+  (<- wrote (| None FileFailed) (WriteText path "after the wait"))
   (<- (ReleaseLock held))
-  held)
+  (if (isinstance wrote FileFailed) wrote held))
 
 
 (defn #^ None test-threads-read-what-other-threads-wrote []
@@ -78,7 +79,7 @@
   (assert (isinstance (on initial (ReadText "/r/a")) FileFailed)))
 
 
-(defn #^ None test-a-lock-held-on-one-thread-makes-another-thread-wait-until-released []
+(defn [pytest.mark.realtime] #^ None test-a-lock-held-on-one-thread-makes-another-thread-wait-until-released []
   ;; The main thread holds the lock; the other thread's AcquireLock waits in the store's waiters (it neither refuses nor takes it), writes nothing while
   ;; waiting, and goes on when the main thread releases it -- the release on one thread wakes the other thread's scheduler.
   (setv shared (MemoryFileStore (MemoryFiles :dirs #("/r"))))
