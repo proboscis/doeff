@@ -70,6 +70,13 @@ pub(in crate::cohesion) struct Scope {
 /// What the computation of a scope read, with the milliseconds of its stages (for stderr, not part of the output).
 #[derive(Default)]
 pub(in crate::cohesion) struct ScopeStats {
+    read: Reads,
+    took: Took,
+}
+
+/// What a computation of a scope read.
+#[derive(Default)]
+struct Reads {
     /// The `git grep` runs (one, or none when no module lost a name), the lines it found, then the lines no module's reading had to look at closely.
     git_greps: usize,
     hits: usize,
@@ -78,20 +85,25 @@ pub(in crate::cohesion) struct ScopeStats {
     hy: HyReads,
     /// The files of other kinds that were read.
     texts: usize,
-    grep_ms: u128,
-    hits_ms: u128,
-    read_ms: u128,
-    finish_ms: u128,
+}
+
+/// The milliseconds of the stages of a computation of a scope.
+#[derive(Default)]
+struct Took {
+    grep: u128,
+    hits: u128,
+    read: u128,
+    finish: u128,
 }
 
 impl ScopeStats {
     /// What the computation read, as the one JSON object the gate writes on stderr.
     pub(in crate::cohesion) fn line(&self) -> String {
-        let s = self;
+        let (s, took) = (&self.read, &self.took);
         serde_json::json!({
             "git_greps": s.git_greps, "grep_hits": s.hits, "grep_hits_not_read": s.hits_unread,
             "hy_parsed": s.hy.parsed, "hy_unique": s.hy.unique, "hy_answered_from_memory": s.hy.answered, "hy_read_workers": s.hy.workers, "text_files_read": s.texts,
-            "ms": { "git_grep": s.grep_ms, "lines": s.hits_ms, "hy_files": s.read_ms, "mentions_and_leftovers": s.finish_ms },
+            "ms": { "git_grep": took.grep, "lines": took.hits, "hy_files": took.read, "mentions_and_leftovers": took.finish },
         })
         .to_string()
     }
@@ -349,14 +361,13 @@ impl Lost {
         let forms: BTreeSet<String> = self.removed.iter().flat_map(|name| [name.clone(), name.replace('_', "-")]).collect();
         Reading {
             lost: self,
-            needles: self.module.needles(),
-            dotted: self.module.dotted_needles(),
-            attributes: Attributes::of(self.module.last(), forms.clone()),
-            words: NameIndex::of(&forms),
-            python: BTreeSet::new(),
-            hy: BTreeSet::new(),
-            named: Vec::new(),
-            mentions: Vec::new(),
+            looking: Looking {
+                needles: self.module.needles(),
+                dotted: self.module.dotted_needles(),
+                attributes: Attributes::of(self.module.last(), forms.clone()),
+                words: NameIndex::of(&forms),
+            },
+            found: Found::default(),
         }
     }
 }
@@ -482,8 +493,8 @@ impl LineScan {
         let mut text: Vec<(usize, &str, Mark)> = Vec::new();
         let mut normalized: Vec<(usize, &str, Mark)> = Vec::new();
         for (at, reading) in readings.iter().enumerate() {
-            text.extend(reading.needles.iter().map(|needle| (at, needle.as_str(), Mark::Needle)));
-            text.push((at, reading.attributes.head.as_str(), Mark::Head));
+            text.extend(reading.looking.needles.iter().map(|needle| (at, needle.as_str(), Mark::Needle)));
+            text.push((at, reading.looking.attributes.head.as_str(), Mark::Head));
             normalized.push((at, reading.lost.module.importer_word(), Mark::Importer));
         }
         Ok(LineScan { text: Finder::of(text)?, normalized: Finder::of(normalized)? })
@@ -522,18 +533,31 @@ impl Attributes {
     }
 }
 
-/// A moved module read over the lines of the tree: what the lines say of it, kept until every line has been read.
-struct Reading<'a> {
-    lost: &'a Lost,
+/// What a line is looked for with: the needles that name a module, the dotted ones, the attributes of the module and the removed names as words.
+struct Looking {
     needles: Vec<String>,
     dotted: Vec<String>,
     attributes: Attributes,
     words: NameIndex,
+}
+
+/// What the lines said of a module so far.
+#[derive(Default)]
+struct Found {
+    /// The Python files that name the module.
     python: BTreeSet<String>,
+    /// The Hy files that may import the module.
     hy: BTreeSet<String>,
     /// The lines (by their place in the lines of the tree) that name the module with a removed name, to be told mention or import form once the Hy files they need are read.
     named: Vec<usize>,
     mentions: Vec<Mention>,
+}
+
+/// A moved module read over the lines of the tree: what the lines say of it, kept until every line has been read.
+struct Reading<'a> {
+    lost: &'a Lost,
+    looking: Looking,
+    found: Found,
 }
 
 impl Reading<'_> {
@@ -543,45 +567,45 @@ impl Reading<'_> {
         if !(seen.needle || seen.head || seen.importer) {
             return;
         }
-        let named = (seen.needle && self.words.in_line(&hit.text)) || (seen.head && self.attributes.in_line(&hit.text)) || self.lost.named_nearby(hit, seen.needle, &self.words, texts);
+        let named = (seen.needle && self.looking.words.in_line(&hit.text)) || (seen.head && self.looking.attributes.in_line(&hit.text)) || self.lost.named_nearby(hit, seen.needle, &self.looking.words, texts);
         if named {
-            self.named.push(at);
+            self.found.named.push(at);
         }
-        if seen.needle && hit.path.ends_with(".py") && !self.python.contains(hit.path.as_str()) && self.dotted.iter().any(|needle| hit.text.contains(needle.as_str())) {
-            self.python.insert(hit.path.clone());
+        if seen.needle && hit.path.ends_with(".py") && !self.found.python.contains(hit.path.as_str()) && self.looking.dotted.iter().any(|needle| hit.text.contains(needle.as_str())) {
+            self.found.python.insert(hit.path.clone());
         }
-        if seen.importer && hit.path.ends_with(".hy") && !self.hy.contains(hit.path.as_str()) && self.lost.module.may_import(norm) {
-            self.hy.insert(hit.path.clone());
+        if seen.importer && hit.path.ends_with(".hy") && !self.found.hy.contains(hit.path.as_str()) && self.lost.module.may_import(norm) {
+            self.found.hy.insert(hit.path.clone());
         }
     }
 
     /// The Hy files that may import the module together with the Hy files of the lines `hits` kept as naming it, which are all read for the leftovers and the mentions.
     fn hy_files<'h>(&'h self, hits: &'h [GrepHit]) -> impl Iterator<Item = &'h str> {
-        let named = self.named.iter().map(|at| hits[*at].path.as_str()).filter(|path| path.ends_with(".hy"));
-        self.hy.iter().map(String::as_str).chain(named)
+        let named = self.found.named.iter().map(|at| hits[*at].path.as_str()).filter(|path| path.ends_with(".hy"));
+        self.found.hy.iter().map(String::as_str).chain(named)
     }
 
     /// Tells the lines kept by `read` apart: a Hy line that sits whole inside an `import` or `require` form is read by its bindings (a leftover), any other is a mention
     /// with what carries it.
     fn mention(&mut self, hits: &[GrepHit], files: &mut HyFiles) {
-        for at in std::mem::take(&mut self.named) {
+        for at in std::mem::take(&mut self.found.named) {
             let hit = &hits[at];
             if hit.path.ends_with(".hy") && files.get(&hit.path).holds_line_in_binding_form(hit.line) {
                 continue;
             }
-            let carrier = classify(hit, files, &self.needles);
-            self.mentions.push(Mention { path: hit.path.clone(), line: hit.line, carrier, module: self.lost.module.rel.clone(), text: hit.text.trim().chars().take(160).collect() });
+            let carrier = classify(hit, files, &self.looking.needles);
+            self.found.mentions.push(Mention { path: hit.path.clone(), line: hit.line, carrier, module: self.lost.module.rel.clone(), text: hit.text.trim().chars().take(160).collect() });
         }
     }
 
     /// Puts what was read into `scope`: the mentions, the Python files that name the module, the Hy files that still read it.
     fn finish(self, files: &mut HyFiles, scope: &mut Scope) {
         let (module, removed) = (&self.lost.module, &self.lost.removed);
-        scope.mentions.extend(self.mentions);
-        for path in self.python {
+        scope.mentions.extend(self.found.mentions);
+        for path in self.found.python {
             scope.leftovers.push(Leftover { path, module: module.dotted(), why: "a Python file names the module: its imports are not read".to_string() });
         }
-        for path in self.hy {
+        for path in self.found.hy {
             let file = files.get(&path);
             scope.leftovers.extend(leftovers_of(&path, &file.bindings, module, removed));
             for why in &file.unresolved {
@@ -642,9 +666,9 @@ pub(super) fn scope_of(head: &CommitTree, evidences: &[(&str, &Evidence)]) -> Re
     let needles: Vec<String> = lost.iter().flat_map(|l| l.module.needles().into_iter().chain(l.module.reader_needles()).chain(l.attributes())).collect();
     let started = std::time::Instant::now();
     let hits = grep_lines(head, &needles)?;
-    stats.git_greps = 1;
-    stats.hits = hits.len();
-    stats.grep_ms = started.elapsed().as_millis();
+    stats.read.git_greps = 1;
+    stats.read.hits = hits.len();
+    stats.took.grep = started.elapsed().as_millis();
     let (mut files, mut texts) = (HyFiles::new(head), FileTexts::new(head));
     let mut readings: Vec<Reading> = lost.iter().map(Lost::reading).collect();
     let scan = LineScan::of(&readings)?;
@@ -654,16 +678,16 @@ pub(super) fn scope_of(head: &CommitTree, evidences: &[(&str, &Evidence)]) -> Re
         let norm = if hit.path.ends_with(".hy") { hit.text.replace('-', "_") } else { String::new() };
         scan.look(hit, &norm, &mut seen);
         if seen.iter().all(|seen| !(seen.needle || seen.head || seen.importer)) {
-            stats.hits_unread += 1;
+            stats.read.hits_unread += 1;
         }
         for (reading, seen) in readings.iter_mut().zip(&seen) {
             reading.read(at, hit, *seen, &norm, &mut texts);
         }
     }
-    stats.hits_ms = started.elapsed().as_millis();
+    stats.took.hits = started.elapsed().as_millis();
     let started = std::time::Instant::now();
     files.read_ahead(&readings.iter().flat_map(|reading| reading.hy_files(&hits)).collect());
-    stats.read_ms = started.elapsed().as_millis();
+    stats.took.read = started.elapsed().as_millis();
     let started = std::time::Instant::now();
     for reading in &mut readings {
         reading.mention(&hits, &mut files);
@@ -671,8 +695,8 @@ pub(super) fn scope_of(head: &CommitTree, evidences: &[(&str, &Evidence)]) -> Re
     for reading in readings {
         reading.finish(&mut files, &mut scope);
     }
-    stats.finish_ms = started.elapsed().as_millis();
-    stats.hy = files.reads();
-    stats.texts = texts.len();
+    stats.took.finish = started.elapsed().as_millis();
+    stats.read.hy = files.reads();
+    stats.read.texts = texts.len();
     Ok((scope, stats))
 }
