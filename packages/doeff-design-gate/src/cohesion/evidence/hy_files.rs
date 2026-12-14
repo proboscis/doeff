@@ -55,12 +55,31 @@ impl HyFile {
 pub(super) struct HyFiles<'a, 'c> {
     tree: &'a CommitTree<'c>,
     read: BTreeMap<String, HyFile>,
+    /// How many files were read and parsed (each is in `read` once, so this is `read.len()` unless a file were parsed twice), how many asks `get` answered from `read`,
+    /// and the most workers a `read_ahead` used.
+    parsed: usize,
+    answered: usize,
+    workers: usize,
+}
+
+/// What a `HyFiles` read.
+#[derive(Clone, Copy, Default)]
+pub(super) struct HyReads {
+    pub(super) parsed: usize,
+    pub(super) unique: usize,
+    pub(super) answered: usize,
+    pub(super) workers: usize,
 }
 
 impl<'a, 'c> HyFiles<'a, 'c> {
     /// The files of `tree`, none read yet.
     pub(super) fn new(tree: &'a CommitTree<'c>) -> Self {
-        HyFiles { tree, read: BTreeMap::new() }
+        HyFiles { tree, read: BTreeMap::new(), parsed: 0, answered: 0, workers: 1 }
+    }
+
+    /// What was read so far.
+    pub(super) fn reads(&self) -> HyReads {
+        HyReads { parsed: self.parsed, unique: self.read.len(), answered: self.answered, workers: self.workers }
     }
 
     /// Reads the files `paths` that are not read yet, at once by several git processes and threads when there are many (the same files as the first call of `get`
@@ -72,6 +91,8 @@ impl<'a, 'c> HyFiles<'a, 'c> {
             return;
         }
         let files = self.tree.read_apart(&wanted, workers, HyFile::of);
+        self.parsed += files.len();
+        self.workers = self.workers.max(workers);
         for (path, file) in wanted.into_iter().zip(files) {
             self.read.insert(path.to_string(), file);
         }
@@ -80,6 +101,10 @@ impl<'a, 'c> HyFiles<'a, 'c> {
     /// The file `path`, read on the first call.
     pub(super) fn get(&mut self, path: &str) -> &HyFile {
         let tree = self.tree;
-        self.read.entry(path.to_string()).or_insert_with(|| HyFile::read(tree, path))
+        let (parsed, answered) = (&mut self.parsed, &mut self.answered);
+        self.read.entry(path.to_string()).and_modify(|_| *answered += 1).or_insert_with(|| {
+            *parsed += 1;
+            HyFile::read(tree, path)
+        })
     }
 }
