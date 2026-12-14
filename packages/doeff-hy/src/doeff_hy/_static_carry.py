@@ -1729,6 +1729,21 @@ def _facts_from_json(raw: str) -> Facts | None:
         return None
 
 
+@dataclass(frozen=True)
+class FactsCacheCount:
+    """What the facts cache did in one run: read = readings found in the cache; parsed = modules parsed (not found, or unreadable rows); trouble = why the
+    cache stopped being used (None = it was usable). Printed as one line so a cache that stops working is seen, not only felt as a slower run."""
+
+    read: int
+    parsed: int
+    trouble: str | None
+
+    def line(self) -> str:
+        """The one line for people (standard error, after the inputs are built)."""
+        state = "usable" if self.trouble is None else f"unusable ({self.trouble}) -- every module was parsed"
+        return f"carry facts cache: {self.read} modules read from the cache, {self.parsed} parsed; cache {state}"
+
+
 class _FactsCache:
     """Persistent content-addressed SQLite WAL cache for module_facts(text) (~0.0002s/module vs ~0.02s AST parse)."""
 
@@ -1737,6 +1752,22 @@ class _FactsCache:
         self._mut_conn: sqlite3.Connection | None = None
         self._mut_disabled = False
         self._mut_pending: dict[str, str] = {}
+        self._mut_read = 0
+        self._mut_parsed = 0
+        self._mut_trouble: str | None = None
+
+    def count(self) -> FactsCacheCount:
+        """The counts of this run so far."""
+        return FactsCacheCount(self._mut_read, self._mut_parsed, self._mut_trouble)
+
+    def parsed(self) -> None:
+        """Note one module parsed because the cache had no usable reading of it."""
+        self._mut_parsed += 1
+
+    def _disable(self, why: str) -> None:
+        self._mut_disabled = True
+        if self._mut_trouble is None:
+            self._mut_trouble = why
 
     def _open(self) -> sqlite3.Connection | None:
         if self._mut_disabled:
@@ -1751,8 +1782,8 @@ class _FactsCache:
             conn.execute("CREATE TABLE IF NOT EXISTS facts (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
             self._mut_conn = conn
             return conn
-        except (sqlite3.Error, OSError):
-            self._mut_disabled = True
+        except (sqlite3.Error, OSError) as error:
+            self._disable(f"cannot open {self._db_path}: {error}")
             return None
 
     def get(self, key: str) -> Facts | None:
@@ -1763,9 +1794,13 @@ class _FactsCache:
             return None
         try:
             row = conn.execute("SELECT v FROM facts WHERE k = ?", (key,)).fetchone()
-        except sqlite3.Error:
+        except sqlite3.Error as error:
+            self._disable(f"cannot read {self._db_path}: {error}")
             return None
-        return _facts_from_json(row[0]) if row is not None and isinstance(row[0], str) else None
+        found = _facts_from_json(row[0]) if row is not None and isinstance(row[0], str) else None
+        if found is not None:
+            self._mut_read += 1
+        return found
 
     def put(self, key: str, facts: Facts) -> None:
         if not self._mut_disabled and not facts.volatile:
@@ -1781,8 +1816,8 @@ class _FactsCache:
                         list(self._mut_pending.items()),
                     )
                     conn.commit()
-                except sqlite3.Error:
-                    pass
+                except sqlite3.Error as error:
+                    self._disable(f"cannot write {self._db_path}: {error}")
             self._mut_pending.clear()
         if self._mut_conn is not None:
             try:
@@ -1827,10 +1862,12 @@ class InputGraph:
         self._distributions = dict(environment.distributions)
         self._mut_reached: dict[str, frozenset[str]] = {}
 
-    def flush_cache(self) -> None:
-        """Persist any newly parsed module_facts entries to cache_dir and close the DB handle."""
-        if self._facts_cache is not None:
-            self._facts_cache.flush()
+    def flush_cache(self) -> FactsCacheCount | None:
+        """Persist any newly parsed module_facts entries to cache_dir and close the DB handle; the counts of the cache in this run (None without a cache)."""
+        if self._facts_cache is None:
+            return None
+        self._facts_cache.flush()
+        return self._facts_cache.count()
 
     # resolution ------------------------------------------------------------------------------------------------------------
 
@@ -2030,6 +2067,7 @@ class InputGraph:
             if cached is not None:
                 facts = cached
             else:
+                self._facts_cache.parsed()
                 facts = module_facts(text)
                 self._facts_cache.put(cache_key, facts)
         else:

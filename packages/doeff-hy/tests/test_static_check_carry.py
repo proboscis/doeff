@@ -515,6 +515,42 @@ def test_module_facts_split_a_class_into_its_head_and_members() -> None:
     assert set(facts.classes["Plain"].members) == {"a", "reset", "b"}
 
 
+def test_ordinary_classes_are_split_not_read_as_a_whole() -> None:
+    """A dataclass (frozen, kw_only -- the shape of defrecord's projection), a class with __post_init__ and a class whose __init__ places its fields are split
+    into head and members (they do not silently fall back to the whole class)."""
+    facts = static_carry.module_facts(
+        "from dataclasses import dataclass\n\n"
+        "@dataclass(frozen=True, kw_only=True)\nclass Rec:\n    n: int\n    label: str = ''\n"
+        "    def __post_init__(self) -> None:\n        assert self.n >= 0\n\n"
+        "class Held:\n    def __init__(self, n: int) -> None:\n        self.n = n\n        self._seen = 0\n"
+    )
+    assert set(facts.classes) == {"Rec", "Held"}
+    assert set(facts.classes["Rec"].members) == {"n", "label", "__post_init__"}
+    assert set(facts.classes["Held"].members) == {"__init__", "n", "_seen"}
+
+
+def test_an_unusable_facts_cache_says_why_and_counts_what_it_parsed(tree: _Tree, tmp_path: Path) -> None:
+    """A facts cache that cannot be opened is not silently skipped: the run's count names the trouble and how many modules were parsed; a usable cache
+    counts what it read."""
+    _chain_tree(tree, "from pkg.kinds import make\n\nx = make()\n")
+    staged = {tree.root / "t.hy": tree.target}
+    env = Environment("fingerprint", (), places_of(tree.root))
+    blocked = tmp_path / "not-a-dir"
+    blocked.write_text("", encoding="utf-8")
+    graph = InputGraph(tree.root, [tree.root], tree.root / "typings", env, staged, (), cache_dir=blocked)
+    graph.inputs_of(tree.root / "t.hy", "own")
+    counted = graph.flush_cache()
+    assert counted is not None and counted.trouble is not None and counted.parsed >= 1
+    assert "unusable" in counted.line()
+    cache_dir = tmp_path / "facts-cache"
+    first = InputGraph(tree.root, [tree.root], tree.root / "typings", env, staged, (), cache_dir=cache_dir)
+    first.inputs_of(tree.root / "t.hy", "own")
+    assert first.flush_cache() == static_carry.FactsCacheCount(0, counted.parsed, None)
+    again = InputGraph(tree.root, [tree.root], tree.root / "typings", env, staged, (), cache_dir=cache_dir)
+    again.inputs_of(tree.root / "t.hy", "own")
+    assert again.flush_cache() == static_carry.FactsCacheCount(counted.parsed, 0, None)
+
+
 def test_one_run_reads_each_module_and_expands_each_node_once(tree: _Tree, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Within one run every module is read once and every node expanded once, however many files reach them; a second run on the same tree with the facts
     cache reads no module again."""

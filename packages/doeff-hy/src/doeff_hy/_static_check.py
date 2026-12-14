@@ -1667,7 +1667,9 @@ def run_carried(
             for source in targets
         )
     finally:
-        graph.flush_cache()
+        counted = graph.flush_cache()
+        if counted is not None:
+            print(f"doeff-hy-check: {counted.line()}", file=sys.stderr, flush=True)
     plan = plan_carry(previous, environment.fingerprint, inputs, refresh_runs)
     chosen = plan.checked_paths
     to_check = [source for source in targets if str(source.relative_to(root)) in chosen]
