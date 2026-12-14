@@ -17,9 +17,8 @@ methods and nested classes in both places.
 """
 
 import ast
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from dataclasses import dataclass
-
 
 #: Base class names whose classes are read as a whole (structural or positional reading): their members are compared or unpacked without being named.
 WHOLE_BASES = frozenset(
@@ -78,7 +77,7 @@ def split_class(statement: ast.ClassDef) -> ClassSplit | None:
             continue
         members.append((name, inner))
         if isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            members.extend((assigned, inner) for assigned in _assigned_attributes(inner) if assigned != name)
+            members.extend((assigned, inner) for assigned in assigned_attributes(inner) if assigned != name)
     head = ast.ClassDef(
         name=statement.name,
         bases=statement.bases,
@@ -90,24 +89,31 @@ def split_class(statement: ast.ClassDef) -> ClassSplit | None:
     return ClassSplit(head, tuple(statement.bases), tuple(dict.fromkeys(members)))
 
 
-def _assigned_attributes(function: ast.FunctionDef | ast.AsyncFunctionDef) -> Iterator[str]:
-    """The attribute names a method assigns on its first argument (self / cls), in order and without repeats."""
+def assigned_attributes(function: ast.FunctionDef | ast.AsyncFunctionDef) -> Iterator[str]:
+    """The attribute names a method assigns to or deletes on its first argument (self / cls), in order and without repeats (pyright infers them there)."""
     positional = [*function.args.posonlyargs, *function.args.args]
     if not positional:
         return
     owner = positional[0].arg
     seen: dict[str, None] = {}
     for node in ast.walk(function):
-        targets: Sequence[ast.expr] = ()
-        match node:
-            case ast.Assign(targets=found) | ast.Delete(targets=found):
-                targets = found
-            case ast.AnnAssign(target=found) | ast.AugAssign(target=found):
-                targets = (found,)
-            case _:
-                pass
-        for target in targets:
+        if not isinstance(node, ast.stmt):
+            continue
+        for target in _assignment_targets(node):
             for inner in ast.walk(target):
                 if isinstance(inner, ast.Attribute) and isinstance(inner.value, ast.Name) and inner.value.id == owner:
                     seen.setdefault(inner.attr)
     yield from seen
+
+
+def _assignment_targets(statement: ast.stmt) -> Iterator[ast.expr]:
+    """The targets of the assignments and deletions of one statement (a `for` or `with` target assigns too)."""
+    match statement:
+        case ast.Assign(targets=targets) | ast.Delete(targets=targets):
+            yield from targets
+        case ast.AnnAssign(target=target) | ast.AugAssign(target=target) | ast.For(target=target) | ast.AsyncFor(target=target):
+            yield target
+        case ast.With(items=items) | ast.AsyncWith(items=items):
+            yield from (item.optional_vars for item in items if item.optional_vars is not None)
+        case _:
+            pass

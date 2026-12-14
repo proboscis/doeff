@@ -8,8 +8,9 @@ A file for which all of these are the same as in the previous run reuses the pre
 Inputs (digest per file: InputGraph.inputs_of):
 - The file itself: the .hy source, the expanded Python, and the position map (a diagnostic position is mapped back to the .hy position through the expansion and the map).
 - The declaration of each name the file uses (one module name: _Node), and the declarations of the names its surface uses, transitively (InputGraph._walk). Surface = the part pyright reads on the caller side
-  to decide the type of that name. A class is split into its head and its members (doeff_hy._carry_members): a class the file uses directly is an input as a
-  whole (with its bases as a whole); a class a surface only refers to (a field type, a parameter type) is an input by its head, and each of its members only
+  to decide the type of that name. A class is split into its head and its members (doeff_hy._carry_members): a base of a class the file defines is an input as
+  a whole (with its bases as a whole); a class the file uses directly is an input by its head, its bases as used and the members a construction reads (fields,
+  class values, __init__, __new__); a class a surface only refers to (a field type, a parameter type) is an input by its head. Any other member is an input only
   when the member is a dunder pyright reads implicitly (operators, iteration, calls) or its name is read by the file or by a surface the walk reached (attribute names, keyword names, class pattern keywords,
   identifier strings). A Protocol, TypedDict, NamedTuple, Enum or a class with keywords is read as a whole, and its member names count as read (a structural
   check compares members by name). Before, every member of every class reached was an input: one new field in a leaf record re-checked every file that
@@ -92,7 +93,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TypeVar
 
-from doeff_hy._carry_members import member_name, split_class
+from doeff_hy._carry_members import assigned_attributes, member_name, split_class
 from doeff_hy._carry_reads import attribute_names, implicit
 
 #: Version of the carry document and of how inputs are decided (raise it when the decision changes: it enters the fingerprint, so everything carried from the previous run is checked again).
@@ -996,29 +997,47 @@ class ClassParts:
     built: frozenset[str] = frozenset()
 
 
-_NO_CLASSES: Mapping[str, "ClassParts"] = MappingProxyType({})
+@dataclass(frozen=True)
+class Exports:
+    """What a module says about __all__: header = ast.dump of the statements that read or write __all__; exported = the names of __all__ (None when there is no
+    __all__ or a statement not in a form pyright can read exists: the header is then put in each per-name section too)."""
+
+    header: str
+    exported: frozenset[str] | None
 
 
 @dataclass(frozen=True)
-class Facts:
-    """The reading of one module file: statements = surfaces of the module-level statements; bound = name -> index of the statement that binds it (an index to look up a declaration from a name);
-    defined = names bound by non-import statements; stars = targets of star imports; header = ast.dump of the statements that read or write __all__; exported = names of __all__
-    (None when there is no __all__ or a statement not in a form pyright can read exists: the header is then put in each per-name section too); module_imports = name -> destination bound by
-    module-level imports (an index); volatile = unreadable because of a syntax error (gets a different digest on every run)."""
+class Scope:
+    """How the head of a chain resolves at module level: defined = names bound by non-import statements; module_imports = name -> destination bound by
+    module-level imports (an index); stars = targets of star imports."""
+
+    defined: frozenset[str]
+    module_imports: Mapping[str, tuple[Imported, ...]]
+    stars: tuple[Imported, ...]
+
+
+@dataclass(frozen=True)
+class ParsedFacts:
+    """The reading of one module file that parsed: statements = surfaces of the module-level statements; bound = name -> index of the statement that binds it
+    (an index to look up a declaration from a name); classes = class name -> its split, for a class bound by exactly one module-level class statement that can
+    be split (other classes are read as a whole); scope = how chain heads resolve; exports = what the module says about __all__."""
 
     statements: tuple[Statement, ...]
     bound: Mapping[str, tuple[int, ...]]
-    defined: frozenset[str]
-    stars: tuple[Imported, ...]
-    header: str
-    exported: frozenset[str] | None
-    module_imports: Mapping[str, tuple[Imported, ...]]
-    volatile: bool = False
-    #: Class name -> its split, for a class bound by exactly one module-level class statement that can be split (other classes are read as a whole).
-    classes: Mapping[str, ClassParts] = _NO_CLASSES
+    classes: Mapping[str, ClassParts]
+    scope: Scope
+    exports: Exports
 
 
-_VOLATILE = Facts((), {}, frozenset(), (), "", None, {}, volatile=True)
+@dataclass(frozen=True)
+class VolatileFacts:
+    """The reading of one module file that cannot be read (a syntax error, an undecodable file): it gets a different digest on every run."""
+
+
+#: The reading of one module file.
+Facts = ParsedFacts | VolatileFacts
+
+_VOLATILE = VolatileFacts()
 
 
 @dataclass(frozen=True)
@@ -1030,16 +1049,22 @@ class _AllStep:
 
 
 @dataclass(frozen=True)
-class _Read:
-    """The reading of one module-level statement (an import statement counts as one name): the surface, the bound names (names = including imports; defined = those of non-import statements),
-    the targets of star imports, and for an __all__ statement the ast.dump put into the header."""
+class _Bound:
+    """The names one module-level statement binds: names = including imports; defined = those of non-import statements."""
 
-    statement: Statement
     names: frozenset[str]
     defined: frozenset[str]
+
+
+@dataclass(frozen=True)
+class _Read:
+    """The reading of one module-level statement (an import statement counts as one name): the surface, the bound names, the targets of star imports, for an
+    __all__ statement the ast.dump put into the header, and for a class that can be split its name and split (None for other statements)."""
+
+    statement: Statement
+    bound: _Bound
     stars: tuple[Imported, ...]
     header: str | None
-    #: The class name and split of a module-level class statement (None for other statements and classes read as a whole).
     parts: tuple[str, ClassParts] | None = None
 
 
@@ -1064,32 +1089,35 @@ def module_facts(text: str) -> Facts:
     body = tree.body[1:] if tree.body and _is_docstring(tree.body[0]) else tree.body
     grouped = tuple((statement, tuple(_reads_of(statement))) for statement in body)
     reads = tuple(read for _, group in grouped for read in group)
-    bound = _grouped((name, index) for index, read in enumerate(reads) for name in sorted(read.names))
-    return Facts(
+    bound = _grouped((name, index) for index, read in enumerate(reads) for name in sorted(read.bound.names))
+    return ParsedFacts(
         tuple(read.statement for read in reads),
         bound,
-        frozenset(name for read in reads for name in read.defined),
-        tuple(star for read in reads for star in read.stars),
-        "\n".join(read.header for read in reads if read.header is not None),
-        _exported(
-            tuple(
-                statement
-                for statement, group in grouped
-                if any(read.header is not None for read in group)
-            )
-        ),
-        _grouped(
-            (name, target)
-            for read in reads
-            for name, targets in read.statement.binds.items()
-            for target in targets
-        ),
-        False,
         {
             read.parts[0]: read.parts[1]
             for index, read in enumerate(reads)
             if read.parts is not None and bound.get(read.parts[0]) == (index,)
         },
+        Scope(
+            frozenset(name for read in reads for name in read.bound.defined),
+            _grouped(
+                (name, target)
+                for read in reads
+                for name, targets in read.statement.binds.items()
+                for target in targets
+            ),
+            tuple(star for read in reads for star in read.stars),
+        ),
+        Exports(
+            "\n".join(read.header for read in reads if read.header is not None),
+            _exported(
+                tuple(
+                    statement
+                    for statement, group in grouped
+                    if any(read.header is not None for read in group)
+                )
+            ),
+        ),
     )
 
 
@@ -1109,8 +1137,7 @@ def _reads_of(statement: ast.stmt) -> Iterator[_Read]:
             name, target = next(_import_targets(single))
             yield _Read(
                 Statement(ast.dump(single), (), {}, {name: (target,)}),
-                frozenset({name}),
-                frozenset(),
+                _Bound(frozenset({name}), frozenset()),
                 (),
                 None,
             )
@@ -1143,8 +1170,7 @@ def _reads_of(statement: ast.stmt) -> Iterator[_Read]:
     parts = (reduced.name, class_parts) if isinstance(reduced, ast.ClassDef) and class_parts is not None else None
     yield _Read(
         Statement(surface, scan.chains, scan.imports, binds, _surface_reads(reduced, parts is None)),
-        targets | declared | scan.walrus,
-        defined_targets | declared | scan.walrus,
+        _Bound(targets | declared | scan.walrus, defined_targets | declared | scan.walrus),
         stars,
         surface if scan.mentions_all else None,
         parts,
@@ -1350,37 +1376,8 @@ def _except_names(scope: Iterable[ast.stmt]) -> Iterator[str]:
 
 def _assigns_attribute_of(function: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     """Whether the method assigns to or deletes an attribute of its first argument (self / cls) (pyright infers the attribute type from there, so the body is part of the surface). Only the targets of assignment statements
-    are looked at (the target of `:=` is only a name; a form with a self attribute as the target of a comprehension is not counted)."""
-    positional = [*function.args.posonlyargs, *function.args.args]
-    if not positional:
-        return False
-    owner = positional[0].arg
-    return any(
-        isinstance(inner, ast.Attribute)
-        and isinstance(inner.value, ast.Name)
-        and inner.value.id == owner
-        for statement in _statements_within(function.body)
-        for target in _assignment_targets(statement)
-        for inner in ast.walk(target)
-    )
-
-
-def _assignment_targets(statement: ast.stmt) -> Iterator[ast.expr]:
-    """The targets of the assignments and deletions of one statement."""
-    match statement:
-        case ast.Assign(targets=targets) | ast.Delete(targets=targets):
-            yield from targets
-        case (
-            ast.AnnAssign(target=target)
-            | ast.AugAssign(target=target)
-            | ast.For(target=target)
-            | ast.AsyncFor(target=target)
-        ):
-            yield target
-        case ast.With(items=items) | ast.AsyncWith(items=items):
-            yield from (item.optional_vars for item in items if item.optional_vars is not None)
-        case _:
-            pass
+    are looked at (the target of `:=` is only a name; a form with a self attribute as the target of a comprehension is not counted): doeff_hy._carry_members.assigned_attributes."""
+    return next(assigned_attributes(function), None) is not None
 
 
 def _reduce(statement: ast.stmt, method: bool) -> ast.stmt:
@@ -1595,23 +1592,57 @@ def _pattern_names(node: ast.AST) -> Iterator[str]:
 
 
 @dataclass(frozen=True)
+class _Whole:
+    """The whole declaration: a base of a class the file defines or of a class read as a whole (a split class gives its head, its bases as a whole and
+    every member)."""
+
+
+@dataclass(frozen=True)
+class _Used:
+    """A name the file uses directly (a split class gives its head, its bases as used and the members a construction reads, and offers the others)."""
+
+
+@dataclass(frozen=True)
+class _Reference:
+    """A name a surface refers to (a split class gives its head and offers every member: a member is read only when something reads its name)."""
+
+
+@dataclass(frozen=True)
+class _Member:
+    """One member of a split class (doeff_hy._carry_members), by its name."""
+
+    name: str
+
+
+#: How much of a declaration a node reads. For anything that is not a split class, _Whole, _Used and _Reference all read the whole declaration.
+_Part = _Whole | _Used | _Reference | _Member
+
+_WHOLE = _Whole()
+_USED = _Used()
+_REFERENCE = _Reference()
+
+
+def _part_spelling(part: _Part) -> str | None:
+    """The spelling of a part in the digest material of its node."""
+    match part:
+        case _Whole():
+            return None
+        case _Used():
+            return "<used>"
+        case _Reference():
+            return "<reference>"
+        case _Member(name=name):
+            return "." + name
+
+
+@dataclass(frozen=True)
 class _Node:
-    """A dependency node: the declaration of one name of the module it resolves to (name = None means all names of the module: a reference that uses the module as a value, or a star import).
-    part = how much of it: None = the whole declaration (a base of a class the file defines, a base of a whole class); USED = a name the file uses directly
-    (for a split class, its head, the bases as used, the members a construction reads, and the offer of the other members); REFERENCE = a name a surface
-    refers to (for a split class, its head and the offer of each member -- the members are read only when something reads their name); for anything that is
-    not a split class, USED and REFERENCE read the whole declaration;
-    MEMBER + name = one member of the split class `name` (doeff_hy._carry_members)."""
+    """A dependency node: the declaration of one name of the module it resolves to (name = None means all names of the module: a reference that uses the
+    module as a value, or a star import), and how much of it the node reads (part)."""
 
     resolution: Resolution
     name: str | None
-    part: str | None = None
-
-
-#: The part of a node referred to by a surface, of a name the file uses directly, and the prefix of the part of a member node.
-REFERENCE = "<reference>"
-USED = "<used>"
-MEMBER = "."
+    part: _Part = _WHOLE
 
 
 @dataclass(frozen=True)
@@ -1697,7 +1728,7 @@ def _statement_from_list(row: object) -> Statement:
     )
 
 
-def _facts_to_json(facts: Facts) -> str:
+def _facts_to_json(facts: ParsedFacts) -> str:
     payload = {
         "s": [_statement_to_list(st) for st in facts.statements],
         "c": {
@@ -1711,12 +1742,12 @@ def _facts_to_json(facts: Facts) -> str:
             for name, parts in facts.classes.items()
         },
         "b": {k: list(v) for k, v in facts.bound.items()},
-        "d": sorted(facts.defined),
-        "r": [_imported_to_list(i) for i in facts.stars],
-        "h": facts.header,
-        "e": sorted(facts.exported) if facts.exported is not None else None,
-        "m": {k: [_imported_to_list(i) for i in v] for k, v in facts.module_imports.items()},
-        "v": facts.volatile,
+        "d": sorted(facts.scope.defined),
+        "r": [_imported_to_list(i) for i in facts.scope.stars],
+        "h": facts.exports.header,
+        "e": sorted(facts.exports.exported) if facts.exports.exported is not None else None,
+        "m": {k: [_imported_to_list(i) for i in v] for k, v in facts.scope.module_imports.items()},
+        "v": False,
     }
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
@@ -1744,7 +1775,9 @@ def _facts_from_json(raw: str) -> Facts | None:
         raw_exp = data["e"]
         exported = frozenset(str(x) for x in raw_exp) if isinstance(raw_exp, list) else None
         mod_imports = {str(k): tuple(_imported_from_list(i) for i in v) for k, v in data["m"].items()}
-        return Facts(stmts, bound, defined, stars, header, exported, mod_imports, bool(data["v"]), classes)
+        if data["v"]:
+            return _VOLATILE
+        return ParsedFacts(stmts, bound, classes, Scope(defined, mod_imports, stars), Exports(header, exported))
     except (ValueError, KeyError, TypeError, AssertionError, IndexError):
         return None
 
@@ -1826,8 +1859,8 @@ class _FactsCache:
             self._mut_count = replace(self._mut_count, read=self._mut_count.read + 1)
         return found
 
-    def put(self, key: str, facts: Facts) -> None:
-        if not self._disabled() and not facts.volatile:
+    def put(self, key: str, facts: ParsedFacts) -> None:
+        if not self._disabled():
             self._mut_pending[key] = _facts_to_json(facts)
 
     def flush(self) -> None:
@@ -2093,7 +2126,8 @@ class InputGraph:
             else:
                 self._facts_cache.parsed()
                 facts = module_facts(text)
-                self._facts_cache.put(cache_key, facts)
+                if isinstance(facts, ParsedFacts):
+                    self._facts_cache.put(cache_key, facts)
         else:
             facts = module_facts(text)
         self._mut_facts[path] = facts
@@ -2108,10 +2142,10 @@ class InputGraph:
     # nodes -------------------------------------------------------------------------------------------------------------------
 
     def _imported_nodes(
-        self, importer: str, targets: Sequence[Imported], chain: tuple[str, ...], part: str | None
+        self, importer: str, targets: Sequence[Imported], chain: tuple[str, ...], part: _Part
     ) -> Iterator[_Node]:
-        """The nodes used by a chain headed by the name chain[0] bound by an import (targets = all the destinations of the imports that bound that name; part = None
-        when the file uses the name, REFERENCE when a surface refers to it)."""
+        """The nodes used by a chain headed by the name chain[0] bound by an import (targets = all the destinations of the imports that bound that name), each
+        reading the given part of its declaration."""
         prefixes = {
             ".".join(parts[:i])
             for target in targets
@@ -2132,7 +2166,7 @@ class InputGraph:
                 )
 
     def _walked_chain(
-        self, importer: str, chain: tuple[str, ...], prefixes: set[str], part: str | None
+        self, importer: str, chain: tuple[str, ...], prefixes: set[str], part: _Part
     ) -> Iterator[_Node]:
         """The nodes obtained by following a chain a.b.c.x from a bound by `import a.b.c` up to the spelling of the imported module (also same-name declarations of intermediate packages
         — a name in a package's __init__ hides the module below)."""
@@ -2149,24 +2183,25 @@ class InputGraph:
         self,
         path: str,
         resolution: Resolution,
-        facts: Facts,
+        facts: ParsedFacts,
         statement: Statement,
         name: str | None,
-        part: str | None,
-        bases: Mapping[tuple[str, ...], str | None] = MappingProxyType({}),
+        part: _Part,
+        bases: Mapping[tuple[str, ...], _Part] = MappingProxyType({}),
     ) -> Iterator[_Node]:
         """The nodes used by the surface of one module-level statement (the chains in the surface are resolved by imports inside the statement, module-level imports, module-level names, and star targets)
-        and the destinations of the names that statement binds through import (name; None means all). A chain is a reference (REFERENCE) unless bases names
+        and the destinations of the names that statement binds through import (name; None means all). A chain is a reference (_Reference) unless bases names
         another part for it (the bases of a class read as a whole or as used); a re-export keeps the part of the node being read (part)."""
+        scope = facts.scope
         for chain in statement.chains:
-            used = bases.get(chain, REFERENCE)
+            used = bases.get(chain, _REFERENCE)
             head = chain[0]
-            hits = (*statement.imports.get(head, ()), *facts.module_imports.get(head, ()))
+            hits = (*statement.imports.get(head, ()), *scope.module_imports.get(head, ()))
             yield from self._imported_nodes(path, hits, chain, used)
-            if head in facts.defined:
+            if head in scope.defined:
                 yield _Node(resolution, head, used)
             elif not hits:
-                yield from (_Node(self.resolve(path, star), head, used) for star in facts.stars)
+                yield from (_Node(self.resolve(path, star), head, used) for star in scope.stars)
         for bound, targets in statement.binds.items():
             if name is None or bound == name:
                 yield from self._imported_nodes(path, targets, (bound,), part)
@@ -2175,82 +2210,112 @@ class InputGraph:
         self,
         path: str,
         resolution: Resolution,
-        facts: Facts,
+        facts: ParsedFacts,
         statement: Statement,
         name: str | None,
-        part: str | None,
-        bases: Mapping[tuple[str, ...], str | None] = MappingProxyType({}),
+        part: _Part,
+        bases: Mapping[tuple[str, ...], _Part] = MappingProxyType({}),
     ) -> Iterator[_Piece]:
         """The pieces of one statement read by a node: its surface, the member names it reads and the nodes it uses."""
         yield statement.surface
         yield _Reads(statement.attrs)
         yield from self._statement_nodes(path, resolution, facts, statement, name, part, bases)
 
-    def _class_pieces(self, path: str, node: _Node, facts: Facts, parts: ClassParts) -> Iterator[_Piece]:
-        """The pieces of a split class read by a node.
-
-        A member node reads that member. A whole node reads the head, the bases as a whole and every member. A used node reads the head, the bases as used
-        and the members a construction reads, and offers the others. A reference reads the head and offers the members.
-        """
-        assert node.name is not None
-        if node.part is not None and node.part.startswith(MEMBER):
-            for index in parts.members.get(node.part[len(MEMBER) :], ()):
-                yield from self._surface(path, node.resolution, facts, parts.statements[index], None, REFERENCE)
-            return
-        bases = dict.fromkeys(parts.bases, node.part) if node.part in (None, USED) else {}
-        yield from self._surface(path, node.resolution, facts, parts.head, node.name, node.part, bases)
-        if node.part is None:
-            for statement in parts.statements:
-                yield from self._surface(path, node.resolution, facts, statement, None, REFERENCE)
-            return
-        for member in parts.members:
-            member_node = _Node(node.resolution, node.name, MEMBER + member)
-            if node.part == USED and member in parts.built:
-                yield member_node
-            else:
-                yield _Offer(member, member_node)
-
     def _pieces(self, node: _Node) -> Iterator[_Piece]:
         """The pieces of one node's contents: digest material, the nodes its surface uses, the members it offers and the member names it reads."""
-        yield json.dumps([node.name, node.part, self._spelled(node.resolution)], ensure_ascii=False)
+        yield json.dumps([node.name, _part_spelling(node.part), self._spelled(node.resolution)], ensure_ascii=False)
         contents = tuple(self._contents(node.resolution))
         for path, facts in contents:
-            if facts.volatile:
-                yield f"volatile:{uuid.uuid4()}"
-                continue
-            parts = facts.classes.get(node.name) if node.name is not None else None
-            if node.part is not None and node.part.startswith(MEMBER):
-                if parts is not None:
-                    yield from self._class_pieces(path, node, facts, parts)
-                continue
-            if node.name is None or facts.exported is None:
-                yield facts.header
-            else:
-                yield f"in __all__: {node.name in facts.exported}"
-            if parts is not None:
-                yield from self._class_pieces(path, node, facts, parts)
-                continue
-            indexes = (
-                range(len(facts.statements))
-                if node.name is None
-                else facts.bound.get(node.name, ())
-            )
-            for index in indexes:
-                yield from self._surface(
-                    path, node.resolution, facts, facts.statements[index], node.name, node.part
-                )
-            if node.name is None:
-                yield from (_Node(self.resolve(path, star), None) for star in facts.stars)
-            elif not indexes:
-                yield "no such name"
-                yield from (_Node(self.resolve(path, star), node.name, node.part) for star in facts.stars)
-                if "__getattr__" in facts.bound:
-                    yield _Node(node.resolution, "__getattr__")
-        if node.name is not None and not any(node.name in facts.bound for _, facts in contents):
+            match facts:
+                case VolatileFacts():
+                    yield f"volatile:{uuid.uuid4()}"
+                case ParsedFacts():
+                    yield from self._module_pieces(path, node, facts)
+        if node.name is not None and not any(
+            isinstance(facts, ParsedFacts) and node.name in facts.bound for _, facts in contents
+        ):
             below = self._submodule(node.resolution, node.name)
             if below:
                 yield self._spelled(below)
                 yield _Node(below, None)
+
+    def _module_pieces(self, path: str, node: _Node, facts: ParsedFacts) -> Iterator[_Piece]:
+        """The pieces of one module file read by a node, by the part the node reads."""
+        parts = facts.classes.get(node.name) if node.name is not None else None
+        match node.part:
+            case _Member(name=member):
+                yield from self._member_pieces(path, node, facts, parts, member)
+            case _Whole():
+                yield from self._declaration_pieces(path, node, facts, parts, self._whole_class_pieces)
+            case _Used():
+                yield from self._declaration_pieces(path, node, facts, parts, self._used_class_pieces)
+            case _Reference():
+                yield from self._declaration_pieces(path, node, facts, parts, self._reference_class_pieces)
+
+    def _member_pieces(
+        self, path: str, node: _Node, facts: ParsedFacts, parts: ClassParts | None, member: str
+    ) -> Iterator[_Piece]:
+        """The pieces of one member of a split class (none when the module has no such split class)."""
+        if parts is None:
+            return
+        for index in parts.members.get(member, ()):
+            yield from self._surface(path, node.resolution, facts, parts.statements[index], None, _REFERENCE)
+
+    def _declaration_pieces(
+        self,
+        path: str,
+        node: _Node,
+        facts: ParsedFacts,
+        parts: ClassParts | None,
+        class_pieces: Callable[[str, _Node, ParsedFacts, ClassParts], Iterator[_Piece]],
+    ) -> Iterator[_Piece]:
+        """The pieces of the declaration of a name (or of every name): what __all__ says of it, then the split class read by class_pieces or the statements
+        that bind the name."""
+        exports = facts.exports
+        if node.name is None or exports.exported is None:
+            yield exports.header
+        else:
+            yield f"in __all__: {node.name in exports.exported}"
+        if parts is not None:
+            yield from class_pieces(path, node, facts, parts)
+        else:
+            yield from self._name_pieces(path, node, facts)
+
+    def _whole_class_pieces(self, path: str, node: _Node, facts: ParsedFacts, parts: ClassParts) -> Iterator[_Piece]:
+        """A split class read as a whole: its head, its bases as a whole and every member."""
+        bases = dict.fromkeys(parts.bases, _WHOLE)
+        yield from self._surface(path, node.resolution, facts, parts.head, node.name, _WHOLE, bases)
+        for statement in parts.statements:
+            yield from self._surface(path, node.resolution, facts, statement, None, _REFERENCE)
+
+    def _used_class_pieces(self, path: str, node: _Node, facts: ParsedFacts, parts: ClassParts) -> Iterator[_Piece]:
+        """A split class the file uses: its head, its bases as used and the members a construction reads; the other members are offered."""
+        assert node.name is not None
+        bases = dict.fromkeys(parts.bases, _USED)
+        yield from self._surface(path, node.resolution, facts, parts.head, node.name, _USED, bases)
+        for member in parts.members:
+            member_node = _Node(node.resolution, node.name, _Member(member))
+            yield member_node if member in parts.built else _Offer(member, member_node)
+
+    def _reference_class_pieces(self, path: str, node: _Node, facts: ParsedFacts, parts: ClassParts) -> Iterator[_Piece]:
+        """A split class a surface refers to: its head; every member is offered."""
+        assert node.name is not None
+        yield from self._surface(path, node.resolution, facts, parts.head, node.name, _REFERENCE)
+        for member in parts.members:
+            yield _Offer(member, _Node(node.resolution, node.name, _Member(member)))
+
+    def _name_pieces(self, path: str, node: _Node, facts: ParsedFacts) -> Iterator[_Piece]:
+        """The statements that bind a name that is not a split class (every statement when name is None), and where to look when the module does not bind it."""
+        indexes = range(len(facts.statements)) if node.name is None else facts.bound.get(node.name, ())
+        for index in indexes:
+            yield from self._surface(path, node.resolution, facts, facts.statements[index], node.name, node.part)
+        if node.name is None:
+            yield from (_Node(self.resolve(path, star), None) for star in facts.scope.stars)
+        elif not indexes:
+            yield "no such name"
+            yield from (_Node(self.resolve(path, star), node.name, node.part) for star in facts.scope.stars)
+            if "__getattr__" in facts.bound:
+                yield _Node(node.resolution, "__getattr__")
 
     def _expand(self, node: _Node) -> _Expanded:
         """Build the digest of one node's contents, the nodes its surface uses, its offers and the member names it reads, once within one run."""
@@ -2296,7 +2361,7 @@ class InputGraph:
 
     def inputs_of(self, source: Path, own: str) -> str:
         """Build the input digest of one .hy under the root (own = the digest of the file itself: own_digest). If the expansion cannot be read, use a different digest on every run
-        (checked every time). Walk the tree only once."""
+        (checked every time). Walk the tree only once. The modules the walk reached are also recorded for the file, and modules_reached reads that record."""
         path = str(source)
         text = self._staged_text(path)
         if text is None:
@@ -2321,12 +2386,12 @@ class InputGraph:
             for chain in scan.chains
             if chain[0] in scan.imports
             for node in self._imported_nodes(
-                path, scan.imports[chain[0]], chain, None if chain in subclassed else USED
+                path, scan.imports[chain[0]], chain, _WHOLE if chain in subclassed else _USED
             )
         )
         # All from-import names (including unused ones: whether a name exists in the module appears in that file's diagnostics) and star targets.
         named = (
-            _Node(self.resolve(path, target.imported_module), target.name, USED)
+            _Node(self.resolve(path, target.imported_module), target.name, _USED)
             for target in imported
             if target.name is not None
         )

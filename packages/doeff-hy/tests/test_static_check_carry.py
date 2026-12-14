@@ -37,6 +37,7 @@ from doeff_hy._static_carry import (
     FileInputs,
     FileRows,
     InputGraph,
+    ParsedFacts,
     module_facts,
     next_record,
     places_of,
@@ -53,6 +54,7 @@ needs_pyright = pytest.mark.skipif(shutil.which("pyright") is None, reason="pyri
 def _surfaces(text: str) -> dict[str, tuple[str, ...]]:
     """Per-name surfaces of a module (the sequence of ast.dump of the statements binding each name)."""
     facts = module_facts(text)
+    assert isinstance(facts, ParsedFacts)
     return {
         name: tuple(facts.statements[i].surface for i in indexes)
         for name, indexes in facts.bound.items()
@@ -559,8 +561,21 @@ def test_module_facts_split_a_class_into_its_head_and_members() -> None:
         "class Plain:\n    a: int\n    def reset(self) -> None:\n        self.b = 1\n\n"
         "class P(Protocol):\n    a: int\n\nclass E(Enum):\n    A = 1\n\nclass M(metaclass=type):\n    a: int\n"
     )
+    assert isinstance(facts, ParsedFacts)
     assert set(facts.classes) == {"Plain"}
     assert set(facts.classes["Plain"].members) == {"a", "reset", "b"}
+
+
+def test_a_for_or_with_target_on_self_is_a_member_like_an_assignment() -> None:
+    """A method that binds a self attribute as the target of `for` or `with` assigns it as much as `self.x = ...` does (the same rule keeps the method's
+    body in the surface): the attribute is a member under its name."""
+    facts = static_carry.module_facts(
+        "class Walker:\n"
+        "    def run(self, items: list[int]) -> None:\n        for self.last in items:\n            pass\n"
+        "    def hold(self, opened: object) -> None:\n        with opened as self.handle:\n            pass\n"
+    )
+    assert isinstance(facts, ParsedFacts)
+    assert set(facts.classes["Walker"].members) == {"run", "last", "hold", "handle"}
 
 
 def test_ordinary_classes_are_split_not_read_as_a_whole() -> None:
@@ -572,6 +587,7 @@ def test_ordinary_classes_are_split_not_read_as_a_whole() -> None:
         "    def __post_init__(self) -> None:\n        assert self.n >= 0\n\n"
         "class Held:\n    def __init__(self, n: int) -> None:\n        self.n = n\n        self._seen = 0\n"
     )
+    assert isinstance(facts, ParsedFacts)
     assert set(facts.classes) == {"Rec", "Held"}
     assert set(facts.classes["Rec"].members) == {"n", "label", "__post_init__"}
     assert set(facts.classes["Held"].members) == {"__init__", "n", "_seen"}
@@ -599,31 +615,35 @@ def test_an_unusable_facts_cache_says_why_and_counts_what_it_parsed(tree: _Tree,
     assert again.flush_cache() == static_carry.FactsCacheCount(counted.parsed, 0, None)
 
 
-def test_one_run_reads_each_module_and_expands_each_node_once(tree: _Tree, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_one_run_reads_each_module_and_expands_each_node_once(tree: _Tree, tmp_path: Path) -> None:
     """Within one run every module is read once and every node expanded once, however many files reach them; a second run on the same tree with the facts
     cache reads no module again."""
     _chain_tree(tree, "")
-    staged = {
-        tree.root / f"t{i}.hy": "from pkg.kinds import make\n\nx = make().requirements[0].measure.ceiling\n"
-        for i in range(3)
-    }
+    text = "from pkg.kinds import make\n\nx = make().requirements[0].measure.ceiling\n"
+    staged = {tree.root / f"t{i}.hy": text for i in range(3)}
     env = Environment("fingerprint", (), places_of(tree.root))
-    read: list[str] = []
-    real = static_carry.module_facts
-    monkeypatch.setattr(static_carry, "module_facts", lambda text: read.append(text) or real(text))
-    expanded: list[object] = []
-    real_pieces = InputGraph._pieces
-    monkeypatch.setattr(InputGraph, "_pieces", lambda self, node: expanded.append(node) or real_pieces(self, node))
+    alone = InputGraph(tree.root, [tree.root], tree.root / "typings", env, {tree.root / "t0.hy": text}, (), cache_dir=tmp_path / "alone")
+    alone.inputs_of(tree.root / "t0.hy", "own")
+    one_file = alone.flush_cache()
+    assert one_file is not None
+    assert one_file.parsed > 0
     cache_dir = tmp_path / "facts-cache"
     graph = InputGraph(tree.root, [tree.root], tree.root / "typings", env, staged, (), cache_dir=cache_dir)
     first = [graph.inputs_of(path, "own") for path in staged]
-    graph.flush_cache()
-    assert read and len(read) == len(set(read))
-    assert len(expanded) == len(set(expanded))
-    read.clear()
+    # Three files reaching the same modules parse each module once: as many as one file alone.
+    assert graph.flush_cache() == static_carry.FactsCacheCount(0, one_file.parsed, None)
     again = InputGraph(tree.root, [tree.root], tree.root / "typings", env, staged, (), cache_dir=cache_dir)
     assert [again.inputs_of(path, "own") for path in staged] == first
-    assert read == []
+    assert again.flush_cache() == static_carry.FactsCacheCount(one_file.parsed, 0, None)
+    # A node whose module cannot be read gets a fresh digest each time it is expanded: the files of one run that reach it share one expansion, and the next
+    # run expands it again.
+    tree.write("pkg/broken.py", "def broken(:\n")
+    reaching = dict.fromkeys(staged, text + "from pkg.broken import thing\n")
+    once = InputGraph(tree.root, [tree.root], tree.root / "typings", env, reaching, ())
+    shared = {once.inputs_of(path, "own") for path in reaching}
+    assert len(shared) == 1
+    later = InputGraph(tree.root, [tree.root], tree.root / "typings", env, reaching, ())
+    assert later.inputs_of(tree.root / "t0.hy", "own") not in shared
 
 
 def test_a_new_file_that_resolves_an_import_changes_the_inputs(tree: _Tree) -> None:
