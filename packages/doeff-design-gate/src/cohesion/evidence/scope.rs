@@ -289,7 +289,7 @@ impl Module {
         self.needles().into_iter().filter(|needle| !needle.contains('/')).collect()
     }
 
-    /// The needles that find the Hy files that may import the module: the parent package's last component (the module itself at the top), the module written relatively (`.<last>`), and `import .` / `import ..`.
+    /// The needles that find the Hy files that may import the module: the parent package's last component (the module itself at the top) plus the relative spellings.
     fn reader_needles(&self) -> Vec<String> {
         let n = self.segments.len();
         let parent = if n == 1 { self.variants(0) } else { self.variants(n - 2) };
@@ -305,7 +305,7 @@ impl Module {
         &self.segments[if n == 1 { 0 } else { n - 2 }]
     }
 
-    /// The strings a relative importer carries instead of the parent package's name: the module as `.<last>` (`..a.<last>`), and `import .` / `import ..` that take it as a name of its package.
+    /// The strings a relative importer carries instead of the parent package's name: `.<last>` (`..a.<last>`) and the `import .` / `import ..` forms.
     fn relative_words(&self) -> [String; 3] {
         [format!(".{}", self.last()), "import . ".to_string(), "import .. ".to_string()]
     }
