@@ -1,0 +1,70 @@
+//! The bounds of `grep_lines`: the needles as one alternation without repeats or empty needles, no git without a needle, a failed git as an error.
+
+use std::path::Path;
+use std::process::Command;
+
+use super::{alternation, grep_lines};
+use crate::git::BaseTree;
+
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git").args(args).current_dir(dir).output().unwrap();
+    assert!(output.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&output.stderr));
+}
+
+/// A repo of one commit with `notes.txt` = `text`.
+fn repo(text: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    std::fs::write(root.join("notes.txt"), text).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "one"]);
+    dir
+}
+
+fn words(needles: &[&str]) -> Vec<String> {
+    needles.iter().map(|n| n.to_string()).collect()
+}
+
+/// The hits of `needles` in a repo whose `notes.txt` is `text`, as `path:line`.
+fn hits(text: &str, needles: &[&str]) -> Result<Vec<String>, String> {
+    let dir = repo(text);
+    let base = BaseTree::open(dir.path(), "HEAD").unwrap();
+    grep_lines(&base.as_commit(), &words(needles)).map(|hits| hits.iter().map(|h| format!("{}:{}", h.path, h.line)).collect())
+}
+
+#[test]
+fn the_needles_are_one_alternation_of_literals_each_once_without_the_empty_one() {
+    assert_eq!(alternation(&words(&["a.b", "", "a.b", "x?+*()[]{}|^$\\", "a-b"])), r"a\.b|x\?\+\*\(\)\[\]\{\}\|\^\$\\|a-b");
+    assert_eq!(alternation(&words(&["", ""])), "");
+}
+
+#[test]
+fn a_line_is_a_hit_when_it_holds_a_needle_as_written() {
+    let text = "a.b here\naXb not\nask x?+ once\nnothing\n";
+    assert_eq!(hits(text, &["a.b", "x?+"]).unwrap(), ["notes.txt:1", "notes.txt:3"]);
+}
+
+#[test]
+fn no_line_holding_a_needle_is_no_hit() {
+    assert_eq!(hits("one\ntwo\n", &["zzz"]).unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn an_empty_needle_holds_no_line() {
+    assert_eq!(hits("one\ntwo\n", &["", "zzz"]).unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn without_a_needle_git_is_not_started_and_a_failed_git_is_an_error() {
+    let dir = repo("one\n");
+    let base = BaseTree::open(dir.path(), "HEAD").unwrap();
+    // With the repo gone, any git started fails: no needle reads nothing, a needle reads an error (not an empty answer).
+    std::fs::remove_dir_all(dir.path().join(".git")).unwrap();
+    assert_eq!(grep_lines(&base.as_commit(), &[]).map(|h| h.len()), Ok(0));
+    assert_eq!(grep_lines(&base.as_commit(), &words(&[""])).map(|h| h.len()), Ok(0));
+    let failed = grep_lines(&base.as_commit(), &words(&["one"])).map(|h| h.len());
+    assert!(failed.as_ref().is_err_and(|reason| reason.starts_with("git grep failed")), "{:?}", failed);
+}
