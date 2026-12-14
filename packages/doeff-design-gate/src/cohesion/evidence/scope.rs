@@ -219,10 +219,9 @@ impl Module {
         if spelling.is_empty() || spelling.starts_with('.') {
             return false;
         }
-        let parts: Vec<&str> = spelling.split('.').collect();
-        match parts.len() {
-            1 => segments.len() == 1 && segments[0] == parts[0],
-            n => n <= segments.len() && segments[segments.len() - n..].iter().map(String::as_str).eq(parts.iter().copied()),
+        match spelling.split('.').count() {
+            1 => segments.len() == 1 && segments[0] == spelling,
+            n => n <= segments.len() && spelling.rsplit('.').zip(segments.iter().rev()).all(|(part, segment)| part == segment),
         }
     }
 
