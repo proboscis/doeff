@@ -30,7 +30,7 @@ pub(super) struct Ident {
     pub(super) head: String,
 }
 
-/// A definition or the module's declaration with its ident, the sha256 of its bytes, what it reads (the names it mentions and `macro:<head>`), its spec and, for an effect, the types its `:answer` names.
+/// A definition or the module's declaration with its ident, the sha256 of its bytes, what it reads (the names it mentions and `macro:<head>`) and its spec.
 #[derive(Serialize)]
 pub(super) struct Defined {
     #[serde(flatten)]
@@ -39,11 +39,20 @@ pub(super) struct Defined {
     pub(super) reads: Vec<String>,
     #[serde(flatten)]
     pub(super) spec: Spec,
-    /// For an effect (`defeffect`): every type its `:answer` names before the shared ones are dropped from `reads` (the ones of another file too; less its `:absent` /
-    /// `:failure` members — the same facts as an operation's `declared`). `reads` leaves out a type that two effects list (the module's head comment joins only the
-    /// private ones), so the types an effect answers with are not in `reads`; this is where a reader finds them. Absent for anything but an effect.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) answers: Option<Vec<String>>,
+}
+
+/// What only some definitions carry: an effect (`defeffect`) names the types its `:answer` answers with, every other definition has nothing more.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum DefDetail {
+    Plain {},
+    /// Every type the `:answer` names before the shared ones are dropped from `reads` (the ones of another file too; less its `:absent` / `:failure` members — the same
+    /// facts as an operation's `declared`). `reads` leaves out a type that two effects list (the module's head comment joins only the private ones), so a reader finds
+    /// the types an effect answers with here. Absent when the effect is not among the file's effects.
+    Effect {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        answers: Option<Vec<String>>,
+    },
 }
 
 /// An `import` or `require` form: its head and the sha256 of its bytes.
@@ -57,7 +66,12 @@ pub(super) struct Header {
 #[derive(Serialize)]
 #[serde(tag = "class", rename_all = "lowercase")]
 pub(super) enum FormFact {
-    Def(Defined),
+    Def {
+        #[serde(flatten)]
+        defined: Defined,
+        #[serde(flatten)]
+        detail: DefDetail,
+    },
     Decl(Defined),
     Import(Header),
     Require(Header),

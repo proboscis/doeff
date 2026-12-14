@@ -277,7 +277,7 @@ impl Lost {
     fn removed(before: &FileFacts, after: &FileFacts) -> BTreeSet<String> {
         let bound = |facts: &FileFacts| -> BTreeSet<String> {
             let name = |form: &FormFact| match form {
-                FormFact::Def(defined) | FormFact::Decl(defined) => Some(defined.ident.name.clone()),
+                FormFact::Def { defined, .. } | FormFact::Decl(defined) => Some(defined.ident.name.clone()),
                 FormFact::Import(_) | FormFact::Require(_) | FormFact::Other { .. } => None,
             };
             let imported = |binding: &Binding| match (&binding.target, &binding.alias) {

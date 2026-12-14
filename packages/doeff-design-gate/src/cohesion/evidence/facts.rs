@@ -9,7 +9,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::bindings::{bindings_of, Binding, Via};
-use super::forms::{DefKind, Defined, FormFact, Header, Ident, Spec};
+use super::forms::{DefDetail, DefKind, Defined, FormFact, Header, Ident, Spec};
 
 /// One side (base or after) of a Hy file.
 #[derive(Serialize, Default)]
@@ -48,7 +48,7 @@ pub(super) fn head<'a, 'f>(source: &'a str, form: &'f Form) -> Option<(&'a str, 
     matches!(first.node, Node::Symbol).then(|| (text(source, first), items))
 }
 
-/// The head of an effect's definition (the only one that carries `answers`).
+/// The head of an effect's definition (the only one whose form carries `answers`).
 const EFFECT_HEAD: &str = "defeffect";
 /// The heads of the forms that bind a value at the top (the declaration of a module is one of them).
 const BINDERS: &[&str] = &["setv", "val", "var", "setx"];
@@ -119,9 +119,17 @@ pub(super) fn file_facts(rel: &str, source: &str, variable: &str) -> FileFacts {
                 Some(def) => {
                     next_def += 1;
                     let declared = BINDERS.contains(&head_name) && def.name == variable;
-                    let answers = (head_name == EFFECT_HEAD).then(|| effects.iter().find(|effect| effect.name == def.name).map(|effect| effect.declared.clone())).flatten();
-                    let defined = defined_of(def, head_name, digest, comment_block(source, form.span.start), answers);
-                    facts.forms.push(if declared { FormFact::Decl(defined) } else { FormFact::Def(defined) });
+                    let defined = defined_of(def, head_name, digest, comment_block(source, form.span.start));
+                    facts.forms.push(if declared {
+                        FormFact::Decl(defined)
+                    } else {
+                        let detail = if head_name == EFFECT_HEAD {
+                            DefDetail::Effect { answers: effects.iter().find(|effect| effect.name == def.name).map(|effect| effect.declared.clone()) }
+                        } else {
+                            DefDetail::Plain {}
+                        };
+                        FormFact::Def { defined, detail }
+                    });
                 }
             },
         }
@@ -130,7 +138,7 @@ pub(super) fn file_facts(rel: &str, source: &str, variable: &str) -> FileFacts {
 }
 
 /// The definition `def` the head `head_name` defines, with the sha256 `digest` of its bytes and the comment block `above` right above it (if any).
-fn defined_of(def: &Def, head_name: &str, digest: String, above: Option<String>, answers: Option<Vec<String>>) -> Defined {
+fn defined_of(def: &Def, head_name: &str, digest: String, above: Option<String>) -> Defined {
     let joined = above.as_ref().map(|block| block.lines().map(|l| l.trim().trim_start_matches(';').trim()).collect::<Vec<_>>().join(" "));
     let spec = match (&def.doc, &joined, &above) {
         (Some(doc), Some(joined), Some(block)) if doc == joined => Spec::Comment { above: sha(block.as_bytes()) },
@@ -145,7 +153,7 @@ fn defined_of(def: &Def, head_name: &str, digest: String, above: Option<String>,
     };
     let mut reads: BTreeSet<String> = def.names.clone();
     reads.insert(format!("macro:{}", normal(head_name)));
-    Defined { ident: Ident { kind, name: def.name.clone(), head: head_name.to_string() }, digest, reads: reads.into_iter().collect(), spec, answers }
+    Defined { ident: Ident { kind, name: def.name.clone(), head: head_name.to_string() }, digest, reads: reads.into_iter().collect(), spec }
 }
 
 /// The facts of a path that is not Hy: nothing about it is resolved.
