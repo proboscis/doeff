@@ -175,6 +175,28 @@ impl Module {
         Self::suffix_of(&self.segments, spelling)
     }
 
+    /// The segments a relative spelling (`.x`, `..a.x`, `.`) written in the Hy file `reader` names: the reader's directory (one level up per extra dot) and the rest.
+    fn relative_segments(reader: &str, spelling: &str) -> Option<Vec<String>> {
+        let dots = spelling.chars().take_while(|c| *c == '.').count();
+        if dots == 0 {
+            return None;
+        }
+        let dir: Vec<String> = reader.rsplit_once('/').map_or(Vec::new(), |(dir, _)| dir.split('/').map(|s| s.replace('-', "_")).collect());
+        let keep = dir.len().checked_sub(dots - 1)?;
+        let rest = &spelling[dots..];
+        Some(dir[..keep].iter().cloned().chain(rest.split('.').filter(|part| !part.is_empty()).map(str::to_string)).collect())
+    }
+
+    /// Whether the relative `spelling` written in the Hy file `reader` names the module.
+    fn relatively_spelled_by(&self, reader: &str, spelling: &str) -> bool {
+        Self::relative_segments(reader, spelling).is_some_and(|full| full == self.segments)
+    }
+
+    /// Whether the relative `spelling` written in the Hy file `reader` names the module's parent package.
+    fn parent_relatively_spelled_by(&self, reader: &str, spelling: &str) -> bool {
+        !self.parent().is_empty() && Self::relative_segments(reader, spelling).is_some_and(|full| full == self.parent())
+    }
+
     /// Whether the dotted `spelling` names the module's parent package, with the same rule.
     fn parent_spelled_by(&self, spelling: &str) -> bool {
         !self.parent().is_empty() && Self::suffix_of(self.parent(), spelling)
@@ -228,14 +250,21 @@ impl Module {
     /// The needles that find the Hy files that may import the module (the parent package's last component, or the module itself at the top).
     fn reader_needles(&self) -> Vec<String> {
         let n = self.segments.len();
-        if n == 1 { self.variants(0) } else { self.variants(n - 2) }
+        let parent = if n == 1 { self.variants(0) } else { self.variants(n - 2) };
+        // a relative importer writes the module as `.<last>` (or `..a.<last>`) without the parent's name
+        // and takes the module as a name from its package with `(import . [<last>])`
+        let relative = ["import . ", "import .. "].map(str::to_string);
+        parent.into_iter().chain(self.variants(n - 1).into_iter().map(|last| format!(".{}", last))).chain(relative).collect()
     }
 
     /// Whether the Hy line may be an importer of the module (it carries a word of `reader_needles`, `-` read as `_`).
     fn may_import(&self, line: &str) -> bool {
         let line = line.replace('-', "_");
         let n = self.segments.len();
-        Self::has_word(&line, &self.segments[if n == 1 { 0 } else { n - 2 }])
+        Self::has_word(&line, &self.segments[if n == 1 { 0 } else { n - 2 }]) || line.contains("import . ") || line.contains("import .. ") || line.match_indices(&format!(".{}", self.segments[n - 1])).any(|(at, found)| {
+            let after = line[at + found.len()..].chars().next();
+            after.is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+        })
     }
 
     /// Whether the line names the module together with one of the removed names `names` (as whole words).
@@ -251,11 +280,6 @@ impl Module {
             let after = line[at + name.len()..].chars().next().is_none_or(|c| !word(c));
             before && after
         })
-    }
-
-    /// The directory of the module's file.
-    fn dir(&self) -> &str {
-        self.rel.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")
     }
 }
 
@@ -347,7 +371,6 @@ impl Lost {
 /// The leftovers the bindings of a Hy file after the change show for the moved module and its removed names: bindings that still take a removed name from it,
 /// the module as a whole (a module alias or `*`), relative imports in the module's own dir.
 fn leftovers_of(path: &str, bindings: &[Binding], module: &Module, removed: &BTreeSet<String>) -> Vec<Leftover> {
-    let same_dir = path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("") == module.dir();
     let mut out = Vec::new();
     for binding in bindings {
         let (via, target) = (binding.via.word(), &binding.target);
@@ -355,17 +378,17 @@ fn leftovers_of(path: &str, bindings: &[Binding], module: &Module, removed: &BTr
             Target::Module | Target::All => true,
             Target::Name(name) => removed.contains(name),
         };
-        let why = if module.spelled_by(&binding.module) && takes_removed {
+        let named = module.spelled_by(&binding.module) || module.relatively_spelled_by(path, &binding.module);
+        let parent_named = module.parent_spelled_by(&binding.module) || module.parent_relatively_spelled_by(path, &binding.module);
+        let why = if named && takes_removed {
             let what = match target {
                 Target::Module => "the module itself",
                 Target::All => "*",
                 Target::Name(name) => name.as_str(),
             };
             Some(format!("{} of {} takes {}", via, module.dotted(), what))
-        } else if module.parent_spelled_by(&binding.module) && *target == Target::Name(module.last().to_string()) {
+        } else if parent_named && *target == Target::Name(module.last().to_string()) {
             Some(format!("{} takes the module {} as a name", via, module.dotted()))
-        } else if binding.module.starts_with('.') && same_dir {
-            Some(format!("relative {} `{}` in the module's dir is not resolved", via, binding.module))
         } else {
             None
         };

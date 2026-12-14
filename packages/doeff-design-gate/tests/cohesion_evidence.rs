@@ -278,3 +278,27 @@ fn an_import_line_that_only_shares_words_with_the_moved_module_is_read_by_its_bi
     let leftovers: Vec<&str> = outcome["scope"]["leftovers"].as_array().unwrap().iter().map(|l| l["path"].as_str().unwrap()).collect();
     assert!(leftovers.is_empty(), "{}", outcome["scope"]);
 }
+
+#[test]
+fn an_importer_in_the_same_dir_that_writes_the_module_relatively_is_left_over() {
+    let reader = "(import .types [Alpha])\n(defn use-it [] 1)\n";
+    let (leftovers, scope) = leftovers_after_move("pkg/model", HEADER, &[("pkg/model/rows.hy", reader)]);
+    assert_eq!(leftovers, ["pkg/model/rows.hy"], "{}", scope);
+}
+
+#[test]
+fn an_importer_in_a_sibling_dir_that_writes_the_module_with_two_dots_is_left_over() {
+    let reader = "(import ..model.types [Alpha])\n(defn use-it [] 1)\n";
+    let (leftovers, scope) = leftovers_after_move("pkg/model", HEADER, &[("pkg/tests/rows.hy", reader)]);
+    assert_eq!(leftovers, ["pkg/tests/rows.hy"], "{}", scope);
+    let other = "(import ..model.other [Alpha])\n(import ..elsewhere.types [Alpha])\n(defn use-it [] 1)\n";
+    let (leftovers, scope) = leftovers_after_move("pkg/model", HEADER, &[("pkg/tests/rows.hy", other)]);
+    assert!(leftovers.is_empty(), "a relative spelling of another module is not this one: {}", scope);
+}
+
+#[test]
+fn a_relative_importer_that_takes_the_module_as_a_name_is_left_over() {
+    let reader = "(import . [types])\n(defn use-it [] types.Alpha)\n";
+    let (leftovers, scope) = leftovers_after_move("pkg/model", HEADER, &[("pkg/model/rows.hy", reader)]);
+    assert_eq!(leftovers, ["pkg/model/rows.hy"], "{}", scope);
+}
