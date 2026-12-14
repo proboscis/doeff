@@ -38,8 +38,7 @@ fn hits(text: &str, needles: &[&str]) -> Result<Vec<String>, String> {
     grep_lines(&base.as_commit(), &words(needles)).map(|hits| hits.iter().map(|h| format!("{}:{}", h.path, h.line)).collect())
 }
 
-/// Pins that a needle with any sign of a regular expression holds only the lines that hold it as written (not the lines its signs would match as an
-/// expression), that a needle given twice hits its line once, and that an empty needle among them does not hit every line.
+/// Pins that the hits are exactly the lines holding a needle as written whatever signs or repeats or empty needles are given.
 #[test]
 fn every_sign_of_a_needle_is_matched_as_written_and_a_repeated_or_empty_needle_adds_no_hit() {
     let as_written = ["a.b", "c+", "d*e", "f?g", "(h)", "[ij]", "k{2}", "l|m", "^n", "o$", r"p\q"];

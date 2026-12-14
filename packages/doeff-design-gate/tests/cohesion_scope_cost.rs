@@ -143,7 +143,7 @@ fn mentions_and_leftovers(forward: &Value) -> (Vec<(String, u64)>, Vec<String>) 
     (mentions, leftovers)
 }
 
-/// Pins that many removed names, repeated spellings and a common package word still end within the limit with the scope of the tree.
+/// Pins that a change removing many names under a common package word ends within the limit with the scope of the tree.
 #[test]
 fn many_removed_names_with_repeated_spellings_and_a_common_package_word_end_within_the_limit_with_the_mentions_and_leftovers_of_the_tree() {
     let dir = tempfile::tempdir().unwrap();
@@ -167,7 +167,7 @@ fn many_removed_names_with_repeated_spellings_and_a_common_package_word_end_with
     assert_eq!(leftovers, ["scripts/user.hy", "scripts/user2.hy"], "{}", forward["scope"]);
 }
 
-/// Pins that no removed name gives an empty scope and that an unreadable tree fails the run with its reason.
+/// Pins that the scope is empty without a removed name while a tree that cannot be read fails the run.
 #[test]
 fn a_change_that_removes_no_name_has_an_empty_scope_and_a_tree_that_cannot_be_read_fails_the_run() {
     let dir = tempfile::tempdir().unwrap();
