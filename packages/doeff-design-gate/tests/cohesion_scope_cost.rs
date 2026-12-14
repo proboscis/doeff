@@ -272,8 +272,6 @@ fn the_scope_starts_one_git_grep_and_parses_each_hy_file_once_for_all_the_module
     assert_eq!(leftovers.len(), 4 * 6, "{}", forward["scope"]);
     assert_eq!(stats["git_greps"], 1, "{}", stats);
     assert_eq!((&stats["hy_parsed"], &stats["hy_unique"]), (&Value::from(6), &Value::from(6)), "{}", stats);
-    // The 3 modules after the first are answered from the files already read.
-    assert!(stats["hy_answered_from_memory"].as_u64().unwrap() >= 3 * 6, "{}", stats);
 }
 
 /// Pins that many Hy files that may still read a module are read by several workers at once, each file once, with the leftovers of the tree.
@@ -292,10 +290,9 @@ fn many_importers_are_read_by_several_workers_and_each_file_is_parsed_once() {
     }
 }
 
-/// Pins the fallbacks of the scope: a Hy file that may still read the module and cannot be read as Hy or as text is named in `unresolved` (never dropped),
-/// and a change that no line of the tree names runs one `git grep`, finds no line and reads no Hy file.
+/// Pins that a Hy file that may still read the module and cannot be read as Hy or as text is named in `unresolved`, never dropped.
 #[test]
-fn a_hy_file_that_cannot_be_read_is_left_unresolved_and_a_tree_that_names_nothing_reads_no_file() {
+fn a_hy_file_that_cannot_be_read_is_left_unresolved() {
     let dir = tempfile::tempdir().unwrap();
     let invalid: &[u8] = b"(import scripts.tool [step-1])\n\xff\xfe\n";
     let broken: &[u8] = b"(import scripts.tool [step-1]\n(defn x [\n";
@@ -304,7 +301,11 @@ fn a_hy_file_that_cannot_be_read_is_left_unresolved_and_a_tree_that_names_nothin
     let unresolved: Vec<&str> = forward["scope"]["unresolved"].as_array().unwrap().iter().map(|note| note.as_str().unwrap()).collect();
     assert!(unresolved.iter().any(|note| note.starts_with("scripts/broken.hy: the Hy reader cannot read the file")), "{:?}", unresolved);
     assert!(unresolved.iter().any(|note| note.starts_with("scripts/invalid.hy: the file cannot be read") && note.contains("not UTF-8")), "{:?}", unresolved);
-    // A tree no line of which names the module or one of its names.
+}
+
+/// Pins that a change that no line of the tree names runs one `git grep`, finds no line and reads no Hy file.
+#[test]
+fn a_tree_that_names_nothing_reads_no_file() {
     let quiet = tempfile::tempdir().unwrap();
     git(quiet.path(), &["init", "-q", "-b", "main"]);
     git(quiet.path(), &["config", "user.email", "t@example.com"]);

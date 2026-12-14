@@ -343,13 +343,9 @@ impl Lost {
         self.removed.iter().flat_map(|name| [format!("{}.{}", last, name), format!("{}.{}", last, name.replace('_', "-"))]).collect()
     }
 
-    /// Whether a line of a file that is neither Hy nor Python (a config, a document) names the module while a removed name stands within a few lines of it
-    /// (a registry row writes the module and the name on lines of their own).
-    fn named_nearby(&self, hit: &GrepHit, named: bool, words: &NameIndex, texts: &mut FileTexts) -> bool {
+    /// Whether a removed name stands within a few lines of the line `hit` of a file that is neither Hy nor Python (a registry row writes the module and the name on lines of their own).
+    fn named_nearby(&self, hit: &GrepHit, words: &NameIndex, texts: &mut FileTexts) -> bool {
         const WINDOW: usize = 6;
-        if hit.path.ends_with(".hy") || hit.path.ends_with(".py") || !named {
-            return false;
-        }
         let Some(text) = texts.get(&hit.path) else { return false };
         let lines: Vec<&str> = text.lines().collect();
         let (from, to) = (hit.line.saturating_sub(1 + WINDOW), (hit.line + WINDOW).min(lines.len()));
@@ -500,12 +496,34 @@ impl LineScan {
         Ok(LineScan { text: Finder::of(text)?, normalized: Finder::of(normalized)? })
     }
 
-    /// What the line `hit` shows of each reading (`norm` = the line with `-` read as `_`, empty for a line that is not Hy).
-    fn look(&self, hit: &GrepHit, norm: &str, seen: &mut [Seen]) {
+    /// What the line `hit` of the file `file` shows of each reading.
+    fn look(&self, hit: &GrepHit, file: &HitFile, seen: &mut [Seen]) {
         seen.fill(Seen::default());
         self.text.find(&hit.text, seen);
-        if !norm.is_empty() {
+        if let HitFile::Hy { norm } = file {
             self.normalized.find(norm, seen);
+        }
+    }
+}
+
+/// The kind of file a line of the tree is in, with what that kind needs of the line.
+enum HitFile {
+    /// A Hy file, with the line read with `-` as `_`.
+    Hy { norm: String },
+    Python,
+    /// A config, a document, any other file.
+    Other,
+}
+
+impl HitFile {
+    /// The kind of file the line `hit` is in.
+    fn of(hit: &GrepHit) -> HitFile {
+        if hit.path.ends_with(".hy") {
+            HitFile::Hy { norm: hit.text.replace('-', "_") }
+        } else if hit.path.ends_with(".py") {
+            HitFile::Python
+        } else {
+            HitFile::Other
         }
     }
 }
@@ -541,6 +559,12 @@ struct Looking {
     words: NameIndex,
 }
 
+/// A line of the tree (by its place in the lines) that names a module with a removed name, with the kind of file it is in.
+enum NamedLine {
+    Hy(usize),
+    Other(usize),
+}
+
 /// What the lines said of a module so far.
 #[derive(Default)]
 struct Found {
@@ -548,8 +572,8 @@ struct Found {
     python: BTreeSet<String>,
     /// The Hy files that may import the module.
     hy: BTreeSet<String>,
-    /// The lines (by their place in the lines of the tree) that name the module with a removed name, to be told mention or import form once the Hy files they need are read.
-    named: Vec<usize>,
+    /// The lines that name the module with a removed name, to be told mention or import form once the Hy files they need are read.
+    named: Vec<NamedLine>,
     mentions: Vec<Mention>,
 }
 
@@ -561,36 +585,54 @@ struct Reading<'a> {
 }
 
 impl Reading<'_> {
-    /// Reads the line `hit`, the `at`-th of the lines of the tree, given what the line shows of this module (`seen`) and the line with `-` read as `_` (`norm`).
+    /// Reads the line `hit`, the `at`-th of the lines of the tree and in the file `file`, given what the line shows of this module (`seen`).
     /// A line that names the module with a removed name is kept to be told a mention, a Python line with a dotted needle is a file that names the module, and a Hy line with the importer word is a file that may import it.
-    fn read(&mut self, at: usize, hit: &GrepHit, seen: Seen, norm: &str, texts: &mut FileTexts) {
+    fn read(&mut self, at: usize, hit: &GrepHit, seen: Seen, file: &HitFile, texts: &mut FileTexts) {
         if !(seen.needle || seen.head || seen.importer) {
             return;
         }
-        let named = (seen.needle && self.looking.words.in_line(&hit.text)) || (seen.head && self.looking.attributes.in_line(&hit.text)) || self.lost.named_nearby(hit, seen.needle, &self.looking.words, texts);
-        if named {
-            self.found.named.push(at);
-        }
-        if seen.needle && hit.path.ends_with(".py") && !self.found.python.contains(hit.path.as_str()) && self.looking.dotted.iter().any(|needle| hit.text.contains(needle.as_str())) {
-            self.found.python.insert(hit.path.clone());
-        }
-        if seen.importer && hit.path.ends_with(".hy") && !self.found.hy.contains(hit.path.as_str()) && self.lost.module.may_import(norm) {
-            self.found.hy.insert(hit.path.clone());
+        let named = (seen.needle && self.looking.words.in_line(&hit.text)) || (seen.head && self.looking.attributes.in_line(&hit.text));
+        match file {
+            HitFile::Hy { norm } => {
+                if named {
+                    self.found.named.push(NamedLine::Hy(at));
+                }
+                if seen.importer && !self.found.hy.contains(hit.path.as_str()) && self.lost.module.may_import(norm) {
+                    self.found.hy.insert(hit.path.clone());
+                }
+            }
+            HitFile::Python => {
+                if named {
+                    self.found.named.push(NamedLine::Other(at));
+                }
+                if seen.needle && !self.found.python.contains(hit.path.as_str()) && self.looking.dotted.iter().any(|needle| hit.text.contains(needle.as_str())) {
+                    self.found.python.insert(hit.path.clone());
+                }
+            }
+            HitFile::Other => {
+                if named || (seen.needle && self.lost.named_nearby(hit, &self.looking.words, texts)) {
+                    self.found.named.push(NamedLine::Other(at));
+                }
+            }
         }
     }
 
     /// The Hy files that may import the module together with the Hy files of the lines `hits` kept as naming it, which are all read for the leftovers and the mentions.
     fn hy_files<'h>(&'h self, hits: &'h [GrepHit]) -> impl Iterator<Item = &'h str> {
-        let named = self.found.named.iter().map(|at| hits[*at].path.as_str()).filter(|path| path.ends_with(".hy"));
+        let named = self.found.named.iter().filter_map(|line| match line {
+            NamedLine::Hy(at) => Some(hits[*at].path.as_str()),
+            NamedLine::Other(_) => None,
+        });
         self.found.hy.iter().map(String::as_str).chain(named)
     }
 
     /// Tells the lines kept by `read` apart: a Hy line that sits whole inside an `import` or `require` form is read by its bindings (a leftover), any other is a mention
     /// with what carries it.
     fn mention(&mut self, hits: &[GrepHit], files: &mut HyFiles) {
-        for at in std::mem::take(&mut self.found.named) {
+        for line in std::mem::take(&mut self.found.named) {
+            let (NamedLine::Hy(at) | NamedLine::Other(at)) = line;
             let hit = &hits[at];
-            if hit.path.ends_with(".hy") && files.get(&hit.path).holds_line_in_binding_form(hit.line) {
+            if matches!(line, NamedLine::Hy(_)) && files.get(&hit.path).holds_line_in_binding_form(hit.line) {
                 continue;
             }
             let carrier = classify(hit, files, &self.looking.needles);
@@ -656,7 +698,7 @@ impl Scope {
 }
 
 /// The scope of the change read at the commit `head` for the modules of `evidences` (each with its path) that lost names — the lines that name them with such a name,
-/// the files that still read them and what of those could not be read — or Err when `git grep` fails.
+/// the files that still read them and what of those could not be read — with what the computation read, or Err when `git grep` fails or the scan of the lines cannot be built.
 pub(super) fn scope_of(head: &CommitTree, evidences: &[(&str, &Evidence)]) -> Result<(Scope, ScopeStats), String> {
     let (mut scope, mut stats) = (Scope::default(), ScopeStats::default());
     let lost: Vec<Lost> = evidences.iter().filter_map(|(rel, evidence)| Lost::of(rel, evidence)).collect();
@@ -675,13 +717,13 @@ pub(super) fn scope_of(head: &CommitTree, evidences: &[(&str, &Evidence)]) -> Re
     let mut seen = vec![Seen::default(); readings.len()];
     let started = std::time::Instant::now();
     for (at, hit) in hits.iter().enumerate() {
-        let norm = if hit.path.ends_with(".hy") { hit.text.replace('-', "_") } else { String::new() };
-        scan.look(hit, &norm, &mut seen);
+        let file = HitFile::of(hit);
+        scan.look(hit, &file, &mut seen);
         if seen.iter().all(|seen| !(seen.needle || seen.head || seen.importer)) {
             stats.read.hits_unread += 1;
         }
         for (reading, seen) in readings.iter_mut().zip(&seen) {
-            reading.read(at, hit, *seen, &norm, &mut texts);
+            reading.read(at, hit, *seen, &file, &mut texts);
         }
     }
     stats.took.hits = started.elapsed().as_millis();
