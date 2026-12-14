@@ -1652,8 +1652,8 @@ def _join(base: str, *parts: str) -> str:
     return "/".join((base.rstrip("/"), *parts)) if parts else base
 
 
-_FACTS_CACHE_VERSION = 3
-_FACTS_CACHE_FILE = "carry-facts-v3.sqlite3"
+_FACTS_CACHE_VERSION = 4
+_FACTS_CACHE_FILE = "carry-facts-v4.sqlite3"
 
 
 def _imported_to_list(imp: Imported) -> list[object]:

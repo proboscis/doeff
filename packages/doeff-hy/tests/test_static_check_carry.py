@@ -1110,7 +1110,7 @@ def test_facts_disk_cache_matches_uncached_input_graph_and_persists(tree: _Tree,
     got1 = first.inputs_of(tree.root / "app.hy", "own-1")
     first.flush_cache()
     assert got1 == expected
-    assert (cache_dir / "carry-facts-v3.sqlite3").is_file()
+    assert (cache_dir / "carry-facts-v4.sqlite3").is_file()
 
     second = InputGraph(tree.root, [tree.root], tree.root / "typings", env, staged, (), cache_dir=cache_dir)
     got2 = second.inputs_of(tree.root / "app.hy", "own-1")
