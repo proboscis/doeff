@@ -226,7 +226,9 @@ def read_carry(path: Path) -> CarryRecord | None:
 def _record_of(loaded: object, path: Path) -> CarryRecord:
     """Read the JSON of a carry document (a JSON boundary: missing fields are not filled with defaults)."""
     match loaded:
-        case {"version": 1, "fingerprint": str(fingerprint), "run": int(run), "files": dict(files)}:
+        case {"version": int(version), "fingerprint": str(fingerprint), "run": int(run), "files": dict(files)} if (
+            version == CARRY_VERSION
+        ):
             return CarryRecord(
                 fingerprint,
                 run,

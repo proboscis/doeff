@@ -245,8 +245,9 @@ def test_the_carry_file_round_trips_and_a_broken_one_is_unreadable(tmp_path: Pat
     assert read_carry(tmp_path / "missing.json") is None
     for broken in (
         "{",
-        '{"version": 2}',
-        '{"version": 1, "fingerprint": "f", "run": 1, "files": {"a": {}}}',
+        json.dumps({"version": static_carry.CARRY_VERSION + 1}),
+        json.dumps({"version": static_carry.CARRY_VERSION, "fingerprint": "f", "run": 1, "files": {"a": {}}}),
+        json.dumps({"version": static_carry.CARRY_VERSION - 1, "fingerprint": "f", "run": 1, "files": {}}),
     ):
         path.write_text(broken, encoding="utf-8")
         with pytest.raises(CarryUnreadableError):
