@@ -14,6 +14,8 @@ pub(super) struct HyFile {
     pub(super) forms: Vec<Form>,
     pub(super) bindings: Vec<Binding>,
     pub(super) unresolved: Vec<String>,
+    /// Whether the file was read whole (the Hy reader and the bindings of its imports left nothing unresolved).
+    pub(super) clean: bool,
 }
 
 impl HyFile {
@@ -31,7 +33,8 @@ impl HyFile {
             return HyFile { source, forms, unresolved: vec!["the Hy reader cannot read the file".to_string()], ..HyFile::default() };
         }
         let (bindings, unresolved) = file_bindings(&source, &forms);
-        HyFile { source, forms, bindings, unresolved }
+        let clean = unresolved.is_empty();
+        HyFile { source, forms, bindings, unresolved, clean }
     }
 }
 

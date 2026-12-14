@@ -127,6 +127,21 @@ fn carrier_at(file: &HyFile, at: usize) -> Carrier {
     }
 }
 
+/// Whether the whole line of the hit sits inside one top-level `import` or `require` form of a Hy file that was read whole: what such a line says is
+/// what the bindings of the file say, and the leftovers read those exactly.
+fn in_binding_form(hit: &GrepHit, files: &mut HyFiles) -> bool {
+    if !hit.path.ends_with(".hy") {
+        return false;
+    }
+    let file = files.get(&hit.path);
+    let source = file.source.as_str();
+    let line_start: usize = source.split_inclusive('\n').take(hit.line.saturating_sub(1)).map(str::len).sum();
+    let line = source[line_start..].split('\n').next().unwrap_or("");
+    let (first, last) = (line_start + line.len() - line.trim_start().len(), line_start + line.trim_end().len());
+    let Some(form) = file.forms.iter().find(|f| f.span.start <= first && first < f.span.end) else { return false };
+    file.clean && last <= form.span.end && head(source, form).is_some_and(|(name, _)| name == "import" || name == "require")
+}
+
 /// The span of the string literal that holds byte `at` in `form` (None = `at` is in code).
 fn string_at(form: &Form, at: usize) -> Option<(usize, usize)> {
     match &form.node {
@@ -316,7 +331,8 @@ impl Lost {
         let dotted = self.module.dotted_needles();
         let (mut python, mut hy) = (BTreeSet::new(), BTreeSet::new());
         for hit in hits {
-            if self.module.names_one_of(&hit.text, &self.removed) || attributes.iter().any(|a| hit.text.contains(a.as_str())) || self.named_nearby(hit, texts) {
+            let named = self.module.names_one_of(&hit.text, &self.removed) || attributes.iter().any(|a| hit.text.contains(a.as_str())) || self.named_nearby(hit, texts);
+            if named && !in_binding_form(hit, files) {
                 let carrier = classify(hit, files, &needles);
                 scope.mentions.push(Mention { path: hit.path.clone(), line: hit.line, carrier, module: self.module.rel.clone(), text: hit.text.trim().chars().take(160).collect() });
             }
