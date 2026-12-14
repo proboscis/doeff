@@ -1622,3 +1622,77 @@ fn a_stage_with_no_linted_file_prepares_no_tree_and_lints_nothing() {
     assert!(linting_runs(&log).is_empty(), "{:?}", linting_runs(&log));
     assert!(!cache.join("commit-hook-tree").exists(), "prepared a HEAD tree for a stage with no linted file");
 }
+
+// ---- A merge commit of main into a branch ----------------------------------------------------------------
+// `git merge --no-commit` puts everything main changed into the index. The hook compares from the branch's own side of that merge (MERGE_HEAD, when it is the one commit that is
+// on origin/main), so what main already has is not counted as new, and what the branch changed or the merge commit itself adds is judged as before.
+
+const RELATIVE_IMPORT: &str = "from . import main\n";
+
+/// A repo where branch `feature` (with `feature_adds` committed) is merged with `main` (with `main_adds` committed), stopped before the merge commit so MERGE_HEAD is in place.
+/// `main` is also `origin/main` when `on_origin_main` is true.
+fn merging_repo(main_adds: &[(&str, &str)], feature_adds: &[(&str, &str)], on_origin_main: bool) -> tempfile::TempDir {
+    let dir = baseline_repo();
+    let root = dir.path();
+    git(root, &["checkout", "-q", "-b", "feature"]);
+    for (rel, text) in feature_adds {
+        write(root, rel, text);
+    }
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "--allow-empty", "-m", "feature"]);
+    git(root, &["checkout", "-q", "main"]);
+    for (rel, text) in main_adds {
+        write(root, rel, text);
+    }
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "--allow-empty", "-m", "main"]);
+    if on_origin_main {
+        git(root, &["update-ref", "refs/remotes/origin/main", "main"]);
+    }
+    git(root, &["checkout", "-q", "feature"]);
+    git(root, &["merge", "-q", "--no-commit", "--no-ff", "main"]);
+    assert!(root.join(".git/MERGE_HEAD").is_file(), "the merge must be left in progress");
+    dir
+}
+
+/// Failure case: an error that main already has (a file only main changed) is not new for the merge commit, so the hook passes it. Before the fix every file main changed was
+/// compared against the branch's tip and stopped the merge commit.
+#[test]
+fn a_merge_commit_does_not_count_what_main_already_has() {
+    let dir = merging_repo(&[("app/queue/from_main.py", RELATIVE_IMPORT)], &[("app/queue/own.hy", "(defk own [] 1)\n")], true);
+    let (code, stderr) = hook(dir.path(), &[]);
+    assert_eq!(code, 0, "{}", stderr);
+    assert!(!stderr.contains("from_main.py"), "{}", stderr);
+}
+
+/// Paired: an error the merge commit itself stages (a file neither parent has) still stops it.
+#[test]
+fn a_merge_commit_still_stops_on_what_the_merge_commit_adds() {
+    let dir = merging_repo(&[("app/queue/from_main.py", RELATIVE_IMPORT)], &[("app/queue/own.hy", "(defk own [] 1)\n")], true);
+    write(dir.path(), "app/queue/added.py", RELATIVE_IMPORT);
+    git(dir.path(), &["add", "app/queue/added.py"]);
+    let (code, stderr) = hook(dir.path(), &[]);
+    assert_eq!(code, 1, "{}", stderr);
+    assert!(stderr.contains("app/queue/added.py:1: DOEFF016"), "{}", stderr);
+    assert!(!stderr.contains("from_main.py"), "{}", stderr);
+}
+
+/// Paired: a file the branch changed is the branch's own change, so its error stops the merge commit as it does a plain commit.
+#[test]
+fn a_merge_commit_still_stops_on_a_file_the_branch_changed() {
+    let dir = merging_repo(&[("app/queue/from_main.py", RELATIVE_IMPORT)], &[("app/queue/own.py", RELATIVE_IMPORT)], true);
+    let (code, stderr) = hook(dir.path(), &[]);
+    assert_eq!(code, 1, "{}", stderr);
+    assert!(stderr.contains("app/queue/own.py:1: DOEFF016"), "{}", stderr);
+    assert!(!stderr.contains("from_main.py"), "{}", stderr);
+}
+
+/// Fallback: when the merged commit is not on origin/main the comparison stays on HEAD (every file main changed is counted, as before) and the hook says why before it starts.
+#[test]
+fn a_merge_of_a_commit_not_on_origin_main_keeps_comparing_from_head() {
+    let dir = merging_repo(&[("app/queue/from_main.py", RELATIVE_IMPORT)], &[("app/queue/own.hy", "(defk own [] 1)\n")], false);
+    let (code, stderr) = hook(dir.path(), &[]);
+    assert_eq!(code, 1, "{}", stderr);
+    assert!(stderr.contains("app/queue/from_main.py:1: DOEFF016"), "{}", stderr);
+    assert!(stderr.contains("comparing from HEAD"), "{}", stderr);
+}
