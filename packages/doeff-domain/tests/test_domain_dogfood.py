@@ -64,6 +64,7 @@ DOGFOOD_DOMAIN_NAMES = [
     "doeff-scope",
     "doeff-listen",
     "doeff-await",
+    "doeff-await-step-tally",
     "doeff-scheduler",
     "doeff-http",
     "doeff-memo",

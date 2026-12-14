@@ -369,6 +369,16 @@
   :docs "step-tally-handler (installs a sink in the measuring port of the Python scheduler and counts) answers all 5 effects.")
 
 
+(import doeff_core_effects [OpenAwaitStepTally CloseAwaitStepTally await-step-tally-handler])
+
+(defdomain doeff-await-step-tally
+  :title "Await step tally vocabulary - opening and closing a tally of the steps the Await bridge ran per coroutine"
+  :effects [OpenAwaitStepTally CloseAwaitStepTally]
+  :handlers [(Handles await-step-tally-handler OpenAwaitStepTally CloseAwaitStepTally)]
+  :adrs ["ADR-DOE-DOMAIN-001"]
+  :docs "await-step-tally-handler (a raw Python handler whose clauses cannot be read, so declared with Handles) answers both effects. Separate from doeff-await (awaiting a coroutine) and doeff-step-tally (scheduler steps).")
+
+
 (defdomain doeff-random
   :title "Random vocabulary - random bytes"
   :effects [RandomBytes]
