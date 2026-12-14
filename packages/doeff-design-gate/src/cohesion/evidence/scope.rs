@@ -483,7 +483,7 @@ impl LineScan {
         let mut normalized: Vec<(usize, &str, Mark)> = Vec::new();
         for (at, reading) in readings.iter().enumerate() {
             text.extend(reading.needles.iter().map(|needle| (at, needle.as_str(), Mark::Needle)));
-            text.push((at, reading.attribute_head.as_str(), Mark::Head));
+            text.push((at, reading.attributes.head.as_str(), Mark::Head));
             normalized.push((at, reading.lost.module.importer_word(), Mark::Importer));
         }
         Ok(LineScan { text: Finder::of(text)?, normalized: Finder::of(normalized)? })
