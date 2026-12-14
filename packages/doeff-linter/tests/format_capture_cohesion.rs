@@ -79,3 +79,65 @@ fn a_string_that_is_not_a_capture_reads_nothing() {
     let split: Vec<(&str, usize)> = not_captures.iter().map(|(what, argument)| (*what, split_functions_with(argument))).collect();
     assert!(split.iter().all(|(_, n)| *n == 1), "split functions per case: {split:?}");
 }
+
+// The Hy counterpart: a name read only inside an f-string's replacement field (`f"{name}"`) is a read for entity_cohesion, the same as the capture of a Rust format macro.
+
+fn measured_hy(source: &str) -> ModuleCohesion {
+    analyze("sample.hy", source).expect("a Hy source")
+}
+
+/// The reported shape of a false island in Hy: two functions that meet only in a module constant and a helper they read through f-strings.
+fn hy_shared_through(left: &str, right: &str) -> String {
+    format!(
+        ";;; Joins two names.\n\n(setv SEPARATOR \", \")\n\n(defn left [name]\n  \"Builds the left cell of the row.\"\n  {left})\n\n(defn right [title]\n  \"Builds the right cell of the row.\"\n  {right})\n"
+    )
+}
+
+#[test]
+fn a_hy_constant_shared_only_through_fstrings_joins_the_functions_that_read_it() {
+    let source = hy_shared_through(r#"f"{name}{SEPARATOR}""#, r#"f"{title}{SEPARATOR}""#);
+    assert_eq!(measured_hy(&source).counts.module_islands, 0);
+}
+
+#[test]
+fn a_hy_constant_shared_through_a_bracket_fstring_joins_the_functions_that_read_it() {
+    let source = hy_shared_through("#[f[{name}{SEPARATOR}]f]", "#[f[{title}{SEPARATOR}]f]");
+    assert_eq!(measured_hy(&source).counts.module_islands, 0);
+}
+
+/// A replacement field with a conversion, a format spec, or a call reads the name the same way.
+#[test]
+fn a_hy_name_with_a_format_spec_or_a_conversion_is_read() {
+    let fields = [
+        ("a name with a spec", "SEPARATOR:.2f"),
+        ("a name with a conversion", "SEPARATOR!r"),
+        ("a name with a conversion and a spec", "SEPARATOR!r:>10"),
+        ("a call", "(str SEPARATOR)"),
+        ("a call with a spec", "(str SEPARATOR):>4"),
+        ("a call with a string argument", r#"(.join SEPARATOR ["a" "b"])"#),
+    ];
+    let islands: Vec<(&str, usize)> = fields
+        .iter()
+        .map(|(what, field)| (*what, measured_hy(&hy_shared_through(&format!(r#"f"{{name}}{{{field}}}""#), &format!(r#"f"{{title}}{{{field}}}""#))).counts.module_islands))
+        .collect();
+    assert!(islands.iter().all(|(_, n)| *n == 0), "module islands per field: {islands:?}");
+}
+
+/// Two functions that meet only in a helper called from an f-string are one component, not two.
+#[test]
+fn a_hy_helper_called_only_from_fstrings_joins_the_functions_that_call_it() {
+    let source = ";;; Renders rows.\n\n(defn cell [x]\n  (str x))\n\n(defn left [name]\n  f\"{(cell name)}\")\n\n(defn right [title]\n  f\"{(cell title):>4}\")\n";
+    assert_eq!(measured_hy(source).counts.module_islands, 0);
+}
+
+/// Strings that format nothing read nothing: a plain string, an escaped brace, and a raw string leave the constant an island.
+#[test]
+fn a_hy_string_that_is_not_an_fstring_reads_nothing() {
+    let not_reads = [
+        ("a plain string", r#""{SEPARATOR}""#),
+        ("an escaped brace", r#"f"{{SEPARATOR}}""#),
+        ("a bracket string", "#[[{SEPARATOR}]]"),
+    ];
+    let islands: Vec<(&str, usize)> = not_reads.iter().map(|(what, body)| (*what, measured_hy(&hy_shared_through(body, body)).counts.module_islands)).collect();
+    assert!(islands.iter().all(|(_, n)| *n >= 1), "module islands per case: {islands:?}");
+}
