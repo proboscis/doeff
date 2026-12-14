@@ -1,4 +1,4 @@
-//! `git grep` over a commit of the comparison (the lines that hold a needle, or the files that do).
+//! `git grep` over a commit of the comparison (the lines that hold a needle).
 
 use std::process::{Command, Stdio};
 
@@ -20,38 +20,10 @@ impl GrepHit {
     }
 }
 
-/// The lines of the tree after the change that hold any of `needles` (`git grep -n -I -F` at the commit; empty when none).
+/// The lines of the tree after the change that hold any of `needles` (`git grep -n -I -F` at the commit; empty when none; Err when git fails).
 pub(crate) fn grep_lines(tree: &CommitTree, needles: &[String]) -> Result<Vec<GrepHit>, String> {
-    let rows = grep_rows(tree, GrepMode::Lines, needles)?;
-    Ok(rows.iter().filter_map(|row| GrepHit::of(row)).collect())
-}
-
-/// The paths of the files of the tree after the change that hold any of `needles` (`git grep -l -I -F` at the commit; empty when none).
-pub(crate) fn grep_files(tree: &CommitTree, needles: &[String]) -> Result<Vec<String>, String> {
-    grep_rows(tree, GrepMode::Files, needles)
-}
-
-/// What `git grep` prints: the matching lines with their numbers, or only the paths of the matching files.
-#[derive(Clone, Copy)]
-enum GrepMode {
-    Lines,
-    Files,
-}
-
-impl GrepMode {
-    /// The flag git takes for the mode.
-    fn flag(self) -> &'static str {
-        match self {
-            GrepMode::Lines => "-n",
-            GrepMode::Files => "-l",
-        }
-    }
-}
-
-/// The rows `git grep -I -F <mode> -e <needle>…` prints at the commit `tree`, without the `<commit>:` each starts with.
-fn grep_rows(tree: &CommitTree, mode: GrepMode, needles: &[String]) -> Result<Vec<String>, String> {
     let commit = tree.commit();
-    let mut args: Vec<&str> = vec!["grep", "-I", "-F", mode.flag()];
+    let mut args: Vec<&str> = vec!["grep", "-I", "-F", "-n"];
     args.extend(needles.iter().flat_map(|needle| ["-e", needle.as_str()]));
     args.push(&commit.0);
     let output = Command::new("git").args(&args).current_dir(tree.repo()).stdin(Stdio::null()).output().map_err(|e| format!("cannot start git: {}", e))?;
@@ -62,5 +34,5 @@ fn grep_rows(tree: &CommitTree, mode: GrepMode, needles: &[String]) -> Result<Ve
     }
     let prefix = format!("{}:", commit.0);
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    Ok(text.lines().filter_map(|line| line.strip_prefix(&prefix)).map(str::to_string).collect())
+    Ok(text.lines().filter_map(|line| line.strip_prefix(&prefix)).filter_map(GrepHit::of).collect())
 }

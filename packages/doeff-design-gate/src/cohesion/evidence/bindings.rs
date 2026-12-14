@@ -4,7 +4,7 @@ use doeff_indexer::hy_index::reader::{Delim, Form, Node};
 use serde::ser::SerializeMap;
 use serde::Serialize;
 
-use super::facts::{live, normal, text};
+use super::facts::{head, live, normal, text};
 
 /// How a form binds names: by `import` or by `require` (a `require` name is a macro).
 #[derive(Serialize, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +57,23 @@ pub(super) struct Binding {
     pub(super) target: Target,
     #[serde(rename = "as", skip_serializing_if = "Option::is_none")]
     pub(super) alias: Option<String>,
+}
+
+/// The bindings of the top-level `import` and `require` forms `forms` of `source`, with the diagnoses of what it cannot read.
+pub(super) fn file_bindings(source: &str, forms: &[Form]) -> (Vec<Binding>, Vec<String>) {
+    let (mut bound, mut unresolved) = (Vec::new(), Vec::new());
+    for form in forms {
+        let Some((head_name, items)) = head(source, form) else { continue };
+        let via = match head_name {
+            "import" => Via::Import,
+            "require" => Via::Require,
+            _ => continue,
+        };
+        let (found, unread) = bindings_of(source, via, &items);
+        bound.extend(found);
+        unresolved.extend(unread);
+    }
+    (bound, unresolved)
 }
 
 /// The bindings of an `import` or `require` form whose live items are `items` (the head first) with the diagnoses of what it cannot read: `(import a.b [X :as Y] c.d)`.

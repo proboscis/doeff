@@ -75,7 +75,13 @@ impl<'a> Reading<'a> {
     pub(super) fn scope_of(&self, evidences: &[(&str, &Evidence)]) -> Result<Option<Scope>, String> {
         match self {
             Reading::Left => Ok(None),
-            Reading::Included { variable, head } => scope_of(head, evidences, variable).map(Some),
+            Reading::Included { variable, head } => {
+                let mut scope = scope_of(head, evidences)?;
+                if variable.base != variable.head {
+                    scope.leave_unresolved("the setting of the module's declaration variable differs between the base and the change");
+                }
+                Ok(Some(scope))
+            }
         }
     }
 }

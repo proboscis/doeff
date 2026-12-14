@@ -397,6 +397,9 @@ fn parse(given: impl Iterator<Item = String>) -> Result<(PathBuf, Mode), String>
         (Some(_), None) if matches!(meso, Meso::Included) => Err(format!("--include-meso needs --base ({})", USAGE)),
         (Some(_), None) if matches!(evidence, Ask::Included) => Err(format!("--include-evidence needs --base ({})", USAGE)),
         (Some(files), None) => Ok((repo, Mode::Files(files))),
+        (None, Some(_)) if matches!(evidence, Ask::Included) && !matches!(source, ReadSource::Commit(_)) => {
+            Err(format!("--include-evidence reads the tree after the change at a commit: give --head ({})", USAGE))
+        }
         (None, Some(base)) => Ok((repo, Mode::Change { base, source, paths, meso, evidence })),
         _ => Err(format!("give --files or --base, one of them ({})", USAGE)),
     }
