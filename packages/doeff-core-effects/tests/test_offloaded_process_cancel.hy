@@ -589,6 +589,37 @@
   (assert (= seen.held (frozenset)) (.format "the read ends of the cancelled child's output pipes {} stay open without gc.collect" (sorted seen.held))))
 
 
+(defn #^ int open-descriptors []
+  "The number of open fds of this process."
+  (len (os.listdir "/proc/self/fd")))
+
+
+(deftest test-a-collection-after-a-cancelled-group-run-closes-no-descriptor [tmp-path deadline-scale-factor]
+  {:skip-if (not (os.path.isdir "/proc/self/fd")) :skip-reason "the pipe is named by /proc/<pid>/fd (Linux)"}
+  ;; The 12-13 daily run's (29, 25) of test_process_exit_wait.hy::test_a_cancelled_wait_leaves_no_descriptor_and_no_warning in one test: that count's window
+  ;; ends with a gc.collect, and before the fix the collection closed the stdout and stderr read ends of the process-group children that (c)[True] and (e)[True]
+  ;; had cancelled earlier in the session (2 fds per cancel; measured on 60545b1a6 by naming each closed fd's pipe and the Popen that made it). With the cyclic GC
+  ;; off until the count, once scenario (g)'s child is cancelled and gone, a gc.collect must not change the number of open fds. Counterexample = the reader that
+  ;; returns at EOF without closing its stream (before the fix): (n, n - 2).
+  (<- budgets CancelBudgets (cancel-budgets deadline-scale-factor))
+  (val fifo (str (/ tmp-path "pid.fifo")))
+  (val collecting (gc.isenabled))
+  (gc.collect)
+  (gc.disable)
+  (try
+    (<- seen ClosedPipes (settled-within (cancelled-group-pipes fifo budgets)
+                                         "cancel of a process-group child"
+                                         budgets.scenario-limit))
+    (val before (open-descriptors))
+    (gc.collect)
+    (val after (open-descriptors))
+    (finally
+      (when collecting
+        (gc.enable))))
+  (assert (= seen.survivors #()) seen)
+  (assert (= after before) #(before after)))
+
+
 (deftest test-oracle-invariants-at-max-scale
   ;; Checks scale=1.0..8.0 (up to DEADLINE-SCALE-CAP): baseline parity at 1.0, bounded limits at 8.0, and strict sleep-oracle preservation across the range.
   (<- unit CancelBudgets (cancel-budgets 1.0))
