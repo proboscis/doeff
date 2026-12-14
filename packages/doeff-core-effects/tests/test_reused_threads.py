@@ -15,7 +15,7 @@ import threading
 import weakref
 from concurrent.futures import Future
 
-from doeff_core_effects._offloaded_call import ReusedThreads
+from doeff_core_effects._offloaded_call import STARTER, ReusedThreads
 
 # Upper bound on any wait in these tests, so a broken pool fails by name instead of hanging pytest.
 SETTLE_SECONDS = 20.0
@@ -170,3 +170,39 @@ def test_a_retired_thread_is_not_handed_a_later_call() -> None:
     retired.join(SETTLE_SECONDS)
     assert not retired.is_alive()
     assert pool.started == 2
+
+
+class _StartProbe(threading.Thread):
+    """A thread whose start, run by the starter, waits until the test has dropped the Future
+    handed with it and then reads whether the Future is still alive (the starter's hold on it)."""
+
+    def __init__(self, dropped: threading.Event, kept: weakref.ref[Future[None]]) -> None:
+        super().__init__(target=lambda: None, daemon=True)
+        self.dropped = dropped
+        self.kept = kept
+        self._mut_alive_after_start: bool | None = None
+        self.read = threading.Event()
+
+    def start(self) -> None:
+        super().start()
+        self.dropped.wait(SETTLE_SECONDS)
+        gc.collect()
+        self._mut_alive_after_start = self.kept() is not None
+        self.read.set()
+
+
+def test_the_starter_does_not_hold_the_future_of_a_thread_it_is_starting() -> None:
+    # The first call of a new ReusedThreads thread can answer its Future before Thread.start
+    # returns on the starter; a starter that held the Future then kept the answer alive after
+    # the caller had let go of it (test_an_idle_thread_keeps_no_answer failing now and then).
+    dropped = threading.Event()
+    future: Future[None] = Future()
+    kept = weakref.ref(future)
+    probe = _StartProbe(dropped, kept)
+
+    STARTER.hand(probe, future)
+    del future
+    dropped.set()
+
+    assert probe.read.wait(SETTLE_SECONDS)
+    assert probe._mut_alive_after_start is False, "the starter still holds the Future while starting"
