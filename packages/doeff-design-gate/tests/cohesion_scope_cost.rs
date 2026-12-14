@@ -20,7 +20,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_string()
 }
 
-fn write(root: &Path, rel: &str, text: &str) {
+fn write(root: &Path, rel: &str, text: impl AsRef<[u8]>) {
     let path = root.join(rel);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
@@ -39,11 +39,11 @@ const USER: &str = "(import scripts.tool [step-1 keep-me])\n(defn use-it [] (ste
 
 /// A repo whose base has the module and whose head removes all of its names but one; with `common` lines that name only the package word.
 fn repo(root: &Path, common: usize) -> (String, String) {
-    repo_of(root, 40, common, &[])
+    repo_of(root, 40, common, &[] as &[(&str, &str)])
 }
 
 /// The repo of `repo` with a module of `names` step names and the extra files `more` (path, text) in the base.
-fn repo_of(root: &Path, names: usize, common: usize, more: &[(&str, &str)]) -> (String, String) {
+fn repo_of<T: AsRef<[u8]>>(root: &Path, names: usize, common: usize, more: &[(&str, T)]) -> (String, String) {
     git(root, &["init", "-q", "-b", "main"]);
     git(root, &["config", "user.email", "t@example.com"]);
     git(root, &["config", "user.name", "t"]);
@@ -219,4 +219,106 @@ fn the_forward_run_ends_within_ten_seconds_when_hundreds_of_names_were_removed_a
     let forward = run_within(dir.path(), &args, FORWARD_LIMIT).unwrap_or_else(|ran| panic!("the forward run ran {:?}, past the limit of {:?}", ran, FORWARD_LIMIT));
     let (_, leftovers) = mentions_and_leftovers(&forward);
     assert_eq!(leftovers, ["scripts/user.hy", "scripts/user2.hy"], "{}", forward["scope"]);
+}
+
+/// One forward run (`--include-meso --include-evidence`) of the change `base`..`head` over `paths`: the outcome, and what the scope computation says it read on stderr.
+fn forward_with_stats(root: &Path, base: &str, head: &str, paths: &[&str]) -> (Value, Value) {
+    let root_arg = root.to_str().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_doeff-design-gate"))
+        .args(["cohesion", "--repo", root_arg, "--base", base, "--head", head, "--include-meso", "--include-evidence", "--paths"])
+        .args(paths)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let line = stderr.lines().find_map(|line| line.strip_prefix("doeff-design-gate cohesion scope: ")).unwrap_or_else(|| panic!("no scope line on stderr: {}", stderr));
+    (serde_json::from_slice(&output.stdout).unwrap(), serde_json::from_str(line).unwrap())
+}
+
+/// A repo whose base has the modules `scripts/tool{n}.hy` (each with names to lose) and the importers `scripts/importer_{i}.hy` of every module, and whose head removes
+/// the names of every module but one.
+fn repo_of_modules(root: &Path, modules: usize, importers: usize) -> (String, String, Vec<String>) {
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "t"]);
+    let paths: Vec<String> = (0..modules).map(|m| format!("scripts/tool{m}.hy")).collect();
+    for path in &paths {
+        write(root, path, tool(30));
+    }
+    let imports: String = (0..modules).map(|m| format!("(import scripts.tool{m} [step-1 keep-me])\n")).collect();
+    for i in 0..importers {
+        write(root, &format!("scripts/importer_{i}.hy"), format!("{imports}(defn use-{i} [] (step-1))\n"));
+    }
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "base"]);
+    let base = git(root, &["rev-parse", "HEAD"]);
+    for path in &paths {
+        write(root, path, "(val MODULE-TAGS {:context \"x\" :role \"type\"})\n\n(defn keep-me [] 0)\n");
+    }
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "change"]);
+    (base, git(root, &["rev-parse", "HEAD"]), paths)
+}
+
+/// Pins that the scope of a change in which several modules lost names starts one `git grep`, and that a Hy file several modules are still read by is read and parsed once.
+#[test]
+fn the_scope_starts_one_git_grep_and_parses_each_hy_file_once_for_all_the_modules_that_lost_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, head, paths) = repo_of_modules(dir.path(), 4, 6);
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let (forward, stats) = forward_with_stats(dir.path(), &base, &head, &paths);
+    let (_, leftovers) = mentions_and_leftovers(&forward);
+    // Each of the 6 importers is a leftover of each of the 4 modules.
+    assert_eq!(leftovers.len(), 4 * 6, "{}", forward["scope"]);
+    assert_eq!(stats["git_greps"], 1, "{}", stats);
+    assert_eq!((&stats["hy_parsed"], &stats["hy_unique"]), (&Value::from(6), &Value::from(6)), "{}", stats);
+    // The 3 modules after the first are answered from the files already read.
+    assert!(stats["hy_answered_from_memory"].as_u64().unwrap() >= 3 * 6, "{}", stats);
+}
+
+/// Pins that many Hy files that may still read a module are read by several workers at once, each file once, with the leftovers of the tree.
+#[test]
+fn many_importers_are_read_by_several_workers_and_each_file_is_parsed_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, head, paths) = repo_of_modules(dir.path(), 1, 600);
+    let (forward, stats) = forward_with_stats(dir.path(), &base, &head, &[paths[0].as_str()]);
+    let (_, leftovers) = mentions_and_leftovers(&forward);
+    let expected: Vec<String> = { let mut all: Vec<String> = (0..600).map(|i| format!("scripts/importer_{i}.hy")).collect(); all.sort(); all };
+    assert_eq!(leftovers, expected, "{}", forward["scope"]);
+    assert_eq!((&stats["hy_parsed"], &stats["hy_unique"]), (&Value::from(600), &Value::from(600)), "{}", stats);
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if cores >= 2 {
+        assert!(stats["hy_read_workers"].as_u64().unwrap() >= 2, "{}", stats);
+    }
+}
+
+/// Pins the fallbacks of the scope: a Hy file that may still read the module and cannot be read as Hy or as text is named in `unresolved` (never dropped),
+/// and a change that no line of the tree names runs one `git grep`, finds no line and reads no Hy file.
+#[test]
+fn a_hy_file_that_cannot_be_read_is_left_unresolved_and_a_tree_that_names_nothing_reads_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let invalid: &[u8] = b"(import scripts.tool [step-1])\n\xff\xfe\n";
+    let broken: &[u8] = b"(import scripts.tool [step-1]\n(defn x [\n";
+    let (base, head) = repo_of(dir.path(), 40, 0, &[("scripts/invalid.hy", invalid), ("scripts/broken.hy", broken)]);
+    let (forward, _) = forward_with_stats(dir.path(), &base, &head, &["scripts/tool.hy"]);
+    let unresolved: Vec<&str> = forward["scope"]["unresolved"].as_array().unwrap().iter().map(|note| note.as_str().unwrap()).collect();
+    assert!(unresolved.iter().any(|note| note.starts_with("scripts/broken.hy: the Hy reader cannot read the file")), "{:?}", unresolved);
+    assert!(unresolved.iter().any(|note| note.starts_with("scripts/invalid.hy: the file cannot be read") && note.contains("not UTF-8")), "{:?}", unresolved);
+    // A tree no line of which names the module or one of its names.
+    let quiet = tempfile::tempdir().unwrap();
+    git(quiet.path(), &["init", "-q", "-b", "main"]);
+    git(quiet.path(), &["config", "user.email", "t@example.com"]);
+    git(quiet.path(), &["config", "user.name", "t"]);
+    write(quiet.path(), "scripts/tool.hy", tool(10));
+    git(quiet.path(), &["add", "-A"]);
+    git(quiet.path(), &["commit", "-q", "-m", "base"]);
+    let quiet_base = git(quiet.path(), &["rev-parse", "HEAD"]);
+    write(quiet.path(), "scripts/tool.hy", "(val MODULE-TAGS {:context \"x\" :role \"type\"})\n\n(defn keep-me [] 0)\n");
+    git(quiet.path(), &["add", "-A"]);
+    git(quiet.path(), &["commit", "-q", "-m", "change"]);
+    let quiet_head = git(quiet.path(), &["rev-parse", "HEAD"]);
+    let (outcome, stats) = forward_with_stats(quiet.path(), &quiet_base, &quiet_head, &["scripts/tool.hy"]);
+    let scope = &outcome["scope"];
+    assert_eq!((&scope["mentions"], &scope["leftovers"], &scope["unresolved"]), (&Value::Array(vec![]), &Value::Array(vec![]), &Value::Array(vec![])), "{}", scope);
+    assert_eq!((&stats["git_greps"], &stats["grep_hits"], &stats["hy_parsed"]), (&Value::from(1), &Value::from(0), &Value::from(0)), "{}", stats);
 }

@@ -456,6 +456,9 @@ fn run(repo: PathBuf, mode: Mode) -> Result<ExitCode, String> {
             let mut modules: Vec<ChangedEntry> = changes.iter().map(|change| entry_of(change, &moved, &reading)).collect();
             let evidences: Vec<(&str, &Evidence)> = modules.iter().filter_map(|entry| entry.evidence.as_ref().map(|evidence| (entry.path.as_str(), evidence))).collect();
             let scope = reading.scope_of(&evidences)?;
+            if let Some(scope) = &scope {
+                eprintln!("doeff-design-gate cohesion scope: {}", scope.stats_line());
+            }
             if let Meso::Included = meso {
                 let mut found = meso::new_findings(&tree, &changes)?;
                 for entry in &mut modules {
