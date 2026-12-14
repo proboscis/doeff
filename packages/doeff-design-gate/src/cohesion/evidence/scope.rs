@@ -191,7 +191,7 @@ impl Module {
         }
     }
 
-    /// The spellings of a path segment a line may carry: as the path writes it, with `_`, and with `-`.
+    /// The spellings of a path segment a line may carry: as the path writes it, with `_` or with `-`.
     fn variants(&self, at: usize) -> Vec<String> {
         let normal = self.segments[at].clone();
         let raw: Vec<&str> = self.rel.trim_end_matches(".hy").split('/').collect();
@@ -272,8 +272,7 @@ impl Lost {
         (!removed.is_empty()).then(|| Lost { module: Module::of(rel), removed })
     }
 
-    /// The names the base's Hy file binds that the Hy file after the change does not (normalized): defined and declared names, and the names its `import` and
-    /// `require` forms bind (a name the file re-exports, being importable from it).
+    /// The names the base's Hy file binds that the Hy file after the change does not (normalized): the names it defines or declares, or takes in by `import` or `require` (a re-export is importable from it).
     fn removed(before: &FileFacts, after: &FileFacts) -> BTreeSet<String> {
         let bound = |facts: &FileFacts| -> BTreeSet<String> {
             let name = |form: &FormFact| match form {
