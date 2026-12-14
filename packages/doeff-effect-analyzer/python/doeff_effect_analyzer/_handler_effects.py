@@ -65,6 +65,7 @@ from dataclasses import dataclass
 from types import FunctionType, MappingProxyType
 from typing import Any
 
+from doeff_effect_analyzer import _port_builders as port_tables
 from doeff_effect_analyzer._body_walk import _body_nodes
 from doeff_effect_analyzer._chunk_build import (
     _Branch,
@@ -270,7 +271,7 @@ def _read_function(
     if isinstance(located, Unresolved):
         return _unread(label, located)
     root, scope, filename = located.node, located.scope, located.filename
-    reader = _Reader()
+    reader = _Reader(port_tables.for_handlers())
     read = _clauses_in(root, scope, filename, label, reader)
     if read.clauses:
         return HandlerEffects(label, read.clauses, read.unresolved, Basis.CLAUSES)
@@ -701,7 +702,11 @@ def _inline_handler(
     token = _READING.set({**reading, node: done})
     try:
         read = _clauses_in(
-            node, _scope_of(node, scope.module, parent=scope), filename, label, _Reader()
+            node,
+            _scope_of(node, scope.module, parent=scope),
+            filename,
+            label,
+            _Reader(port_tables.for_handlers()),
         )
     finally:
         _READING.reset(token)

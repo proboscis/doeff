@@ -1647,14 +1647,18 @@ class _Table:
         return tuple(used.module for index, used in enumerate(self.material) if hit >> index & 1)
 
 
-def open_session() -> "Session | None":
-    """A store for one analysis (None when the caches are off or the summaries are)."""
+def open_session(port_builders: str = "") -> "Session | None":
+    """A store for one analysis (None when the caches are off or the summaries are) — one store per
+    port-builders table (``port_builders`` = its digest, ``_port_builders.table_digest``): a read of a
+    port record's field depends on the table, which is no module file."""
     if env_places.read_summaries_setting() == "off" or env_places.result_cache_setting() == "off":
         return None
     trees = derived_cache._hy_cache_dir()
     if trees is None:
         return None
-    key = "\n".join([_FORMAT, sys.version, _analyzer_digest(), _installed_digest()])
+    key = "\n".join(
+        [_FORMAT, sys.version, _analyzer_digest(), _installed_digest(), *([port_builders] if port_builders else [])]
+    )
     return Session(trees / "reads" / hashlib.sha256(key.encode("utf-8")).hexdigest()[:32])
 
 

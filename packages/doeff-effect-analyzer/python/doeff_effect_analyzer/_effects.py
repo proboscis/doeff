@@ -14,6 +14,7 @@ Decided: make them effects, and show the answer types.  The functions that answe
 (``_program_effects.analyze_program``, ``_handler_effects.check_coverage`` …) are inside the package.
 """
 
+import functools
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import FunctionType
@@ -31,11 +32,13 @@ from doeff_effect_analyzer._program_effects import (
     HandlerEffects,
     ProgramEffects,
     SuppliedDeclaration,
+    _function_of,
     analyze_program,
     qualified_name,
     resolve_target,
     runs_where_performed,
 )
+from doeff_effect_analyzer._port_builders import PortBuilder, table_digest, table_for
 from doeff_effect_analyzer._read_summaries import open_session
 from doeff_effect_analyzer._result_cache import cached_result, importable_name
 
@@ -48,12 +51,17 @@ class AnalyzeProgram(EffectBase[ProgramEffects]):
     ``target`` = the Program function (``@do`` / ``defk`` / a generator function), a
     ``functools.partial`` of one, or ``"module:attr"`` (the module is imported to resolve names).
     ``bindings`` binds its parameters to known values (``{"foundation": production_foundation}``) so
-    what the body does with them is read; a name that is not a parameter is refused (``ValueError``)."""
+    what the body does with them is read; a name that is not a parameter is refused (``ValueError``).
+    ``port_builders`` = the builders of the port records whose fields the body calls
+    (``PortBuilder`` — ``x.f(…)`` of a record built there is read as the function the field holds);
+    None = the ``[tool.doeff-effect-analyzer.port-builders]`` table of the nearest pyproject.toml above
+    the target's module that has one."""
 
     target: object
     #: The target's keyword arguments (parameter name → value), as the call would pass them — a map
     #: because its keys are the target's own parameter names, not fields known here.
     bindings: Mapping[str, object] | None = None
+    port_builders: tuple[PortBuilder, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -113,7 +121,8 @@ class CheckCoverage(EffectBase[Coverage]):
     handlers read before (``AnalyzeHandler`` / ``AnalyzeEnv``).  ``fold`` = the carried Programs
     counted where they are performed.  ``supplied`` = declarations for handlers that cannot be read:
     such a handler is read from its declaration where it is placed, and is not named in
-    ``unknown_handlers``."""
+    ``unknown_handlers``.  ``port_builders`` = as ``AnalyzeProgram.port_builders``, for a Program
+    read here."""
 
     program: ProgramEffects | Callable[..., object] | str
     env: tuple[HandlerEffects, ...] = ()
@@ -121,12 +130,19 @@ class CheckCoverage(EffectBase[Coverage]):
     bindings: Mapping[str, object] | None = None
     fold: FoldCarried = FoldCarried()
     supplied: tuple[SuppliedDeclaration, ...] = ()
+    port_builders: tuple[PortBuilder, ...] | None = None
 
     def __post_init__(self) -> None:
-        """Refuse bindings for a Program read before: they would bind nothing, silently."""
+        """Refuse bindings or a port-builders table for a Program read before: they would bind or
+        read nothing, silently."""
         if isinstance(self.program, ProgramEffects) and self.bindings is not None:
             raise TypeError(
                 "CheckCoverage: bindings bind a Program function read here; "
+                f"{self.program.target} was read already"
+            )
+        if isinstance(self.program, ProgramEffects) and self.port_builders is not None:
+            raise TypeError(
+                "CheckCoverage: port_builders are read with a Program function read here; "
                 f"{self.program.target} was read already"
             )
 
@@ -163,8 +179,8 @@ def effect_analysis(*, result_cache: bool = False) -> ProgramHandler:
         answer: object
         try:
             match effect:
-                case AnalyzeProgram(target=target, bindings=bindings):
-                    answer = analyze_program(target, bindings=bindings)
+                case AnalyzeProgram(target=target, bindings=bindings, port_builders=table):
+                    answer = analyze_program(target, bindings=bindings, port_builders=table)
                 case AnalyzeHandler(target=target, name=name):
                     answer = analyze_handler(target, name=name)
                 case AnalyzeEnv(builder=builder, bindings=bindings):
@@ -183,25 +199,37 @@ def effect_analysis(*, result_cache: bool = False) -> ProgramHandler:
 def _coverage(effect: CheckCoverage, *, result_cache: bool) -> Coverage:
     """A coverage check, from the result cache when asked for and its arguments can be named."""
 
-    def compute() -> Coverage:
-        """Read the Program (unless read before) and run its effects through the env."""
-        report = (
-            effect.program
-            if isinstance(effect.program, ProgramEffects)
-            else analyze_program(effect.program, bindings=effect.bindings)
+    if isinstance(effect.program, ProgramEffects):
+        return check_coverage(
+            effect.program, effect.env, include=effect.fold, supplied=effect.supplied
         )
+    target = resolve_target(effect.program) if isinstance(effect.program, str) else effect.program
+    table = _table_of(target) if effect.port_builders is None else effect.port_builders
+
+    def compute() -> Coverage:
+        """Read the Program and run its effects through the env."""
+        report = analyze_program(effect.program, bindings=effect.bindings, port_builders=table)
         return check_coverage(report, effect.env, include=effect.fold, supplied=effect.supplied)
 
-    if not result_cache or isinstance(effect.program, ProgramEffects) or effect.env:
+    if not result_cache or effect.env:
         return compute()
-    target = resolve_target(effect.program) if isinstance(effect.program, str) else effect.program
     bound = dict(effect.bindings or {})
+    digest = table_digest(table)
     return cached_result(
-        _identity(target, bound, effect.fold, effect.supplied),
+        _identity(target, bound, effect.fold, effect.supplied, digest),
         compute,
         depends_on=(target, *bound.values()),
-        read_store=open_session,
+        read_store=functools.partial(open_session, digest),
     )
+
+
+def _table_of(target: object) -> tuple[PortBuilder, ...]:
+    """The port-builders table found for ``target`` (a Program function or a partial of one) when
+    none is given; () for a target that is not one (``analyze_program`` refuses it)."""
+    while isinstance(target, functools.partial):
+        target = target.func
+    function = _function_of(target)
+    return () if function is None else table_for(function)
 
 
 def _identity(
@@ -209,10 +237,11 @@ def _identity(
     bound: Mapping[str, object],
     fold: FoldCarried,
     supplied: tuple[SuppliedDeclaration, ...],
+    port_builders: str,
 ) -> tuple[str, ...] | None:
     """The name of a coverage check in the result cache: the function and each binding by the name that
-    finds it again, the fold and the supplied declarations (None = an argument has no such name — not
-    cached)."""
+    finds it again, the fold, the supplied declarations and the port-builders table's digest (None = an
+    argument has no such name — not cached)."""
     names = [importable_name(target), *(importable_name(value) for value in bound.values())]
     if any(name is None for name in names):
         return None
@@ -229,4 +258,5 @@ def _identity(
             )
             for d in supplied
         ),
+        port_builders,
     )

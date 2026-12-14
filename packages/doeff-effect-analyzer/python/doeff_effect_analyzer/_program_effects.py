@@ -104,6 +104,7 @@ from doeff_effect_analyzer._chunk_build import (
 from doeff_effect_analyzer._hy_expansion import _expansion
 
 if TYPE_CHECKING:
+    from doeff_effect_analyzer._port_builders import PortBuilder
     from doeff_hy_bytecode_guard._definition_split import Definitions
 
 
@@ -3402,8 +3403,20 @@ def _installs(head: Imported, call: ast.Call, scope: _Scope) -> bool:
     return isinstance(call.func, ast.Call) and _is_program_expr(call.args[0], scope)
 
 
-def _read_install(form: _InstallForm, scope: _Scope, filename: str) -> list[HandlerEffects]:
-    """The handlers an install form puts around its body, outermost first."""
+def _read_install(
+    form: _InstallForm,
+    scope: _Scope,
+    filename: str,
+    port_builders_table: "tuple[PortBuilder, ...]" = (),
+) -> list[HandlerEffects]:
+    """The handlers an install form puts around its body, outermost first — their clauses read
+    with the port-builders table of the reader that reads the install."""
+    with port_tables.handlers_reading(port_builders_table):
+        return _read_install_form(form, scope, filename)
+
+
+def _read_install_form(form: _InstallForm, scope: _Scope, filename: str) -> list[HandlerEffects]:
+    """``_read_install`` without the table (the reading itself)."""
     # Reading a handler reads its clauses as Programs; the two readings recurse
     # into each other, so the handler side is imported when first needed.
     from doeff_effect_analyzer import _handler_effects as handler_effects
@@ -3447,7 +3460,9 @@ class _Reader:
     """Reads function bodies into facts, once per function and bindings, and keeps the reports
     walked from them (``_walk``)."""
 
-    def __init__(self) -> None:
+    def __init__(self, port_builders: "tuple[PortBuilder, ...]" = ()) -> None:
+        # The port-builders table of the analysis this reader reads for (``_port_builders``).
+        self.port_builders = port_builders
         self._facts: dict[_ReadKey, _Facts] = {}
         # Local functions being read (a local function calling itself is read once).
         self._local_reads: set[_Identity] = set()
@@ -3651,7 +3666,7 @@ class _Reader:
             return
         form = _install_form(call, scope)
         if form is not None:
-            handlers = _read_install(form, scope, filename)
+            handlers = _read_install(form, scope, filename, self.port_builders)
             self._handled(handlers, form.body, scope, filename, facts, location)
             return
         block = _do_block(call, scope)
@@ -3679,6 +3694,14 @@ class _Reader:
             # A parameter left at its default None (``_defaulted``): the call raises TypeError
             # where it runs and performs nothing — the body calls it only on a path where it is set.
             pass
+        elif target is UNBOUND and (
+            field := port_tables.field_call(call, scope, self.port_builders)
+        ) is not None:
+            # ``x.f(…)`` of a record whose type's builder the repo declares (``_port_builders``):
+            # the call of the function the field holds there.
+            self._program_call(
+                field.target, field.function, field.call, field.scope, filename, facts, location
+            )
         elif target is UNBOUND:
             facts.unresolved.append(
                 (
@@ -4320,13 +4343,20 @@ class _Closeness:
 # --------------------------------------------------------------------------- report
 
 
-def analyze_program(target: Any, *, bindings: Mapping[str, Any] | None = None) -> ProgramEffects:
+def analyze_program(
+    target: Any,
+    *,
+    bindings: Mapping[str, Any] | None = None,
+    port_builders: "tuple[PortBuilder, ...] | None" = None,
+) -> ProgramEffects:
     """Effects of a Program function (object, or ``"module:attr"``), following calls.
 
     ``bindings`` binds the target's parameters (``{"foundation": production_handlers}``)
     so what the body does with them is read; a ``functools.partial`` target binds
     its arguments the same way.  The target's module is imported (to resolve
-    names); no Program is run.
+    names); no Program is run.  ``port_builders`` = the builders of port records the
+    analysis reads fields from (``_port_builders``); None = the table of the nearest
+    pyproject.toml above the target's module that has one.
     """
     obj = resolve_target(target) if isinstance(target, str) else target
     positional: tuple[Any, ...] = ()
@@ -4337,8 +4367,9 @@ def analyze_program(target: Any, *, bindings: Mapping[str, Any] | None = None) -
     if function is None:
         raise TypeError(f"{target!r} is not a Program function (@do / defk / generator)")
     bound = bindings_for(function, positional=positional, keywords={**keywords, **(bindings or {})})
+    table = port_tables.table_for(function) if port_builders is None else port_builders
     return _report(
-        _Reader(),
+        _Reader(table),
         function,
         bound,
         label=str(target) if isinstance(target, str) else qualified_name(function),
@@ -4480,3 +4511,7 @@ def _walk(
     kept = _KeptReport(start, label, active & checked, frozenset(checked), report)
     reader.keep_report(kept)
     return kept
+
+
+# Imported last: ``_port_builders`` reads this module's names (the reader asks it about ``x.f(…)``).
+from doeff_effect_analyzer import _port_builders as port_tables  # noqa: E402
