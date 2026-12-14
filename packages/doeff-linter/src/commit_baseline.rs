@@ -1,5 +1,5 @@
 //! What the commit hook compares the staged change from -- the single place that decides it. The staged paths, the version measured as the baseline, the kept answers, the
-//! whole-repo comparison, the report and `--print-commit-baseline` all read the one value decided here.
+//! whole-repo comparison, the report and `doeff-linter commit-baseline` all read the one value decided here.
 //!
 //! A merge commit of main into a branch (MERGE_HEAD is one commit that is an ancestor of origin/main) is compared from that commit, so what main already has is not counted as
 //! new. Everything else (a plain commit, a merge of another branch, an octopus merge, an unreadable MERGE_HEAD, no origin/main) is compared from HEAD as before.

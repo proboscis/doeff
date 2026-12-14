@@ -1341,27 +1341,27 @@ impl Measurement {
     }
 }
 
-/// Pure: the JSON written to the report output -- the tip's root (the root of the violations' paths), the hook's exit code, and the list of measurements. The measurements are the 2 entries HEAD and stage when judging finished,
+/// Pure: the JSON written to the report output -- the tip's root (the root of the violations' paths), the hook's exit code, what the stage was compared from (`baseline`), and the list of measurements. The measurements are the 2 entries HEAD and stage when judging finished,
 /// and empty when cut off by the limit or when it could not be measured (exit codes 1 and 2 -- not judged). `baseline` says what the stage was compared from (`head`, or `main_merge` with the merged
 /// commit's sha), null when the judgment stopped before it was decided.
 pub fn report_of(root: &Path, assessment: &Assessment) -> Value {
     serde_json::json!({ "root": root.to_string_lossy(), "code": assessment.code, "baseline": assessment.baseline.as_ref().map_or(Value::Null, CommitBaseline::to_json), "measurements": assessment.measurements })
 }
 
-/// The read-only answer of `--print-commit-baseline` (nothing is measured or written): one JSON of what the stage is compared from -- the same baseline_of the hook reads.
+/// The read-only answer of `doeff-linter commit-baseline` (nothing is measured or written): one JSON of what the stage is compared from -- the same baseline_of the hook reads.
 /// A caller that builds a copy of the stage takes the rev and the paths from it instead of deciding them itself.
-pub fn baseline_answer(options: &CommitHookOptions) -> Result<Value, String> {
-    let (baseline, why) = baseline_of(&options.root);
-    let paths = staged_paths(&options.root, &baseline)?;
+pub fn baseline_answer(root: &Path, declarations: &Declarations) -> Result<Value, String> {
+    let (baseline, why) = baseline_of(root);
+    let paths = staged_paths(root, &baseline)?;
     Ok(serde_json::json!({
         "baseline": baseline.to_json(),
         "paths": paths,
-        "declaration_changed": touches_declaration(&paths, &options.declarations),
+        "declaration_changed": touches_declaration(&paths, declarations),
         "why": why,
     }))
 }
 
-/// One judgment of the hook -- the exit code, the lines to print (excluding the line head `doeff-linter commit-hook: `), and the measurements (written to the report output).
+/// One judgment of the hook -- the exit code, the lines to print (excluding the line head `doeff-linter commit-hook: `), the measurements (written to the report output), and what the stage was compared from (`baseline`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assessment {
     pub code: u8,
@@ -1371,7 +1371,7 @@ pub struct Assessment {
     pub baseline: Option<CommitBaseline>,
 }
 
-/// One judgment that finished -- the things that stop, and the two measurements of the HEAD version and the staged paths.
+/// One judgment that finished -- the things that stop, the two measurements of the HEAD version and the staged paths, and what the stage was compared from (`baseline`).
 struct Judged {
     blocking: Blocking,
     measurements: Vec<Measurement>,

@@ -165,12 +165,6 @@ struct Args {
     #[arg(long)]
     split_rules: bool,
 
-    /// Prints as JSON, and exits, what the staged change is compared from -- {"baseline": {"kind": "head" | "main_merge", "rev"}, "paths" (the staged paths from that baseline),
-    /// "declaration_changed", "why" (why a merge in progress is still compared from HEAD, or null)}. Read-only: the one place the commit hook's baseline is decided, for a caller
-    /// that builds a copy of the stage (a merge commit of main is compared from the merged commit when it is the one commit on origin/main)
-    #[arg(long)]
-    print_commit_baseline: bool,
-
     /// Prints as JSON with distances, and exits, the test files that directly or indirectly import (for Hy, also require) the changed paths (from the repo root; multiple)
     /// (the entry before registration adds them after the contract tests and the changed tests). Requires --test-pattern
     #[arg(long, num_args = 1.., value_name = "PATH")]
@@ -647,6 +641,45 @@ fn project_results(report: &ProjectReport, only: Option<&[PathBuf]>) -> Vec<Lint
 }
 
 
+/// `doeff-linter commit-baseline` -- the read-only answer of what the commit hook compares the staged change from (a separate entry from the main command's flags).
+#[derive(Parser, Debug)]
+#[command(name = "doeff-linter commit-baseline", about = "Print, as one JSON line, what the staged change is compared from (read-only)")]
+struct CommitBaselineCli {
+    /// The repo root. Defaults to the root of the git working tree of the current dir
+    #[arg(long)]
+    root: Option<PathBuf>,
+}
+
+/// Runs `commit-baseline`: prints the baseline the commit hook reads, the staged paths from it, whether they touch a declaration, and why a merge is still compared from HEAD.
+/// Exit code 0 = printed, 2 = git or config error.
+fn run_commit_baseline(argv: &[String]) -> ExitCode {
+    let cli = CommitBaselineCli::parse_from(argv.iter().skip(1));
+    let fail = |reason: String| {
+        eprintln!("doeff-linter commit-baseline: {}", reason);
+        ExitCode::from(2)
+    };
+    let found = match cli.root {
+        Some(root) => Ok(root),
+        None => std::env::current_dir().map_err(|e| format!("cannot read the current dir: {}", e)).and_then(|cwd| doeff_linter::commit_hook::git_toplevel(&cwd)),
+    };
+    let root = match found.and_then(|root| root.canonicalize().map_err(|e| format!("cannot read the repo root: {}", e))) {
+        Ok(root) => root,
+        Err(reason) => return fail(reason),
+    };
+    let loaded = match config::load_config_checked(None, &root) {
+        Ok(loaded) => loaded,
+        Err(reason) => return fail(reason),
+    };
+    let declarations = doeff_linter::commit_hook::declarations_of(&root, loaded.as_ref().map(|l| (&l.config, l.path.as_path())));
+    match doeff_linter::commit_hook::baseline_answer(&root, &declarations) {
+        Ok(answer) => {
+            println!("{}", answer);
+            ExitCode::SUCCESS
+        }
+        Err(reason) => fail(reason),
+    }
+}
+
 /// `doeff-linter fix <transform>` -- the rewriting command (a separate entry from the main command that reports violations).
 #[derive(Parser, Debug)]
 #[command(name = "doeff-linter fix", about = "Rewrite violations that can be fixed mechanically")]
@@ -761,6 +794,9 @@ fn main() -> ExitCode {
     if argv.get(1).map(String::as_str) == Some("fix") {
         return run_fix(&argv);
     }
+    if argv.get(1).map(String::as_str) == Some("commit-baseline") {
+        return run_commit_baseline(&argv);
+    }
     if argv.get(1).map(String::as_str) == Some("complexity") {
         return doeff_complexity::run_cli(argv.into_iter().skip(2));
     }
@@ -787,7 +823,7 @@ fn main() -> ExitCode {
     // Heavy modes take one of the machine's check slots before working (hand itself over via exec to the canonical command's wrapper -- if handed over, it does not return).
     check_slot::enter(check_slot::weight(check_slot::Mode {
         list_rules: args.list_rules,
-        split_rules: args.split_rules || args.print_commit_baseline,
+        split_rules: args.split_rules,
         affected_tests: args.affected_tests.is_some(),
         stdin: args.stdin,
         hook: args.hook,
@@ -795,7 +831,7 @@ fn main() -> ExitCode {
         editor_json: matches!(OutputFormat::parse(&args.output_format), OutputFormat::EditorJson),
     }));
 
-    if args.commit_hook || args.split_rules || args.print_commit_baseline {
+    if args.commit_hook || args.split_rules {
         return run_commit_hook(&args);
     }
 
@@ -919,15 +955,6 @@ fn run_commit_hook(args: &Args) -> ExitCode {
         };
         options.overlay = doeff_linter::commit_hook::baseline_overlay(&message, &options.declarations);
         options.message = Some(cwd.join(file));
-    }
-    if args.print_commit_baseline {
-        return match doeff_linter::commit_hook::baseline_answer(&options) {
-            Ok(answer) => {
-                println!("{}", answer);
-                ExitCode::SUCCESS
-            }
-            Err(reason) => fail(reason),
-        };
     }
     if args.split_rules {
         // The gate's interface: treat the path arguments as changed paths and output the same split of judgments as the hook (the default . is not a changed path).

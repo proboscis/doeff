@@ -1728,10 +1728,10 @@ fn an_octopus_merge_keeps_comparing_from_head_and_says_why() {
     assert!(stderr.contains("2 commits (an octopus merge) — comparing from HEAD"), "{}", stderr);
 }
 
-/// The read-only answer of `--print-commit-baseline`.
+/// The read-only answer of `doeff-linter commit-baseline`.
 fn commit_baseline(root: &Path) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_doeff-linter"))
-        .arg("--print-commit-baseline")
+        .arg("commit-baseline")
         .current_dir(root)
         .env_remove("GIT_DIR")
         .env_remove("GIT_INDEX_FILE")
