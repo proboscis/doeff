@@ -71,7 +71,7 @@
 (import dataclasses [dataclass field replace :as with-fields])
 (import doeff [Program])
 (import doeff_hy._wire [Malformed dump-json parse-json])
-(import doeff_core_effects._offloaded_call [ReusedThreads :as _ReusedThreads offloaded run-detached keep-nothing])
+(import doeff_core_effects._offloaded_call [ReusedThreads :as _ReusedThreads offloaded run-detached keep-nothing keep-going])
 (import doeff_core_effects._scheduler [CreateExternalPromise ExternalPromise TaskCancelledError shielded])
 (import doeff_core_effects._sql_effects [SqlQuery SqlInsertRows SqlBatch SqlTransaction SqlEnsureTables SqlNotify SqlHangNotice SqlDropNotice
                                         SqlRows SqlFailed SqlUnreachable SqlLock
