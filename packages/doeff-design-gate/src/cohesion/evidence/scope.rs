@@ -232,20 +232,11 @@ impl Module {
         if n == 1 { self.variants(0) } else { self.variants(n - 2) }
     }
 
-    /// Whether the Hy line (`named` = it holds one of the module's `needles`; `norm` = the line with `-` read as `_`) may be an importer of the module: it names the module by its last two components,
-    /// or it has the parent package's name as a whole word that does not go on as `.<name>` (`pkg.other` is another module of the package, not the package
-    /// nor this module); a top-level module is looked for as a word.
-    fn may_import(&self, named: bool, norm: &str) -> bool {
+    /// Whether the Hy line (`norm` = the line with `-` read as `_`) may be an importer of the module: it has the parent package's name (the module's own name at the
+    /// top) as a whole word.
+    fn may_import(&self, norm: &str) -> bool {
         let n = self.segments.len();
-        if n == 1 {
-            return Self::has_word(norm, &self.segments[0]);
-        }
-        named || norm.match_indices(self.segments[n - 2].as_str()).any(|(at, word)| {
-            let before = norm[..at].chars().next_back().is_none_or(|c| !Self::is_word(c));
-            let after = &norm[at + word.len()..];
-            let goes_on = after.starts_with('.') && after[1..].chars().next().is_some_and(Self::is_word);
-            before && Self::ends_word(norm, at + word.len()) && !goes_on
-        })
+        Self::has_word(norm, &self.segments[if n == 1 { 0 } else { n - 2 }])
     }
 
     /// Whether `c` goes on a Hy name (letters, digits, `-` and `_`).
@@ -458,7 +449,7 @@ impl Reading<'_> {
         if hit.path.ends_with(".py") && self.dotted.iter().any(|needle| hit.text.contains(needle.as_str())) {
             self.python.insert(hit.path.clone());
         }
-        if hit.path.ends_with(".hy") && self.lost.module.may_import(named, norm) {
+        if hit.path.ends_with(".hy") && self.lost.module.may_import(norm) {
             self.hy.insert(hit.path.clone());
         }
     }
