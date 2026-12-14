@@ -75,17 +75,43 @@ fn classify(hit: &GrepHit, files: &mut HyFiles, needles: &[String]) -> Carrier {
         "toml" if hit.text.contains('=') => if before_sign('=') { Carrier::ConfigKey } else { Carrier::ConfigValue },
         "json" if hit.text.contains(':') => if before_sign(':') { Carrier::ConfigKey } else { Carrier::ConfigValue },
         "py" if trimmed.starts_with('#') => Carrier::Comment,
-        "hy" if trimmed.starts_with(';') => Carrier::Comment,
-        "hy" => hy_carrier(hit, files.get(&hit.path)),
+        "hy" => {
+            let file = files.get(&hit.path);
+            match hy_carrier(hit, file, needles) {
+                // a line that starts with `;` is a comment unless it sits inside a string literal
+                Carrier::Unknown if trimmed.starts_with(';') => Carrier::Comment,
+                carrier => carrier,
+            }
+        }
         _ => Carrier::Unknown,
     }
 }
 
-/// What carries a match on a line of a Hy file that is not a comment line: a docstring (with the definition it documents and where it goes), another string, or unknown (code).
-fn hy_carrier(hit: &GrepHit, file: &HyFile) -> Carrier {
+/// What carries the matches on a line of a Hy file that is not a comment line: a docstring (with the definition it documents and where it goes), another string, or unknown (code).
+/// Each place a needle stands on the line is read; one of them in code makes the line code, and the strictest of the strings is the answer.
+fn hy_carrier(hit: &GrepHit, file: &HyFile, needles: &[String]) -> Carrier {
     let source = file.source.as_str();
     let line_start: usize = source.split_inclusive('\n').take(hit.line.saturating_sub(1)).map(str::len).sum();
-    let at = line_start + source[line_start..].find(hit.text.trim()).unwrap_or(0);
+    let line = source[line_start..].split('\n').next().unwrap_or("");
+    let mut places: Vec<usize> = needles.iter().flat_map(|needle| line.match_indices(needle.as_str()).map(|(at, _)| at)).collect();
+    if places.is_empty() {
+        places.push(line.len() - line.trim_start().len());
+    }
+    let carriers: Vec<Carrier> = places.into_iter().map(|at| carrier_at(file, line_start + at)).collect();
+    let strictest = |carrier: &&Carrier| !matches!(carrier, Carrier::Docstring { sink: DocSink::DefwireDescription, .. });
+    if carriers.iter().any(|carrier| *carrier == Carrier::Unknown) {
+        return Carrier::Unknown;
+    }
+    let mut carriers = carriers;
+    match carriers.iter().position(|carrier| strictest(&carrier)) {
+        Some(at) => carriers.swap_remove(at),
+        None => carriers.swap_remove(0),
+    }
+}
+
+/// What carries byte `at` of a Hy file: the docstring or other string literal that holds it, or unknown (code).
+fn carrier_at(file: &HyFile, at: usize) -> Carrier {
+    let source = file.source.as_str();
     let Some(form) = file.forms.iter().find(|f| f.span.start <= at && at < f.span.end) else { return Carrier::Unknown };
     let Some(string) = string_at(form, at) else { return Carrier::Unknown };
     let Some((head_name, items)) = head(source, form) else { return Carrier::Str };

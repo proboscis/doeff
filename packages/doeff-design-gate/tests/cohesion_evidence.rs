@@ -246,3 +246,18 @@ fn the_names_a_definition_reads_include_the_heads_of_calls_in_its_body() {
         .collect();
     assert!(reads.contains(&"shout".to_string()), "{:?}", reads);
 }
+
+#[test]
+fn a_line_inside_a_string_that_starts_with_a_semicolon_is_not_a_comment_and_a_name_in_code_after_a_docstring_end_is_code() {
+    let inside = "(defn table []\n  \"rows:\n;pkg/types.hy Alpha\n\")\n";
+    let after_doc = "(defwire Wire\n  \"explains\" (use pkg.types.Alpha))\n";
+    let base = base_files();
+    let mut base: Vec<(&str, &str)> = base.iter().map(|(a, b)| (*a, b.as_str())).collect();
+    base.extend([("pkg/inside.hy", inside), ("pkg/after_doc.hy", after_doc)]);
+    let moved_to = format!("{HEADER}{ALPHA}\n{BETA}");
+    let kept = format!("{HEADER}{LEFT}");
+    let outcome = evidence(&base, &[("pkg/alpha_types.hy", &moved_to), ("pkg/types.hy", &kept), ("pkg/caller.hy", CALLER_AFTER)], &["pkg/types.hy", "pkg/alpha_types.hy", "pkg/caller.hy"]);
+    let class_of = |path: &str| outcome["scope"]["mentions"].as_array().unwrap().iter().find(|m| m["path"] == path).map(|m| m["class"].as_str().unwrap().to_string());
+    assert_eq!(class_of("pkg/inside.hy").as_deref(), Some("docstring"), "{}", outcome["scope"]);
+    assert_eq!(class_of("pkg/after_doc.hy").as_deref(), Some("unknown"), "{}", outcome["scope"]);
+}
