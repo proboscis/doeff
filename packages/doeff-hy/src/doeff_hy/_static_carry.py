@@ -999,33 +999,39 @@ class ClassParts:
 
 @dataclass(frozen=True)
 class Exports:
-    """What a module says about __all__: header = ast.dump of the statements that read or write __all__; exported = the names of __all__ (None when there is no
-    __all__ or a statement not in a form pyright can read exists: the header is then put in each per-name section too)."""
+    """What a module says about __all__."""
 
+    #: ast.dump of the statements that read or write __all__.
     header: str
+    #: The names of __all__ (None when there is no __all__ or a statement not in a form pyright can read exists: the header is then put in each per-name section too).
     exported: frozenset[str] | None
 
 
 @dataclass(frozen=True)
 class Scope:
-    """How the head of a chain resolves at module level: defined = names bound by non-import statements; module_imports = name -> destination bound by
-    module-level imports (an index); stars = targets of star imports."""
+    """How the head of a chain resolves at module level."""
 
+    #: Names bound by non-import statements.
     defined: frozenset[str]
+    #: Name -> destination bound by module-level imports (an index).
     module_imports: Mapping[str, tuple[Imported, ...]]
+    #: Targets of star imports.
     stars: tuple[Imported, ...]
 
 
 @dataclass(frozen=True)
 class ParsedFacts:
-    """The reading of one module file that parsed: statements = surfaces of the module-level statements; bound = name -> index of the statement that binds it
-    (an index to look up a declaration from a name); classes = class name -> its split, for a class bound by exactly one module-level class statement that can
-    be split (other classes are read as a whole); scope = how chain heads resolve; exports = what the module says about __all__."""
+    """The reading of one module file that parsed."""
 
+    #: Surfaces of the module-level statements.
     statements: tuple[Statement, ...]
+    #: Name -> index of the statement that binds it (an index to look up a declaration from a name).
     bound: Mapping[str, tuple[int, ...]]
+    #: Class name -> its split, for a class bound by exactly one module-level class statement that can be split (other classes are read as a whole).
     classes: Mapping[str, ClassParts]
+    #: How chain heads resolve.
     scope: Scope
+    #: What the module says about __all__.
     exports: Exports
 
 
@@ -1050,9 +1056,11 @@ class _AllStep:
 
 @dataclass(frozen=True)
 class _Bound:
-    """The names one module-level statement binds: names = including imports; defined = those of non-import statements."""
+    """The names one module-level statement binds."""
 
+    #: All of them, including imports.
     names: frozenset[str]
+    #: Those bound by non-import statements.
     defined: frozenset[str]
 
 
@@ -1637,10 +1645,10 @@ def _part_spelling(part: _Part) -> str | None:
 
 @dataclass(frozen=True)
 class _Node:
-    """A dependency node: the declaration of one name of the module it resolves to (name = None means all names of the module: a reference that uses the
-    module as a value, or a star import), and how much of it the node reads (part)."""
+    """A dependency node: how much (part) of the declaration of one name of the module it resolves to."""
 
     resolution: Resolution
+    #: None means all names of the module (a reference that uses the module as a value, or a star import).
     name: str | None
     part: _Part = _WHOLE
 
@@ -2244,42 +2252,36 @@ class InputGraph:
         parts = facts.classes.get(node.name) if node.name is not None else None
         match node.part:
             case _Member(name=member):
-                yield from self._member_pieces(path, node, facts, parts, member)
+                if parts is not None:
+                    yield from self._member_pieces(path, node, facts, parts, member)
             case _Whole():
-                yield from self._declaration_pieces(path, node, facts, parts, self._whole_class_pieces)
+                yield self._export_line(node, facts)
+                yield from (
+                    self._name_pieces(path, node, facts) if parts is None else self._whole_class_pieces(path, node, facts, parts)
+                )
             case _Used():
-                yield from self._declaration_pieces(path, node, facts, parts, self._used_class_pieces)
+                yield self._export_line(node, facts)
+                yield from (
+                    self._name_pieces(path, node, facts) if parts is None else self._used_class_pieces(path, node, facts, parts)
+                )
             case _Reference():
-                yield from self._declaration_pieces(path, node, facts, parts, self._reference_class_pieces)
+                yield self._export_line(node, facts)
+                yield from (
+                    self._name_pieces(path, node, facts) if parts is None else self._reference_class_pieces(path, node, facts, parts)
+                )
 
-    def _member_pieces(
-        self, path: str, node: _Node, facts: ParsedFacts, parts: ClassParts | None, member: str
-    ) -> Iterator[_Piece]:
-        """The pieces of one member of a split class (none when the module has no such split class)."""
-        if parts is None:
-            return
+    def _member_pieces(self, path: str, node: _Node, facts: ParsedFacts, parts: ClassParts, member: str) -> Iterator[_Piece]:
+        """The pieces of one member of a split class."""
         for index in parts.members.get(member, ()):
             yield from self._surface(path, node.resolution, facts, parts.statements[index], None, _REFERENCE)
 
-    def _declaration_pieces(
-        self,
-        path: str,
-        node: _Node,
-        facts: ParsedFacts,
-        parts: ClassParts | None,
-        class_pieces: Callable[[str, _Node, ParsedFacts, ClassParts], Iterator[_Piece]],
-    ) -> Iterator[_Piece]:
-        """The pieces of the declaration of a name (or of every name): what __all__ says of it, then the split class read by class_pieces or the statements
-        that bind the name."""
+    @staticmethod
+    def _export_line(node: _Node, facts: ParsedFacts) -> str:
+        """What __all__ says of the name a node reads (the whole __all__ header when it reads every name or the module's __all__ cannot be read)."""
         exports = facts.exports
         if node.name is None or exports.exported is None:
-            yield exports.header
-        else:
-            yield f"in __all__: {node.name in exports.exported}"
-        if parts is not None:
-            yield from class_pieces(path, node, facts, parts)
-        else:
-            yield from self._name_pieces(path, node, facts)
+            return exports.header
+        return f"in __all__: {node.name in exports.exported}"
 
     def _whole_class_pieces(self, path: str, node: _Node, facts: ParsedFacts, parts: ClassParts) -> Iterator[_Piece]:
         """A split class read as a whole: its head, its bases as a whole and every member."""
@@ -2289,7 +2291,7 @@ class InputGraph:
             yield from self._surface(path, node.resolution, facts, statement, None, _REFERENCE)
 
     def _used_class_pieces(self, path: str, node: _Node, facts: ParsedFacts, parts: ClassParts) -> Iterator[_Piece]:
-        """A split class the file uses: its head, its bases as used and the members a construction reads; the other members are offered."""
+        """A split class the file uses gives its head, its bases as used and the members a construction reads, and offers the other members."""
         assert node.name is not None
         bases = dict.fromkeys(parts.bases, _USED)
         yield from self._surface(path, node.resolution, facts, parts.head, node.name, _USED, bases)
@@ -2298,14 +2300,14 @@ class InputGraph:
             yield member_node if member in parts.built else _Offer(member, member_node)
 
     def _reference_class_pieces(self, path: str, node: _Node, facts: ParsedFacts, parts: ClassParts) -> Iterator[_Piece]:
-        """A split class a surface refers to: its head; every member is offered."""
+        """A split class a surface refers to gives its head and offers every member."""
         assert node.name is not None
         yield from self._surface(path, node.resolution, facts, parts.head, node.name, _REFERENCE)
         for member in parts.members:
             yield _Offer(member, _Node(node.resolution, node.name, _Member(member)))
 
     def _name_pieces(self, path: str, node: _Node, facts: ParsedFacts) -> Iterator[_Piece]:
-        """The statements that bind a name that is not a split class (every statement when name is None), and where to look when the module does not bind it."""
+        """The statements that bind a name that is not a split class (every statement when name is None) or, when the module does not bind it, where else to look."""
         indexes = range(len(facts.statements)) if node.name is None else facts.bound.get(node.name, ())
         for index in indexes:
             yield from self._surface(path, node.resolution, facts, facts.statements[index], node.name, node.part)
