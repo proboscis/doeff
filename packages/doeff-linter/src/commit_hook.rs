@@ -747,28 +747,28 @@ fn unique_dir(base: &Path, prefix: &str) -> Result<PathBuf, String> {
 //   git dirs (clones sharing objects by alternates) were never deleted while the clone existed.
 
 /// The name of the dir where the HEAD tree is placed (directly under the fact cache's root).
-pub const TREE_HOME_DIR: &str = "commit-hook-tree";
+const TREE_HOME_DIR: &str = "commit-hook-tree";
 /// The name of the tree's dir inside the repo's dir.
-pub const TREE_DIR: &str = "tree";
+const TREE_DIR: &str = "tree";
 /// The record, inside the repo's dir, of the tree's current sha and the overlaid declaration files.
-pub const TREE_RECORD: &str = "tree.sha";
+const TREE_RECORD: &str = "tree.sha";
 /// The lock file inside the repo's dir.
 pub const TREE_LOCK: &str = crate::project::facts_cache::UNIT_LOCK;
 /// The listing, inside the repo's dir, of the files of the tree's sha (line 1 the sha, then `git ls-tree -r -z <sha>` fired from the root).
-pub const TREE_LIST: &str = "tree.list";
+const TREE_LIST: &str = "tree.list";
 /// The record, inside the repo's dir, of the repo's identity (repo_identity).
-pub const REPO_RECORD: &str = "repo.id";
+const REPO_RECORD: &str = "repo.id";
 /// The record, in a repo dir of the previous form named by the path of the repo's git common dir, of that path (retire_vanished_repos).
-pub const PATH_RECORD: &str = "repo.path";
+const PATH_RECORD: &str = "repo.path";
 /// The dir, inside the repo's dir, of the whole-repo answers (answer_key).
-pub const ANSWERS_DIR: &str = "answers";
+const ANSWERS_DIR: &str = "answers";
 /// How many whole-repo answers are kept per repo (the oldest are removed when one is stored).
-pub const ANSWERS_KEPT: usize = 32;
+const ANSWERS_KEPT: usize = 32;
 /// The dir, inside the repo's dir, of the staged run's answers (quick_keys -- apart from the whole-repo answers, so that the many small ones do not push those out).
-pub const QUICK_ANSWERS_DIR: &str = "quick-answers";
+const QUICK_ANSWERS_DIR: &str = "quick-answers";
 /// The upper limit of waiting when every slot of the repo is in use by other runs at the same time (only then; a free slot is taken at once). Waiting costs no CPU; the
 /// fallback after it (a whole tree written into this run's temporary dir) costs a full checkout's worth, so the wait is long and the fallback names itself before it starts.
-pub const LOCK_WAIT: Duration = Duration::from_secs(240);
+const LOCK_WAIT: Duration = Duration::from_secs(240);
 /// How many trees (slots) one repo keeps: `<name>` (slot 0, the form before slots) and `<name>.1` … `<name>.<TREE_SLOTS-1>`. A run takes a free slot instead of writing a
 /// whole tree into its temporary dir while another run holds the first one (on one busy machine 2 of 33 hooks in 30 minutes wrote a whole temporary tree, 72 CPU
 /// seconds each, because the one tree was held by a concurrent run for longer than the old 30-second wait).
