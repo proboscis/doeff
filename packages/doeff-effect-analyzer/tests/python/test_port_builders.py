@@ -644,6 +644,16 @@ def forget_answers(cache_dir: Path) -> None:
     shutil.rmtree(cache_dir / "results", ignore_errors=True)
 
 
+def rewrite_for_the_next_run(pkg: str, module: str, text: str) -> None:
+    """Write ``text`` as ``module``'s file and unload the package, so the next check imports and
+    reads the files as the next run (a new process) would."""
+    path = Path(importlib.import_module(f"{pkg}.{module}").__file__)
+    path.write_text(text, encoding="utf-8")
+    for name in [name for name in sys.modules if name == pkg or name.startswith(f"{pkg}.")]:
+        del sys.modules[name]
+    importlib.invalidate_caches()
+
+
 def test_a_changed_table_is_read_again_by_both_caches(
     cache_dir: Path, pkg: str, reads: Reads
 ) -> None:
@@ -696,12 +706,10 @@ def test_a_changed_builder_file_is_read_again_by_both_caches(
     assert reads["core.uses_ports"] == 0
 
     # The builder now puts another function in the field the core calls.
-    entry = Path(importlib.import_module(f"{pkg}.entry").__file__)
-    source = entry.read_text(encoding="utf-8")
+    source = Path(importlib.import_module(f"{pkg}.entry").__file__).read_text(encoding="utf-8")
     built = "hand=partial(hand_to, bus), guard=guarded)"
-    entry.write_text(
-        source.replace(built, "hand=partial(alt_hand_to, bus), guard=guarded)"), encoding="utf-8"
-    )
+    rebuilt = source.replace(built, "hand=partial(alt_hand_to, bus), guard=guarded)")
+    rewrite_for_the_next_run(pkg, "entry", rebuilt)
 
     # The result cache: the builder's file is among the answer's files, so the answer follows it.
     reads.restart()
@@ -712,7 +720,7 @@ def test_a_changed_builder_file_is_read_again_by_both_caches(
     # The read summaries: the read of the core function took the builder's source, so it is read
     # again when only that file changed (not restored from the summary kept before the change).  It
     # holds the first function again, in a file unlike both before it.
-    entry.write_text(source + "\n# changed again\n", encoding="utf-8")
+    rewrite_for_the_next_run(pkg, "entry", source + "\n# changed again\n")
     forget_answers(cache_dir)
     reads.restart()
     assert gap_names(cached_check(pkg)) == {"Handed", "Ran", "Guarded"}
