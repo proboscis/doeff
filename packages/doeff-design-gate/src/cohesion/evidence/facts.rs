@@ -8,7 +8,8 @@ use doeff_linter::project::entity_cohesion::{self, EntityKind};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::forms::{Binding, DefKind, Defined, FormFact, Header, Ident, Spec, Target, Via};
+use super::bindings::{Binding, Target, Via};
+use super::forms::{DefKind, Defined, FormFact, Header, Ident, Spec};
 
 /// One side (base or after) of a Hy file.
 #[derive(Serialize, Default)]

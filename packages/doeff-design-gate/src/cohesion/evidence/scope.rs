@@ -6,7 +6,8 @@ use doeff_indexer::hy_index::reader::{Form, Node, Reader};
 use serde::Serialize;
 
 use super::facts::{file_facts, head, text, FileFacts};
-use super::forms::{FormFact, Target};
+use super::bindings::Target;
+use super::forms::FormFact;
 use super::Evidence;
 use super::variable::ModuleVariable;
 use crate::git::{grep_files, grep_lines, ChangedTree, FileRead, GrepHit};

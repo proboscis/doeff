@@ -11,6 +11,7 @@
 
 use serde::Serialize;
 
+mod bindings;
 mod facts;
 mod forms;
 mod scope;
