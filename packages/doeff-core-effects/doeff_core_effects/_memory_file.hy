@@ -482,8 +482,7 @@
 
 (deff lock-handed [shared path]  ; cannot be a defk: a synchronous hand-over under the store's lock
   {:pre [(: shared MemoryFileStore) (: path str)] :post [(: % (| (get ExternalPromise None) None))] :tags {:context "file" :role "foundation"}}
-  "To release the lock at path in a shared store: with a waiter, the lock stays in locks and goes to the one who waited first (its promise is returned for
-   the caller to complete outside the lock, so nobody cuts in line), and without one the lock leaves locks (None)."
+  "To release the lock at path in a shared store, answering the promise of the first waiter (the lock stays in locks for it) or None (the lock leaves locks)."
   (with [shared.lock]
     (setv waiting (next (gfor w shared.waiters :if (= (get w 0) path) w) None))
     (if (is waiting None)
@@ -494,8 +493,7 @@
 
 (defk lock-tried [store path]
   {:pre [(: store MemoryFiles) (: path str)] :post [(: % Written)] :tags {:context "file" :role "foundation"}}
-  "To try to take the lock at path in store once (TryLock, and the first step of AcquireLock): a free lock is taken (the file is made when missing) and
-   answers LockHeld, a held lock answers LockBusy at once and writes nothing, and a path that cannot be followed answers its refusal."
+  "To try to take the lock at path in store once (the step of TryLock and AcquireLock), answering LockHeld, LockBusy (nothing written) or the refusal of the path."
   (<- asked str (normal path))
   (<- at (| str FileFailed) (resolved store asked True))
   (when (isinstance at FileFailed)
@@ -512,8 +510,7 @@
 
 (defk shared-lock-waited [shared at]
   {:pre [(: shared MemoryFileStore) (: at str)] :post [(: % (| LockHeld FileFailed))] :tags {:context "file" :role "foundation"}}
-  "To wait for the held lock at (a followed path) of a shared store: an external promise is queued in the store's waiters and the wait parks until the
-   releasing thread completes it (header comment), and the lock is then this task's. When it was released between the try and the queueing, it tries again."
+  "To wait for the held lock at (a followed path) of a shared store through an external promise in its waiters (header comment), answering the lock taken."
   (while True
     (<- promise (get ExternalPromise None) (CreateExternalPromise))
     (if (lock-queued shared at promise)
