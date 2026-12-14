@@ -139,25 +139,45 @@ fn walk(source: &str, form: &Form, out: &mut Reads) {
 }
 
 /// The forms of an f-string's replacement fields (`f"{(f x)} {p:.2f} {q !r}"` → `(f x)`, `p`, `q`), read with the same reader the bare-call rule uses; a plain
-/// string and an escaped `{{…}}` have none. A field that is one symbol with its format spec or conversion written against it (`p:.2f`, `p!r`) is the symbol alone.
+/// string and an escaped `{{…}}` have none.
 fn format_fields(source: &str, form: &Form) -> Vec<Form> {
     let Node::Str { kind: StrKind::Format | StrKind::FormatBracket, body } = &form.node else { return Vec::new() };
     Reader::format_fields(source, body.start, body.end)
         .into_iter()
-        .filter_map(|(start, end)| {
-            let first = Reader::new(source, start, end).read_all().into_iter().next()?;
-            if !matches!(first.node, Node::Symbol) {
-                return Some(first);
-            }
-            let symbol = text(source, &first);
-            let spec = symbol.char_indices().skip(1).find(|(_, c)| *c == ':').map(|(at, _)| at);
-            let conversion = ["!r", "!s", "!a"].iter().find(|c| symbol.ends_with(**c)).map(|_| symbol.len() - 2);
-            match spec.or(conversion).filter(|at| *at > 0) {
-                Some(at) => Reader::new(source, first.span.start, first.span.start + at).read_all().into_iter().next(),
-                None => Some(first),
-            }
-        })
+        .filter_map(|(start, end)| field_head(source, Reader::new(source, start, end).read_all().into_iter().next()?))
         .collect()
+}
+
+/// What follows a lone symbol inside a replacement field: its format spec, its conversion, or nothing.
+enum Suffix {
+    Spec(usize),
+    Conversion(usize),
+    Bare,
+}
+
+impl Suffix {
+    fn of(symbol: &str) -> Suffix {
+        if let Some((at, _)) = symbol.char_indices().skip(1).find(|(_, c)| *c == ':') {
+            return Suffix::Spec(at);
+        }
+        if ["!r", "!s", "!a"].iter().any(|c| symbol.ends_with(*c)) && symbol.len() > 2 {
+            return Suffix::Conversion(symbol.len() - 2);
+        }
+        Suffix::Bare
+    }
+}
+
+/// The form a field reads: a field that is one symbol with its format spec or conversion written against it (`p:.2f`, `p!r`) is the symbol alone.
+fn field_head(source: &str, first: Form) -> Option<Form> {
+    if !matches!(first.node, Node::Symbol) {
+        return Some(first);
+    }
+    match Suffix::of(text(source, &first)) {
+        Suffix::Spec(at) | Suffix::Conversion(at) => {
+            Reader::new(source, first.span.start, first.span.start + at).read_all().into_iter().next()
+        }
+        Suffix::Bare => Some(first),
+    }
 }
 
 /// Reads a `( … )` form that is a keyed read or a call (false = a special form or a bare sequence, read item by item).
