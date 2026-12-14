@@ -65,16 +65,6 @@ pub(in crate::cohesion) struct Scope {
     unresolved: Vec<String>,
 }
 
-/// Whether `line` has `name` as a whole word (a Hy name goes on through letters, digits, `-` and `_`).
-fn has_word(line: &str, name: &str) -> bool {
-    line.match_indices(name).any(|(at, _)| {
-        let word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
-        let before = line[..at].chars().next_back().is_none_or(|c| !word(c));
-        let after = line[at + name.len()..].chars().next().is_none_or(|c| !word(c));
-        before && after
-    })
-}
-
 /// What carries the match on the line `hit` (its extension decides: a Hy line is read as code to tell a docstring from another string).
 fn classify(hit: &GrepHit, files: &mut HyFiles, needles: &[String]) -> Carrier {
     let trimmed = hit.text.trim_start();
@@ -154,6 +144,21 @@ impl Module {
         if self.parent.is_empty() { &self.dotted } else { &self.parent }
     }
 
+    /// Whether the line names the module together with one of the removed names `names` (as whole words).
+    fn names_one_of(&self, line: &str, names: &BTreeSet<String>) -> bool {
+        self.needles().iter().any(|needle| line.contains(needle.as_str())) && names.iter().any(|name| Self::has_word(line, name) || Self::has_word(line, &name.replace('_', "-")))
+    }
+
+    /// Whether `line` has `name` as a whole word (a Hy name goes on through letters, digits, `-` and `_`).
+    fn has_word(line: &str, name: &str) -> bool {
+        line.match_indices(name).any(|(at, _)| {
+            let word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+            let before = line[..at].chars().next_back().is_none_or(|c| !word(c));
+            let after = line[at + name.len()..].chars().next().is_none_or(|c| !word(c));
+            before && after
+        })
+    }
+
     /// The directory of the module's file.
     fn dir(&self) -> &str {
         self.rel.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")
@@ -187,11 +192,6 @@ impl Lost {
         defined(before).into_iter().filter(|name| !kept.contains(name)).collect()
     }
 
-    /// Whether the line names the module (one of `needles`) together with one of the removed names.
-    fn names(&self, line: &str, needles: &[String]) -> bool {
-        needles.iter().any(|needle| line.contains(needle.as_str())) && self.removed.iter().any(|name| has_word(line, name) || has_word(line, &name.replace('_', "-")))
-    }
-
     /// The spellings `<last>.<name>` of the removed names (a module taken as a name, then its attribute).
     fn attributes(&self) -> Vec<String> {
         let last = &self.module.last;
@@ -203,7 +203,7 @@ impl Lost {
         let (needles, attributes, package) = (self.module.needles(), self.attributes(), self.module.package());
         let (mut python, mut hy) = (BTreeSet::new(), BTreeSet::new());
         for hit in hits {
-            if self.names(&hit.text, &needles) || attributes.iter().any(|a| hit.text.contains(a.as_str())) {
+            if self.module.names_one_of(&hit.text, &self.removed) || attributes.iter().any(|a| hit.text.contains(a.as_str())) {
                 let carrier = classify(hit, files, &needles);
                 scope.mentions.push(Mention { path: hit.path.clone(), line: hit.line, carrier, module: self.module.rel.clone(), text: hit.text.trim().chars().take(160).collect() });
             }
