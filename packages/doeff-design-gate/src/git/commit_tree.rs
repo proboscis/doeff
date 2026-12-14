@@ -2,7 +2,7 @@
 //! commit (the move of a file, the declaration read at both sides) takes a `CommitTree`, so the work tree and the index never reach it: the narrowing is the one
 //! `as_commit` of `BaseTree` and `ChangedTree`. Everything is read through the base's one `git cat-file --batch`.
 
-use super::{BaseTree, CommitId, FileRead, Object};
+use super::{file_of, BaseTree, CatFile, CommitId, FileRead, Object};
 
 mod grep;
 
@@ -96,6 +96,51 @@ impl<'a> CommitTree<'a> {
             At::Base => self.base.read(rel),
             At::Head(commit) => self.base.reader.read(&self.base.repo, &format!("{}:{}", commit.0, rel), rel, &format!("at {}", commit.0)),
         }
+    }
+
+    /// How many git processes of their own read `files` files of the commit at once: one per `PER_WORKER` files, at most one per core the run may use and `MOST_WORKERS`
+    /// (1 = the files are read through the base's batch).
+    pub(crate) fn workers_for(files: usize) -> usize {
+        const PER_WORKER: usize = 256;
+        const MOST_WORKERS: usize = 8;
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        (files / PER_WORKER).min(cores).min(MOST_WORKERS).max(1)
+    }
+
+    /// The files `paths` of the commit read by `workers` git processes of their own at once (each worker has one `git cat-file --batch`, started on its first file and
+    /// started again after a failed one) and made into `T` by `make` (in the worker), in the order of `paths`. A file that cannot be read is what `read` gives for it.
+    pub(crate) fn read_apart<T: Send>(&self, paths: &[&str], workers: usize, make: impl Fn(FileRead) -> T + Sync) -> Vec<T> {
+        let (repo, commit) = (&self.base.repo, &self.commit().0);
+        let at = format!("at {}", commit);
+        let per = paths.len().div_ceil(workers.max(1)).max(1);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = paths
+                .chunks(per)
+                .map(|chunk| {
+                    let (at, make) = (&at, &make);
+                    scope.spawn(move || {
+                        let mut cat: Option<CatFile> = None;
+                        chunk
+                            .iter()
+                            .map(|rel| {
+                                let object = match cat.take().map_or_else(|| CatFile::start(repo), Ok) {
+                                    Ok(mut started) => {
+                                        let object = started.object(&format!("{}:{}", commit, rel));
+                                        if object.is_ok() {
+                                            cat = Some(started);
+                                        }
+                                        object
+                                    }
+                                    Err(reason) => Err(reason),
+                                };
+                                make(file_of(object, rel, at))
+                            })
+                            .collect::<Vec<T>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|handle| handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+        })
     }
 
     /// The files under the dir `dir` of the commit (`""` for the root), in path order (empty if the commit has no such dir).

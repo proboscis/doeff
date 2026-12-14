@@ -1,6 +1,6 @@
 //! The Hy files of the tree after the change, each read and parsed at most once (their text, top-level forms, import bindings and what could not be read).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use doeff_indexer::hy_index::reader::{Form, Reader};
 
@@ -30,7 +30,12 @@ impl HyFile {
 
     /// The file `path` of the tree `tree` read and parsed (what cannot be read is left in `unresolved`).
     fn read(tree: &CommitTree, path: &str) -> HyFile {
-        let source = match tree.read(path) {
+        HyFile::of(tree.read(path))
+    }
+
+    /// The file `read` gives, parsed (what cannot be read is left in `unresolved`).
+    fn of(read: FileRead) -> HyFile {
+        let source = match read {
             FileRead::Present(text) => text,
             FileRead::Absent => return HyFile { unresolved: vec!["the file is absent".to_string()], ..HyFile::default() },
             FileRead::Unreadable(reason) => return HyFile { unresolved: vec![format!("the file cannot be read: {}", reason)], ..HyFile::default() },
@@ -56,6 +61,20 @@ impl<'a, 'c> HyFiles<'a, 'c> {
     /// The files of `tree`, none read yet.
     pub(super) fn new(tree: &'a CommitTree<'c>) -> Self {
         HyFiles { tree, read: BTreeMap::new() }
+    }
+
+    /// Reads the files `paths` that are not read yet, at once by several git processes and threads when there are many (the same files as the first call of `get`
+    /// reads, each parsed once; what is read here is what `get` gives).
+    pub(super) fn read_ahead(&mut self, paths: &BTreeSet<&str>) {
+        let wanted: Vec<&str> = paths.iter().copied().filter(|path| !self.read.contains_key(*path)).collect();
+        let workers = CommitTree::workers_for(wanted.len());
+        if workers < 2 {
+            return;
+        }
+        let files = self.tree.read_apart(&wanted, workers, HyFile::of);
+        for (path, file) in wanted.into_iter().zip(files) {
+            self.read.insert(path.to_string(), file);
+        }
     }
 
     /// The file `path`, read on the first call.
