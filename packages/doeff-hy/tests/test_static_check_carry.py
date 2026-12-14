@@ -492,7 +492,8 @@ def test_dunders_protocols_and_attributes_assigned_by_methods_are_followed(tree:
 
 
 def test_a_class_the_file_uses_directly_is_whole_with_its_bases(tree: _Tree) -> None:
-    """A class the file names is an input as a whole, and so are its bases (positional construction reads the fields of the bases)."""
+    """A class the file names is an input by its head and the members a construction reads, and so are its bases (positional construction reads the
+    fields of the bases)."""
     tree.target = "from pkg.kinds import Child\n\nc = Child(1, 2)\n"
     tree.write("pkg/__init__.py", "")
     kinds = (
@@ -502,6 +503,33 @@ def test_a_class_the_file_uses_directly_is_whole_with_its_bases(tree: _Tree) -> 
     tree.write("pkg/kinds.py", kinds)
     first = tree.digest()
     tree.write("pkg/kinds.py", kinds.replace("a: int", "a: str"))
+    assert tree.digest() != first
+
+
+def test_a_class_the_file_constructs_depends_on_its_fields_not_its_unread_methods(tree: _Tree) -> None:
+    """A class the file names and constructs depends on its fields and constructor (and those of its bases), but not on a method the file never reads: a
+    new method on a broker class the file only builds keeps the input; a new field changes it."""
+    tree.target = "from pkg.kinds import Broker\n\nb = Broker(1)\n"
+    tree.write("pkg/__init__.py", "")
+    kinds = "class Base:\n    def __init__(self, n: int) -> None:\n        self.n = n\n\nclass Broker(Base):\n    size: int\n"
+    tree.write("pkg/kinds.py", kinds)
+    first = tree.digest()
+    tree.write("pkg/kinds.py", kinds + "\n    def leave(self, note: str) -> None:\n        ...\n")
+    assert tree.digest() == first
+    tree.write("pkg/kinds.py", kinds + "    more: str\n")
+    assert tree.digest() != first
+    tree.write("pkg/kinds.py", kinds.replace("n: int) -> None", "n: str) -> None"))
+    assert tree.digest() != first
+
+
+def test_a_class_the_file_subclasses_is_read_as_a_whole(tree: _Tree) -> None:
+    """A base of a class the file defines is read as a whole (overrides and abstract members are checked against every member)."""
+    tree.target = "from pkg.kinds import Base\n\nclass Mine(Base):\n    pass\n"
+    tree.write("pkg/__init__.py", "")
+    kinds = "class Base:\n    n: int\n"
+    tree.write("pkg/kinds.py", kinds)
+    first = tree.digest()
+    tree.write("pkg/kinds.py", kinds + "\n    def leave(self) -> None:\n        ...\n")
     assert tree.digest() != first
 
 
@@ -1064,7 +1092,7 @@ def test_facts_disk_cache_matches_uncached_input_graph_and_persists(tree: _Tree,
     got1 = first.inputs_of(tree.root / "app.hy", "own-1")
     first.flush_cache()
     assert got1 == expected
-    assert (cache_dir / "carry-facts-v2.sqlite3").is_file()
+    assert (cache_dir / "carry-facts-v3.sqlite3").is_file()
 
     second = InputGraph(tree.root, [tree.root], tree.root / "typings", env, staged, (), cache_dir=cache_dir)
     got2 = second.inputs_of(tree.root / "app.hy", "own-1")
