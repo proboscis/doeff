@@ -15,8 +15,6 @@ pub(super) struct HyFile {
     pub(super) forms: Vec<Form>,
     pub(super) bindings: Vec<Binding>,
     pub(super) unresolved: Vec<String>,
-    /// Whether the file was read whole (the Hy reader and the bindings of its imports left nothing unresolved).
-    pub(super) clean: bool,
 }
 
 impl HyFile {
@@ -27,7 +25,7 @@ impl HyFile {
         let text = source[line_start..].split('\n').next().unwrap_or("");
         let (first, last) = (line_start + text.len() - text.trim_start().len(), line_start + text.trim_end().len());
         let Some(form) = self.forms.iter().find(|f| f.span.start <= first && first < f.span.end) else { return false };
-        self.clean && last <= form.span.end && head(source, form).is_some_and(|(name, _)| name == "import" || name == "require")
+        self.unresolved.is_empty() && last <= form.span.end && head(source, form).is_some_and(|(name, _)| name == "import" || name == "require")
     }
 
     /// The file `path` of the tree `tree` read and parsed (what cannot be read is left in `unresolved`).
@@ -44,8 +42,7 @@ impl HyFile {
             return HyFile { source, forms, unresolved: vec!["the Hy reader cannot read the file".to_string()], ..HyFile::default() };
         }
         let (bindings, unresolved) = file_bindings(&source, &forms);
-        let clean = unresolved.is_empty();
-        HyFile { source, forms, bindings, unresolved, clean }
+        HyFile { source, forms, bindings, unresolved }
     }
 }
 
@@ -62,7 +59,7 @@ impl<'a, 'c> HyFiles<'a, 'c> {
     }
 
     /// The file `path`, read on the first call.
-    pub(super) fn get(&mut self, path: &str) -> &mut HyFile {
+    pub(super) fn get(&mut self, path: &str) -> &HyFile {
         let tree = self.tree;
         self.read.entry(path.to_string()).or_insert_with(|| HyFile::read(tree, path))
     }

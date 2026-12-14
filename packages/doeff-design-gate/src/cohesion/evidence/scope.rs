@@ -334,7 +334,12 @@ impl Lost {
         for path in hy {
             let file = files.get(path);
             scope.leftovers.extend(leftovers_of(path, &file.bindings, &self.module, &self.removed));
-            scope.unresolved.extend(std::mem::take(&mut file.unresolved).into_iter().map(|why| format!("{}: {}", path, why)));
+            for why in &file.unresolved {
+                let note = format!("{}: {}", path, why);
+                if !scope.unresolved.contains(&note) {
+                    scope.unresolved.push(note);
+                }
+            }
         }
     }
 }
