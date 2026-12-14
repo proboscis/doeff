@@ -32,7 +32,7 @@ const OUTCOME_KEYS: &[&str] = &[":absent", ":failure"];
 /// The words of a type form that name no type: the union operator and the absent value.
 const NOT_A_TYPE: &[&str] = &["|", "None"];
 
-/// One effect as its definition declares it: the types its `:answer` names, and those it lists under `:absent` / `:failure`.
+/// One effect's `:answer` with `:absent`/`:failure` type names extracted from its definition.
 pub(super) struct EffectSite {
     name: String,
     answer: BTreeSet<String>,
@@ -81,6 +81,7 @@ fn class_effect(source: &str, items: &[&Form]) -> Option<EffectSite> {
     on_effect_base.then(|| EffectSite { name: normal(text(source, name)), answer: BTreeSet::new(), outcomes: BTreeSet::new() })
 }
 
+/// Whether `form` is a bracketed `[…]` sequence.
 fn is_bracket(form: &Form) -> bool {
     matches!(form.node, Node::Seq { delim: Delim::Bracket, .. })
 }
@@ -114,16 +115,18 @@ pub(super) fn listing(sites: &[EffectSite]) -> BTreeMap<String, usize> {
     listed
 }
 
-/// Makes each effect's definition in `defs` read only the answer types it joins (the module's head comment), and returns the effects with those of
-/// its types the module defines. `failures` = the module's failure records, `base` = the base's `listing` (None = the module read on its own).
-pub(super) fn join_effects(defs: &mut [Def], sites: &[EffectSite], failures: &BTreeSet<String>, base: Option<&BTreeMap<String, usize>>) -> Vec<EffectDecl> {
+/// Narrows each effect's `defs` entry to the non-shared `:answer` types it joins.
+///
+/// Returns an `EffectDecl` for each effect defined in `defs`. `failures` holds the module's failure records; `base` holds the base module's
+/// `listing` counts (empty when reading standalone).
+pub(super) fn join_effects(defs: &mut [Def], sites: &[EffectSite], failures: &BTreeSet<String>, base: &BTreeMap<String, usize>) -> Vec<EffectDecl> {
     let listed = listing(sites);
     let shared = |answer: &str| {
-        let now = listed.get(answer).copied().unwrap_or_default();
-        match base.map(|base| base.get(answer).copied().unwrap_or_default()) {
-            None | Some(0) => now >= 2,
-            Some(was) => was >= 2,
-        }
+        base.get(answer)
+            .copied()
+            .filter(|&was| was > 0)
+            .unwrap_or_else(|| listed.get(answer).copied().unwrap_or_default())
+            >= 2
     };
     let types: BTreeSet<String> = defs.iter().filter(|d| d.kind == EntityKind::Type && d.owner.is_none()).map(|d| d.name.clone()).collect();
     let mut out = Vec::new();

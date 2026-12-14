@@ -40,8 +40,8 @@ pub(crate) fn read(rel: &str, source: &str, base: Option<&str>) -> Result<Module
         sites.extend(effect_of(source, form));
         failures.extend(failure_record(source, form));
     }
-    let anchor = base.and_then(base_listing);
-    ir.effects = join_effects(&mut ir.defs, &sites, &failures.into_iter().collect(), anchor.as_ref());
+    let anchor = base.and_then(base_listing).unwrap_or_default();
+    ir.effects = join_effects(&mut ir.defs, &sites, &failures.into_iter().collect(), &anchor);
     Ok(ir)
 }
 

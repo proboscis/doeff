@@ -116,7 +116,7 @@ struct IslandShift {
     unplaced: Vec<String>,
 }
 
-/// What the base defined, for the operations and the moved components: its effects, its components, and the names of its definitions (not values).
+/// The baseline effects, components and non-value definition names of a module.
 struct BaseShape {
     effects: Vec<String>,
     islands: Vec<Vec<String>>,
@@ -336,8 +336,9 @@ fn definitions(ir: &ModuleIr) -> BTreeSet<String> {
     ir.defs.iter().filter(|d| d.owner.is_some() || d.kind != EntityKind::Value).map(|d| d.owner.clone().unwrap_or_else(|| d.name.clone())).collect()
 }
 
-/// The components `after` (the IR `after_ir`) has and the base `base` (None = no base) does not, those the base has and `after` does not, and the
-/// definitions `after_ir` added that no component of `after` holds (None when all three are empty).
+/// How the components behind k_mod* shifted from `base` (None = no base) to `after` (None when nothing changed).
+///
+/// Lists components added in `after`, components removed from `base`, and non-value definitions added in `after_ir` that no component holds.
 fn island_shift(base: Option<&BaseShape>, after_ir: &ModuleIr, after: &[Vec<String>]) -> Option<IslandShift> {
     let (base_islands, base_definitions) = base.map(|b| (b.islands.as_slice(), Some(&b.definitions))).unwrap_or_default();
     let mut added: Vec<Vec<String>> = after.iter().filter(|c| !base_islands.contains(c)).cloned().collect();

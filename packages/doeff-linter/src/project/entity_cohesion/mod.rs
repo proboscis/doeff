@@ -75,6 +75,7 @@ pub fn read_against(rel: &str, source: &str, base: &str) -> Result<ModuleIr, Str
     read_with(rel, source, Some(base))
 }
 
+/// Reads one source file into the IR, passing `base` (when present) to preserve shared Hy `:answer` groupings.
 fn read_with(rel: &str, source: &str, base: Option<&str>) -> Result<ModuleIr, String> {
     let mut ir = match Language::of(rel) {
         Some(Language::Python) => python::read(rel, source)?,

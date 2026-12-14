@@ -238,9 +238,9 @@ pub struct ModuleIr {
     pub meso: MesoFacts,
 }
 
-/// One effect a module defines (a Hy `defeffect`, or a `defclass` on `EffectBase`): its name, its line, and the types of the same module its
-/// `defeffect` `:answer` joins it to in k_mod (sorted — a `defclass` effect declares no answer and joins nothing). `declared` = every type its `:answer`
-/// names, the ones of another file and the shared ones too (sorted, less its `:absent` / `:failure` members — a `defclass` effect has none).
+/// One Hy effect declaration (`defeffect` or `defclass` on `EffectBase`) with its joined and declared `:answer` types.
+///
+/// `answer` holds the same-module types joined to it in k_mod (empty for `defclass`); `declared` holds every `:answer` type named (sorted, less `:absent` / `:failure` members).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EffectDecl {
     pub name: String,
