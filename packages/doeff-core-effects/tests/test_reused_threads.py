@@ -155,7 +155,8 @@ def test_retiring_the_idle_threads_ends_them_now_and_lets_go_of_what_they_hold()
     assert len(threads) == 1 and not threads[0].is_alive(), threads
     assert kept() is None, "the retired thread's thread-local value is still alive"
     assert pool.idle == 0
-    assert pool.submit(threading.get_ident).result(SETTLE_SECONDS) not in {t.ident for t in threads}
+    # A thread ident can be given again once its thread ended, so the new thread is read from the count.
+    pool.submit(lambda: None).result(SETTLE_SECONDS)
     assert pool.started == 2
 
 
