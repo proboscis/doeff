@@ -8,6 +8,7 @@ use serde::Serialize;
 use super::bindings::{Binding, Target};
 use super::facts::{head, text, FileFacts};
 use super::forms::FormFact;
+use super::file_texts::FileTexts;
 use super::hy_files::{HyFile, HyFiles};
 use super::Evidence;
 use crate::git::{grep_lines, CommitTree, GrepHit};
@@ -298,24 +299,24 @@ impl Lost {
 
     /// Whether a line of a file that is neither Hy nor Python (a config, a document) names the module while a removed name stands within a few lines of it
     /// (a registry row writes the module and the name on lines of their own).
-    fn named_nearby(&self, hit: &GrepHit, files: &mut HyFiles) -> bool {
+    fn named_nearby(&self, hit: &GrepHit, texts: &mut FileTexts) -> bool {
         const WINDOW: usize = 6;
         if hit.path.ends_with(".hy") || hit.path.ends_with(".py") || !self.module.needles().iter().any(|needle| hit.text.contains(needle.as_str())) {
             return false;
         }
-        let Some(text) = files.text(&hit.path) else { return false };
+        let Some(text) = texts.get(&hit.path) else { return false };
         let lines: Vec<&str> = text.lines().collect();
         let (from, to) = (hit.line.saturating_sub(1 + WINDOW), (hit.line + WINDOW).min(lines.len()));
         lines[from.min(to)..to].iter().any(|line| self.removed.iter().any(|name| Module::has_word(line, name) || Module::has_word(line, &name.replace('_', "-"))))
     }
 
     /// What the lines `hits` of the tree say of this module: the mentions with a removed name, the Python files that name it, the Hy files that still read it.
-    fn read_hits(&self, hits: &[GrepHit], files: &mut HyFiles, scope: &mut Scope) {
+    fn read_hits(&self, hits: &[GrepHit], files: &mut HyFiles, texts: &mut FileTexts, scope: &mut Scope) {
         let (needles, attributes) = (self.module.needles(), self.attributes());
         let dotted = self.module.dotted_needles();
         let (mut python, mut hy) = (BTreeSet::new(), BTreeSet::new());
         for hit in hits {
-            if self.module.names_one_of(&hit.text, &self.removed) || attributes.iter().any(|a| hit.text.contains(a.as_str())) || self.named_nearby(hit, files) {
+            if self.module.names_one_of(&hit.text, &self.removed) || attributes.iter().any(|a| hit.text.contains(a.as_str())) || self.named_nearby(hit, texts) {
                 let carrier = classify(hit, files, &needles);
                 scope.mentions.push(Mention { path: hit.path.clone(), line: hit.line, carrier, module: self.module.rel.clone(), text: hit.text.trim().chars().take(160).collect() });
             }
@@ -384,9 +385,9 @@ pub(super) fn scope_of(head: &CommitTree, evidences: &[(&str, &Evidence)]) -> Re
     }
     let needles: Vec<String> = lost.iter().flat_map(|l| l.module.needles().into_iter().chain(l.module.reader_needles()).chain(l.attributes())).collect();
     let hits = grep_lines(head, &needles)?;
-    let mut files = HyFiles::new(head);
+    let (mut files, mut texts) = (HyFiles::new(head), FileTexts::new(head));
     for module in &lost {
-        module.read_hits(&hits, &mut files, &mut scope);
+        module.read_hits(&hits, &mut files, &mut texts, &mut scope);
     }
     Ok(scope)
 }
