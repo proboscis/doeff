@@ -3411,16 +3411,18 @@ def _read_install(
 ) -> list[HandlerEffects]:
     """The handlers an install form puts around its body, outermost first — their clauses read
     with the port-builders table of the reader that reads the install."""
-    with port_tables.handlers_reading(port_builders_table):
-        return _read_install_form(form, scope, filename)
-
-
-def _read_install_form(form: _InstallForm, scope: _Scope, filename: str) -> list[HandlerEffects]:
-    """``_read_install`` without the table (the reading itself)."""
     # Reading a handler reads its clauses as Programs; the two readings recurse
     # into each other, so the handler side is imported when first needed.
     from doeff_effect_analyzer import _handler_effects as handler_effects
 
+    with handler_effects.handlers_reading(port_builders_table):
+        return _install_handlers(form, scope, filename, handler_effects)
+
+
+def _install_handlers(
+    form: _InstallForm, scope: _Scope, filename: str, handler_effects: Any
+) -> list[HandlerEffects]:
+    """The handlers of ``form``, read by the handler side."""
     match form.kind:
         case _InstallKind.STACK:
             return handler_effects.stack_of(form.handlers, scope, filename)
@@ -3695,7 +3697,7 @@ class _Reader:
             # where it runs and performs nothing — the body calls it only on a path where it is set.
             pass
         elif target is UNBOUND and (
-            field := port_tables.field_call(call, scope, self.port_builders)
+            field := field_call(call, scope, self.port_builders)
         ) is not None:
             # ``x.f(…)`` of a record whose type's builder the repo declares (``_port_builders``):
             # the call of the function the field holds there.
@@ -4367,7 +4369,7 @@ def analyze_program(
     if function is None:
         raise TypeError(f"{target!r} is not a Program function (@do / defk / generator)")
     bound = bindings_for(function, positional=positional, keywords={**keywords, **(bindings or {})})
-    table = port_tables.table_for(function) if port_builders is None else port_builders
+    table = table_for(function) if port_builders is None else port_builders
     return _report(
         _Reader(table),
         function,
@@ -4513,5 +4515,6 @@ def _walk(
     return kept
 
 
-# Imported last: ``_port_builders`` reads this module's names (the reader asks it about ``x.f(…)``).
-from doeff_effect_analyzer import _port_builders as port_tables  # noqa: E402
+# Imported last: ``_field_calls`` reads this module's names (the reader asks it about ``x.f(…)``).
+from doeff_effect_analyzer._field_calls import field_call  # noqa: E402
+from doeff_effect_analyzer._port_builders import table_for  # noqa: E402

@@ -56,6 +56,7 @@ outward; ``residual`` is what leaves.
 """
 
 import ast
+import contextlib
 import contextvars
 import dataclasses
 import functools
@@ -63,9 +64,8 @@ import importlib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import FunctionType, MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from doeff_effect_analyzer import _port_builders as port_tables
 from doeff_effect_analyzer._body_walk import _body_nodes
 from doeff_effect_analyzer._chunk_build import (
     _Branch,
@@ -131,6 +131,9 @@ from doeff_effect_analyzer._program_effects import (
     supplied_declarations,
 )
 
+if TYPE_CHECKING:
+    from doeff_effect_analyzer._port_builders import PortBuilder
+
 
 @dataclass(frozen=True)
 class Gap:
@@ -180,6 +183,23 @@ _MAX_FACTORY_HOPS = 3
 _READING: contextvars.ContextVar[Mapping[Any, Callable[[], HandlerEffects | None]]] = (
     contextvars.ContextVar("doeff_effect_analyzer_reading", default=MappingProxyType({}))
 )
+
+# The port-builders table the readers made for the handlers an install puts around its body take
+# (``handlers_reading``) — a value of the one analysis under way, as ``_READING`` is.
+_HANDLERS_TABLE: "contextvars.ContextVar[tuple[PortBuilder, ...]]" = contextvars.ContextVar(
+    "doeff_effect_analyzer_port_builders", default=()
+)
+
+
+@contextlib.contextmanager
+def handlers_reading(table: tuple[PortBuilder, ...]) -> Iterator[None]:
+    """While the handlers an install puts around its body are read, their readers take ``table``
+    (the table of the reader reading the install)."""
+    token = _HANDLERS_TABLE.set(table)
+    try:
+        yield
+    finally:
+        _HANDLERS_TABLE.reset(token)
 
 
 def _analyze_handler(
@@ -271,7 +291,7 @@ def _read_function(
     if isinstance(located, Unresolved):
         return _unread(label, located)
     root, scope, filename = located.node, located.scope, located.filename
-    reader = _Reader(port_tables.for_handlers())
+    reader = _Reader(_HANDLERS_TABLE.get())
     read = _clauses_in(root, scope, filename, label, reader)
     if read.clauses:
         return HandlerEffects(label, read.clauses, read.unresolved, Basis.CLAUSES)
@@ -706,7 +726,7 @@ def _inline_handler(
             _scope_of(node, scope.module, parent=scope),
             filename,
             label,
-            _Reader(port_tables.for_handlers()),
+            _Reader(_HANDLERS_TABLE.get()),
         )
     finally:
         _READING.reset(token)

@@ -225,7 +225,7 @@ def _coverage(effect: CheckCoverage, *, result_cache: bool) -> Coverage:
 
 def _table_of(target: object) -> tuple[PortBuilder, ...]:
     """The port-builders table found for ``target`` (a Program function or a partial of one) when
-    none is given; () for a target that is not one (``analyze_program`` refuses it)."""
+    none is given, empty for a target that is not one (``analyze_program`` refuses it)."""
     while isinstance(target, functools.partial):
         target = target.func
     function = _function_of(target)
