@@ -459,20 +459,30 @@
                                 (threading.Thread :target self.take :args #(buffer stream) :daemon True)))))
 
   (defn take [self buffer stream]
-    "Read one stream line by line until EOF (the body of a reader thread)."
-    (for [line (iter stream.readline "")]
-      (with [self.lock]
-        (.write buffer line)
-        (when self.sink
-          (with [(contextlib.suppress OSError)]
-            (.write self.sink line)
-            (.flush self.sink))))))
+    "Read one stream line by line until EOF (the body of a reader thread), then close it - also when the read fails. The reader is the only one that closes its stream, and
+      it does so at EOF, not when its owner is collected: a cancelled run's frame can stay in a reference cycle, and the read end would stay open until the next cyclic
+      GC. A grandchild that keeps the write end keeps the read end open until it is gone (the same lifetime as run-communicated)."
+    (try
+      (for [line (iter stream.readline "")]
+        (with [self.lock]
+          (.write buffer line)
+          (when self.sink
+            (with [(contextlib.suppress OSError)]
+              (.write self.sink line)
+              (.flush self.sink)))))
+      (finally
+        (with [(contextlib.suppress OSError)]
+          (.close stream)))))
 
   (defn give [self text]
-    "Write text to stdin and close it (the body of a writer thread - it does not hang even if the child ends without reading)."
-    (with [(contextlib.suppress BrokenPipeError OSError)]
-      (.write self.child.stdin text)
-      (.close self.child.stdin)))
+    "Write text to stdin and close it - also when the write fails (the body of a writer thread - it does not hang even if the child ends without reading). Only the writer
+      closes stdin: a close from another thread would wait for a write blocked on a full pipe."
+    (try
+      (with [(contextlib.suppress BrokenPipeError OSError)]
+        (.write self.child.stdin text))
+      (finally
+        (with [(contextlib.suppress BrokenPipeError OSError)]
+          (.close self.child.stdin)))))
 
   (defn start [self stdin]
     "Start the readers, and the writer too if there is stdin."
@@ -547,10 +557,12 @@
         (<- refused ProcessOutcome (not-started-outcome (str error)))
         (:= outcome refused)))
     (when (is-not child None)
+      (var started False)
       (try
         (<- (watched-child watch child process-group))
         (val pipes (ChildPipes child sink))
         (.start pipes stdin)
+        (:= started True)
         (val until (if (is timeout None) None (+ (time.monotonic) timeout)))
         (val finished (try
                         (do (.wait child :timeout (if (is until None) None (max 0.0 (- until (time.monotonic)))))
@@ -568,7 +580,11 @@
               (<- timed-out ProcessOutcome (timed-out-outcome (get partial 0) (get partial 1)))
               (:= outcome timed-out)))
         (finally
-          (.release watch))))
+          (.release watch)
+          ;; Once started, the threads close the pipes (ChildPipes); before that, nobody else would.
+          (when (not started)
+            (for [stream #(child.stdout child.stderr child.stdin) :if (is-not stream None)]
+              (with [(contextlib.suppress OSError)] (.close stream)))))))
     (finally
       (when sink
         (.close sink))))
