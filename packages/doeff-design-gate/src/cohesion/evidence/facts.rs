@@ -5,40 +5,116 @@ use std::collections::BTreeSet;
 use doeff_indexer::hy_index::reader::{Delim, Form, Node, Reader};
 use doeff_linter::project::entity_cohesion::ir::Def;
 use doeff_linter::project::entity_cohesion::{self, EntityKind};
+use serde::ser::SerializeMap;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-/// One top-level form, classified (`class` = def | import | require | decl | other).
-#[derive(Serialize)]
-pub(super) struct FormFact {
-    pub(super) class: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    kind: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) name: Option<String>,
-    /// The head of a definition (`defrecord`, `val`, …).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    head: Option<String>,
-    /// sha256 of the form's bytes.
-    digest: String,
-    /// What a definition reads: the names it mentions, and `macro:<head>`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    reads: Vec<String>,
-    /// Where a definition's spec is written: `docstring`, `comment` (the block right above it), or `none`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    spec: Option<&'static str>,
-    /// sha256 of the comment block right above a definition whose spec is that comment.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    above: Option<String>,
+/// What a definition is (the kind of its entity).
+#[derive(Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum DefKind {
+    Function,
+    Type,
+    Value,
+    Module,
 }
 
-/// One name an `import` or `require` form binds: `name` None = the module itself (`(import a.b)` or `:as`), `*` = all of it.
+/// Where a definition's spec is written: in its docstring, in the comment block right above it (with the sha256 of that block), or nowhere.
+#[derive(Serialize)]
+#[serde(tag = "spec", rename_all = "lowercase")]
+pub(super) enum Spec {
+    Docstring,
+    Comment { above: String },
+    #[serde(rename = "none")]
+    Absent,
+}
+
+/// What names a definition: its entity kind, its name and the head that defines it (`defrecord`, `val`, …).
+#[derive(Serialize)]
+pub(super) struct Ident {
+    kind: DefKind,
+    pub(super) name: String,
+    head: String,
+}
+
+/// A definition (or the module's declaration): its ident, the sha256 of its bytes, what it reads (the names it mentions and `macro:<head>`), and its spec.
+#[derive(Serialize)]
+pub(super) struct Defined {
+    #[serde(flatten)]
+    pub(super) ident: Ident,
+    digest: String,
+    reads: Vec<String>,
+    #[serde(flatten)]
+    spec: Spec,
+}
+
+/// An `import` or `require` form: its head and the sha256 of its bytes.
+#[derive(Serialize)]
+pub(super) struct Header {
+    head: String,
+    digest: String,
+}
+
+/// One top-level form, classified in a closed way (`class` = def | decl | import | require | other).
+#[derive(Serialize)]
+#[serde(tag = "class", rename_all = "lowercase")]
+pub(super) enum FormFact {
+    Def(Defined),
+    Decl(Defined),
+    Import(Header),
+    Require(Header),
+    Other { digest: String },
+}
+
+/// How a form binds names: by `import` or by `require` (a `require` name is a macro).
+#[derive(Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Via {
+    Import,
+    Require,
+}
+
+impl Via {
+    /// The form's word.
+    pub(super) fn word(self) -> &'static str {
+        match self {
+            Via::Import => "import",
+            Via::Require => "require",
+        }
+    }
+}
+
+/// What a binding takes from its module: the module itself (`(import a.b)` or `:as`), one name, or all of it (`*`).
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Target {
+    Module,
+    Name(String),
+    All,
+}
+
+impl Serialize for Target {
+    /// The module itself writes nothing; a name writes `name`; all of it writes `name: "*"`.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let name = match self {
+            Target::Module => None,
+            Target::Name(name) => Some(name.as_str()),
+            Target::All => Some("*"),
+        };
+        let mut map = serializer.serialize_map(Some(usize::from(name.is_some())))?;
+        if let Some(name) = name {
+            map.serialize_entry("name", name)?;
+        }
+        map.end()
+    }
+}
+
+/// One name an `import` or `require` form binds.
 #[derive(Serialize, Clone, PartialEq, Eq)]
 pub(super) struct Binding {
-    pub(super) via: &'static str,
+    pub(super) via: Via,
     pub(super) module: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) name: Option<String>,
+    #[serde(flatten)]
+    pub(super) target: Target,
     #[serde(rename = "as", skip_serializing_if = "Option::is_none")]
     alias: Option<String>,
 }
@@ -109,20 +185,22 @@ fn count_binding(source: &str, form: &Form, variable: &str, out: &mut usize) {
     }
 }
 
-/// The bindings of an `import` or `require` form whose live items are `items` (the head first): `(import a.b [X :as Y] c.d)`.
-fn bindings_of(source: &str, via: &'static str, items: &[&Form], out: &mut Vec<Binding>, unresolved: &mut Vec<String>) {
+/// The bindings of an `import` or `require` form whose live items are `items` (the head first), `(import a.b [X :as Y] c.d)`, and what it could not read.
+fn bindings_of(source: &str, via: Via, items: &[&Form]) -> (Vec<Binding>, Vec<String>) {
+    let (mut bound, mut unresolved) = (Vec::new(), Vec::new());
+    let out = &mut bound;
     let mut pending: Option<String> = None;
     let mut rest = items.iter().skip(1).peekable();
     let flush = |pending: &mut Option<String>, out: &mut Vec<Binding>| {
         if let Some(module) = pending.take() {
-            out.push(Binding { via, module, name: None, alias: None });
+            out.push(Binding { via, module, target: Target::Module, alias: None });
         }
     };
     while let Some(item) = rest.next() {
         match &item.node {
             Node::Symbol if text(source, item) == "*" => match pending.take() {
-                Some(module) => out.push(Binding { via, module, name: Some("*".to_string()), alias: None }),
-                None => unresolved.push(format!("{} `*` without a module", via)),
+                Some(module) => out.push(Binding { via, module, target: Target::All, alias: None }),
+                None => unresolved.push(format!("{} `*` without a module", via.word())),
             },
             Node::Symbol => {
                 flush(&mut pending, out);
@@ -134,7 +212,7 @@ fn bindings_of(source: &str, via: &'static str, items: &[&Form], out: &mut Vec<B
                     let mut at = names.iter().peekable();
                     while let Some(name) = at.next() {
                         if !matches!(name.node, Node::Symbol) {
-                            unresolved.push(format!("{} of {}: a name that is not a symbol", via, module));
+                            unresolved.push(format!("{} of {}: a name that is not a symbol", via.word(), module));
                             continue;
                         }
                         let alias = match at.peek() {
@@ -144,24 +222,25 @@ fn bindings_of(source: &str, via: &'static str, items: &[&Form], out: &mut Vec<B
                             }
                             _ => None,
                         };
-                        out.push(Binding { via, module: module.clone(), name: Some(normal(text(source, name))), alias });
+                        out.push(Binding { via, module: module.clone(), target: Target::Name(normal(text(source, name))), alias });
                     }
                 }
-                None => unresolved.push(format!("{} names without a module", via)),
+                None => unresolved.push(format!("{} names without a module", via.word())),
             },
             Node::Keyword if text(source, item) == ":as" => match (pending.take(), rest.next()) {
                 (Some(module), Some(alias)) if matches!(alias.node, Node::Symbol) => {
-                    out.push(Binding { via, module, name: None, alias: Some(normal(text(source, alias))) })
+                    out.push(Binding { via, module, target: Target::Module, alias: Some(normal(text(source, alias))) })
                 }
-                _ => unresolved.push(format!("{} :as that is not read", via)),
+                _ => unresolved.push(format!("{} :as that is not read", via.word())),
             },
             _ => {
                 flush(&mut pending, out);
-                unresolved.push(format!("{} form with a part that is not read: {}", via, text(source, item)));
+                unresolved.push(format!("{} form with a part that is not read: {}", via.word(), text(source, item)));
             }
         }
     }
     flush(&mut pending, out);
+    (bound, unresolved)
 }
 
 /// The facts of one Hy text for the declaration variable `variable`.
@@ -184,18 +263,19 @@ pub(super) fn file_facts(rel: &str, source: &str, variable: &str) -> FileFacts {
     for form in forms.iter().filter(|f| !matches!(f.node, Node::Discarded)) {
         count_binding(source, form, variable, &mut facts.decl_count);
         let digest = sha(text(source, form).as_bytes());
-        let other = |facts: &mut FileFacts| {
-            facts.forms.push(FormFact { class: "other", kind: None, name: None, head: None, digest: digest.clone(), reads: Vec::new(), spec: None, above: None })
-        };
+        let other = |facts: &mut FileFacts| facts.forms.push(FormFact::Other { digest: digest.clone() });
         let Some((head_name, items)) = head(source, form) else {
             other(&mut facts);
             continue;
         };
         match head_name {
             "import" | "require" => {
-                let via = if head_name == "import" { "import" } else { "require" };
-                bindings_of(source, via, &items, &mut facts.bindings, &mut facts.unresolved);
-                facts.forms.push(FormFact { class: via, kind: None, name: None, head: Some(head_name.to_string()), digest, reads: Vec::new(), spec: None, above: None });
+                let via = if head_name == "import" { Via::Import } else { Via::Require };
+                let (bound, unread) = bindings_of(source, via, &items);
+                facts.bindings.extend(bound);
+                facts.unresolved.extend(unread);
+                let header = Header { head: head_name.to_string(), digest };
+                facts.forms.push(if via == Via::Import { FormFact::Import(header) } else { FormFact::Require(header) });
             }
             _ if MACRO_HEADS.contains(&head_name) => other(&mut facts),
             _ => match defs.get(next_def).filter(|def| def.text == text(source, form)) {
@@ -203,35 +283,32 @@ pub(super) fn file_facts(rel: &str, source: &str, variable: &str) -> FileFacts {
                 Some(def) => {
                     next_def += 1;
                     let declared = BINDERS.contains(&head_name) && def.name == variable;
-                    let above = comment_block(source, form.span.start);
-                    let joined = above.as_ref().map(|block| block.lines().map(|l| l.trim().trim_start_matches(';').trim()).collect::<Vec<_>>().join(" "));
-                    let spec = match (&def.doc, &joined) {
-                        (Some(doc), Some(joined)) if doc == joined => "comment",
-                        (Some(_), _) => "docstring",
-                        (None, _) => "none",
-                    };
-                    let mut reads: BTreeSet<String> = def.names.clone();
-                    reads.insert(format!("macro:{}", normal(head_name)));
-                    facts.forms.push(FormFact {
-                        class: if declared { "decl" } else { "def" },
-                        kind: Some(match def.kind {
-                            EntityKind::Function => "function",
-                            EntityKind::Type => "type",
-                            EntityKind::Value => "value",
-                            EntityKind::Module => "module",
-                        }),
-                        name: Some(def.name.clone()),
-                        head: Some(head_name.to_string()),
-                        digest,
-                        reads: reads.into_iter().collect(),
-                        spec: Some(spec),
-                        above: (spec == "comment").then(|| above.as_deref().map(|block| sha(block.as_bytes()))).flatten(),
-                    });
+                    let defined = defined_of(def, head_name, digest, comment_block(source, form.span.start));
+                    facts.forms.push(if declared { FormFact::Decl(defined) } else { FormFact::Def(defined) });
                 }
             },
         }
     }
     facts
+}
+
+/// The definition `def` the head `head_name` defines, with the sha256 `digest` of its bytes and the comment block `above` right above it (if any).
+fn defined_of(def: &Def, head_name: &str, digest: String, above: Option<String>) -> Defined {
+    let joined = above.as_ref().map(|block| block.lines().map(|l| l.trim().trim_start_matches(';').trim()).collect::<Vec<_>>().join(" "));
+    let spec = match (&def.doc, &joined, &above) {
+        (Some(doc), Some(joined), Some(block)) if doc == joined => Spec::Comment { above: sha(block.as_bytes()) },
+        (Some(_), ..) => Spec::Docstring,
+        (None, ..) => Spec::Absent,
+    };
+    let kind = match def.kind {
+        EntityKind::Function => DefKind::Function,
+        EntityKind::Type => DefKind::Type,
+        EntityKind::Value => DefKind::Value,
+        EntityKind::Module => DefKind::Module,
+    };
+    let mut reads: BTreeSet<String> = def.names.clone();
+    reads.insert(format!("macro:{}", normal(head_name)));
+    Defined { ident: Ident { kind, name: def.name.clone(), head: head_name.to_string() }, digest, reads: reads.into_iter().collect(), spec }
 }
 
 /// The facts of a path that is not Hy: nothing about it is resolved.

@@ -78,6 +78,14 @@ struct ChangedEntry {
     touched: Vec<String>,
     /// The findings on the touched entities that the base did not have (a count finding: only a k above the base's, or one the base had not).
     new_findings: Vec<Finding>,
+    /// What the change added beyond the findings, written flat.
+    #[serde(flatten)]
+    added: Added,
+}
+
+/// What a change adds to the entry of a path, each only when it has it: its operations, the move of the components behind k_mod*, and the evidence.
+#[derive(Serialize, Default)]
+struct Added {
     /// The effects the change added (the module's head comment).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     operations: Vec<Operation>,
@@ -248,7 +256,7 @@ fn entity_texts(ir: &ModuleIr) -> BTreeMap<String, String> {
 
 /// The entry of a changed path that was not measured after the change (`measure` says why).
 fn unmeasured(rel: &str, measure: Measure) -> ChangedEntry {
-    ChangedEntry { path: rel.to_string(), measure, touched: Vec::new(), new_findings: Vec::new(), operations: Vec::new(), island_shift: None, evidence: None }
+    ChangedEntry { path: rel.to_string(), measure, touched: Vec::new(), new_findings: Vec::new(), added: Added::default() }
 }
 
 /// The entry of the changed path `change` given the moves `moved` of the comparison (a path the change removed is gone).
@@ -310,7 +318,7 @@ fn changed_entry(rel: &str, base: BaseState, now: &str, variable: Option<&str>) 
     let island_shift = island_shift(base_shape.as_ref(), &after_ir, &after.module.islands);
     let evidence = variable.map(|variable| evidence::evidence_of(rel, was, now, base_shape.as_ref().map(|b| b.islands.clone()), variable));
     let measure = Measure::Measured { after, origin };
-    ChangedEntry { path: rel.to_string(), measure, touched: touched.into_iter().collect(), new_findings, operations, island_shift, evidence }
+    ChangedEntry { path: rel.to_string(), measure, touched: touched.into_iter().collect(), new_findings, added: Added { operations, island_shift, evidence } }
 }
 
 /// The effects of `after` whose names the base's effects `base` (None = no base) do not have.
@@ -439,8 +447,9 @@ fn run(repo: PathBuf, mode: Mode) -> Result<ExitCode, String> {
             // The evidence names its module variable from the settings at the base and reads the tree after the change at a commit.
             let variable = if evidence { Some(evidence::module_variable(&tree, &now)?) } else { None };
             let mut modules: Vec<ChangedEntry> = changes.iter().map(|change| entry_of(change, &moved, variable.as_ref().map(|v| v.base.as_str()))).collect();
+            let evidences: Vec<(&str, &Evidence)> = modules.iter().filter_map(|entry| entry.added.evidence.as_ref().map(|evidence| (entry.path.as_str(), evidence))).collect();
             let scope = match &variable {
-                Some(variable) => Some(evidence::scope_of(&now, &modules, variable)?),
+                Some(variable) => Some(evidence::scope_of(&now, &evidences, variable)?),
                 None => None,
             };
             if let Meso::Included = meso {
