@@ -47,6 +47,7 @@ ROOT_NAMES = {
     "Gap",
     "HandlerEffects",
     "ProgramEffects",
+    "PortBuilder",
     "SuppliedDeclaration",
     "effect_analysis",
 }
