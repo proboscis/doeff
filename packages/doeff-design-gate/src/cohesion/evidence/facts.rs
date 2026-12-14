@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use doeff_indexer::hy_index::reader::{Form, Node, Reader};
-use doeff_linter::project::entity_cohesion::ir::Def;
+use doeff_linter::project::entity_cohesion::ir::{Def, EffectDecl};
 use doeff_linter::project::entity_cohesion::{self, EntityKind};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -48,6 +48,8 @@ pub(super) fn head<'a, 'f>(source: &'a str, form: &'f Form) -> Option<(&'a str, 
     matches!(first.node, Node::Symbol).then(|| (text(source, first), items))
 }
 
+/// The head of an effect's definition (the only one that carries `answers`).
+const EFFECT_HEAD: &str = "defeffect";
 /// The heads of the forms that bind a value at the top (the declaration of a module is one of them).
 const BINDERS: &[&str] = &["setv", "val", "var", "setx"];
 /// The heads that define a macro or a reader: not types or values, so they are `other`.
@@ -86,8 +88,8 @@ pub(super) fn file_facts(rel: &str, source: &str, variable: &str) -> FileFacts {
         facts.unresolved.push("the Hy reader cannot read the file".to_string());
         return facts;
     }
-    let defs: Vec<Def> = match entity_cohesion::read(rel, source) {
-        Ok(ir) => ir.defs,
+    let (defs, effects): (Vec<Def>, Vec<EffectDecl>) = match entity_cohesion::read(rel, source) {
+        Ok(ir) => (ir.defs, ir.effects),
         Err(error) => {
             facts.unresolved.push(format!("the file cannot be measured: {}", error));
             return facts;
@@ -117,7 +119,8 @@ pub(super) fn file_facts(rel: &str, source: &str, variable: &str) -> FileFacts {
                 Some(def) => {
                     next_def += 1;
                     let declared = BINDERS.contains(&head_name) && def.name == variable;
-                    let defined = defined_of(def, head_name, digest, comment_block(source, form.span.start));
+                    let answers = (head_name == EFFECT_HEAD).then(|| effects.iter().find(|effect| effect.name == def.name).map(|effect| effect.declared.clone())).flatten();
+                    let defined = defined_of(def, head_name, digest, comment_block(source, form.span.start), answers);
                     facts.forms.push(if declared { FormFact::Decl(defined) } else { FormFact::Def(defined) });
                 }
             },
@@ -127,7 +130,7 @@ pub(super) fn file_facts(rel: &str, source: &str, variable: &str) -> FileFacts {
 }
 
 /// The definition `def` the head `head_name` defines, with the sha256 `digest` of its bytes and the comment block `above` right above it (if any).
-fn defined_of(def: &Def, head_name: &str, digest: String, above: Option<String>) -> Defined {
+fn defined_of(def: &Def, head_name: &str, digest: String, above: Option<String>, answers: Option<Vec<String>>) -> Defined {
     let joined = above.as_ref().map(|block| block.lines().map(|l| l.trim().trim_start_matches(';').trim()).collect::<Vec<_>>().join(" "));
     let spec = match (&def.doc, &joined, &above) {
         (Some(doc), Some(joined), Some(block)) if doc == joined => Spec::Comment { above: sha(block.as_bytes()) },
@@ -142,7 +145,7 @@ fn defined_of(def: &Def, head_name: &str, digest: String, above: Option<String>)
     };
     let mut reads: BTreeSet<String> = def.names.clone();
     reads.insert(format!("macro:{}", normal(head_name)));
-    Defined { ident: Ident { kind, name: def.name.clone(), head: head_name.to_string() }, digest, reads: reads.into_iter().collect(), spec }
+    Defined { ident: Ident { kind, name: def.name.clone(), head: head_name.to_string() }, digest, reads: reads.into_iter().collect(), spec, answers }
 }
 
 /// The facts of a path that is not Hy: nothing about it is resolved.

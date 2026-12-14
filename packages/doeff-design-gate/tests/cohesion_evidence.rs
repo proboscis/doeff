@@ -278,3 +278,20 @@ fn an_import_line_that_only_shares_words_with_the_moved_module_is_read_by_its_bi
     let leftovers: Vec<&str> = outcome["scope"]["leftovers"].as_array().unwrap().iter().map(|l| l["path"].as_str().unwrap()).collect();
     assert!(leftovers.is_empty(), "{}", outcome["scope"]);
 }
+
+#[test]
+fn an_effects_form_carries_every_type_its_answer_names_even_the_shared_ones_that_reads_leaves_out() {
+    // Two effects answer with Shared (so `reads` drops it from both), ReadOne also names a type of another file and a failure.
+    let text = "(require doeff-hy.macros [val] doeff-hy.record [defrecord])\n(val MODULE-TAGS {:context \"x\" :role \"type\"})\n\n\
+                (defrecord Hit (#^ str key))\n(defrecord Shared (#^ str key))\n(defrecord Broken (#^ str key))\n\
+                (defeffect ReadOne \"Reads one.\" {:fields [] :answer (| Hit Shared Elsewhere Broken) :failure [Broken] :tags {:context \"x\" :role \"intent\"}})\n\
+                (defeffect ReadTwo \"Reads two.\" {:fields [] :answer (| Shared) :tags {:context \"x\" :role \"intent\"}})\n";
+    let outcome = evidence(&[("a.hy", "(defrecord Z (#^ str key))\n")], &[("a.hy", text)], &["a.hy"]);
+    let side = &entry(&outcome, "a.hy")["evidence"]["after"];
+    let form = |name: &str| side["forms"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap().clone();
+    let strings = |value: &Value| value.as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(strings(&form("ReadOne")["answers"]), vec!["Elsewhere", "Hit", "Shared"], "{}", form("ReadOne"));
+    assert_eq!(strings(&form("ReadTwo")["answers"]), vec!["Shared"], "{}", form("ReadTwo"));
+    assert!(!strings(&form("ReadTwo")["reads"]).contains(&"Shared".to_string()), "reads joins only the private types: {}", form("ReadTwo"));
+    assert!(form("Hit").get("answers").is_none(), "only an effect has answers: {}", form("Hit"));
+}

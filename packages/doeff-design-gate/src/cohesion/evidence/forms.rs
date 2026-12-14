@@ -30,7 +30,7 @@ pub(super) struct Ident {
     pub(super) head: String,
 }
 
-/// A definition or the module's declaration with its ident, the sha256 of its bytes, what it reads (the names it mentions and `macro:<head>`) and its spec.
+/// A definition or the module's declaration with its ident, the sha256 of its bytes, what it reads (the names it mentions and `macro:<head>`), its spec and, for an effect, the types its `:answer` names.
 #[derive(Serialize)]
 pub(super) struct Defined {
     #[serde(flatten)]
@@ -39,6 +39,11 @@ pub(super) struct Defined {
     pub(super) reads: Vec<String>,
     #[serde(flatten)]
     pub(super) spec: Spec,
+    /// For an effect (`defeffect`): every type its `:answer` names before the shared ones are dropped from `reads` (the ones of another file too; less its `:absent` /
+    /// `:failure` members — the same facts as an operation's `declared`). `reads` leaves out a type that two effects list (the module's head comment joins only the
+    /// private ones), so the types an effect answers with are not in `reads`; this is where a reader finds them. Absent for anything but an effect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) answers: Option<Vec<String>>,
 }
 
 /// An `import` or `require` form: its head and the sha256 of its bytes.
