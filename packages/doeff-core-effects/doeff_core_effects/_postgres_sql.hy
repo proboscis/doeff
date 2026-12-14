@@ -1120,7 +1120,7 @@
         (setv lease.returned True)))))
 
 
-(deff abandoned-now [driver]  ; cannot be a defk: the entry for the stopping method run on an Executor thread (outside the VM)
+(deff abandoned-now [driver]  ; cannot be a defk: the withdraw mark called by the scheduler's cancellation callback (outside the VM)
   {:pre [(: driver TransactionDriver)] :post [(: % "None")]}
   "Sets the mark that the waiter left on a running batched transaction (does not take the lock guard: the running job holds the guard and reads the mark before
    the next round trip)."
@@ -1138,14 +1138,15 @@
    If it returned to the scheduler on every round trip, the time from the answer of the first round trip to firing the second (the wait in the scheduler's queue plus dispatch) would also hold the store's write lock,
    and the more crowded the scheduler, the longer the lock would be held, and writes waiting for the same lock piled up (PutRows in agora-redesign's record service).
    Cancellation: once the waiter has left, before the next round trip it reads the mark (abandoned), does not send, issues ROLLBACK, and returns the connection; a running round trip is not stopped (the same as the
-   one-statement-at-a-time procedure). The mark is set by the cancellation callback (the Executor's stopping method abandoned-now) and, on the spot, by the task that received the cancellation. The finally waits for the return
+   one-statement-at-a-time procedure). The mark is set by the cancellation callback itself, before Cancel returns to the canceller (offloaded's withdraw abandoned-now - not
+   a stopping method run later on the Executor: then the round trip could answer and COMMIT be sent before that thread set the mark) and, on the spot, by the task that received the cancellation. The finally waits for the return
    abandon-lease under the lock guard, so the signal (ring-local) rings after the round trip that was running (including COMMIT)."
   (val raised (RaisedNotices))
   (val driver (TransactionDriver :connections connections :pool pool :database database :lease (TransactionLease) :guard (threading.Lock)))
   (setv driver.lease.submitted True)
   (try
     (<- answer (offloaded pool (fn [] (run-batched-here driver locks connections.origin raised program)) keep-nothing
-                          (fn [] (abandoned-now driver))))
+                          keep-going (fn [] (abandoned-now driver))))
     answer
     (except [TaskCancelledError]
       (setv driver.lease.abandoned True)

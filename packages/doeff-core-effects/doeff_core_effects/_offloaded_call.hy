@@ -292,8 +292,9 @@
    not started is removed, an answer produced before or after the cancellation goes to abandon (cleanup run on the Executor - returning a leased connection, etc.), and work that is running with no answer yet
    goes to interrupt (a way of stopping run on the Executor), exactly once for either one."
 
-  (deff __init__ [self pool abandon interrupt]  ; cannot be a defk: initialization of a resource class
-    {:pre [(: self Handoff) (: pool Executor) (: abandon (get Callable #([object] None))) (: interrupt (get Callable #([] None)))]
+  (deff __init__ [self pool abandon interrupt [withdraw keep-going]]  ; cannot be a defk: initialization of a resource class
+    {:pre [(: self Handoff) (: pool Executor) (: abandon (get Callable #([object] None))) (: interrupt (get Callable #([] None)))
+           (: withdraw (get Callable #([] None)))]
      :post [(: % "None")]}
     ;; The lock is an RLock that can be re-entered from the same thread: when give-up removes unstarted work while holding the lock, Future.cancel calls the completion
     ;; callback (deliver) on the same thread. With a non-reentrant lock the scheduler's thread stalled there and the whole run froze (a discovery).
@@ -303,6 +304,7 @@
     (setv self.pool pool
           self.abandon abandon
           self.interrupt interrupt
+          self.withdraw withdraw
           self.lock (threading.RLock)
           self.abandoned False
           self.delivered NOT-DELIVERED))
@@ -322,10 +324,14 @@
     {:pre [(: self Handoff) (: job Future)] :post [(: % "None")]}
     "When the waiter is cancelled, remove work that has not started, send the answer already handed over to cleanup, and send work that is running with no answer yet to the stopping method
      (however many times it is called, either cleanup or the stopping method exactly once). The stopping method is run on the Executor so that even if stopping needs a wait (grace period), it does not
-     block the scheduler's thread. The stopping method is also sent to work that has just finished running and is about to hand over its answer, so the stopping method must be a form that does nothing if there is nothing to stop."
+     block the scheduler's thread. The stopping method is also sent to work that has just finished running and is about to hand over its answer, so the stopping method must be a form that does nothing if there is nothing to stop.
+     withdraw (a mark that never waits - setting a flag the running work reads) is called here on the cancelling thread, before Cancel returns to the canceller: anything the canceller does after
+     its Cancel (releasing a lock the work waits on, etc.) then happens after the work can see the mark. Marking it from the Executor instead left a window in which the work read the mark
+     before that thread ran, e.g. a batched transaction sent COMMIT after its waiter was cancelled."
     (with [_ self.lock]
       (when (not self.abandoned)
         (setv self.abandoned True)
+        (self.withdraw)
         (setv removed (.cancel job))
         (cond
           removed None
@@ -333,17 +339,18 @@
           True (.submit self.pool self.interrupt))))))
 
 
-(defk offloaded [pool call abandon [interrupt keep-going]]
+(defk offloaded [pool call abandon [interrupt keep-going] [withdraw keep-going]]
   {:pre [(: pool Executor) (: call (get Callable #([] object))) (: abandon (get Callable #([object] None)))
-         (: interrupt (get Callable #([] None)))]
+         (: interrupt (get Callable #([] None))) (: withdraw (get Callable #([] None)))]
    :post [(: % "answer of call")]
    :tags {:context "sql" :role "foundation"}}
   "To run call on a pool thread and wait with a promise that only this task completes from outside (the scheduler's other tasks keep running). When the wait is cancelled,
    work that has not started is removed and an answer that did not arrive is cleaned up with abandon (both for a cancellation before the completion value arrives and for one after it arrives but before resumption).
-   Running work is stopped with interrupt (default keep-going = let it run to completion without stopping - header comment). The answer is taken out of the box Delivered and returned, and
+   Running work is stopped with interrupt (default keep-going = let it run to completion without stopping - header comment). withdraw = a mark that never waits, called on the
+   cancelling thread before Cancel returns (default keep-going = no mark; see give-up). The answer is taken out of the box Delivered and returned, and
    only the empty box is left in the scheduler's promise table (header comment)."
   (<- promise (CreateExternalPromise))
-  (val handoff (Handoff pool abandon interrupt))
+  (val handoff (Handoff pool abandon interrupt withdraw))
   (val job (.submit pool call))
   (.on-cancel promise (fn [] (.give-up handoff job)))
   (.add-done-callback job (fn [done] (.deliver handoff promise done)))

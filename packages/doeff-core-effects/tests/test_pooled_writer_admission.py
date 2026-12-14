@@ -5,7 +5,8 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
+from concurrent.futures import wait as futures_wait
 from pathlib import Path
 
 import psycopg
@@ -132,9 +133,9 @@ DECLARED = (
 )
 
 
-def execute(program, size=2, declared=DECLARED, observer=None, dsn=DSN):
+def execute(program, size=2, declared=DECLARED, observer=None, dsn=DSN, pool=None):
     connections = PostgresConnections((PostgresDatabase(name="probe", dsn=dsn),), size=size)
-    pool = ThreadPoolExecutor(max_workers=size)
+    pool = ThreadPoolExecutor(max_workers=size) if pool is None else pool
     try:
         handlers = [state()]
         if observer is not None:
@@ -286,6 +287,82 @@ def atomic_cancel(batched, gate):
 
 def test_atomicity_cancel_rolls_back_and_reuses_lock_and_pool(batched, gate):
     assert execute(atomic_cancel(batched, gate)) == (True, ((0,),), ((0,),))
+
+
+class HeldPool(Executor):
+    """A ThreadPoolExecutor whose submits can be held back until ``let_go``.
+
+    Holding makes the slowest legal schedule of the pool deterministic: a call
+    submitted while held (a stopping method handed over at Cancel) runs only
+    after the work already running on the pool has finished.
+    """
+
+    def __init__(self, size):
+        self.inner = ThreadPoolExecutor(max_workers=size)
+        self.mutex = threading.Lock()
+        self.running = []
+        self._mut_held = None
+
+    def submit(self, call, *args):
+        with self.mutex:
+            if self._mut_held is not None:
+                future = Future()
+                self._mut_held.append((future, call, args))
+                return future
+            future = self.inner.submit(call, *args)
+            self.running.append(future)
+            return future
+
+    def hold(self):
+        """Hold later submits; return the calls running now."""
+        with self.mutex:
+            self._mut_held = []
+            return [f for f in self.running if not f.done()]
+
+    def let_go(self):
+        with self.mutex:
+            held, self._mut_held = self._mut_held, None
+        for future, call, args in held:
+            if future.set_running_or_notify_cancel():
+                try:
+                    future.set_result(call(*args))
+                except BaseException as error:
+                    future.set_exception(error)
+
+    def shutdown(self, wait=True, *, cancel_futures=False):
+        self.inner.shutdown(wait=wait, cancel_futures=cancel_futures)
+
+
+@do
+def atomic_cancel_with_late_pool(gate, pool):
+    yield query("DROP TABLE IF EXISTS admission_atomic")
+    yield query("CREATE TABLE admission_atomic (id int PRIMARY KEY)")
+    task = yield Spawn(transaction("atomic", insert_then_gate(gate), True))
+    yield until(gate.waiting)
+    # From here the pool runs nothing new until the batched job has ended:
+    # whatever Cancel leaves to the pool is as late as it can legally be.
+    running = pool.hold()
+    yield Cancel(task)
+    gate.release()
+    # The batched job sends its next round trip (COMMIT or ROLLBACK) and ends.
+    done, _ = futures_wait(running, timeout=10)
+    assert len(done) == len(running) == 1, "batched job did not end"
+    pool.let_go()
+    cancelled = False
+    try:
+        yield Wait(task)
+    except TaskCancelledError:
+        cancelled = True
+    after = yield query("SELECT count(*) FROM admission_atomic")
+    return cancelled, after.rows
+
+
+def test_batched_cancel_before_commit_rolls_back_when_the_pool_is_late(gate):
+    """The cancelled batched transaction must not COMMIT even when the pool
+    thread that could mark it is late: Cancel returned before the gate opened,
+    so the transaction has to see the cancellation before its COMMIT round trip."""
+    pool = HeldPool(2)
+    assert execute(atomic_cancel_with_late_pool(gate, pool), pool=pool) == (True, ((0,),))
 
 
 @do
