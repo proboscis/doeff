@@ -465,6 +465,24 @@ def test_a_member_read_by_a_reached_surface_is_an_input(tree: _Tree) -> None:
     assert tree.digest() != first
 
 
+def test_a_dunder_spelled_by_a_reached_surface_does_not_release_other_classes(tree: _Tree) -> None:
+    """A surface that spells a dunder (`super().__init__(...)` in a subclass's constructor) reads it on its own base, not on every class the file reaches
+    by reference: a new __init__ parameter of a class the file only annotates with is not an input (before, the name __init__ released it everywhere)."""
+    tree.target = "from pkg.impl import Child, hold\n\ndef go(c: Child) -> None:\n    hold(c)\n"
+    tree.write("pkg/__init__.py", "")
+    broker = "class Broker:\n    def __init__(self, a: int) -> None:\n        ...\n"
+    tree.write("pkg/kinds.py", broker)
+    tree.write(
+        "pkg/impl.py",
+        "from pkg.kinds import Broker\n\nclass Base:\n    def __init__(self) -> None:\n        ...\n\n"
+        "class Child(Base):\n    def __init__(self):\n        super().__init__()\n\n"
+        "def hold(c: Child, b: Broker | None = None):\n    return c\n",
+    )
+    first = tree.digest()
+    tree.write("pkg/kinds.py", broker.replace("a: int", "a: int, *, b: str"))
+    assert tree.digest() == first
+
+
 def test_dunders_protocols_and_attributes_assigned_by_methods_are_followed(tree: _Tree) -> None:
     """Members read without being spelled stay inputs: a dunder (operators), the members of a Protocol the class is checked against (structurally), and a
     method that assigns the attribute the file reads (pyright infers the attribute from it)."""

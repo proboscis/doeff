@@ -139,7 +139,7 @@ def _assigned_attributes(function: ast.FunctionDef | ast.AsyncFunctionDef) -> It
 
 
 def attribute_names(tree: ast.AST) -> frozenset[str]:
-    """Pure: the member names a tree may read by name."""
+    """Pure: the member names a tree may read by name (dunders excluded: see dunder)."""
     names: set[str] = set()
     for node in ast.walk(tree):
         match node:
@@ -153,4 +153,10 @@ def attribute_names(tree: ast.AST) -> frozenset[str]:
                 names.add(text)
             case _:
                 pass
-    return frozenset(names)
+    return frozenset(name for name in names if not dunder(name))
+
+
+def dunder(name: str) -> bool:
+    """Whether a name is a dunder. A dunder read by name (`super().__init__`, `cls.__new__`) is not a member read of the classes a reader reaches: the
+    implicit ones are always followed, and construction members are read with the class the file names."""
+    return len(name) > 4 and name.startswith("__") and name.endswith("__")
