@@ -69,6 +69,11 @@ fn repo_of(root: &Path, names: usize, common: usize, more: &[(&str, &str)]) -> (
 
 /// One run of the gate binary, killed at the limit: its stdout as JSON, or Err with how long it ran when it did not end within the limit.
 fn run(root: &Path, args: &[&str]) -> Result<Value, Duration> {
+    run_within(root, args, LIMIT)
+}
+
+/// One run of the gate binary killed at `limit` (see `run`).
+fn run_within(root: &Path, args: &[&str], limit: Duration) -> Result<Value, Duration> {
     let started = Instant::now();
     let mut child = Command::new(env!("CARGO_BIN_EXE_doeff-design-gate"))
         .args(args)
@@ -87,7 +92,7 @@ fn run(root: &Path, args: &[&str]) -> Result<Value, Duration> {
         if child.try_wait().unwrap().is_some() {
             break;
         }
-        if started.elapsed() > LIMIT {
+        if started.elapsed() > limit {
             child.kill().unwrap();
             child.wait().unwrap();
             return Err(started.elapsed());
@@ -196,4 +201,22 @@ fn a_change_that_removes_no_name_has_an_empty_scope_and_a_tree_that_cannot_be_re
     assert_eq!(broken.status.code(), Some(2), "{}", String::from_utf8_lossy(&broken.stdout));
     assert!(serde_json::from_slice::<Value>(&broken.stdout).is_err(), "{}", String::from_utf8_lossy(&broken.stdout));
     assert!(String::from_utf8_lossy(&broken.stderr).contains(&blob), "{}", String::from_utf8_lossy(&broken.stderr));
+}
+
+/// The forward run's limit when the change removes hundreds of names under a package word that stands on very many lines.
+const FORWARD_LIMIT: Duration = Duration::from_secs(10);
+
+/// Pins that the forward run reads each line of the tree once, whatever the number of removed names and of Hy files that only share the package word.
+#[test]
+fn the_forward_run_ends_within_ten_seconds_when_hundreds_of_names_were_removed_and_many_files_share_the_package_word() {
+    let dir = tempfile::tempdir().unwrap();
+    // 400 removed names, the package word on 120,000 lines, and 1,500 Hy files that import other modules of the package (so they only share the word).
+    let others: Vec<(String, String)> = (0..1_500).map(|i| (format!("scripts/other_{i}.hy"), format!("(import scripts.helper_{i} [helper-{i}])\n(defn use-{i} [] (helper-{i}))\n"))).collect();
+    let more: Vec<(&str, &str)> = others.iter().map(|(path, text)| (path.as_str(), text.as_str())).chain([("scripts/user2.hy", "(import scripts.tool [step-399])\n")]).collect();
+    let (base, head) = repo_of(dir.path(), 400, 60_000, &more);
+    let root_arg = dir.path().to_str().unwrap();
+    let args = ["cohesion", "--repo", root_arg, "--base", &base, "--head", &head, "--include-meso", "--include-evidence", "--paths", "scripts/tool.hy"];
+    let forward = run_within(dir.path(), &args, FORWARD_LIMIT).unwrap_or_else(|ran| panic!("the forward run ran {:?}, past the limit of {:?}", ran, FORWARD_LIMIT));
+    let (_, leftovers) = mentions_and_leftovers(&forward);
+    assert_eq!(leftovers, ["scripts/user.hy", "scripts/user2.hy"], "{}", forward["scope"]);
 }

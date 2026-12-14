@@ -1,7 +1,8 @@
 //! The scope of a change: what the tree after the change still says about the modules the change removed names from.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
+use aho_corasick::AhoCorasick;
 use doeff_indexer::hy_index::reader::{Form, Node};
 use serde::Serialize;
 
@@ -231,26 +232,35 @@ impl Module {
         if n == 1 { self.variants(0) } else { self.variants(n - 2) }
     }
 
-    /// Whether the Hy line may be an importer of the module (it carries a word of `reader_needles`, `-` read as `_`).
-    fn may_import(&self, line: &str) -> bool {
-        let line = line.replace('-', "_");
+    /// Whether the Hy line (`named` = it holds one of the module's `needles`; `norm` = the line with `-` read as `_`) may be an importer of the module: it names the module by its last two components,
+    /// or it has the parent package's name as a whole word that does not go on as `.<name>` (`pkg.other` is another module of the package, not the package
+    /// nor this module); a top-level module is looked for as a word.
+    fn may_import(&self, named: bool, norm: &str) -> bool {
         let n = self.segments.len();
-        Self::has_word(&line, &self.segments[if n == 1 { 0 } else { n - 2 }])
+        if n == 1 {
+            return Self::has_word(norm, &self.segments[0]);
+        }
+        named || norm.match_indices(self.segments[n - 2].as_str()).any(|(at, word)| {
+            let before = norm[..at].chars().next_back().is_none_or(|c| !Self::is_word(c));
+            let after = &norm[at + word.len()..];
+            let goes_on = after.starts_with('.') && after[1..].chars().next().is_some_and(Self::is_word);
+            before && Self::ends_word(norm, at + word.len()) && !goes_on
+        })
     }
 
-    /// Whether the line names the module together with one of the removed names `names` (as whole words).
-    fn names_one_of(&self, line: &str, names: &BTreeSet<String>) -> bool {
-        self.needles().iter().any(|needle| line.contains(needle.as_str())) && names.iter().any(|name| Self::has_word(line, name) || Self::has_word(line, &name.replace('_', "-")))
+    /// Whether `c` goes on a Hy name (letters, digits, `-` and `_`).
+    fn is_word(c: char) -> bool {
+        c.is_alphanumeric() || c == '_' || c == '-'
+    }
+
+    /// Whether no name character follows byte `at` of `line`.
+    fn ends_word(line: &str, at: usize) -> bool {
+        line[at..].chars().next().is_none_or(|c| !Self::is_word(c))
     }
 
     /// Whether `line` has `name` as a whole word (a Hy name goes on through letters, digits, `-` and `_`).
     fn has_word(line: &str, name: &str) -> bool {
-        line.match_indices(name).any(|(at, _)| {
-            let word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
-            let before = line[..at].chars().next_back().is_none_or(|c| !word(c));
-            let after = line[at + name.len()..].chars().next().is_none_or(|c| !word(c));
-            before && after
-        })
+        line.match_indices(name).any(|(at, _)| line[..at].chars().next_back().is_none_or(|c| !Self::is_word(c)) && Self::ends_word(line, at + name.len()))
     }
 
     /// The directory of the module's file.
@@ -299,41 +309,170 @@ impl Lost {
 
     /// Whether a line of a file that is neither Hy nor Python (a config, a document) names the module while a removed name stands within a few lines of it
     /// (a registry row writes the module and the name on lines of their own).
-    fn named_nearby(&self, hit: &GrepHit, texts: &mut FileTexts) -> bool {
+    fn named_nearby(&self, hit: &GrepHit, named: bool, words: &NameIndex, texts: &mut FileTexts) -> bool {
         const WINDOW: usize = 6;
-        if hit.path.ends_with(".hy") || hit.path.ends_with(".py") || !self.module.needles().iter().any(|needle| hit.text.contains(needle.as_str())) {
+        if hit.path.ends_with(".hy") || hit.path.ends_with(".py") || !named {
             return false;
         }
         let Some(text) = texts.get(&hit.path) else { return false };
         let lines: Vec<&str> = text.lines().collect();
         let (from, to) = (hit.line.saturating_sub(1 + WINDOW), (hit.line + WINDOW).min(lines.len()));
-        lines[from.min(to)..to].iter().any(|line| self.removed.iter().any(|name| Module::has_word(line, name) || Module::has_word(line, &name.replace('_', "-"))))
+        lines[from.min(to)..to].iter().any(|line| words.in_line(line))
     }
 
-    /// What the lines `hits` of the tree say of this module: the mentions with a removed name, the Python files that name it, the Hy files that still read it.
-    fn read_hits(&self, hits: &[GrepHit], files: &mut HyFiles, texts: &mut FileTexts, scope: &mut Scope) {
-        let (needles, attributes) = (self.module.needles(), self.attributes());
-        let dotted = self.module.dotted_needles();
-        let (mut python, mut hy) = (BTreeSet::new(), BTreeSet::new());
-        for hit in hits {
-            let named = self.module.names_one_of(&hit.text, &self.removed) || attributes.iter().any(|a| hit.text.contains(a.as_str())) || self.named_nearby(hit, texts);
-            if named && !(hit.path.ends_with(".hy") && files.get(&hit.path).holds_line_in_binding_form(hit.line)) {
-                let carrier = classify(hit, files, &needles);
-                scope.mentions.push(Mention { path: hit.path.clone(), line: hit.line, carrier, module: self.module.rel.clone(), text: hit.text.trim().chars().take(160).collect() });
-            }
-            if hit.path.ends_with(".py") && dotted.iter().any(|needle| hit.text.contains(needle.as_str())) {
-                python.insert(hit.path.as_str());
-            }
-            if hit.path.ends_with(".hy") && self.module.may_import(&hit.text) {
-                hy.insert(hit.path.as_str());
+    /// The reading of the hits for this module, prepared once.
+    fn reading(&self) -> Reading<'_> {
+        let forms: BTreeSet<String> = self.removed.iter().flat_map(|name| [name.clone(), name.replace('_', "-")]).collect();
+        Reading {
+            lost: self,
+            needles: self.module.needles(),
+            dotted: self.module.dotted_needles(),
+            attribute_head: format!("{}.", self.module.last()),
+            longest: forms.iter().map(String::len).max().unwrap_or(0),
+            words: NameIndex::of(&forms),
+            forms,
+            python: BTreeSet::new(),
+            hy: BTreeSet::new(),
+            mentions: Vec::new(),
+        }
+    }
+}
+
+/// The removed names of a module as words: each indexed under the word it begins with, so a line is looked up by its own words and not once per name.
+struct NameIndex {
+    by_lead: HashMap<String, Vec<String>>,
+    /// The names that do not begin with a word character.
+    odd: Vec<String>,
+}
+
+impl NameIndex {
+    /// The index of the spellings `forms`.
+    fn of(forms: &BTreeSet<String>) -> NameIndex {
+        let mut by_lead: HashMap<String, Vec<String>> = HashMap::new();
+        let mut odd = Vec::new();
+        for form in forms {
+            let lead: String = form.chars().take_while(|c| Module::is_word(*c)).collect();
+            if lead.is_empty() { odd.push(form.clone()) } else { by_lead.entry(lead).or_default().push(form.clone()) }
+        }
+        NameIndex { by_lead, odd }
+    }
+
+    /// Whether `line` has one of the names as a whole word (the same words `Module::has_word` finds, found by walking the line once).
+    fn in_line(&self, line: &str) -> bool {
+        let mut start = None;
+        for (at, c) in line.char_indices().chain(std::iter::once((line.len(), ' '))) {
+            match (start, Module::is_word(c)) {
+                (None, true) => start = Some(at),
+                (Some(from), false) => {
+                    start = None;
+                    let hit = self.by_lead.get(&line[from..at]).is_some_and(|forms| forms.iter().any(|form| line[from..].starts_with(form.as_str()) && Module::ends_word(line, from + form.len())));
+                    if hit {
+                        return true;
+                    }
+                }
+                _ => {}
             }
         }
-        for path in python {
-            scope.leftovers.push(Leftover { path: path.to_string(), module: self.module.dotted(), why: "a Python file names the module: its imports are not read".to_string() });
+        self.odd.iter().any(|form| Module::has_word(line, form))
+    }
+}
+
+/// The needles of all the moved modules, found in a line by one pass over it (each module's own list would be searched for in every line).
+struct NeedleScan {
+    automaton: AhoCorasick,
+    /// For each needle (as the automaton numbers them), the readings that have it.
+    owners: Vec<Vec<usize>>,
+}
+
+impl NeedleScan {
+    /// The scan for the needles of `readings`.
+    fn of(readings: &[Reading]) -> Result<NeedleScan, String> {
+        let mut ids: HashMap<&str, usize> = HashMap::new();
+        let mut owners: Vec<Vec<usize>> = Vec::new();
+        for (at, reading) in readings.iter().enumerate() {
+            for needle in &reading.needles {
+                let id = *ids.entry(needle.as_str()).or_insert_with(|| {
+                    owners.push(Vec::new());
+                    owners.len() - 1
+                });
+                if !owners[id].contains(&at) {
+                    owners[id].push(at);
+                }
+            }
         }
-        for path in hy {
-            let file = files.get(path);
-            scope.leftovers.extend(leftovers_of(path, &file.bindings, &self.module, &self.removed));
+        let mut patterns: Vec<&str> = vec![""; ids.len()];
+        for (needle, id) in &ids {
+            patterns[*id] = needle;
+        }
+        let automaton = AhoCorasick::new(patterns).map_err(|e| format!("cannot build the needle scan: {}", e))?;
+        Ok(NeedleScan { automaton, owners })
+    }
+
+    /// Sets `held[r]` to whether `line` holds one of the needles of reading `r` (every needle a match may overlap another is found).
+    fn hold(&self, line: &str, held: &mut [bool]) {
+        held.fill(false);
+        for found in self.automaton.find_overlapping_iter(line) {
+            for reading in &self.owners[found.pattern().as_usize()] {
+                held[*reading] = true;
+            }
+        }
+    }
+}
+
+/// A moved module read over the lines of the tree: what the lines say of it, kept until every line has been read.
+struct Reading<'a> {
+    lost: &'a Lost,
+    needles: Vec<String>,
+    dotted: Vec<String>,
+    /// `<last>.` — the head of an attribute of the module taken as a name.
+    attribute_head: String,
+    forms: BTreeSet<String>,
+    longest: usize,
+    words: NameIndex,
+    python: BTreeSet<String>,
+    hy: BTreeSet<String>,
+    mentions: Vec<Mention>,
+}
+
+impl Reading<'_> {
+    /// Whether `line` (`named` = it holds one of the module's needles) names the module together with a removed name, or takes a removed name as an attribute of the module (`<last>.<name>`).
+    fn names_removed(&self, line: &str, named: bool) -> bool {
+        (named && self.words.in_line(line)) || self.has_attribute(line)
+    }
+
+    /// Whether `line` has `<last>.` followed by the start of a removed name.
+    fn has_attribute(&self, line: &str) -> bool {
+        line.match_indices(self.attribute_head.as_str()).any(|(at, head)| {
+            let rest = &line[at + head.len()..];
+            rest.char_indices().map(|(end, _)| end).chain(std::iter::once(rest.len())).take_while(|end| *end <= self.longest).any(|end| self.forms.contains(&rest[..end]))
+        })
+    }
+
+    /// Reads the line `hit` (`named` = it holds one of this module's needles and `norm` = the line with `-` read as `_`, both made once for all modules).
+    fn read(&mut self, hit: &GrepHit, named: bool, norm: &str, files: &mut HyFiles, texts: &mut FileTexts) {
+        let named_with_removed = self.names_removed(&hit.text, named) || self.lost.named_nearby(hit, named, &self.words, texts);
+        if named_with_removed && !(hit.path.ends_with(".hy") && files.get(&hit.path).holds_line_in_binding_form(hit.line)) {
+            let carrier = classify(hit, files, &self.needles);
+            self.mentions.push(Mention { path: hit.path.clone(), line: hit.line, carrier, module: self.lost.module.rel.clone(), text: hit.text.trim().chars().take(160).collect() });
+        }
+        if hit.path.ends_with(".py") && self.dotted.iter().any(|needle| hit.text.contains(needle.as_str())) {
+            self.python.insert(hit.path.clone());
+        }
+        if hit.path.ends_with(".hy") && self.lost.module.may_import(named, norm) {
+            self.hy.insert(hit.path.clone());
+        }
+    }
+
+    /// Puts what was read into `scope`: the mentions, the Python files that name the module, the Hy files that still read it.
+    fn finish(self, files: &mut HyFiles, scope: &mut Scope) {
+        let (module, removed) = (&self.lost.module, &self.lost.removed);
+        scope.mentions.extend(self.mentions);
+        for path in self.python {
+            scope.leftovers.push(Leftover { path, module: module.dotted(), why: "a Python file names the module: its imports are not read".to_string() });
+        }
+        for path in self.hy {
+            let file = files.get(&path);
+            scope.leftovers.extend(leftovers_of(&path, &file.bindings, module, removed));
             for why in &file.unresolved {
                 let note = format!("{}: {}", path, why);
                 if !scope.unresolved.contains(&note) {
@@ -392,8 +531,18 @@ pub(super) fn scope_of(head: &CommitTree, evidences: &[(&str, &Evidence)]) -> Re
     let needles: Vec<String> = lost.iter().flat_map(|l| l.module.needles().into_iter().chain(l.module.reader_needles()).chain(l.attributes())).collect();
     let hits = grep_lines(head, &needles)?;
     let (mut files, mut texts) = (HyFiles::new(head), FileTexts::new(head));
-    for module in &lost {
-        module.read_hits(&hits, &mut files, &mut texts, &mut scope);
+    let mut readings: Vec<Reading> = lost.iter().map(Lost::reading).collect();
+    let scan = NeedleScan::of(&readings)?;
+    let mut held = vec![false; readings.len()];
+    for hit in &hits {
+        let norm = if hit.path.ends_with(".hy") { hit.text.replace('-', "_") } else { String::new() };
+        scan.hold(&hit.text, &mut held);
+        for (reading, named) in readings.iter_mut().zip(&held) {
+            reading.read(hit, *named, &norm, &mut files, &mut texts);
+        }
+    }
+    for reading in readings {
+        reading.finish(&mut files, &mut scope);
     }
     Ok(scope)
 }

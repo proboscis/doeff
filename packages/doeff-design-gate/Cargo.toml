@@ -19,6 +19,8 @@ toml = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 regex = "1.10"
+# The needles of every moved module found in a line by one pass over it (the same crate `regex` finds literals with).
+aho-corasick = "1.1"
 # The sha256 of a form's own bytes (the evidence of `cohesion --include-evidence`).
 sha2 = "0.10"
 
