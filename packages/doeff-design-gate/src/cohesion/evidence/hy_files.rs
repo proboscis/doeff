@@ -39,17 +39,28 @@ impl HyFile {
 pub(super) struct HyFiles<'a, 'c> {
     tree: &'a CommitTree<'c>,
     read: BTreeMap<String, HyFile>,
+    texts: BTreeMap<String, Option<String>>,
 }
 
 impl<'a, 'c> HyFiles<'a, 'c> {
     /// The files of `tree`, none read yet.
     pub(super) fn new(tree: &'a CommitTree<'c>) -> Self {
-        HyFiles { tree, read: BTreeMap::new() }
+        HyFiles { tree, read: BTreeMap::new(), texts: BTreeMap::new() }
     }
 
     /// The file `path`, read on the first call.
     pub(super) fn get(&mut self, path: &str) -> &mut HyFile {
         let tree = self.tree;
         self.read.entry(path.to_string()).or_insert_with(|| HyFile::read(tree, path))
+    }
+
+    /// The text of the file `path` (None when it cannot be read as text), read on the first call.
+    pub(super) fn text(&mut self, path: &str) -> Option<&str> {
+        let tree = self.tree;
+        let read = self.texts.entry(path.to_string()).or_insert_with(|| match tree.read(path) {
+            FileRead::Present(text) => Some(text),
+            FileRead::Absent | FileRead::Unreadable(_) => None,
+        });
+        read.as_deref()
     }
 }
