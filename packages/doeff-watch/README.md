@@ -25,4 +25,8 @@ accepts at most 256 MiB (`FETCH_SECONDS_LIMIT` and `FETCH_BYTES_LIMIT` in `src/f
 
 There is no fallback: a failed fetch, a digest that does not match, a file that cannot be executed, a limit that was passed and a store that
 cannot be written each print one reason line and end with status 1 without starting a job (no older file, no other source). The partial file
-is removed; files of other digests in `<dir>` are left alone (the worker's own clean-up of old versions is a later card).
+is removed; a failed fetch leaves the files of other digests in `<dir>` alone.
+
+After a successful fetch and before the job starts, `<dir>` is swept (`src/sweep.rs`): of the entries named by a digest, the one being started
+and the newest other one (by modification time) stay, and every older one is removed. Names that are not a 64-digit digest (such as the
+`<digest>.part.<pid>` file of another fetch) are never touched. An entry that cannot be removed prints one line on stderr and the job still starts.

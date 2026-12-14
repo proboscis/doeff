@@ -24,6 +24,7 @@ mod registry;
 mod sha256;
 mod ship;
 mod stamp;
+mod sweep;
 mod sys;
 
 use std::collections::HashMap;
@@ -90,6 +91,10 @@ fn watched(invocation: &flags::Invocation, lines: &mut OutputLines) -> Result<i3
 fn fetched(invocation: &mut flags::Invocation) -> Result<(), fetch::FetchError> {
     let (Some(blob), Some(dir)) = (&invocation.flags.fetch, &invocation.flags.binaries_dir) else { return Ok(()) };
     let path = fetch::placed(std::path::Path::new(dir), blob, &mut registry::HttpRegistry, fetch::LIMITS)?;
+    // Older versions are swept before the job starts; an entry that cannot go is told on stderr and the job still starts.
+    for (entry, why) in sweep::swept(std::path::Path::new(dir), &path, &mut |entry| std::fs::remove_file(entry)).refused {
+        eprintln!("shim: cannot remove the older binary {}: {why}", entry.display());
+    }
     if let flags::Job::Command(command) = &mut invocation.job {
         command.insert(0, path.to_string_lossy().into_owned());
     }

@@ -146,3 +146,64 @@ fn a_blob_announced_over_the_size_limit_starts_nothing() {
     refused_without_starting(&out, "passed its limit", &marker);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The name of the n-th older version in the store (a digest-shaped name).
+fn old_digest(n: u8) -> String {
+    format!("{n:02x}").repeat(32)
+}
+
+fn put_old(store: &Path, n: u8, hours_older: u64) -> PathBuf {
+    std::fs::create_dir_all(store).unwrap();
+    let path = store.join(old_digest(n));
+    std::fs::write(&path, b"\x7fELF-an-older-version").unwrap();
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600 * hours_older)).unwrap();
+    path
+}
+
+fn sorted_names(store: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(store).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn three_older_files_are_swept_down_to_the_started_one_and_the_one_before_it() {
+    let script = b"#!/bin/sh\necho ran > \"$1\"\n";
+    let digest = sha256_hex(script);
+    let (address, _) = registry(answer_with(script));
+    let dir = scratch("sweep");
+    let (marker, store) = (dir.join("marker"), dir.join("binaries"));
+    for (n, hours) in [(1, 40), (2, 30), (3, 20), (4, 10)] {
+        put_old(&store, n, hours);
+    }
+    let out = run(&address, &digest, &store, &[marker.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(marker.exists(), "the job ran");
+    let mut stay = vec![digest.clone(), old_digest(4)];
+    stay.sort();
+    assert_eq!(sorted_names(&store), stay, "the started version and the one before it are all that is left");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_older_entry_that_cannot_be_removed_is_told_and_the_job_still_starts() {
+    let script = b"#!/bin/sh\necho ran > \"$1\"\n";
+    let digest = sha256_hex(script);
+    let (address, _) = registry(answer_with(script));
+    let dir = scratch("sweep-stuck");
+    let (marker, store) = (dir.join("marker"), dir.join("binaries"));
+    put_old(&store, 1, 40);
+    // A directory under a digest's name cannot be removed as a file: the stand-in for an entry that stays.
+    std::fs::create_dir_all(store.join(old_digest(2))).unwrap();
+    std::fs::File::open(store.join(old_digest(2))).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600 * 30)).unwrap();
+    put_old(&store, 3, 20);
+    put_old(&store, 4, 10);
+    let out = run(&address, &digest, &store, &[marker.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(marker.exists(), "the job ran although an entry could not be removed");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cannot remove the older binary") && stderr.contains(&old_digest(2)), "{stderr}");
+    assert!(!store.join(old_digest(1)).exists() && store.join(old_digest(2)).exists(), "the other old file went, the stuck one stays");
+    let _ = std::fs::remove_dir_all(&dir);
+}
