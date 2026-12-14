@@ -124,7 +124,7 @@ fn a_shared_answer_and_a_declared_failure_join_nothing() {
 #[test]
 fn a_new_operation_with_its_own_answer_types_is_one_added_component() {
     let entry = changed(BASE, &(BASE.to_string() + AUTHORIZE));
-    assert_eq!(entry["operations"], json!([{"effect": "AuthorizeChange", "answer": ["Denied", "Granted"]}]));
+    assert_eq!(entry["operations"], json!([{"effect": "AuthorizeChange", "answer": ["Denied", "Granted"], "declared": ["Denied", "Granted"]}]));
     assert_eq!(entry["island_shift"], json!({"added": [["AuthorizeChange", "Denied", "Granted"]], "removed": []}));
     assert!(kinds(&entry).contains(&"module-islands".to_string()), "k_mod* rose by the one component: {}", entry["new_findings"]);
 }
@@ -139,7 +139,7 @@ fn a_new_operation_that_reuses_an_answer_type_is_named_although_no_count_rose() 
    :tags {:context "land" :role "intent"}})
 "#;
     let entry = changed(BASE, &(BASE.to_string() + reuse));
-    assert_eq!(entry["operations"], json!([{"effect": "ReadCardMarksAgain", "answer": ["CardMarks"]}]));
+    assert_eq!(entry["operations"], json!([{"effect": "ReadCardMarksAgain", "answer": ["CardMarks"], "declared": ["CardMarks"]}]));
     assert_eq!(entry["island_shift"], json!({"added": [["CardMarks", "ReadCardMarksAgain"]], "removed": [["CardMarks"]]}));
     assert!(!kinds(&entry).contains(&"module-islands".to_string()), "{}", entry["new_findings"]);
 }
@@ -204,7 +204,7 @@ const REUSE: &str = r#"
 #[test]
 fn a_new_effect_that_reuses_an_existing_effects_answer_joins_its_component_and_raises_no_count() {
     let entry = changed(ANSWERED, &(ANSWERED.to_string() + REUSE));
-    assert_eq!(entry["operations"], json!([{"effect": "ReadCardMarksAgain", "answer": ["CardMarks"]}]));
+    assert_eq!(entry["operations"], json!([{"effect": "ReadCardMarksAgain", "answer": ["CardMarks"], "declared": ["CardMarks"]}]));
     assert_eq!(
         entry["island_shift"],
         json!({"added": [["CardMarks", "ReadCardMarks", "ReadCardMarksAgain"]], "removed": [["CardMarks", "ReadCardMarks"]]}),
@@ -237,7 +237,7 @@ fn an_answer_the_base_shared_stays_shared_against_the_base() {
   {:fields [(: row str)] :answer (| Written Unreachable) :tags {:context "land" :role "intent"}})
 "#;
     let entry = changed(ANSWERED, &(ANSWERED.to_string() + more));
-    assert_eq!(entry["operations"], json!([{"effect": "WriteRow", "answer": ["Written"]}]));
+    assert_eq!(entry["operations"], json!([{"effect": "WriteRow", "answer": ["Written"], "declared": ["Unreachable", "Written"]}]));
     assert_eq!(entry["island_shift"], json!({"added": [["WriteRow", "Written"]], "removed": []}));
 }
 
@@ -267,4 +267,35 @@ fn an_added_type_a_bag_hub_hides_from_the_components_is_named_unplaced() {
 fn the_outcome_names_the_version_of_the_reading() {
     let outcome = outcome_of(BASE, &(BASE.to_string() + AUTHORIZE));
     assert_eq!(outcome["measure_version"], json!(1));
+}
+
+#[test]
+fn an_effect_whose_answer_types_are_defined_elsewhere_names_them_as_declared_beside_an_empty_answer() {
+    // ChatMessages and Unavailable are types of another file: no node of this file carries them, so the effect is an island of its own and joins nothing —
+    // `answer` stays empty, and `declared` is what tells it from an effect that declares no answer.
+    let elsewhere = r#"
+(defeffect ListArrivedChatMessages
+  "Lists the chat messages that arrived."
+  {:fields [(: room str)] :answer (| ChatMessages Unavailable) :tags {:context "intent" :role "intent"}})
+"#;
+    let entry = changed(BASE, &(BASE.to_string() + elsewhere));
+    assert_eq!(entry["operations"], json!([{"effect": "ListArrivedChatMessages", "answer": [], "declared": ["ChatMessages", "Unavailable"]}]));
+    assert_eq!(entry["island_shift"], json!({"added": [["ListArrivedChatMessages"]], "removed": []}));
+}
+
+#[test]
+fn declared_leaves_out_the_outcomes_the_union_operator_and_none() {
+    let source = r#"(defrecord Hit "A found row." #^ str row)
+
+(defeffect ReadOne "Reads one row." {:fields [(: key str)] :answer (| Hit Miss Gone Raised None) :absent [Miss Gone] :failure [Raised] :tags {:context "t" :role "intent"}})
+"#;
+    let entry = changed("(defrecord Hit \"A found row.\" #^ str row)\n", source);
+    assert_eq!(entry["operations"], json!([{"effect": "ReadOne", "answer": ["Hit"], "declared": ["Hit"]}]));
+}
+
+#[test]
+fn an_effect_with_no_answer_declares_nothing() {
+    let bare = "\n(defeffect Ping \"Pings the mirror.\" {:fields [] :tags {:context \"intent\" :role \"intent\"}})\n";
+    let entry = changed(BASE, &(BASE.to_string() + bare));
+    assert_eq!(entry["operations"], json!([{"effect": "Ping", "answer": []}]), "no :answer: no declared, so the review still refuses its island");
 }

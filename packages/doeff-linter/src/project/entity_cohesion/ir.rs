@@ -239,12 +239,14 @@ pub struct ModuleIr {
 }
 
 /// One effect a module defines (a Hy `defeffect`, or a `defclass` on `EffectBase`): its name, its line, and the types of the same module its
-/// `defeffect` `:answer` joins it to in k_mod (sorted — a `defclass` effect declares no answer and joins nothing).
+/// `defeffect` `:answer` joins it to in k_mod (sorted — a `defclass` effect declares no answer and joins nothing). `declared` = every type its `:answer`
+/// names, the ones of another file and the shared ones too (sorted, less its `:absent` / `:failure` members — a `defclass` effect has none).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EffectDecl {
     pub name: String,
     pub line: usize,
     pub answer: Vec<String>,
+    pub declared: Vec<String>,
 }
 
 /// The facts of one module that only matter across modules.

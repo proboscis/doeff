@@ -12,7 +12,8 @@
 //!   the existing ones count is the review's decision, and a reader that drops `moved_from` still sees them all. Without a move the JSON is what it was.
 //!
 //! - each changed Hy path names the effects the change added (`operations` — an effect the base did not define, with the types of the same file its
-//!   `defeffect` `:answer` joins it to) and how the components behind k_mod* moved (`island_shift` — the components after the change the base did not have,
+//!   `defeffect` `:answer` joins it to, and `declared`: every type that `:answer` names, those of another file and shared ones too) and how the components
+//!   behind k_mod* moved (`island_shift` — the components after the change the base did not have,
 //!   and those of the base it no longer has, each the sorted names of its definitions): the review decides from them whether a raised k_mod* is one new
 //!   operation with its own answer types, and that an added operation is reviewed even when no count rose. `island_shift` also names the definitions the
 //!   change added that no component holds (`unplaced` — a type a Bag Hub hides from the components). A Hy path with a base is read against it: the base's
@@ -94,11 +95,15 @@ struct Reshape {
     island_shift: Option<IslandShift>,
 }
 
-/// One effect a change added: `effect` = its name, `answer` = the types of the same file its `defeffect` `:answer` joins it to (sorted).
+/// One effect a change added: `effect` = its name, `answer` = the types of the same file its `defeffect` `:answer` joins it to (sorted), `declared` = every
+/// type its `:answer` names, those of another file and shared ones too (sorted — left out when empty: a `defclass` effect or an `:answer` that names no type).
+/// The review reads `declared` to tell an effect that declares no answer from one whose answer types this file cannot join.
 #[derive(Serialize)]
 struct Operation {
     effect: String,
     answer: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    declared: Vec<String>,
 }
 
 /// The components behind k_mod* the change added and removed, each the sorted names of its definitions (two lists sorted).
@@ -323,7 +328,7 @@ fn changed_entry(rel: &str, base: BaseState, now: &str, reading: &Reading) -> Ch
 /// The effects of `after` whose names the base's effects `base` (None = no base) do not have.
 fn operations(base: Option<&[String]>, after: &ModuleIr) -> Vec<Operation> {
     let had = |name: &String| base.is_some_and(|names| names.contains(name));
-    after.effects.iter().filter(|e| !had(&e.name)).map(|e| Operation { effect: e.name.clone(), answer: e.answer.clone() }).collect()
+    after.effects.iter().filter(|e| !had(&e.name)).map(|e| Operation { effect: e.name.clone(), answer: e.answer.clone(), declared: e.declared.clone() }).collect()
 }
 
 /// The names of the definitions of `ir` that are not values (a method stands for its type) — the nodes the components are made of.
