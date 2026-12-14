@@ -45,6 +45,7 @@
 //! (finding 2 of the design record project-health-ide). The blocking decision, exit code, and stderr sentences are the same as without the argument, and when it cannot be written the exit code does not
 //! change either (one line on stderr -- recording diagnostics does not stop a commit).
 
+use crate::commit_baseline::{baseline_of, removed_paths, staged_paths, CommitBaseline};
 use crate::config::{CommitHookSection, Config};
 use serde::Serialize;
 use serde_json::Value;
@@ -959,7 +960,7 @@ pub fn head_tree(root: &Path, overlay: &[String], home: &Path, scratch: &Path, w
 }
 
 /// The same as head_tree for the commit `rev` the staged change is compared from (the baseline's rev -- HEAD, or the merged commit of a merge commit).
-pub fn tree_at(root: &Path, rev: &str, overlay: &[String], home: &Path, scratch: &Path, wait: Duration) -> Result<Option<HeadTree>, String> {
+fn tree_at(root: &Path, rev: &str, overlay: &[String], home: &Path, scratch: &Path, wait: Duration) -> Result<Option<HeadTree>, String> {
     let Ok(head) = git(root, &["rev-parse", "--verify", "-q", &format!("{}^{{commit}}", rev)]) else { return Ok(None) };
     let head = String::from_utf8_lossy(&head).trim().to_string();
     std::fs::create_dir_all(home).map_err(|e| format!("cannot create {}: {}", home.display(), e))?;
@@ -1221,7 +1222,7 @@ fn write_record(path: &Path, record: &TreeRecord) -> Result<(), String> {
 }
 
 /// Fires git at root and returns stdout if it succeeds.
-fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = Command::new("git").args(args).current_dir(root).stdin(Stdio::null()).output().map_err(|e| format!("cannot start git: {}", e))?;
     if output.status.success() {
         Ok(output.stdout)
@@ -1244,89 +1245,6 @@ fn root_prefix(root: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out).trim().to_string())
 }
 
-/// What the staged change is compared from -- the single place that decides it (the staged paths, the version measured as the baseline, the kept answers and the whole-repo
-/// comparison all read this and nothing else). A merge commit of main into a branch (MERGE_HEAD is one commit that is an ancestor of origin/main) is compared from
-/// that commit, so what main already has is not counted as new; everything else (a plain commit, a merge of another branch, an octopus merge, an unreadable MERGE_HEAD, no
-/// origin/main) is compared from HEAD as before.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CommitBaseline {
-    Head,
-    MainMerge(String),
-}
-
-impl CommitBaseline {
-    /// The rev the baseline tree is made from (`HEAD`, or the merged commit's sha).
-    pub fn rev(&self) -> &str {
-        match self {
-            CommitBaseline::Head => "HEAD",
-            CommitBaseline::MainMerge(sha) => sha,
-        }
-    }
-
-    /// The rev to add to `git diff --cached` (None = git's own default, HEAD -- which also works for the first commit, where HEAD does not exist).
-    fn diff_rev(&self) -> Option<&str> {
-        match self {
-            CommitBaseline::Head => None,
-            CommitBaseline::MainMerge(sha) => Some(sha),
-        }
-    }
-}
-
-/// Pure: decides the baseline from the commits MERGE_HEAD names (the lines of its file) and whether the one commit is an ancestor of origin/main (None = could not be told). The second
-/// of the pair is the one line saying why a merge in progress is still compared from HEAD (None when nothing is merging, or the merge is the one compared from its merged commit).
-pub fn classify_baseline(merge_heads: &[String], on_main: Option<bool>) -> (CommitBaseline, Option<String>) {
-    match (merge_heads, on_main) {
-        ([], _) => (CommitBaseline::Head, None),
-        ([one], Some(true)) => (CommitBaseline::MainMerge(one.clone()), None),
-        ([_], Some(false)) => (CommitBaseline::Head, Some("the merged commit is not on origin/main — comparing from HEAD".to_string())),
-        ([_], None) => (CommitBaseline::Head, Some("cannot tell whether the merged commit is on origin/main (no origin/main?) — comparing from HEAD".to_string())),
-        (many, _) => (CommitBaseline::Head, Some(format!("MERGE_HEAD names {} commits (an octopus merge) — comparing from HEAD", many.len()))),
-    }
-}
-
-/// Reads the baseline of the commit in progress: the lines of the MERGE_HEAD file (`git rev-parse --git-path MERGE_HEAD`) and `git merge-base --is-ancestor <sha> origin/main`.
-pub fn baseline_of(root: &Path) -> (CommitBaseline, Option<String>) {
-    let merge_heads = git(root, &["rev-parse", "--git-path", "MERGE_HEAD"])
-        .ok()
-        .map(|out| root.join(String::from_utf8_lossy(&out).trim()))
-        .and_then(|file| std::fs::read_to_string(file).ok())
-        .map(|text| text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect::<Vec<String>>())
-        .unwrap_or_default();
-    let on_main = match merge_heads.as_slice() {
-        [one] => Command::new("git")
-            .args(["merge-base", "--is-ancestor", one, "origin/main"])
-            .current_dir(root)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .ok()
-            .and_then(|status| status.code())
-            .and_then(|code| match code {
-                0 => Some(true),
-                1 => Some(false),
-                _ => None,
-            }),
-        _ => None,
-    };
-    classify_baseline(&merge_heads, on_main)
-}
-
-/// Staged paths (`git diff --cached --name-only --relative --diff-filter=ACMRD -z` from the baseline -- relative to the root; paths outside the root are not included).
-fn staged_paths(root: &Path, baseline: &CommitBaseline) -> Result<Vec<String>, String> {
-    let mut args = vec!["diff", "--cached", "--name-only", "--relative", "--diff-filter=ACMRD", "-z"];
-    args.extend(baseline.diff_rev());
-    let out = git(root, &args)?;
-    Ok(out.split(|b| *b == 0).filter(|n| !n.is_empty()).map(|n| String::from_utf8_lossy(n).into_owned()).collect())
-}
-
-/// Paths deleted by the stage (including the old side of a rename -- the D of `--no-renames`). So that the HEAD side of the count of major warnings also counts the HEAD version of moved or deleted
-/// files (otherwise a move that does not increase warnings would look like an increase).
-fn removed_paths(root: &Path, baseline: &CommitBaseline) -> Result<Vec<String>, String> {
-    let mut args = vec!["diff", "--cached", "--name-only", "--relative", "--no-renames", "--diff-filter=D", "-z"];
-    args.extend(baseline.diff_rev());
-    let out = git(root, &args)?;
-    Ok(out.split(|b| *b == 0).filter(|n| !n.is_empty()).map(|n| String::from_utf8_lossy(n).into_owned()).collect())
-}
 
 /// The config argument passed to the child (tip = the config file itself; HEAD tree = the same relative file inside the tree, or the tip's file if absent).
 fn config_args(options: &CommitHookOptions, tree: Option<&Path>) -> Vec<String> {
@@ -1427,26 +1345,16 @@ impl Measurement {
 /// and empty when cut off by the limit or when it could not be measured (exit codes 1 and 2 -- not judged). `baseline` says what the stage was compared from (`head`, or `main_merge` with the merged
 /// commit's sha), null when the judgment stopped before it was decided.
 pub fn report_of(root: &Path, assessment: &Assessment) -> Value {
-    serde_json::json!({ "root": root.to_string_lossy(), "code": assessment.code, "baseline": baseline_json(assessment.baseline.as_ref()), "measurements": assessment.measurements })
+    serde_json::json!({ "root": root.to_string_lossy(), "code": assessment.code, "baseline": assessment.baseline.as_ref().map_or(Value::Null, CommitBaseline::to_json), "measurements": assessment.measurements })
 }
 
-/// Pure: the baseline as the report and the read-only answer write it -- `{"kind": "head" | "main_merge", "rev": "HEAD" | <the merged commit's sha>}`, null when it was not decided.
-pub fn baseline_json(baseline: Option<&CommitBaseline>) -> Value {
-    match baseline {
-        None => Value::Null,
-        Some(CommitBaseline::Head) => serde_json::json!({ "kind": "head", "rev": "HEAD" }),
-        Some(CommitBaseline::MainMerge(sha)) => serde_json::json!({ "kind": "main_merge", "rev": sha }),
-    }
-}
-
-/// The read-only answer of `--print-commit-baseline` (nothing is measured or written): in one call, what the stage is compared from (the same baseline_of the hook reads), the staged paths
-/// from it, whether they touch a declaration, and why a merge in progress is still compared from HEAD (null if it is not). A caller that builds a copy of the stage (the commit hook on a
-/// spot) takes the rev and the paths from here instead of deciding them itself.
+/// The read-only answer of `--print-commit-baseline` (nothing is measured or written): one JSON of what the stage is compared from -- the same baseline_of the hook reads.
+/// A caller that builds a copy of the stage takes the rev and the paths from it instead of deciding them itself.
 pub fn baseline_answer(options: &CommitHookOptions) -> Result<Value, String> {
     let (baseline, why) = baseline_of(&options.root);
     let paths = staged_paths(&options.root, &baseline)?;
     Ok(serde_json::json!({
-        "baseline": baseline_json(Some(&baseline)),
+        "baseline": baseline.to_json(),
         "paths": paths,
         "declaration_changed": touches_declaration(&paths, &options.declarations),
         "why": why,
@@ -2141,27 +2049,6 @@ mod tests {
         // A merge commit of main is compared from the merged commit, and the report says so.
         let merged = Assessment { code: 0, lines: Vec::new(), measurements: Vec::new(), baseline: Some(CommitBaseline::MainMerge("abc".to_string())) };
         assert_eq!(report_of(Path::new("/r"), &merged)["baseline"], json!({ "kind": "main_merge", "rev": "abc" }));
-    }
-
-    /// The baseline is the merged commit only for one commit that is on origin/main; every other merge in progress is compared from HEAD and says why.
-    #[test]
-    fn commit_hook_baseline_is_the_merged_commit_only_for_one_commit_on_origin_main() {
-        let one = vec!["a1".to_string()];
-        let two = vec!["a1".to_string(), "b2".to_string()];
-        assert_eq!(classify_baseline(&[], None), (CommitBaseline::Head, None));
-        assert_eq!(classify_baseline(&[], Some(true)), (CommitBaseline::Head, None));
-        assert_eq!(classify_baseline(&one, Some(true)), (CommitBaseline::MainMerge("a1".to_string()), None));
-        let (not_on_main, why) = classify_baseline(&one, Some(false));
-        assert_eq!(not_on_main, CommitBaseline::Head);
-        assert!(why.unwrap().contains("not on origin/main — comparing from HEAD"));
-        let (unknown, why) = classify_baseline(&one, None);
-        assert_eq!(unknown, CommitBaseline::Head);
-        assert!(why.unwrap().contains("comparing from HEAD"));
-        let (octopus, why) = classify_baseline(&two, Some(true));
-        assert_eq!(octopus, CommitBaseline::Head);
-        assert!(why.unwrap().contains("2 commits (an octopus merge) — comparing from HEAD"));
-        assert_eq!(CommitBaseline::Head.rev(), "HEAD");
-        assert_eq!(CommitBaseline::MainMerge("a1".to_string()).rev(), "a1");
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub use build_info::{BUILD_COMMIT, INPUT_KEY, LONG_VERSION_TEXT, VERSION_TEXT};
 
 pub mod baseline;
 pub mod check_slot;
+pub mod commit_baseline;
 pub mod commit_hook;
 pub mod config;
 pub mod editor;
