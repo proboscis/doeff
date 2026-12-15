@@ -41,7 +41,8 @@ pub(super) struct Defined {
     pub(super) spec: Spec,
 }
 
-/// What only some definitions carry: an effect (`defeffect`) names the types its `:answer` answers with, every other definition has nothing more.
+/// What only some definitions carry: an effect (`defeffect`) names the types its `:answer` answers with and the types of its input fields, a value (`val`) says whether it is
+/// a closed union of names, every other definition has nothing more.
 #[derive(Serialize)]
 #[serde(untagged)]
 pub(super) enum DefDetail {
@@ -52,7 +53,14 @@ pub(super) enum DefDetail {
     Effect {
         #[serde(skip_serializing_if = "Option::is_none")]
         answers: Option<Vec<String>>,
+        /// Every type the `T` of an input field `(: name T)` of `:fields` names (sorted — written, as an empty list, for an effect with no input field, so a reader never mistakes
+        /// an effect with no input for one whose inputs were not read). Absent with `answers` when the effect is not among the file's effects, and for an effect whose
+        /// input fields are not written that way.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        inputs: Option<Vec<String>>,
     },
+    /// Whether the value of a `val` is a union of plain names `(| A B …)` (each name once): the names are in `reads`.
+    Val { closed_union: bool },
 }
 
 /// An `import` or `require` form: its head and the sha256 of its bytes.

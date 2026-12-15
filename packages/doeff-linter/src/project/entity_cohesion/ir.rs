@@ -240,13 +240,15 @@ pub struct ModuleIr {
 
 /// One Hy effect declaration (`defeffect` or `defclass` on `EffectBase`) with its joined and declared `:answer` types.
 ///
-/// `answer` holds the same-module types joined to it in k_mod (empty for `defclass`); `declared` holds every `:answer` type named (sorted, less `:absent` / `:failure` members).
+/// `answer` holds the same-module types joined to it in k_mod (empty for `defclass`); `declared` holds every `:answer` type named (sorted, less `:absent` / `:failure` members);
+/// `inputs` holds every type the input fields `(: name T)` name (sorted — empty when the effect has no input field; None when a field is not written that way, and for `defclass`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EffectDecl {
     pub name: String,
     pub line: usize,
     pub answer: Vec<String>,
     pub declared: Vec<String>,
+    pub inputs: Option<Vec<String>>,
 }
 
 /// The facts of one module that only matter across modules.

@@ -50,6 +50,10 @@ pub(super) fn head<'a, 'f>(source: &'a str, form: &'f Form) -> Option<(&'a str, 
 
 /// The head of an effect's definition (the only one whose form carries `answers`).
 const EFFECT_HEAD: &str = "defeffect";
+/// The head of a value's definition (the only one whose form says whether it is a closed union).
+const VAL_HEAD: &str = "val";
+/// The head of a union type `(| A B …)`.
+const UNION_HEAD: &str = "|";
 /// The heads of the forms that bind a value at the top (the declaration of a module is one of them).
 const BINDERS: &[&str] = &["setv", "val", "var", "setx"];
 /// The heads that define a macro or a reader: not types or values, so they are `other`.
@@ -123,10 +127,13 @@ pub(super) fn file_facts(rel: &str, source: &str, variable: &str) -> FileFacts {
                     facts.forms.push(if declared {
                         FormFact::Decl(defined)
                     } else {
-                        let detail = if head_name == EFFECT_HEAD {
-                            DefDetail::Effect { answers: effects.iter().find(|effect| effect.name == def.name).map(|effect| effect.declared.clone()) }
-                        } else {
-                            DefDetail::Plain {}
+                        let detail = match head_name {
+                            EFFECT_HEAD => {
+                                let effect = effects.iter().find(|effect| effect.name == def.name);
+                                DefDetail::Effect { answers: effect.map(|effect| effect.declared.clone()), inputs: effect.and_then(|effect| effect.inputs.clone()) }
+                            }
+                            VAL_HEAD => DefDetail::Val { closed_union: closed_union(source, &items) },
+                            _ => DefDetail::Plain {},
                         };
                         FormFact::Def { defined, detail }
                     });
@@ -135,6 +142,14 @@ pub(super) fn file_facts(rel: &str, source: &str, variable: &str) -> FileFacts {
         }
     }
     facts
+}
+
+/// Whether the value of the `val` form with `items` (`(val Name (| A B …))`) is a union of plain names, each written once.
+fn closed_union(source: &str, items: &[&Form]) -> bool {
+    let [_, _, value] = items else { return false };
+    let Some((UNION_HEAD, branches)) = head(source, value) else { return false };
+    let names: Vec<&str> = branches.iter().skip(1).filter(|f| matches!(f.node, Node::Symbol)).map(|f| text(source, f)).collect();
+    names.len() + 1 == branches.len() && !names.is_empty() && names.iter().collect::<BTreeSet<_>>().len() == names.len()
 }
 
 /// The definition `def` the head `head_name` defines, with the sha256 `digest` of its bytes and the comment block `above` right above it (if any).

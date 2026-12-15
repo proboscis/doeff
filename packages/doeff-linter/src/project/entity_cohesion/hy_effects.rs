@@ -5,6 +5,9 @@
 //! no other name: the types of its input fields (a deadline every effect carries), its docstring, and the names it resembles join nothing. A `defclass`
 //! effect declares no answer, so it joins nothing and stands as its own island.
 //!
+//! Beside the types it joins, an effect names every type its input fields declare (`EffectDecl::inputs` — the type of each `(: name T)` of `:fields`, in the `T` position only;
+//! `None` when a field is not written that way, so a reader never mistakes an unread input for no input).
+//!
 //! Beside the types it joins, an effect names every type its `:answer` declares (`EffectDecl::declared` — the names, not the types the module defines):
 //! a type written in another file, or one two effects answer with, cannot join a node of this file, yet it is still what the operation answers with.
 //!
@@ -31,12 +34,18 @@ const EFFECT_BASE: &str = "EffectBase";
 const OUTCOME_KEYS: &[&str] = &[":absent", ":failure"];
 /// The words of a type form that name no type: the union operator and the absent value.
 const NOT_A_TYPE: &[&str] = &["|", "None"];
+/// The key of a `defeffect` contract that lists the inputs.
+const FIELDS_KEY: &str = ":fields";
+/// The head of one input field `(: name T)`.
+const FIELD_HEAD: &str = ":";
 
 /// One effect's `:answer` with `:absent`/`:failure` type names extracted from its definition.
 pub(super) struct EffectSite {
     name: String,
     answer: BTreeSet<String>,
     outcomes: BTreeSet<String>,
+    /// The types its input fields name (None = a field is not written as `(: name T)`).
+    inputs: Option<BTreeSet<String>>,
 }
 
 /// One effect's computed `:answer` sets (its joined types and declared types).
@@ -44,6 +53,7 @@ pub(super) struct EffectJoin {
     name: String,
     joined: BTreeSet<String>,
     declared: Vec<String>,
+    inputs: Option<Vec<String>>,
 }
 
 /// The effect a top-level form defines (None = not an effect).
@@ -76,7 +86,21 @@ fn declared_effect(source: &str, items: &[&Form]) -> Option<EffectSite> {
         name: normal(text(source, name)),
         answer: names_of(":answer"),
         outcomes: OUTCOME_KEYS.iter().flat_map(|key| names_of(key)).collect(),
+        inputs: input_types(source, contract.copied()),
     })
+}
+
+/// The types the input fields of a `defeffect` contract name: the `T` of each `(: name T)` in `:fields [...]` (empty when the contract has no `:fields`; None when
+/// `:fields` is not a bracketed list of such forms, so the inputs cannot be read).
+fn input_types(source: &str, contract: Option<&Form>) -> Option<BTreeSet<String>> {
+    let Some(fields) = contract.and_then(|c| contract_value(source, c, FIELDS_KEY)) else { return Some(BTreeSet::new()) };
+    let mut types = BTreeSet::new();
+    for field in live(fields.bracket_items()?) {
+        let (name, parts) = head(source, field)?;
+        let (FIELD_HEAD, [_, _, type_form, ..]) = (name, parts.as_slice()) else { return None };
+        types.extend(mentioned(source, type_form));
+    }
+    Some(types)
 }
 
 /// `(defclass [decorators]? Name [… EffectBase …] …)` — an effect with no declared answer.
@@ -85,7 +109,7 @@ fn class_effect(source: &str, items: &[&Form]) -> Option<EffectSite> {
     let name = items.get(at).filter(|f| matches!(f.node, Node::Symbol))?;
     let bases = items.get(at + 1).filter(|f| is_bracket(f))?.bracket_items()?;
     let on_effect_base = live(bases).iter().any(|base| text(source, base).rsplit('.').next() == Some(EFFECT_BASE));
-    on_effect_base.then(|| EffectSite { name: normal(text(source, name)), answer: BTreeSet::new(), outcomes: BTreeSet::new() })
+    on_effect_base.then(|| EffectSite { name: normal(text(source, name)), answer: BTreeSet::new(), outcomes: BTreeSet::new(), inputs: None })
 }
 
 /// Whether `form` is a bracketed `[…]` sequence.
@@ -143,7 +167,8 @@ pub(super) fn effect_joins(sites: &[EffectSite], failures: &BTreeSet<String>, ba
                 .filter(|a| !site.outcomes.contains(*a) && !failures.contains(*a) && !shared.contains(*a) && **a != site.name)
                 .cloned()
                 .collect();
-            EffectJoin { name: site.name.clone(), joined, declared: declared_types(&site.name, &site.answer, &site.outcomes) }
+            let inputs = site.inputs.as_ref().map(|types| types.iter().filter(|t| !NOT_A_TYPE.contains(&t.as_str())).cloned().collect());
+            EffectJoin { name: site.name.clone(), joined, declared: declared_types(&site.name, &site.answer, &site.outcomes), inputs }
         })
         .collect()
 }
@@ -170,7 +195,7 @@ pub(super) fn effect_decls(defs: &[Def], joins: &[EffectJoin]) -> Vec<EffectDecl
         .filter_map(|join| {
             let def = defs.iter().find(|d| is_type_def(d) && d.name == join.name)?;
             let answer = join.joined.iter().filter(|a| types.contains(a.as_str())).cloned().collect();
-            Some(EffectDecl { name: join.name.clone(), line: def.line, answer, declared: join.declared.clone() })
+            Some(EffectDecl { name: join.name.clone(), line: def.line, answer, declared: join.declared.clone(), inputs: join.inputs.clone() })
         })
         .collect()
 }

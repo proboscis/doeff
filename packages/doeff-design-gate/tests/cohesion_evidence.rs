@@ -319,3 +319,63 @@ fn a_relative_importer_that_takes_the_module_as_a_name_is_left_over() {
     let (leftovers, scope) = leftovers_after_move("pkg/model", HEADER, &[("pkg/model/rows.hy", reader)]);
     assert_eq!(leftovers, ["pkg/model/rows.hy"], "{}", scope);
 }
+
+/// The `after` side forms of `a.hy` of a one-file change that writes `text`.
+fn after_forms(text: &str) -> Vec<Value> {
+    let outcome = evidence(&[("a.hy", "(defrecord Z (#^ str key))\n")], &[("a.hy", text)], &["a.hy"]);
+    entry(&outcome, "a.hy")["evidence"]["after"]["forms"].as_array().unwrap().clone()
+}
+
+fn form_named(forms: &[Value], name: &str) -> Value {
+    forms.iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("no form {name}")).clone()
+}
+
+fn strings(value: &Value) -> Vec<String> {
+    value.as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn an_effects_form_carries_the_types_of_its_input_fields_in_the_type_position_only() {
+    // `(: name T)`: only the T names a type (the field name `repo` and the `:` are not read); an inline union names each branch; the words of a union name no type.
+    let text = "(require doeff-hy.macros [val] doeff-hy.record [defrecord])\n(val MODULE-TAGS {:context \"x\" :role \"type\"})\n\n\
+                (defrecord Strict (#^ str key))\n(defrecord Lenient (#^ str key))\n(defrecord Hit (#^ str key))\n\
+                (defeffect ReadOne \"Reads one.\" {:fields [(: repo str) (: span (| Strict Lenient)) (: maybe (| Hit None))] :answer (| Hit) :tags {:context \"x\" :role \"intent\"}})\n\
+                (defeffect ReadNone \"Reads with no input.\" {:fields [] :answer (| Hit) :tags {:context \"x\" :role \"intent\"}})\n\
+                (defeffect ReadBare \"Reads with no fields key.\" {:answer (| Hit) :tags {:context \"x\" :role \"intent\"}})\n";
+    let forms = after_forms(text);
+    assert_eq!(strings(&form_named(&forms, "ReadOne")["inputs"]), vec!["Hit", "Lenient", "Strict", "str"], "{}", form_named(&forms, "ReadOne"));
+    // an effect with no input field writes an empty list, so a reader never mistakes it for one whose inputs were not read
+    assert_eq!(strings(&form_named(&forms, "ReadNone")["inputs"]), Vec::<String>::new());
+    assert_eq!(strings(&form_named(&forms, "ReadBare")["inputs"]), Vec::<String>::new());
+    assert!(form_named(&forms, "Hit").get("inputs").is_none(), "only an effect has inputs: {}", form_named(&forms, "Hit"));
+}
+
+#[test]
+fn an_effects_form_leaves_inputs_out_when_a_field_is_not_written_as_a_name_and_a_type() {
+    let text = "(require doeff-hy.macros [val] doeff-hy.record [defrecord])\n(val MODULE-TAGS {:context \"x\" :role \"type\"})\n\n\
+                (defrecord Hit (#^ str key))\n\
+                (defeffect ReadOdd \"Reads.\" {:fields [(#^ str repo)] :answer (| Hit) :tags {:context \"x\" :role \"intent\"}})\n\
+                (defeffect ReadMap \"Reads.\" {:fields {:repo str} :answer (| Hit) :tags {:context \"x\" :role \"intent\"}})\n";
+    let forms = after_forms(text);
+    for name in ["ReadOdd", "ReadMap"] {
+        let form = form_named(&forms, name);
+        assert!(form.get("inputs").is_none(), "an unread input is absent, not empty: {form}");
+        assert!(form.get("answers").is_some(), "{form}");
+    }
+}
+
+#[test]
+fn a_val_form_says_whether_its_value_is_a_union_of_plain_names_written_once() {
+    let text = "(require doeff-hy.macros [val] doeff-hy.record [defrecord])\n(val MODULE-TAGS {:context \"x\" :role \"type\"})\n\n\
+                (defrecord Strict (#^ str key))\n(defrecord Lenient (#^ str key))\n\
+                (val Policy (| Strict Lenient))\n(val WithNone (| Strict None))\n(val Listed (list Strict Lenient))\n(val Twice (| Strict Strict))\n\
+                (val Nested (| Strict (list Lenient)))\n(val Limit 3)\n(val Single (| Strict))\n";
+    let forms = after_forms(text);
+    let union_of = |name: &str| form_named(&forms, name)["closed_union"].as_bool().unwrap_or_else(|| panic!("no closed_union on {name}"));
+    assert!(union_of("Policy") && union_of("WithNone") && union_of("Single"));
+    assert!(!union_of("Listed") && !union_of("Twice") && !union_of("Nested") && !union_of("Limit"));
+    assert!(strings(&form_named(&forms, "Policy")["reads"]).iter().any(|r| r == "Strict"), "{}", form_named(&forms, "Policy"));
+    assert!(form_named(&forms, "Strict").get("closed_union").is_none(), "only a val has closed_union");
+    let decl = forms.iter().find(|f| f["class"] == "decl").unwrap();
+    assert!(decl.get("closed_union").is_none(), "the module declaration is not a val definition: {decl}");
+}
