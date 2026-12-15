@@ -1478,8 +1478,14 @@ defk {name}: {{:post [...]}} is required.
                           (del ~bound)
                           (get #(~answer (setx ~answer None)) 0)))
     (is tp None) `(do (setv ~name ~performed) (del ~bound))
+    ;; The runtime expansion keeps T as a local annotation of a Symbol name (`name: "T" = …`): isinstance takes only the outer type
+    ;; (runtime-type-form drops element types), and a static reader of the expanded AST (doeff-effect-analyzer) reads the declared
+    ;; type of the name from it. Python does not evaluate the annotation of a local, so the runtime behaviour is unchanged.
     True `(do
-            (setv ~name ~performed)
+            ~(let [source (_type-source tp)]
+               (if (and (is-not source None) (isinstance name hy.models.Symbol))
+                   `(setv (annotate ~name ~(hy.models.String source)) ~performed)
+                   `(setv ~name ~performed)))
             (del ~bound)
             ~(_runtime-type-check name (_runtime-type-form tp)
                                   `(+ ~(+ "expected " (str tp) ", got ") (. (type ~name) __name__))))))
