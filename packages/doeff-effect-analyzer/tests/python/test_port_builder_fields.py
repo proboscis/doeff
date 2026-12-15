@@ -6,8 +6,8 @@ places (``with_handlers([o.handler], body)``) or spreads (``with_handlers([*t.ou
 table that says "this type is built by this function" gives those too:
 
 - the field's expression in the one construction is read, in the builder's scope, as a handler (a list);
-- a construction that leaves the field out is read as the dataclass's static default (``()`` is an empty
-  list, ``None`` an empty place);
+- a construction that leaves the field out is read as the dataclass's static default when it is the
+  empty tuple (``()`` is an empty list);
 - a ``default_factory``, two constructions, a type with no row, and a default that is not static stay
   unread — never read as closed.
 
@@ -21,7 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 import pytest
 from doeff_effect_analyzer._handler_effects import check_coverage
 from doeff_effect_analyzer._port_builders import PortBuilder, port_builders
-from doeff_effect_analyzer._program_effects import ProgramEffects, analyze_program
+from doeff_effect_analyzer._program_effects import analyze_program
 
 EFFECTS_PY = """\
 from doeff import EffectBase
@@ -57,12 +57,6 @@ class Thread:
 
 
 @dataclass(frozen=True)
-class Optional:
-    base: Callable
-    extra: Callable | None = None
-
-
-@dataclass(frozen=True)
 class Made:
     base: Callable
     outside: tuple[Callable, ...] = field(default_factory=tuple)
@@ -90,7 +84,7 @@ from functools import partial
 from doeff import Ask, K, Resume, do, handler, with_handlers
 
 from {pkg}.effects import Computed, Handed, Outer
-from {pkg}.records import Made, Offered, Optional, Thread, Twice
+from {pkg}.records import Made, Offered, Thread, Twice
 from {pkg}.records import Computed as ComputedDefault
 
 
@@ -146,10 +140,6 @@ def quiet_thread_of():
     return Thread(base=partial(thread_hands, None))
 
 
-def optional_of():
-    return Optional(base=hand_to)
-
-
 def made_of():
     return Made(base=hand_to)
 
@@ -169,7 +159,7 @@ from doeff import do, with_handlers
 
 from {pkg}.effects import Computed, Outer
 from {pkg}.records import Computed as ComputedDefault
-from {pkg}.records import Made, Offered, Optional, Thread, Twice, Unbuilt
+from {pkg}.records import Made, Offered, Thread, Twice, Unbuilt
 
 
 @do
@@ -287,8 +277,8 @@ def test_a_field_spread_in_a_handler_list_reads_as_the_handlers_the_builder_put_
 
 
 def test_a_field_the_construction_leaves_to_an_empty_tuple_reads_as_an_empty_list(pkg: str) -> None:
-    """``Made`` / ``Thread`` built without ``outside`` hold the dataclass's ``()``: an empty handler
-    list — nothing is open, and Outer is not answered (a gap, not an unread place)."""
+    """``Thread`` built by ``quiet_thread_of`` without ``outside`` holds the dataclass's ``()``: an empty
+    handler list — nothing is open, and Outer is not answered (a gap, not an unread place)."""
     rows = TABLE.replace("thread_of", "quiet_thread_of")
     coverage = covered(pkg, "spreads_default_outside", rows)
     assert open_places(coverage) == 0
@@ -313,10 +303,6 @@ def test_a_field_that_cannot_be_read_stays_open(pkg: str, program: str) -> None:
 
 
 # --------------------------------------------------------------------------- an argument the caller wrote
-
-
-def _report(pkg: str, program: str) -> ProgramEffects:
-    return analyze_program(f"{pkg}.core:{program}", port_builders=table_of(pkg))
 
 
 def test_a_value_the_builder_asked_for_is_read_by_the_annotation_of_the_parameter_it_binds(

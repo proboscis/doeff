@@ -1,14 +1,13 @@
-"""``x.f(…)`` read as the call of the function the field ``f`` holds in its record's builder.
+"""A port record's field ``x.f`` read from the one construction of its type in the builder the table names.
 
-``field_call`` is what the reader (``_program_effects._Reader``) asks about a call whose target it
-cannot resolve: the record's type is looked up in the table (``_port_builders``), the one construction
-of it in the builder is read, and the field's value there gives the function the call runs and the
-arguments the builder applied first.  Anything it cannot read gives None — the call stays a place the
-reader cannot follow, never read as closed.
-
-``field_value`` is the same question for a field that is not called (``x.f`` as a handler a list places or
-spreads): the expression the one construction wrote for the field, with the builder's scope, or the
-dataclass's static default when the construction leaves the field out (an empty tuple).
+``field_value`` is the one reading: the record's type is looked up in the table (``_port_builders``), the
+one construction of it in the builder is read, and the expression it wrote for the field (with the
+builder's scope) is the answer — the dataclass's static default when it leaves the field out (an empty
+tuple).  A field that is not called (``x.f`` as a handler a list places or spreads) is that expression.
+``field_call`` is what the reader (``_program_effects._Reader``) asks about a call ``x.f(…)`` whose target
+it cannot resolve: the same expression, read as the function the call runs and the arguments the builder
+applied first.  Anything it cannot read gives None — the place stays one the reader cannot follow, never
+read as closed.
 """
 
 import ast
@@ -93,14 +92,12 @@ def field_call(
     """``x.f(c…)`` where ``x``'s declared type ``T`` has a builder in ``table``, as the call of the
     function the field ``f`` holds in the one construction of ``T`` in the builder — None when it
     cannot be read that way (the call stays a place the reader cannot follow)."""
-    if not table or not isinstance(call.func, ast.Attribute):
+    found = field_value(call.func, scope, table)
+    if found is None:
         return None
-    hint = _declared_hint(call.func.value, scope)
-    if not isinstance(hint, type):
-        return None
-    held = _field_value(hint, call.func.attr, table, frozenset())
+    held = _held(found.expr, found.scope)
     if held is None:
-        return None
+        return None  # not a function (an empty-tuple default, a value the builder cannot name)
     return _applied(held, call, scope)
 
 
@@ -205,22 +202,6 @@ def _applied(held: _Held, call: ast.Call, scope: _Scope) -> FieldCall:
     return FieldCall(held.target, held.function, written, merged)
 
 
-def _field_value(
-    cls: type, attr: str, table: tuple[PortBuilder, ...], seen: frozenset[tuple[type, str]]
-) -> _Held | None:
-    """What the field ``attr`` of ``cls`` holds in the one construction of ``cls`` in its builder."""
-    if (cls, attr) in seen:
-        return None  # back to a field already followed: a chain that never ends
-    construction = _construction_of(cls, table)
-    if construction is None:
-        return None
-    scope = construction.scope
-    value = _filled(cls, construction.call, attr)
-    if value is None:
-        return None
-    return _held(value, scope, table, seen | {(cls, attr)})
-
-
 @dataclass(frozen=True)
 class _Construction:
     """A construction of a record in its builder, with the builder's scope."""
@@ -267,11 +248,9 @@ def _filled(cls: type, construction: ast.Call, attr: str) -> ast.expr | None:
     return None
 
 
-def _held(
-    value: ast.expr, scope: _Scope, table: tuple[PortBuilder, ...], seen: frozenset[tuple[type, str]]
-) -> _Held | None:
-    """What a field's value written in the builder holds: ``partial(g, a…)``, a function's name, or
-    ``y.g`` of a local ``y`` of a declared type (that type's builder's field ``g``)."""
+def _held(value: ast.expr, scope: _Scope) -> _Held | None:
+    """What a field's value written in the builder holds when called: ``partial(g, a…)`` or a
+    function's name (a ``y.g`` chain is already followed by ``field_value``)."""
     if isinstance(value, ast.Name) and value.id in scope.local_calls and _is_partial(
         scope.local_calls[value.id], scope
     ):
@@ -293,10 +272,6 @@ def _held(
     function = _called(value, scope)
     if function is not None:
         return _Held(scope.resolve(value), function, (), ())
-    if isinstance(value, ast.Attribute):
-        hint = _declared_hint(value.value, scope)
-        if isinstance(hint, type):
-            return _field_value(hint, value.attr, table, seen)
     return None
 
 
