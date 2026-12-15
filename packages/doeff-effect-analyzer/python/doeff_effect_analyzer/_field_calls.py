@@ -1,10 +1,13 @@
-"""``x.f(…)`` read as the call of the function the field ``f`` holds in its record's builder.
+"""A port record's field ``x.f`` read from the one construction of its type in the builder the table names.
 
-``field_call`` is what the reader (``_program_effects._Reader``) asks about a call whose target it
-cannot resolve: the record's type is looked up in the table (``_port_builders``), the one construction
-of it in the builder is read, and the field's value there gives the function the call runs and the
-arguments the builder applied first.  Anything it cannot read gives None — the call stays a place the
-reader cannot follow, never read as closed.
+``field_value`` is the one reading: the record's type is looked up in the table (``_port_builders``), the
+one construction of it in the builder is read, and the expression it wrote for the field (with the
+builder's scope) is the answer — the dataclass's static default when it leaves the field out (an empty
+tuple).  A field that is not called (``x.f`` as a handler a list places or spreads) is that expression.
+``field_call`` is what the reader (``_program_effects._Reader``) asks about a call ``x.f(…)`` whose target
+it cannot resolve: the same expression, read as the function the call runs and the arguments the builder
+applied first.  Anything it cannot read gives None — the place stays one the reader cannot follow, never
+read as closed.
 """
 
 import ast
@@ -31,6 +34,7 @@ from doeff_effect_analyzer._program_effects import (
     _is_effect_class,
     _locate,
     _mangle,
+    _module_source,
     _Reader,
     _Scope,
     _WrittenArgument,
@@ -88,15 +92,79 @@ def field_call(
     """``x.f(c…)`` where ``x``'s declared type ``T`` has a builder in ``table``, as the call of the
     function the field ``f`` holds in the one construction of ``T`` in the builder — None when it
     cannot be read that way (the call stays a place the reader cannot follow)."""
-    if not table or not isinstance(call.func, ast.Attribute):
+    found = field_value(call.func, scope, table)
+    if found is None:
         return None
-    hint = _declared_hint(call.func.value, scope)
+    held = _held(found.expr, found.scope)
+    if held is None:
+        return None  # not a function (an empty-tuple default, a value the builder cannot name)
+    return _applied(held, call, scope)
+
+
+@dataclass(frozen=True)
+class FieldValue:
+    """What a field holds where its builder constructs the record: the ``expr`` written there, read in
+    the builder's ``scope`` (a static default is an expression with no names in it)."""
+
+    expr: ast.expr
+    scope: _Scope
+
+    @property
+    def filename(self) -> str:
+        """The file the expression was written in."""
+        return _module_source(self.scope.module).filename
+
+
+def field_value(
+    expr: ast.expr, scope: _Scope, table: tuple[PortBuilder, ...]
+) -> FieldValue | None:
+    """``x.f`` where ``x``'s declared type ``T`` has a builder in ``table``, as the expression the one
+    construction of ``T`` in the builder fills the field ``f`` with — or the field's static default
+    (an empty tuple) when the construction leaves it out.  None when it cannot be read that way (two
+    constructions, none, a ``default_factory`` or any other default, a type with no row): the place stays
+    one the reader cannot follow."""
+    if not table or not isinstance(expr, ast.Attribute):
+        return None
+    hint = _declared_hint(expr.value, scope)
     if not isinstance(hint, type):
         return None
-    held = _field_value(hint, call.func.attr, table, frozenset())
-    if held is None:
+    return _field_expression(hint, expr.attr, table, frozenset())
+
+
+def _field_expression(
+    cls: type, attr: str, table: tuple[PortBuilder, ...], seen: frozenset[tuple[type, str]]
+) -> FieldValue | None:
+    """The field ``attr`` of ``cls`` where its builder constructs it: what the construction wrote
+    (``y.g`` of a local ``y`` of a declared type is followed to that type's builder), else the default."""
+    if (cls, attr) in seen:
+        return None  # back to a field already followed: a chain that never ends
+    construction = _construction_of(cls, table)
+    if construction is None:
         return None
-    return _applied(held, call, scope)
+    scope = construction.scope
+    written = _filled(cls, construction.call, attr)
+    if written is None:
+        return _static_default(cls, attr, scope)
+    if isinstance(written, ast.Attribute):
+        hint = _declared_hint(written.value, scope)
+        if isinstance(hint, type):
+            return _field_expression(hint, written.attr, table, seen | {(cls, attr)})
+    return FieldValue(written, scope)
+
+
+def _static_default(cls: type, attr: str, scope: _Scope) -> FieldValue | None:
+    """The empty-tuple default a dataclass declares for ``attr``, or None when it has any other default."""
+    if not dataclasses.is_dataclass(cls):
+        return None
+    declared = {field.name: field.default for field in dataclasses.fields(cls)}
+    if attr in declared and _is_empty_tuple(declared[attr]):
+        return FieldValue(ast.Tuple(elts=[], ctx=ast.Load()), scope)
+    return None
+
+
+def _is_empty_tuple(value: object) -> bool:
+    """Whether a dataclass default is the empty tuple."""
+    return isinstance(value, tuple) and len(value) == 0
 
 
 def _applied(held: _Held, call: ast.Call, scope: _Scope) -> FieldCall:
@@ -134,12 +202,20 @@ def _applied(held: _Held, call: ast.Call, scope: _Scope) -> FieldCall:
     return FieldCall(held.target, held.function, written, merged)
 
 
-def _field_value(
-    cls: type, attr: str, table: tuple[PortBuilder, ...], seen: frozenset[tuple[type, str]]
-) -> _Held | None:
-    """What the field ``attr`` of ``cls`` holds in the one construction of ``cls`` in its builder."""
-    if (cls, attr) in seen:
-        return None  # back to a field already followed: a chain that never ends
+@dataclass(frozen=True)
+class _Construction:
+    """A construction of a record in its builder, with the builder's scope."""
+
+    scope: _Scope
+    call: ast.Call
+
+
+def _construction_of(
+    cls: type, table: tuple[PortBuilder, ...]
+) -> "_Construction | None":
+    """The one construction of ``cls`` in the function ``table`` names as its builder, with the
+    builder's scope — None when the type has no row, the builder cannot be read, or it constructs
+    ``cls`` no or more than one time."""
     builder = _builder_of(cls, table)
     if builder is None:
         return None
@@ -152,12 +228,7 @@ def _field_value(
         for node in ast.walk(located.node)
         if isinstance(node, ast.Call) and scope.resolve(node.func) is cls
     ]
-    if len(built) != 1:
-        return None
-    value = _filled(cls, built[0], attr)
-    if value is None:
-        return None
-    return _held(value, scope, table, seen | {(cls, attr)})
+    return _Construction(scope, built[0]) if len(built) == 1 else None
 
 
 def _filled(cls: type, construction: ast.Call, attr: str) -> ast.expr | None:
@@ -177,11 +248,9 @@ def _filled(cls: type, construction: ast.Call, attr: str) -> ast.expr | None:
     return None
 
 
-def _held(
-    value: ast.expr, scope: _Scope, table: tuple[PortBuilder, ...], seen: frozenset[tuple[type, str]]
-) -> _Held | None:
-    """What a field's value written in the builder holds: ``partial(g, a…)``, a function's name, or
-    ``y.g`` of a local ``y`` of a declared type (that type's builder's field ``g``)."""
+def _held(value: ast.expr, scope: _Scope) -> _Held | None:
+    """What a field's value written in the builder holds when called: ``partial(g, a…)`` or a
+    function's name (a ``y.g`` chain is already followed by ``field_value``)."""
     if isinstance(value, ast.Name) and value.id in scope.local_calls and _is_partial(
         scope.local_calls[value.id], scope
     ):
@@ -203,10 +272,6 @@ def _held(
     function = _called(value, scope)
     if function is not None:
         return _Held(scope.resolve(value), function, (), ())
-    if isinstance(value, ast.Attribute):
-        hint = _declared_hint(value.value, scope)
-        if isinstance(hint, type):
-            return _field_value(hint, value.attr, table, seen)
     return None
 
 

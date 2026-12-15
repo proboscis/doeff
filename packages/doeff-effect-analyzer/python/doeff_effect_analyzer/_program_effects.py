@@ -2635,18 +2635,22 @@ def _declared_hint(expr: ast.expr, scope: "_Scope", seen: frozenset[str] = froze
     variable that walks it, the comprehension that keeps its elements (``[r for r in xs if …]`` —
     a tuple of the same element type), its element at a constant index (``xs[0]``), and the answer
     of a call of a function whose return type is annotated (``T | None`` reads as ``T``).  A local
-    bound once to such a place reads as it.  ``seen``: the locals followed on the way here (a local
-    bound to an expression that reads itself is not followed again)."""
+    bound once to such a place reads as it.  A name bound to the expression its caller wrote
+    (``_WrittenArgument`` — the value is not known here) still has the type its own annotation
+    declares.  ``seen``: the locals followed on the way here (a local bound to an expression that
+    reads itself is not followed again)."""
     value = scope.resolve(expr)
     if isinstance(value, ReceivedField):
         return _field_hint(value.cls, value.attr)
-    if value is not UNBOUND:
+    if value is not UNBOUND and not isinstance(value, _WrittenArgument):
         return None
     match expr:
         case ast.Name(id=name) if name in scope.local_declared:
             return _evaluated_annotation(scope.local_declared[name], scope.module)
         case ast.Name(id=name) if name in scope.local_asserted:
             return _evaluated_annotation(scope.local_asserted[name], scope.module)
+        case _ if value is not UNBOUND:
+            return None  # a written argument: only its own annotation is read
         case ast.Name(id=name) if name in seen:
             return None
         case ast.Name(id=name) if name in scope.local_elements:

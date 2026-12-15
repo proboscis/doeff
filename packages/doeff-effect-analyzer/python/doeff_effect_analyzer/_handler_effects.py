@@ -75,7 +75,7 @@ from doeff_effect_analyzer._chunk_build import (
     _region,
     _yielded_call_on,
 )
-from doeff_effect_analyzer._field_calls import ports_reader
+from doeff_effect_analyzer._field_calls import FieldValue, field_value, ports_reader
 from doeff_effect_analyzer._program_effects import (
     _NO_BINDINGS,
     UNBOUND,
@@ -809,10 +809,22 @@ def element_of(
     head = element.func if isinstance(element, ast.Call) else element
     value = scope.resolve(head)
     if value is UNBOUND:
+        written = _written_field(element, scope, depth)
+        if written is not None:
+            # ``compute.handler`` of a declared record: what its builder put in the field.
+            return element_of(written.expr, written.scope, written.filename, depth=depth + 1)
         return _carried_element(element, scope, text, location)
     if isinstance(element, ast.Call) and value is _handler_wrapper_function() and element.args:
         return raw_handler_of(element.args[0], scope, filename, text)
     return _element_handler(element, value, scope, text)
+
+
+def _written_field(expr: ast.expr, scope: _Scope, depth: int) -> FieldValue | None:
+    """``x.f`` as what the builder the port-builders table names for ``x``'s type wrote for the field
+    ``f`` (None when the table does not say, or ``expr`` is too indirect to follow)."""
+    if depth >= _MAX_LIST_HOPS:
+        return None
+    return field_value(expr, scope, _HANDLERS_TABLE.get())
 
 
 def _carried_element(
@@ -924,6 +936,10 @@ def _slots_of(expr: ast.expr, scope: _Scope, filename: str, *, depth: int) -> li
             slots = _slots_of(written.expr, written.scope, written.filename, depth=hop)
         case ast.Call(func=func) if (builder := _builder_function(scope.resolve(func))) is not None:
             slots = _env_of(builder, _builder_bindings(builder, expr, scope), text, depth=hop)
+        case ast.Attribute() if (written := _written_field(expr, scope, depth)) is not None:
+            # A list carried in a field of a record the port-builders table names a builder for: the
+            # list that builder wrote there (a field it left out is the dataclass's static default).
+            slots = _slots_of(written.expr, written.scope, written.filename, depth=hop)
         case _ if builders := declared_builders(expr, scope):
             # A list carried as a value whose type names the factories that make it (doeff's
             # ``BuiltBy``): the handlers those factories make, in the declared order — the list
