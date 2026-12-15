@@ -881,10 +881,15 @@ def reading_sources(compute: Callable[[], _Answer]) -> SourcesRead[_Answer]:
     return SourcesRead(value=value, read=read)
 
 
-def _module_source(module: types.ModuleType) -> _ModuleSource:
+def _note_source_read(name: str) -> None:
+    """Count the module ``name`` among the sources the enclosing ``reading_sources`` read."""
     read = _SOURCES_READ.get()
     if read is not None:
-        _SOURCES_READ.set(read | {module.__name__})
+        _SOURCES_READ.set(read | {name})
+
+
+def _module_source(module: types.ModuleType) -> _ModuleSource:
+    _note_source_read(module.__name__)
     cached = _MODULE_CACHE.get(module.__name__)
     if cached is not None and cached.module is module:
         return cached
@@ -2621,20 +2626,92 @@ def declared_builders(expr: ast.expr, scope: "_Scope") -> tuple[Any, ...]:
     return () if hint is None else _builders_of_hint(hint)
 
 
-def _declared_hint(expr: ast.expr, scope: "_Scope") -> Any:
-    """The type the place ``expr`` reads from declares (``None`` when there is none to read)."""
+def _declared_hint(expr: ast.expr, scope: "_Scope", seen: frozenset[str] = frozenset()) -> Any:
+    """The type the place ``expr`` reads from declares (``None`` when there is none to read).
+
+    Read from what is written, not from the values that flow: a parameter's annotation, the type a
+    local bound once is annotated with or checked to hold, a field of a received effect or of a
+    record of a declared type — and, through a sequence of a declared element type, the loop
+    variable that walks it, the comprehension that keeps its elements (``[r for r in xs if …]`` —
+    a tuple of the same element type), its element at a constant index (``xs[0]``), and the answer
+    of a call of a function whose return type is annotated (``T | None`` reads as ``T``).  A local
+    bound once to such a place reads as it.  ``seen``: the locals followed on the way here (a local
+    bound to an expression that reads itself is not followed again)."""
     value = scope.resolve(expr)
     if isinstance(value, ReceivedField):
         return _field_hint(value.cls, value.attr)
+    if value is not UNBOUND:
+        return None
     match expr:
-        case ast.Name(id=name) if name in scope.local_declared and value is UNBOUND:
+        case ast.Name(id=name) if name in scope.local_declared:
             return _evaluated_annotation(scope.local_declared[name], scope.module)
-        case ast.Name(id=name) if name in scope.local_asserted and value is UNBOUND:
+        case ast.Name(id=name) if name in scope.local_asserted:
             return _evaluated_annotation(scope.local_asserted[name], scope.module)
-        case ast.Attribute(value=holder, attr=attr) if value is UNBOUND:
-            held = _declared_hint(holder, scope)
+        case ast.Name(id=name) if name in seen:
+            return None
+        case ast.Name(id=name) if name in scope.local_elements:
+            return _element_hint(_declared_hint(scope.local_elements[name], scope, seen | {name}))
+        case ast.Name(id=name) if name in scope.local_values:
+            return _declared_hint(scope.local_values[name], scope, seen | {name})
+        case ast.Attribute(value=holder, attr=attr):
+            held = _declared_hint(holder, scope, seen)
             return _field_hint(held, attr) if isinstance(held, type) else None
+        case ast.Subscript(value=holder, slice=ast.Constant(value=int() as index)) if not isinstance(
+            index, bool
+        ):
+            return _element_hint(_declared_hint(holder, scope, seen), index)
+        case ast.ListComp(elt=ast.Name(id=kept), generators=[walk]) | ast.GeneratorExp(
+            elt=ast.Name(id=kept), generators=[walk]
+        ) if isinstance(walk.target, ast.Name) and walk.target.id == kept and not walk.is_async:
+            return _sequence_of(_element_hint(_declared_hint(walk.iter, scope, seen)))
+        case ast.Call(func=func, args=[inner], keywords=[]) if scope.resolve(func) in (list, tuple):
+            return _sequence_of(_element_hint(_declared_hint(inner, scope, seen)))
+        case ast.Call(func=func):
+            return _returned_annotation(scope.resolve(func))
     return None
+
+
+def _element_hint(hint: Any, index: int | None = None) -> Any:
+    """The type of an element of a sequence type ``hint`` (``tuple[T, ...]`` / ``list[T]`` /
+    ``Sequence[T]`` → ``T``; ``tuple[A, B]`` at ``index`` 1 → ``B``) — ``None`` when ``hint`` is not
+    a sequence type, or its elements are not all of one type and no index says which."""
+    if typing.get_origin(hint) not in _SEQUENCE_ORIGINS:
+        return None
+    args = typing.get_args(hint)
+    if len(args) == 2 and args[1] is Ellipsis:
+        return args[0]
+    if typing.get_origin(hint) is tuple and index is not None:
+        return args[index] if -len(args) <= index < len(args) else None
+    return args[0] if len(args) == 1 else None
+
+
+def _sequence_of(element: Any) -> Any:
+    """``tuple[element, ...]`` (``None`` when the element type is not known)."""
+    return None if element is None else tuple[element, ...]
+
+
+def _returned_annotation(target: Any) -> Any:
+    """The return type annotated on the function ``target`` names (``T | None`` → ``T``: the
+    caller reads a field of what it got, so the answer it reads is not None) — ``None`` for a class
+    (a construction is read by its own rules), an effect, or a function with no return annotation.
+    The function's module is counted among the sources read (``reading_sources``): a summary that
+    read the type is read again when that annotation changes."""
+    if target is UNBOUND or isinstance(target, type):
+        return None
+    function = _function_of(target)
+    if function is None or "return" not in function.__annotations__:
+        return None
+    module = sys.modules.get(function.__module__)
+    if module is not None and getattr(module, "__file__", None):
+        _note_source_read(module.__name__)
+    try:
+        returned = typing.get_type_hints(function).get("return")
+    except Exception:  # noqa: BLE001 — hints that do not resolve declare nothing the reader can use
+        return None
+    if typing.get_origin(returned) in (typing.Union, types.UnionType):
+        members = [member for member in typing.get_args(returned) if member is not type(None)]
+        return members[0] if len(members) == 1 else None
+    return returned
 
 
 def _evaluated_annotation(annotation: ast.expr, module: types.ModuleType) -> Any:

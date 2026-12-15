@@ -20,6 +20,7 @@ the table of the nearest pyproject.toml above the target's module that has one. 
 builder's file are in the key of both caches (the result cache and the read summaries).
 """
 
+import ast
 import importlib
 import shutil
 import sys
@@ -726,3 +727,184 @@ def test_a_changed_builder_file_is_read_again_by_both_caches(
     assert gap_names(cached_check(pkg)) == {"Handed", "Ran", "Guarded"}
     assert reads["core.uses_ports"] >= 1
     assert rs.last_tally().restored > 0  # the reads that do not take the builder are restored
+
+
+# --------------------------------------------------------------------------- the element types
+#
+# The holder of the field is not a parameter but a place reached from a declared sequence: doeff-hy's
+# typed bind ``(<- running (get tuple #(Running ...)) …)`` now keeps ``running: "tuple[Running, ...]"``
+# in its runtime expansion, and the reader reads the element type through a ``for`` over it, a
+# comprehension that keeps its elements, an element at a constant index, and the return type a
+# called function annotates (``Running | None`` — doeff-hy's ``deff`` writes it).  The shapes are
+# those of the CLI host's calls of ``RunningTurn.hand`` in agora-controllers.
+
+STORE_HY = """\
+(require doeff-hy.macros [deff])
+(import {pkg}.records [Running Unbuilt])
+
+(deff running-of [name]
+  {:pre [(: name str)] :post [(: % (| Running None))]}
+  None)
+"""
+
+HOLDERS_HY = """\
+(require doeff-hy.macros [defk <-])
+(import doeff [Ask])
+(import {pkg}.records [Running])
+(import {pkg}.store [running-of])
+
+(defk by-for []
+  {:pre [] :post [(: % "None")]}
+  (<- running (get tuple #(Running ...)) (Ask "running"))
+  (for [r running] (<- (r.hand "event")))
+  None)
+
+(defk by-lfor-index [key]
+  {:pre [(: key str)] :post [(: % "None")]}
+  (<- running (get tuple #(Running ...)) (Ask "running"))
+  (val waiting (lfor r running :if (= key "k") r))
+  (when waiting (<- ((. (get waiting 0) hand) "event")))
+  None)
+
+(defk by-bound-index []
+  {:pre [] :post [(: % "None")]}
+  (<- running (get tuple #(Running ...)) (Ask "running"))
+  (val found (lfor r running r))
+  (val forced (get found 0))
+  (<- (forced.hand "event"))
+  None)
+
+(defk by-generator []
+  {:pre [] :post [(: % "None")]}
+  (<- running (get tuple #(Running ...)) (Ask "running"))
+  (val kept (tuple (gfor r running r)))
+  (for [x (gfor r kept r)] (<- (x.hand "event")))
+  None)
+
+(defk by-return []
+  {:pre [] :post [(: % "None")]}
+  (val running (running-of "r"))
+  (when (is-not running None) (<- ((. running hand) "event")))
+  None)
+
+(defk untyped-elements []
+  {:pre [] :post [(: % "None")]}
+  (<- running (Ask "running"))
+  (for [r running] (<- (r.hand "event")))
+  None)
+
+(defk outer-type-only []
+  {:pre [] :post [(: % "None")]}
+  (<- running tuple (Ask "running"))
+  (for [r running] (<- (r.hand "event")))
+  None)
+"""
+
+ANNOTATED_PY = """\
+from doeff import Ask, do
+
+from {pkg}.records import Running, Twice
+
+
+@do
+def one_annotation():
+    held: "Running" = yield Ask("held")
+    yield held.hand("event")
+
+
+@do
+def two_annotations():
+    held: "Twice"
+    held: "Running" = yield Ask("held")
+    yield held.hand("event")
+"""
+
+
+@pytest.fixture
+def held(make_tree) -> str:
+    """The package with the holders of ``Running`` reached through declared element types."""
+    pytest.importorskip("doeff_hy")
+    import doeff_hy  # noqa: F401 - registers the Hy import hook
+
+    return make_tree(
+        {
+            **FILES,
+            "store.hy": STORE_HY,
+            "holders.hy": HOLDERS_HY,
+            "annotated.py": ANNOTATED_PY,
+            "pyproject.toml": TABLE,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "program",
+    [
+        "holders:by_for",  # (for [r running] (r.hand …))
+        "holders:by_lfor_index",  # ((. (get waiting 0) hand) …) with waiting an lfor of running
+        "holders:by_bound_index",  # (val forced (get found 0)) (forced.hand …)
+        "holders:by_generator",  # tuple of a gfor, and a for over a gfor
+        "holders:by_return",  # (val running (running-of …)) with :post (| Running None)
+        "annotated:one_annotation",  # held: "Running" = yield …
+    ],
+)
+def test_a_field_of_an_element_of_a_declared_sequence_reads_the_builder(held: str, program: str) -> None:
+    report = analyze_program(f"{held}.{program}")
+    assert unresolved(report) == [], program
+    assert "Handed" in names(report.effect_types), program
+
+
+@pytest.mark.parametrize(
+    "program",
+    [
+        "holders:untyped_elements",  # no type declared on the bind
+        "holders:outer_type_only",  # tuple: no element type
+        "annotated:two_annotations",  # two different annotations of one name
+    ],
+)
+def test_a_holder_with_no_element_type_stays_unresolved(held: str, program: str) -> None:
+    report = analyze_program(f"{held}.{program}")
+    assert unresolved(report) == [UNRESOLVED_FIELD], program
+    assert "Handed" not in names(report.effect_types), program
+
+
+def test_the_typed_bind_annotation_is_the_one_read_not_the_isinstance_check(held: str) -> None:
+    """The runtime expansion holds both ``running: "tuple[Running, ...]"`` and
+    ``assert isinstance(running, tuple)``: the annotation is the type read for the name."""
+    from doeff_effect_analyzer._chunk_build import _body_facts
+
+    holders = importlib.import_module(f"{held}.holders")
+    tree = pe.module_ast(holders)
+    (function,) = [
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "by_for"
+    ]
+    asserted = _body_facts(function).asserted
+    assert ast.literal_eval(asserted["running"]) == "tuple[Running, ...]"
+
+
+def test_a_changed_return_annotation_reads_the_caller_again(
+    cache_dir: Path, held: str, reads: Reads
+) -> None:
+    """The read of ``by_return`` took the return type of ``running-of`` from ``store.hy``: when only
+    that annotation changes, the read summary of ``by_return`` is not restored but read again."""
+
+    def check() -> Coverage:
+        holders = importlib.import_module(f"{held}.holders")
+        asked = CheckCoverage(holders.by_return, fold=FoldCarried(declared=True))
+        return run(effect_analysis(result_cache=True)(asked))
+
+    first = check()
+    assert first.unresolved == ()
+    assert "Handed" in gap_names(first)
+    reads.restart()
+    assert check() == first
+    assert reads["holders.by_return"] == 0  # the stored answer
+
+    store = STORE_HY.replace("{pkg}", held)
+    rewrite_for_the_next_run(held, "store", store.replace("(| Running None)", "(| Unbuilt None)"))
+    forget_answers(cache_dir)
+    reads.restart()
+    changed = check()
+    assert reads["holders.by_return"] >= 1
+    assert "Handed" not in gap_names(changed)
+    assert len(changed.unresolved) == 1
