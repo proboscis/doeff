@@ -2662,7 +2662,7 @@ def _declared_hint(expr: ast.expr, scope: "_Scope", seen: frozenset[str] = froze
         case ast.Subscript(value=holder, slice=ast.Constant(value=int() as index)) if not isinstance(
             index, bool
         ):
-            return _element_hint(_declared_hint(holder, scope, seen), index)
+            return _element_hint_at(_declared_hint(holder, scope, seen), index)
         case ast.ListComp(elt=ast.Name(id=kept), generators=[walk]) | ast.GeneratorExp(
             elt=ast.Name(id=kept), generators=[walk]
         ) if isinstance(walk.target, ast.Name) and walk.target.id == kept and not walk.is_async:
@@ -2674,18 +2674,26 @@ def _declared_hint(expr: ast.expr, scope: "_Scope", seen: frozenset[str] = froze
     return None
 
 
-def _element_hint(hint: Any, index: int | None = None) -> Any:
+def _element_hint(hint: Any) -> Any:
     """The type of an element of a sequence type ``hint`` (``tuple[T, ...]`` / ``list[T]`` /
-    ``Sequence[T]`` → ``T``; ``tuple[A, B]`` at ``index`` 1 → ``B``) — ``None`` when ``hint`` is not
-    a sequence type, or its elements are not all of one type and no index says which."""
+    ``Sequence[T]`` → ``T``) — ``None`` when ``hint`` is not a sequence type, or its elements are
+    not all of one type."""
     if typing.get_origin(hint) not in _SEQUENCE_ORIGINS:
         return None
     args = typing.get_args(hint)
     if len(args) == 2 and args[1] is Ellipsis:
         return args[0]
-    if typing.get_origin(hint) is tuple and index is not None:
-        return args[index] if -len(args) <= index < len(args) else None
     return args[0] if len(args) == 1 else None
+
+
+def _element_hint_at(hint: Any, index: int) -> Any:
+    """The type of the element at ``index`` of a sequence type ``hint``: a fixed-length tuple
+    (``tuple[A, B]`` at 1 → ``B``) answers by position, any other sequence type as ``_element_hint``."""
+    if typing.get_origin(hint) is tuple:
+        args = typing.get_args(hint)
+        if not (len(args) == 2 and args[1] is Ellipsis):
+            return args[index] if -len(args) <= index < len(args) else None
+    return _element_hint(hint)
 
 
 def _sequence_of(element: Any) -> Any:
