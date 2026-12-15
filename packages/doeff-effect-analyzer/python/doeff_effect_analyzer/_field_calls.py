@@ -156,8 +156,7 @@ def _field_expression(
 
 
 def _static_default(cls: type, attr: str, scope: _Scope) -> FieldValue | None:
-    """The default a dataclass declares for ``attr`` when it is the empty tuple (written as ``()``);
-    None for no default, a ``default_factory`` (a new value per construction) or any other default."""
+    """The empty-tuple default a dataclass declares for ``attr``, or None when it has any other default."""
     if not dataclasses.is_dataclass(cls):
         return None
     declared = {field.name: field.default for field in dataclasses.fields(cls)}
@@ -167,6 +166,7 @@ def _static_default(cls: type, attr: str, scope: _Scope) -> FieldValue | None:
 
 
 def _is_empty_tuple(value: object) -> bool:
+    """Whether a dataclass default is the empty tuple."""
     return isinstance(value, tuple) and len(value) == 0
 
 
