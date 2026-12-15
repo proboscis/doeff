@@ -215,10 +215,17 @@ fn in_population(rel: &str, decl: &BusinessFakes) -> bool {
 
 /// Judges all Hy files of the repo's production code (hits, and reasons for unreadable files).
 pub fn find(root: &Path, decl: &BusinessFakes) -> (Vec<WaitFinding>, Vec<String>) {
+    find_in(root, decl, None)
+}
+
+/// `find`, reading only the files under the named paths (`focus`; None = all). Each file is judged from its own contents alone, and a finding outside the named paths is dropped before
+/// reporting (main's project_results), so a named run (the commit hook) does not read every production Hy file of the repo.
+pub fn find_in(root: &Path, decl: &BusinessFakes, focus: Option<&[std::path::PathBuf]>) -> (Vec<WaitFinding>, Vec<String>) {
     let files: Vec<(String, std::path::PathBuf)> = hy_files::collect(root)
         .into_iter()
         .filter_map(|path| relative_path(root, &path).map(|rel| (rel, path)))
         .filter(|(rel, _)| in_population(rel, decl))
+        .filter(|(_, path)| focus.is_none_or(|only| only.iter().any(|p| path.starts_with(p))))
         .collect();
     let judged: Vec<Result<Vec<WaitFinding>, String>> = files
         .into_par_iter()
@@ -237,6 +244,25 @@ mod tests {
 
     fn details(source: &str) -> Vec<String> {
         judge("x.hy", source).iter().map(WaitFinding::detail).collect()
+    }
+
+    /// A named run (the commit hook) judges only the files under the named paths; a whole run judges all of them (each file is judged from its own contents alone).
+    #[test]
+    fn a_named_run_judges_only_the_files_under_the_named_paths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for rel in ["app/a/x.hy", "app/b/y.hy"] {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "(defk a [c left] (WatchChanges #(\"t\") c :timeout left))\n").unwrap();
+        }
+        let rels = |focus: Option<&[std::path::PathBuf]>| -> Vec<String> {
+            let (found, errors) = find_in(dir.path(), &BusinessFakes::default(), focus);
+            assert!(errors.is_empty(), "{:?}", errors);
+            found.into_iter().map(|f| f.rel).collect()
+        };
+        assert_eq!(rels(None), vec!["app/a/x.hy".to_string(), "app/b/y.hy".to_string()]);
+        assert_eq!(rels(Some(&[dir.path().join("app/a")])), vec!["app/a/x.hy".to_string()]);
+        assert_eq!(rels(Some(&[dir.path().join("app/a/x.hy")])), vec!["app/a/x.hy".to_string()]);
     }
 
     #[test]

@@ -58,3 +58,14 @@ pub fn count(label: &str, field: &str, value: usize) {
         eprintln!("doeff-linter-timing: {label} {field}={value}");
     }
 }
+
+/// If the instrument is enabled, prints one line to stderr: `doeff-linter-timing: mark <label> cpu_total=<seconds> wall_total=<seconds>` -- the process's cumulative CPU seconds and the wall seconds since the first mark, at this point (a boundary between stages, to see which stretch the named stages do not cover).
+pub fn mark(label: &str) {
+    if std::env::var_os(ENV).is_none() {
+        return;
+    }
+    static FIRST: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let wall = FIRST.get_or_init(Instant::now).elapsed().as_secs_f64();
+    let cpu = cpu_seconds().map_or_else(|| "?".to_string(), |seconds| format!("{seconds:.2}"));
+    eprintln!("doeff-linter-timing: mark {label} cpu_total={cpu} wall_total={wall:.3}");
+}

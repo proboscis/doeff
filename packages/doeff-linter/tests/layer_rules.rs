@@ -4628,6 +4628,48 @@ fn retired_rules_read_only_the_named_files() {
     assert_ne!(code, 0, "a new hit is an error");
 }
 
+/// Condition: DOEFF120 judges each file from its own contents, so a named run reads only the files under the named path (the commit hook does not read every Python and Hy file of the repo).
+/// Whether an unreadable file (not UTF-8) outside the named path appears in the reasons distinguishes the population of files read; a hit in the named file still appears.
+#[test]
+fn json_value_rule_reads_only_the_named_files() {
+    let decide = "(import doeff_hy.wire [JsonValue])\n(defk decide [#^ JsonValue payload] {:pre [] :post []}\n  \"Receives a JsonValue and decides\"\n  (get payload \"k\"))\n";
+    let dir = json_value_repo(&[("app/billing/core/decide.hy", decide)], "");
+    std::fs::write(dir.path().join("app/billing/core/broken.py"), [0xffu8, 0xfe, b'\n']).unwrap();
+    let (_, whole_out, whole_err) = run(dir.path(), &["--no-log"], None);
+    assert!(whole_err.contains("app/billing/core/broken.py: cannot read"), "a whole run reads every candidate file: {}\n{}", whole_err, whole_out);
+    let (code, named_out, named_err) = run(dir.path(), &["--no-log", "app/billing/core/decide.hy"], None);
+    assert!(!named_err.contains("broken.py"), "a named run reads only the named file: {}", named_err);
+    assert!(named_out.contains("DOEFF120") && named_out.contains("decide.hy"), "a hit in the named file appears: {}\n{}", named_out, named_err);
+    assert_ne!(code, 0, "a hit is an error");
+}
+
+/// Condition: the unreadable-file notice (DOEFF128) of a named run (the commit hook) reads and parses only the files under the named path, not every Hy file of the repo.
+/// The count of files read is printed by the timing instrument (`DOEFF_LINTER_TIMING`); the notice of a whole run still covers every file.
+#[test]
+fn the_unreadable_file_notice_of_a_named_run_reads_only_the_named_files() {
+    let files = [
+        ("app/core/broken.hy", "(val MODULE-TAGS {:context \"c\" :role \"judgment\"})\n(defk f [x]\n  (print \"no end)\n"),
+        ("app/core/fine.hy", "(val MODULE-TAGS {:context \"c\" :role \"judgment\"})\n(defk g [xs] (print f\"{(.join \"; \" xs)}\"))\n"),
+    ];
+    let dir = repo(&files, "");
+    let timing_lines = |args: &[&str]| -> (i32, String, String) {
+        let output = Command::new(env!("CARGO_BIN_EXE_doeff-linter"))
+            .args(args)
+            .current_dir(dir.path())
+            .env("DOEFF_LINTER_TIMING", "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (output.status.code().unwrap_or(-1), String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+    let (_, whole_out, whole_err) = timing_lines(&["--output-format", "editor-json", "--no-log"]);
+    assert!(whole_err.contains("doeff-linter-timing: unreadable-findings files=2"), "a whole run reads every Hy file: {}", whole_err);
+    assert!(whole_out.contains("app/core/broken.hy::DOEFF128"), "{}", whole_out);
+    let (_, named_out, named_err) = timing_lines(&["--output-format", "editor-json", "--no-log", "app/core/fine.hy"]);
+    assert!(named_err.contains("doeff-linter-timing: unreadable-findings files=1"), "a named run reads only the named file: {}", named_err);
+    assert!(!named_out.contains("broken.hy"), "the notice of a file outside the named path is not reported: {}", named_out);
+}
+
 /// Misreads of a declaration (an unreadable regular expression, a backslash in an ordinary string, no :files, a word outside :in) become config errors with a position.
 #[test]
 fn retired_declaration_misreadings_are_config_errors() {

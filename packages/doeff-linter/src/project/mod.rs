@@ -195,6 +195,7 @@ pub fn run(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<ProjectRu
 
 /// Runs the layer rules (how to treat the semantic rules can be chosen — the default `run` only reads the cache).
 pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<ProjectRule>, target: Target, semantic_mode: &semantic::SemanticMode) -> ProjectReport {
+    crate::timing::mark("run-with-start");
     let semantic_files: Vec<(LayerFile, Option<String>)>;
     let plain_files: Vec<(SourceFile, Option<String>)>;
     // hy-index files (with evidence of raw side effects) — DOEFF119, and DOEFF204, which asks only about classes DOEFF119 emits nothing for, read the same thing.
@@ -211,6 +212,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
         }
         _ => spelled_callers::SpelledCallers::new(root, enabled),
     };
+    crate::timing::mark("before-registry");
     let mut registry = crate::timing::timed("registry", || Registry::load(root, &settings.registry.dirs, &settings.registry.files));
     if !settings.registry.config_files.is_empty() {
         let base = settings.config_dir.clone().unwrap_or_else(|| root.to_path_buf());
@@ -235,7 +237,8 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
     };
     let widened: BTreeSet<ProjectRule> = judged_rules.union(&lent).copied().collect();
     let enabled = &widened;
-    let raw = raw_settings(root, settings, &mut report.errors);
+    crate::timing::mark("before-raw-settings");
+    let raw = crate::timing::timed("raw-settings", || raw_settings(root, settings, &mut report.errors));
     let mut semantic_probes: Vec<SemanticProbe> = Vec::new();
     let wants_raw = enabled.contains(&ProjectRule::RawSideEffectDirect)
         || enabled.contains(&ProjectRule::RawSideEffectVia)
@@ -248,8 +251,15 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
         Target::Whole { .. } => None,
         Target::Single { path, source } => Some((path.clone(), source.to_string())),
     };
+    crate::timing::mark("before-target-match");
+    // The named paths of a whole run (None = everything; a single-file run has none) — kept for the unreadable-file notice at the end.
+    let named: Option<&[PathBuf]> = match &target {
+        Target::Whole { focus } => *focus,
+        Target::Single { .. } => None,
+    };
     match target {
         Target::Whole { focus } => {
+            crate::timing::mark("whole-start");
             if let Some(architecture) = &settings.architecture {
                 let (found, errors) = crate::timing::timed("retired", || judge_retired_files(root, architecture, enabled, &raw.catalog, focus));
                 drafts.extend(found);
@@ -497,12 +507,13 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                     }
                 }
             }
-            let layer_files = settings.layers.as_ref().map(|layers| collect_layer_files(root, layers)).unwrap_or_default();
+            crate::timing::mark("before-collect");
+            let layer_files = crate::timing::timed("collect-layer-files", || settings.layers.as_ref().map(|layers| collect_layer_files(root, layers)).unwrap_or_default());
             let world_place_files: Vec<(String, SourceFile)> = match (&settings.architecture, &settings.layers) {
                 (Some(architecture), Some(layers))
                     if enabled.contains(&ProjectRule::WorldHandlerMisplaced) && !architecture.world_handler_places.is_empty() =>
                 {
-                    collect_world_handler_place_files(root, architecture, layers)
+                    crate::timing::timed("collect-world-place-files", || collect_world_handler_place_files(root, architecture, layers))
                 }
                 _ => Vec::new(),
             };
@@ -511,7 +522,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
             // definition (about 31,000 definitions in agora-controllers) next to the whole-repo index, and a five-file run went past 4 GiB.
             semantic_files = layer_files.iter().filter(|f| in_scope(&f.file.path, focus)).map(|f| (f.clone(), None)).collect();
             let wants_plain = settings.semantic.as_ref().is_some_and(|s| s.plain_callable.is_some() || s.class_role.is_some() || s.mixed_concerns.is_some());
-            plain_files = match (&settings.definitions, wants_plain) {
+            plain_files = crate::timing::timed("collect-plain-files", || match (&settings.definitions, wants_plain) {
                 (Some(definitions), true) => hy_files::collect(root)
                     .into_iter()
                     .filter(|path| in_scope(path, focus))
@@ -521,20 +532,22 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                     })
                     .collect(),
                 _ => Vec::new(),
-            };
+            });
             // In a named run, when every enabled rule is decided by one file, read only the named files (file_local_scope).
             let scope = file_local_scope(focus, enabled);
-            let env_files: Vec<SourceFile> = settings
+            let env_files: Vec<SourceFile> = crate::timing::timed("collect-env-files", || settings
                 .environment
                 .as_ref()
                 .map(|env| collect_environment_files(root, env))
-                .unwrap_or_default()
+                .unwrap_or_default())
                 .into_iter()
                 .filter(|file| in_scope(&file.path, scope))
                 .collect();
+            crate::timing::mark("before-hy-index");
             indexes = crate::timing::timed("hy-index", || whole_hy_index(root, settings, enabled, &raw, &layer_files, &world_place_files, &env_files, wants_raw, scope));
             let hy = &indexes;
             let effect_world = crate::timing::timed("effect-world", || effect_world_for(root, settings, enabled, None));
+            crate::timing::mark("before-layers");
             if let Some(layers) = &settings.layers {
                 let index = SiteIndex::whole(layer_files.iter().map(|f| (f.module.clone(), f.site.clone())));
                 let judged: Vec<LayerJudgement> = crate::timing::timed("layer-judge", || layer_files
@@ -588,9 +601,10 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                         }
                     }
                 }
+                crate::timing::mark("before-arch-in-layers");
                 if let Some(architecture) = &settings.architecture {
                     if enabled.contains(&ProjectRule::UnusedDependency) {
-                        drafts.extend(judge_unused_dependencies(root, architecture, &crossings));
+                        drafts.extend(crate::timing::timed("unused-dependencies", || judge_unused_dependencies(root, architecture, &crossings)));
                     }
                     if enabled.contains(&ProjectRule::WorldHandlerMisplaced) && !architecture.world_handlers.is_empty() {
                         drafts.extend(crate::timing::timed("world-handler-places", || {
@@ -598,7 +612,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                         }));
                     }
                     if enabled.contains(&ProjectRule::TestKindMismatch) && !architecture.world_handlers.is_empty() {
-                        let (found, errors) = judge_test_kinds(root, architecture, hy, &raw.catalog);
+                        let (found, errors) = crate::timing::timed("test-kinds", || judge_test_kinds(root, architecture, hy, &raw.catalog));
                         drafts.extend(found);
                         report.errors.extend(errors);
                     }
@@ -634,19 +648,19 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                         }
                     }
                     if enabled.contains(&ProjectRule::ServiceUntestedOnSim) {
-                        drafts.extend(judge_untested_services(root, architecture, hy).into_iter().map(|d| Draft { path: root.join(&d.rel), ..d }));
+                        drafts.extend(crate::timing::timed("untested-services", || judge_untested_services(root, architecture, hy)).into_iter().map(|d| Draft { path: root.join(&d.rel), ..d }));
                     }
                     if enabled.contains(&ProjectRule::ServiceInvariantsMissing) {
-                        drafts.extend(judge_service_invariants(root, architecture, hy));
+                        drafts.extend(crate::timing::timed("service-invariants", || judge_service_invariants(root, architecture, hy)));
                     }
                     if enabled.contains(&ProjectRule::ServiceSystemMissing) {
-                        drafts.extend(judge_service_systems(root, architecture, hy));
+                        drafts.extend(crate::timing::timed("service-systems", || judge_service_systems(root, architecture, hy)));
                     }
                     if enabled.contains(&ProjectRule::SystemAccessUnwritten) {
-                        drafts.extend(judge_system_access(root, architecture, hy));
+                        drafts.extend(crate::timing::timed("system-access", || judge_system_access(root, architecture, hy)));
                     }
                     if let Some(decl) = architecture.business_fakes.as_ref().filter(|_| enabled.contains(&ProjectRule::RecordChangeWakesJob)) {
-                        let (found, problems) = crate::timing::timed("record-waits", || judge_record_waits(root, decl));
+                        let (found, problems) = crate::timing::timed("record-waits", || judge_record_waits(root, decl, focus));
                         drafts.extend(found);
                         report.errors.extend(problems);
                     }
@@ -660,7 +674,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                         drafts.extend(crate::timing::timed("unplaced-world", || judge_unplaced_world(root, architecture, raw, &placed, hy, enabled)));
                     }
                     if let Some(forms) = architecture.test_forms.as_ref().filter(|_| enabled.contains(&ProjectRule::TestFormNotDeftest)) {
-                        drafts.extend(test_forms::find(root, forms).into_iter().map(|found| {
+                        drafts.extend(crate::timing::timed("test-forms", || test_forms::find(root, forms)).into_iter().map(|found| {
                             let start = Position { line: found.line, character: 0 };
                             Draft {
                                 rule: ProjectRule::TestFormNotDeftest,
@@ -676,7 +690,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                         }));
                     }
                     if !architecture.single_point_vocabulary.is_empty() && enabled.contains(&ProjectRule::VocabularyOutsideSinglePoint) {
-                        drafts.extend(single_point_vocabulary::find(root, &architecture.single_point_vocabulary, focus).into_iter().map(|hit| {
+                        drafts.extend(crate::timing::timed("single-point-vocabulary", || single_point_vocabulary::find(root, &architecture.single_point_vocabulary, focus)).into_iter().map(|hit| {
                             let start = Position { line: hit.line, character: 0 };
                             Draft {
                                 rule: ProjectRule::VocabularyOutsideSinglePoint,
@@ -693,9 +707,10 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                     }
                 }
             }
+            crate::timing::mark("before-places");
             if let (Some(architecture), Some(layers)) = (&settings.architecture, &settings.layers) {
                 if enabled.contains(&ProjectRule::UndeclaredPlace) || enabled.contains(&ProjectRule::UndeclaredDirectory) {
-                    let files = collect_architecture_files(root, architecture, layers);
+                    let files = crate::timing::timed("collect-architecture-files", || collect_architecture_files(root, architecture, layers));
                     drafts.extend(crate::timing::timed("places", || judge_places(root, architecture, layers, &files, enabled, PlaceScope::Whole, None)));
                 }
             }
@@ -706,7 +721,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                     let program_params = crate::timing::timed("program-params", || program_params_for(root, enabled, &defks));
                     let program_fields = crate::timing::timed("program-fields", || program_fields_for(root, enabled));
                     // The range walked (under the root plus the settings' include — also test dirs outside the root).
-                    let files: Vec<SourceFile> = hy_files::walked(root, &settings.include)
+                    let files: Vec<SourceFile> = crate::timing::timed("walk-definition-files", || hy_files::walked(root, &settings.include)
                         .into_iter()
                         .filter_map(|(rel, path)| {
                             is_bare_call_file(&rel, definitions)
@@ -715,7 +730,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                         // If something is named, judge only the files under it — the judgment is decided by one file (and the whole-repo tables), and the output is narrowed by the named path
                         // (the same predicate as main's project_results). Judging everything used 2.4 seconds of CPU in a one-file commit hook.
                         .filter(|file| focus.is_none_or(|only| only.iter().any(|p| file.path.starts_with(p))))
-                        .collect();
+                        .collect());
                     let judged: Vec<Result<Vec<Draft>, String>> = crate::timing::timed("definitions-judge", || files
                         .par_iter()
                         .map(|file| {
@@ -750,16 +765,24 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                     }
                 }
             }
+            crate::timing::mark("before-json");
             if let Some(architecture) = &settings.architecture {
                 if enabled.contains(&ProjectRule::JsonValueOutsideWire) {
-                    let judged: Vec<Result<Option<Draft>, String>> = collect_json_value_files(root)
+                    // Each file is judged from its own contents and the settings alone, and a finding outside the named paths is dropped before reporting (main's project_results),
+                    // so a named run (the commit hook) reads only the named files instead of every Python and Hy file of the repo (about 3 CPU seconds in agora-controllers).
+                    let json_files: Vec<SourceFile> = crate::timing::timed("json-value-files", || collect_json_value_files(root))
+                        .into_iter()
+                        .filter(|file| in_scope(&file.path, focus))
+                        .collect();
+                    crate::timing::count("json-value-files", "judged", json_files.len());
+                    let judged: Vec<Result<Option<Draft>, String>> = crate::timing::timed("json-value-judge", || json_files
                         .par_iter()
                         .map(|file| {
                             std::fs::read_to_string(&file.path)
                                 .map(|source| judge_json_value(file, &source, architecture, settings.layers.as_ref()))
                                 .map_err(|error| format!("{}: cannot read: {}", file.rel, error))
                         })
-                        .collect();
+                        .collect());
                     for result in judged {
                         match result {
                             Ok(found) => drafts.extend(found),
@@ -785,6 +808,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                     }
                 }
             }
+            crate::timing::mark("before-env");
             if let Some(env) = &settings.environment {
                 if enabled.contains(&ProjectRule::EnvironmentName) {
                     for file in &env_files {
@@ -795,6 +819,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                     }
                 }
             }
+            crate::timing::mark("before-sleep");
             if let Some(places) = settings.program_sleep.as_ref().filter(|_| enabled.contains(&ProjectRule::ProgramSleepsOnWallClock)) {
                 let walk = SleepWalk { root, include: &settings.include, focus, label: "program-sleep" };
                 for result in walk.judge(|rel| is_program_sleep_file(rel, places), judge_program_sleep) {
@@ -1059,6 +1084,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
     }
     // Cleanup of the index (the whole repo's Hy, hundreds of MB) is done in another thread — it does not make the end of the run wait (0.07 seconds in a one-file commit hook).
     // If the process ends first, the OS takes care of the cleanup.
+    crate::timing::mark("before-drop-index");
     crate::timing::timed("drop-index", || {
         std::thread::spawn(move || drop(indexes));
     });
@@ -1068,6 +1094,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
     }
     // The hits of the rules that were named and applied (lent) were used only for the judgment of 166 — findings of rules not in enable are not reported.
     drafts.retain(|draft| !lent.contains(&draft.rule));
+    crate::timing::mark("before-labels");
     let labels = crate::timing::timed("labels", || judged_labels(root, settings, &mut report.errors));
     let (findings, dropped) = crate::timing::timed("finish", || finish(drafts, settings, &registry, &labels.false_positives));
     report.findings = findings;
@@ -1076,7 +1103,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
         summary.labeled = labeled_summary(settings, &labels, &semantic_probes);
     }
     // Unreadable Hy files are reported regardless of the list of enabled rules (a missing violation is not silently hidden — DOEFF128).
-    report.findings.extend(unreadable_findings(root, settings, &unreadable_target));
+    report.findings.extend(crate::timing::timed("unreadable-findings", || unreadable_findings(root, settings, &unreadable_target, named)));
     report.judged = judged_rules;
     report.judged.insert(ProjectRule::UnreadableFile);
     report
@@ -4407,8 +4434,8 @@ fn judge_system_access(root: &Path, architecture: &architecture::Architecture, h
 
 /// DOEFF208: turns the places where production code wakes a job by waiting on a record change into drafts at the call head's position (key detail = definition name::head spelling), and
 /// the reasons for unreadable files.
-fn judge_record_waits(root: &Path, decl: &architecture::BusinessFakes) -> (Vec<Draft>, Vec<String>) {
-    let (found, problems) = record_waits::find(root, decl);
+fn judge_record_waits(root: &Path, decl: &architecture::BusinessFakes, focus: Option<&[PathBuf]>) -> (Vec<Draft>, Vec<String>) {
+    let (found, problems) = record_waits::find_in(root, decl, focus);
     let drafts = found
         .into_iter()
         .map(|found| {
@@ -5522,7 +5549,7 @@ fn failure_types_for(root: &Path, enabled: &BTreeSet<ProjectRule>, reading: &lay
 }
 
 /// Turns unreadable Hy files into DOEFF128 violations (whole = read the Hy files that rules read, one after another; single file = only the pre-save contents).
-fn unreadable_findings(root: &Path, settings: &ProjectSettings, single: &Option<(PathBuf, String)>) -> Vec<Finding> {
+fn unreadable_findings(root: &Path, settings: &ProjectSettings, single: &Option<(PathBuf, String)>, named: Option<&[PathBuf]>) -> Vec<Finding> {
     match single {
         Some((path, source)) => {
             let is_hy = language_of(path) == Some(Language::Hy);
@@ -5533,14 +5560,19 @@ fn unreadable_findings(root: &Path, settings: &ProjectSettings, single: &Option<
                 Vec::new()
             }
         }
-        // Files in the walked range (under the root, and the settings' include) — the same list as the population of the definition rules.
-        None => hy_files::walked(root, &settings.include)
-            .par_iter()
-            .filter_map(|(rel, path)| {
-                let source = std::fs::read_to_string(path).ok()?;
-                is_judged_file(rel, &source, settings).then(|| unreadable::finding(rel, path, &source)).flatten()
-            })
-            .collect(),
+        // Files in the walked range (under the root, and the settings' include) — the same list as the population of the definition rules. Each file is judged from its own contents alone, and a
+        // finding outside the named paths is dropped before reporting (main's project_results), so a named run (the commit hook) reads and parses only the named files instead of every Hy file of the repo.
+        None => {
+            let walked: Vec<(String, PathBuf)> = hy_files::walked(root, &settings.include).into_iter().filter(|(_, path)| in_scope(path, named)).collect();
+            crate::timing::count("unreadable-findings", "files", walked.len());
+            walked
+                .par_iter()
+                .filter_map(|(rel, path)| {
+                    let source = std::fs::read_to_string(path).ok()?;
+                    is_judged_file(rel, &source, settings).then(|| unreadable::finding(rel, path, &source)).flatten()
+                })
+                .collect()
+        }
     }
 }
 
