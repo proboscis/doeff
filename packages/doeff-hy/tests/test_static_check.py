@@ -159,8 +159,9 @@ def test_static_view_does_not_leak_into_the_runtime_expansion() -> None:
     # Do not look up the builtin type by name (it broke on a caller's parameter named type - cleanup after L562)
     # The bind in a defk body looks up the name _doeff_outcomes that defk places in the module's globals (no __import__
     # per bind - #844 option a).
+    # The typed bind keeps its declared type as a local annotation (a static reader of the runtime expansion reads it).
     assert re.search(
-        r"y = (?P<b>_hy_gensym_bound_\d+)\.value if \((?P=b) := "
+        r"y: 'int' = (?P<b>_hy_gensym_bound_\d+)\.value if \((?P=b) := "
         r"_doeff_outcomes\.open_bind\(g\(x\)\)\)\.__class__ is _doeff_outcomes\.Pure "
         r"else \(yield (?P=b)\)",
         runtime,
