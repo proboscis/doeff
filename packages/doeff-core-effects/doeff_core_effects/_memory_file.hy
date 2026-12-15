@@ -33,6 +33,7 @@
 (import contextlib [AbstractContextManager])
 (import dataclasses [dataclass])  ; named by the expansion of defrecord
 (import dataclasses [replace :as with-fields])
+(import doeff.program [ProgramHandler])
 (import doeff_core_effects._scheduler [CreatePromise CompletePromise CreateExternalPromise ExternalPromise TaskPriority Wait])
 (import doeff_core_effects._file_effects [PathKind FileFailed PathStat DirEntry EntryStat LockHeld LockBusy MemoryFile MemoryLink MemoryFiles ReadMemoryFiles
                                          StatPath MakeSymlink Appended AppendBytes TruncateFile SyncDirectory
@@ -726,11 +727,14 @@
 (val FileStoreSource (| MemoryFiles MemoryFileStore))
 
 
-(deff memory-file-handler [initial]  ; cannot be a defk: it builds the responder the caller installs (choosing it is not an effect)
-  {:pre [(: initial FileStoreSource)] :post [(: % Callable)] :tags {:context "file" :role "foundation"}}
+;; A factory that returns a handler (its return type is annotated like http-production-handler's and run-apart-scheduled's:
+;; ProgramHandler is a Protocol, which a deff :post contract cannot check with isinstance at run time).
+(defn #^ ProgramHandler memory-file-handler [#^ FileStoreSource initial]  ; cannot be a defk: it builds the responder the caller installs (choosing it is not an effect)
   "To build the mock responder that answers the file system effects from the memory store initial (a FileStoreSource), whose current contents ReadMemoryFiles reads."
   ;; Reason it stays an argument: the initial contents are a value that differs per scenario (not configuration but the mock world itself), and the shared store
   ;; is the place several threads' handlers answer from (a resource the caller makes once).
+  (assert (isinstance initial FileStoreSource)
+          (+ "memory-file-handler: pre-condition type error: `initial` expected FileStoreSource, got " (. (type initial) __name__)))
   (if (isinstance initial MemoryFileStore)
       (shared-file-handler initial)
       (local-file-handler initial)))

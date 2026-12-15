@@ -148,3 +148,9 @@
   (assert (= (sorted (gfor f (. (on shared (ReadMemoryFiles)) files) f.path)) expected))
   (for [path expected]
     (assert (= (on shared (ReadText path)) path))))
+
+
+(defn #^ None test-memory-file-handler-rejects-non-source []
+  ;; Runtime precondition on FileStoreSource is preserved after changing memory-file-handler's return type annotation.
+  (with [(pytest.raises AssertionError :match "expected FileStoreSource")]
+    (memory-file-handler "not-a-source")))

@@ -105,3 +105,25 @@ def test_every_public_hy_module_has_a_generated_stub() -> None:
         if not source.name.startswith("_") and not generated(source.with_suffix(".pyi"))
     ]
     assert stubless == []
+
+
+@needs_pyright
+def test_memory_file_handler_works_in_with_handlers_under_pyright_strict(
+    tmp_path: Path,
+) -> None:
+    """memory-file-handler returns ProgramHandler so with_handlers yields 0 strict errors."""
+    probe = "\n".join([
+        "(import doeff [Program with_handlers])",
+        "(import doeff_core_effects [FileFailed MemoryFiles ProcessScript ReadText"
+        " memory-file-handler scripted-process-handler state])",
+        "",
+        "(defn #^ (get Program (| str FileFailed)) read-it",
+        "  [#^ MemoryFiles files #^ ProcessScript script]",
+        "  (with_handlers",
+        "    [(state) (memory-file-handler files) (scripted-process-handler script)]",
+        '    (ReadText "/x")))',
+        "",
+    ])
+    (tmp_path / "probe.hy").write_text(probe, encoding="utf-8")
+    errors = _errors(tmp_path)
+    assert errors == [], errors
