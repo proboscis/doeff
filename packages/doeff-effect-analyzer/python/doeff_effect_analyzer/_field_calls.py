@@ -160,10 +160,14 @@ def _static_default(cls: type, attr: str, scope: _Scope) -> FieldValue | None:
     None for no default, a ``default_factory`` (a new value per construction) or any other default."""
     if not dataclasses.is_dataclass(cls):
         return None
-    for declared in dataclasses.fields(cls):
-        if declared.name == attr and declared.default == () and isinstance(declared.default, tuple):
-            return FieldValue(ast.Tuple(elts=[], ctx=ast.Load()), scope)
+    declared = {field.name: field.default for field in dataclasses.fields(cls)}
+    if attr in declared and _is_empty_tuple(declared[attr]):
+        return FieldValue(ast.Tuple(elts=[], ctx=ast.Load()), scope)
     return None
+
+
+def _is_empty_tuple(value: object) -> bool:
+    return isinstance(value, tuple) and len(value) == 0
 
 
 def _applied(held: _Held, call: ast.Call, scope: _Scope) -> FieldCall:
