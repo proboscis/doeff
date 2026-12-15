@@ -39,9 +39,9 @@ enum Carrier {
     Unknown,
 }
 
-/// One line of the tree after the change that names a moved module together with a name the change removed from it.
+/// A line of the tree after the change that names a moved module, with where it is and what it says.
 #[derive(Serialize, Debug, PartialEq, Eq)]
-struct Mention {
+struct MentionLine {
     path: String,
     line: usize,
     #[serde(flatten)]
@@ -49,10 +49,20 @@ struct Mention {
     /// The module's path that is named.
     module: String,
     text: String,
-    /// For a line kept only because a removed name stands within a few lines of it (a file that is neither Hy nor Python): the lines (1-based) of that window that hold a removed name.
-    /// Empty when the line holds one itself. A reader of the evidence tells a line that names the module on its own from one that was drawn in by a neighbour with these.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    near: Vec<usize>,
+}
+
+/// One line of the tree after the change that names a moved module, either together with a name the change removed from it (Direct) or only because a removed name stands within a few
+/// lines of it in a file that is neither Hy nor Python (Nearby, with the lines of that window that hold a removed name — a reader of the evidence tells the two apart by the variant).
+#[derive(Serialize, Debug, PartialEq, Eq)]
+#[serde(untagged)]
+enum Mention {
+    Direct(MentionLine),
+    Nearby {
+        #[serde(flatten)]
+        line: MentionLine,
+        /// The lines (1-based) of the window that hold a removed name.
+        near: Vec<usize>,
+    },
 }
 
 /// A place in the tree after the change that still reads a removed name from its module (or the module as a whole).
@@ -597,8 +607,9 @@ struct Looking {
 /// A line of the tree (by its place in the lines) that names a module with a removed name, with the kind of file it is in.
 enum NamedLine {
     Hy(usize),
-    /// The place of the line and, when a neighbour drew it in, the lines of that neighbour's window that hold a removed name.
-    Other(usize, Vec<usize>),
+    Other(usize),
+    /// Kept only because a removed name stands within a few lines of it: the place of the line and the lines of that window that hold a removed name.
+    Nearby { at: usize, near: Vec<usize> },
 }
 
 /// What the lines said of a module so far.
@@ -639,7 +650,7 @@ impl Reading<'_> {
             }
             HitFile::Python => {
                 if named {
-                    self.found.named.push(NamedLine::Other(at, Vec::new()));
+                    self.found.named.push(NamedLine::Other(at));
                 }
                 if seen.needle && !self.found.python.contains(hit.path.as_str()) && self.looking.dotted.iter().any(|needle| hit.text.contains(needle.as_str())) {
                     self.found.python.insert(hit.path.clone());
@@ -647,11 +658,11 @@ impl Reading<'_> {
             }
             HitFile::Other => {
                 if named {
-                    self.found.named.push(NamedLine::Other(at, Vec::new()));
+                    self.found.named.push(NamedLine::Other(at));
                 } else if seen.needle {
                     let near = self.lost.names_nearby(hit, &self.looking.words, texts);
                     if !near.is_empty() {
-                        self.found.named.push(NamedLine::Other(at, near));
+                        self.found.named.push(NamedLine::Nearby { at, near });
                     }
                 }
             }
@@ -662,7 +673,7 @@ impl Reading<'_> {
     fn hy_files<'h>(&'h self, hits: &'h [GrepHit]) -> impl Iterator<Item = &'h str> {
         let named = self.found.named.iter().filter_map(|line| match line {
             NamedLine::Hy(at) => Some(hits[*at].path.as_str()),
-            NamedLine::Other(..) => None,
+            NamedLine::Other(_) | NamedLine::Nearby { .. } => None,
         });
         self.found.hy.iter().map(String::as_str).chain(named)
     }
@@ -671,16 +682,21 @@ impl Reading<'_> {
     /// with what carries it.
     fn mention(&mut self, hits: &[GrepHit], files: &mut HyFiles) {
         for line in std::mem::take(&mut self.found.named) {
-            let (at, near) = match &line {
-                NamedLine::Hy(at) => (*at, Vec::new()),
-                NamedLine::Other(at, near) => (*at, near.clone()),
+            let (at, near, is_hy) = match line {
+                NamedLine::Hy(at) => (at, None, true),
+                NamedLine::Other(at) => (at, None, false),
+                NamedLine::Nearby { at, near } => (at, Some(near), false),
             };
             let hit = &hits[at];
-            if matches!(line, NamedLine::Hy(_)) && files.get(&hit.path).holds_line_in_binding_form(hit.line) {
+            if is_hy && files.get(&hit.path).holds_line_in_binding_form(hit.line) {
                 continue;
             }
             let carrier = classify(hit, files, &self.looking.needles);
-            self.found.mentions.push(Mention { path: hit.path.clone(), line: hit.line, carrier, module: self.lost.module.rel.clone(), text: hit.text.trim().chars().take(160).collect(), near });
+            let site = MentionLine { path: hit.path.clone(), line: hit.line, carrier, module: self.lost.module.rel.clone(), text: hit.text.trim().chars().take(160).collect() };
+            self.found.mentions.push(match near {
+                None => Mention::Direct(site),
+                Some(near) => Mention::Nearby { line: site, near },
+            });
         }
     }
 
