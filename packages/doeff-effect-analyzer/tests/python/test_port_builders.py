@@ -20,7 +20,6 @@ the table of the nearest pyproject.toml above the target's module that has one. 
 builder's file are in the key of both caches (the result cache and the read summaries).
 """
 
-import ast
 import importlib
 import shutil
 import sys
@@ -870,16 +869,11 @@ def test_a_holder_with_no_element_type_stays_unresolved(held: str, program: str)
 
 def test_the_typed_bind_annotation_is_the_one_read_not_the_isinstance_check(held: str) -> None:
     """The runtime expansion holds both ``running: "tuple[Running, ...]"`` and
-    ``assert isinstance(running, tuple)``: the annotation is the type read for the name."""
-    from doeff_effect_analyzer._chunk_build import _body_facts
-
-    holders = importlib.import_module(f"{held}.holders")
-    tree = pe.module_ast(holders)
-    (function,) = [
-        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "by_for"
-    ]
-    asserted = _body_facts(function).asserted
-    assert ast.literal_eval(asserted["running"]) == "tuple[Running, ...]"
+    ``assert isinstance(running, tuple)``: the annotation is the type read for the name, so the
+    element type is followed to the builder and nothing is left unresolved."""
+    report = analyze_program(f"{held}.holders:by_for")
+    assert unresolved(report) == []
+    assert "Handed" in names(report.effect_types)
 
 
 def test_a_changed_return_annotation_reads_the_caller_again(

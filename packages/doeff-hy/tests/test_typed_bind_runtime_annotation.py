@@ -19,7 +19,6 @@ import pytest
 import doeff_hy  # noqa: F401 - registers the Hy import hook
 from doeff import run
 from doeff_core_effects import reader
-from doeff_hy._type_forms import runtime_type_form
 
 _HEAD = """
 (require doeff-hy.macros *)
@@ -125,9 +124,12 @@ def test_no_annotation_without_a_type_source_or_a_symbol_name(tree: ast.Module, 
     assert _annotations(fn) == {}
 
 
-def test_runtime_type_form_contract_is_unchanged() -> None:
-    (form,) = hy.read_many("(of tuple str)")
-    assert str(runtime_type_form(form)) == "tuple"
+def test_runtime_type_form_contract_is_unchanged(mod: ModuleType) -> None:
+    # `(of tuple str)` is checked at run time by its outer type only: a tuple of any elements
+    # passes, a non-tuple is refused.
+    assert run(reader(env={"k": (1, 2)})(mod.typed_element())) == (1, 2)
+    with pytest.raises(Exception, match="expected tuple, got str"):
+        run(reader(env={"k": "s"})(mod.typed_element()))
 
 
 def test_runtime_answers_are_unchanged(mod: ModuleType) -> None:
