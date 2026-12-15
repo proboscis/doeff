@@ -238,7 +238,7 @@ pub struct ModuleIr {
     pub meso: MesoFacts,
 }
 
-/// One Hy effect declaration (`defeffect` or `defclass` on `EffectBase`) with the `:answer` types it joins or declares, plus the types of its input fields.
+/// One Hy effect declaration (`defeffect` or `defclass` on `EffectBase`) with the `:answer` types it joins or declares, along with the types of its input fields.
 ///
 /// `answer` holds the same-module types joined to it in k_mod (empty for `defclass`); `declared` holds every `:answer` type named (sorted, less `:absent` / `:failure` members);
 /// `inputs` holds every type the input fields `(: name T)` name (sorted — empty when the effect has no input field; None when a field is not written that way, and for `defclass`).
