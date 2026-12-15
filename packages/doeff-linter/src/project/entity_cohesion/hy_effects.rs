@@ -39,7 +39,7 @@ const FIELDS_KEY: &str = ":fields";
 /// The head of one input field `(: name T)`.
 const FIELD_HEAD: &str = ":";
 
-/// One effect's `:answer` with `:absent`/`:failure` type names extracted from its definition.
+/// One effect's `:answer` and `:fields` types: its `:answer` with the `:absent`/`:failure` type names, and the types of its input fields, extracted from its definition.
 pub(super) struct EffectSite {
     name: String,
     answer: BTreeSet<String>,
@@ -48,7 +48,7 @@ pub(super) struct EffectSite {
     inputs: Option<BTreeSet<String>>,
 }
 
-/// One effect's computed `:answer` sets (its joined types and declared types).
+/// One effect's computed type sets: its joined and declared `:answer` types and the input types of its `:fields` (less the words that name no type).
 pub(super) struct EffectJoin {
     name: String,
     joined: BTreeSet<String>,
@@ -155,7 +155,7 @@ fn shared_answers(listed: BTreeMap<String, usize>, base: &BTreeMap<String, usize
         .collect()
 }
 
-/// Computes the joined and declared `:answer` type sets for each effect in `sites`.
+/// Computes the joined and declared `:answer` type sets and the input type set (the `:fields` types less the words that name no type) for each effect in `sites`.
 pub(super) fn effect_joins(sites: &[EffectSite], failures: &BTreeSet<String>, base: &BTreeMap<String, usize>) -> Vec<EffectJoin> {
     let shared = shared_answers(listing(sites), base);
     sites
@@ -187,7 +187,7 @@ pub(super) fn join_effects(defs: &mut [Def], joins: &[EffectJoin]) {
     }
 }
 
-/// Builds `EffectDecl` records for defined effects in `defs` with their joined and declared `:answer` types.
+/// Builds `EffectDecl` records for defined effects in `defs` with their joined and declared `:answer` types and their input types.
 pub(super) fn effect_decls(defs: &[Def], joins: &[EffectJoin]) -> Vec<EffectDecl> {
     let types: BTreeSet<&str> = defs.iter().filter(|d| is_type_def(d)).map(|d| d.name.as_str()).collect();
     joins
