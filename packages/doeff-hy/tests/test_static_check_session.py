@@ -149,3 +149,34 @@ def test_session_names_keep_their_types(tmp_path: Path) -> None:
     text = _render({"LABEL": "(+ head 1)"})
     errors = _check(tmp_path, text)
     assert _line_of(text, "(resume (+ head 1))") in [d["line"] for d in errors], errors
+
+
+MATCH_ASSIGN_ONLY = """\
+(require doeff-hy.macros [defk defhandler])
+(import probe_effects [Tick])
+
+(defhandler counting
+  "Count Tick, stepping by remainder (session var and := reading itself inside a match)."
+  {:tags {:context "probe" :role "protocol"}}
+  (session var count 0)
+  (Tick [step]
+    (:= count (match (+ count step)
+                1 (+ count 10)
+                _ (+ count step)))
+    (resume count)))
+
+(defk walk [start]
+  {:pre [(: start int)] :post [(: % int)]}
+  (var current start)
+  (:= current (match current
+                5 (+ current 1)
+                _ 0))
+  current)
+"""
+
+
+@needs_pyright
+def test_strict_has_no_error_for_a_colon_equals_that_reads_its_target_in_a_match(tmp_path: Path) -> None:
+    # (:= x (match … x …)) expands to (do (setv tmp (match …)) (setv x tmp)) in the type-checking expansion too, and has no error under strict.
+    errors = _check(tmp_path, MATCH_ASSIGN_ONLY)
+    assert [(d["line"], d.get("message")) for d in errors] == []

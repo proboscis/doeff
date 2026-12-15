@@ -6,6 +6,7 @@ checked the same way as doeff-hy-check (static_view.collect_findings expands for
 
 from __future__ import annotations
 
+import ast
 import sys
 import types
 import warnings
@@ -147,6 +148,78 @@ def test_var_is_rewritten_with_colon_equals() -> None:
         "_vvl_var",
     )
     assert module.result == 10
+
+
+def test_colon_equals_reads_the_old_value_of_its_target_inside_a_match() -> None:
+    """Hy 1.3.1 emits `x = None` before (setv x (match …)); (:= x (match … x …)) must still read the old x in the subject, guard and branches."""
+    module = _module(
+        """
+(defk step [x]
+  {:pre [(: x int)] :post [(: % int)]}
+  (var current x)
+  (:= current (match current
+                5 (+ current 1)
+                _ 0))
+  current)
+
+(defk guarded [x]
+  {:pre [(: x int)] :post [(: % int)]}
+  (var current x)
+  (:= current (match 1
+                1 :if (= current 5) (+ current 10)
+                _ 0))
+  current)
+
+(defk sum-steps [xs]
+  {:pre [(: xs list)] :post [(: % list)]}
+  (var moved 5)
+  (var seen [])
+  (for [x xs]
+    (:= moved (match x
+                1 (+ moved 1)
+                _ moved))
+    (:= seen (+ seen [moved])))
+  seen)
+
+(defk through-effect [tag]
+  {:pre [(: tag str)] :post [(: % str)]}
+  (var current tag)
+  (:= current (match 1
+                1 (! (Probe current))
+                _ "none"))
+  current)
+
+(setv step-result (run (step 5)))
+(setv guarded-result (run (guarded 5)))
+(setv loop-result (run (sum-steps [1 2 1])))
+(setv #(effect-result effect-log) (run-probe (through-effect "kept")))
+""",
+        "_vvl_var_match",
+    )
+    assert module.step_result == 6
+    assert module.guarded_result == 15
+    assert module.loop_result == [6, 6, 7]
+    assert module.effect_result == "kept"
+    assert module.effect_log == ["kept"]
+
+
+def test_colon_equals_through_a_temporary_name_in_the_type_checking_expansion() -> None:
+    """The type-checking expansion goes through the same _assign: the same := form is expanded without findings and binds through a temporary."""
+    code = """
+(defk step [x]
+  {:pre [(: x int)] :post [(: % int)]}
+  (var current x)
+  (:= current (match current
+                5 (+ current 1)
+                _ 0))
+  current)
+"""
+    assert _findings(code) == []
+    module = types.ModuleType("_vvl_findings_match")
+    with static_view():
+        compiled = hy.compiler.hy_compile(hy.read_many(PRELUDE + code), module)
+    source = ast.unparse(compiled)
+    assert "_hy_gensym_assigned" in source
 
 
 def test_bang_written_as_two_tokens_is_the_same_as_the_bang_form() -> None:
@@ -374,6 +447,31 @@ def test_session_val_and_var_behave_like_the_legacy_lazy_val_and_var() -> None:
     assert any("(session val client …)" in text for text in deprecations)
     assert any("(session var count …)" in text for text in deprecations)
     assert any("(:= count new-value)" in text for text in deprecations)
+
+
+def test_session_var_colon_equals_reads_its_old_value_inside_a_match() -> None:
+    module = _module(
+        """
+(defclass [(dataclass :frozen True)] Next [EffectBase])
+
+(defhandler counter-handler []
+  (session var count 3)
+  (Next []
+    (:= count (match count
+                3 (+ count 1)
+                _ 0))
+    (resume count)))
+
+(defp body {:post [(: % list)]}
+  (<- a (Next))
+  (<- b (Next))
+  [a b])
+
+(setv result (run-state ((counter-handler) body)))
+""",
+        "_vvl_session_match",
+    )
+    assert module.result == [4, 0]
 
 
 def test_session_key_is_the_same_as_the_legacy_key() -> None:

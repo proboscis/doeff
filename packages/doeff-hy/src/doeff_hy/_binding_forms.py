@@ -615,6 +615,19 @@ class _Walker:
 
     # -- := --------------------------------------------------------------------
 
+    def _bind_through_temporary(self, form: Expression, target: Symbol, value: Object) -> Expression:
+        """Expand to (do (setv tmp value) (setv target tmp)) so that the target is not bound before the value is evaluated.
+
+        Hy 1.3.1 compiles (setv x (match …)) with `x = None` emitted before the match (the initial answer when no case matches),
+        so a `x` read inside the match subject, guards or branches would see None. An `if`, `cond`, `try` or `when` does not do this,
+        but the value is always passed through a temporary name, whatever its head is: a match wrapped at the tail of a do or let
+        gets the same rename.
+        """
+        temporary = hy.gensym("assigned")
+        bind = self._located(Expression([Symbol("setv"), temporary, value]), form)
+        copy = self._located(Expression([Symbol("setv"), target, temporary]), form)
+        return self._located(Expression([Symbol("do"), bind, copy]), form)
+
     def _assign(
         self, form: Expression, target: Symbol, value: Object, where: _Where, state: frozenset[str]
     ) -> _Walked:
@@ -638,7 +651,7 @@ class _Walker:
             if declared.timing is Timing.LAZY and not self.static:
                 assign = Expression([Symbol("."), self._cell(name), Symbol("assign")])
                 return _Walked(self._located(Expression([assign, value]), form), state)
-            return _Walked(self._located(Expression([Symbol("setv"), target, value]), form), state)
+            return _Walked(self._located(self._bind_through_temporary(form, target, value), form), state)
         if session is not None:
             if session.mutability is Mutability.VAL:
                 raise self._error(
@@ -656,7 +669,7 @@ class _Walker:
                     Expression(
                         [
                             Symbol("do"),
-                            Expression([Symbol("setv"), target, value]),
+                            self._bind_through_temporary(form, target, value),
                             Expression(
                                 [
                                     Symbol("yield"),
