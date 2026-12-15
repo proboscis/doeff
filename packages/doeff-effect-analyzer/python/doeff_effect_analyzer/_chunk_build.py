@@ -275,7 +275,10 @@ def _read_body_facts(function: FunctionNode) -> _BodyFacts:
         declared={
             name: annotation for name, annotation in _annotations(function).items() if name not in rebound
         },
-        asserted=_asserted_types(_body_kinds(function).bindings, values),
+        asserted={
+            **_asserted_types(_body_kinds(function).bindings, values),
+            **_annotated_types(_body_kinds(function).bindings, values),
+        },
         rebound=rebound,
         patterns=patterns,
     )
@@ -319,6 +322,28 @@ def _asserted_types(
             case _:
                 pass
     return {name: types_of[name] for name, dumps in checked.items() if len(dumps) == 1}
+
+
+def _annotated_types(
+    nodes: Sequence[ast.AST], values: Mapping[str, ast.expr]
+) -> dict[str, ast.expr]:
+    """The type each local bound once (``values``) is annotated with by ``name: T = v`` among
+    ``nodes`` — what doeff-hy's typed bind ``(<- name T e)`` writes, element types included (its
+    ``isinstance`` check holds only the outer type).  The same fact as ``_asserted_types`` (the
+    declared type of a local bound once), so it goes in the same mapping and takes the place of the
+    outer type the check gives.  A name annotated with two different types is not read."""
+    if not values:
+        return {}
+    annotated: dict[str, set[str]] = {}
+    types_of: dict[str, ast.expr] = {}
+    for node in nodes:
+        match node:
+            case ast.AnnAssign(target=ast.Name(id=name), annotation=annotation) if name in values:
+                annotated.setdefault(name, set()).add(ast.dump(annotation))
+                types_of.setdefault(name, annotation)
+            case _:
+                pass
+    return {name: types_of[name] for name, dumps in annotated.items() if len(dumps) == 1}
 
 
 def _annotations(function: FunctionNode) -> dict[str, ast.expr]:
