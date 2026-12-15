@@ -246,19 +246,10 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
         || enabled.contains(&ProjectRule::WorldHandlerMisplaced);
     let mut drafts = Vec::new();
 
-    // Material for the notice of unreadable Hy files (DOEFF128) — for a whole run, all of the repo's Hy files; for a single file, its pre-save contents.
-    let unreadable_target: Option<(PathBuf, String)> = match &target {
-        Target::Whole { .. } => None,
-        Target::Single { path, source } => Some((path.clone(), source.to_string())),
-    };
     crate::timing::mark("before-target-match");
-    // The named paths of a whole run (None = everything; a single-file run has none) — kept for the unreadable-file notice at the end.
-    let named: Option<&[PathBuf]> = match &target {
-        Target::Whole { focus } => *focus,
-        Target::Single { .. } => None,
-    };
-    match target {
+    match &target {
         Target::Whole { focus } => {
+            let focus = *focus;
             crate::timing::mark("whole-start");
             if let Some(architecture) = &settings.architecture {
                 let (found, errors) = crate::timing::timed("retired", || judge_retired_files(root, architecture, enabled, &raw.catalog, focus));
@@ -840,6 +831,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
             }
         }
         Target::Single { path, source } => {
+            let (path, source) = (path.clone(), *source);
             let rel = relative_path(root, &path);
             plain_files = match (&settings.definitions, &rel) {
                 (Some(definitions), Some(rel)) if language_of(&path) == Some(Language::Hy) && is_definition_file(rel, definitions) => {
@@ -1103,7 +1095,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
         summary.labeled = labeled_summary(settings, &labels, &semantic_probes);
     }
     // Unreadable Hy files are reported regardless of the list of enabled rules (a missing violation is not silently hidden — DOEFF128).
-    report.findings.extend(crate::timing::timed("unreadable-findings", || unreadable_findings(root, settings, &unreadable_target, named)));
+    report.findings.extend(crate::timing::timed("unreadable-findings", || unreadable_findings(root, settings, &target)));
     report.judged = judged_rules;
     report.judged.insert(ProjectRule::UnreadableFile);
     report
@@ -5549,9 +5541,9 @@ fn failure_types_for(root: &Path, enabled: &BTreeSet<ProjectRule>, reading: &lay
 }
 
 /// Turns unreadable Hy files into DOEFF128 violations (whole = read the Hy files that rules read, one after another; single file = only the pre-save contents).
-fn unreadable_findings(root: &Path, settings: &ProjectSettings, single: &Option<(PathBuf, String)>, named: Option<&[PathBuf]>) -> Vec<Finding> {
-    match single {
-        Some((path, source)) => {
+fn unreadable_findings(root: &Path, settings: &ProjectSettings, target: &Target) -> Vec<Finding> {
+    match target {
+        Target::Single { path, source } => {
             let is_hy = language_of(path) == Some(Language::Hy);
             let rel = relative_path(root, path).unwrap_or_else(|| path.to_string_lossy().into_owned());
             if is_hy && is_judged_file(&rel, source, settings) {
@@ -5562,8 +5554,8 @@ fn unreadable_findings(root: &Path, settings: &ProjectSettings, single: &Option<
         }
         // Files in the walked range (under the root, and the settings' include) — the same list as the population of the definition rules. Each file is judged from its own contents alone, and a
         // finding outside the named paths is dropped before reporting (main's project_results), so a named run (the commit hook) reads and parses only the named files instead of every Hy file of the repo.
-        None => {
-            let walked: Vec<(String, PathBuf)> = hy_files::walked(root, &settings.include).into_iter().filter(|(_, path)| in_scope(path, named)).collect();
+        Target::Whole { focus } => {
+            let walked: Vec<(String, PathBuf)> = hy_files::walked(root, &settings.include).into_iter().filter(|(_, path)| in_scope(path, *focus)).collect();
             crate::timing::count("unreadable-findings", "files", walked.len());
             walked
                 .par_iter()
