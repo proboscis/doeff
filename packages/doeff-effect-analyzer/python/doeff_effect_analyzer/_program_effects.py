@@ -2622,14 +2622,17 @@ def declared_builders(expr: ast.expr, scope: "_Scope") -> tuple[Any, ...]:
 
 
 def _declared_hint(expr: ast.expr, scope: "_Scope") -> Any:
-    """The type the place ``expr`` reads from declares (``None`` when there is none to read)."""
+    """The type the place ``expr`` reads from declares (``None`` when there is none to read).  A name
+    bound to the expression its caller wrote (``_WrittenArgument`` — the value is not known here) still
+    has the type its own annotation declares."""
     value = scope.resolve(expr)
     if isinstance(value, ReceivedField):
         return _field_hint(value.cls, value.attr)
+    unknown = value is UNBOUND or isinstance(value, _WrittenArgument)
     match expr:
-        case ast.Name(id=name) if name in scope.local_declared and value is UNBOUND:
+        case ast.Name(id=name) if name in scope.local_declared and unknown:
             return _evaluated_annotation(scope.local_declared[name], scope.module)
-        case ast.Name(id=name) if name in scope.local_asserted and value is UNBOUND:
+        case ast.Name(id=name) if name in scope.local_asserted and unknown:
             return _evaluated_annotation(scope.local_asserted[name], scope.module)
         case ast.Attribute(value=holder, attr=attr) if value is UNBOUND:
             held = _declared_hint(holder, scope)

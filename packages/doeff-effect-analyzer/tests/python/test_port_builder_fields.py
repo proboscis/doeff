@@ -71,7 +71,7 @@ class Made:
 @dataclass(frozen=True)
 class Computed:
     base: Callable
-    outside: tuple[Callable, ...] = tuple(h for h in ())
+    outside: tuple[Callable, ...] = (print,)
 
 
 @dataclass(frozen=True)
@@ -302,7 +302,7 @@ def test_a_field_the_construction_leaves_to_an_empty_tuple_reads_as_an_empty_lis
     "program",
     [
         "spreads_made_outside",  # ``default_factory``: not a static default
-        "spreads_computed_outside",  # a default that is not a literal
+        "spreads_computed_outside",  # a default that is not the empty tuple
         "places_twice",  # two constructions in the builder
         "places_unbuilt",  # the type has no row
     ],
