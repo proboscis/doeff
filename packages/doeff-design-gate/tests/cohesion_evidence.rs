@@ -143,6 +143,10 @@ fn the_scope_names_what_the_tree_after_the_change_still_says_of_the_removed_name
     assert_eq!((doc_mention["owner"].as_str(), doc_mention["sink"].as_str()), (Some("Wire"), Some("defwire-description")));
     assert_eq!(class_of("keys.toml").as_deref(), Some("config_key"));
     assert_eq!(class_of("map.toml").as_deref(), Some("config_value"), "a registry row that writes the module and the removed name on lines of their own is a mention");
+    // A line drawn in only by a neighbour names the lines of its window that hold a removed name; a line that holds the name itself names none.
+    let mention_at = |path: &str| scope["mentions"].as_array().unwrap().iter().find(|m| m["path"] == path).unwrap().clone();
+    assert_eq!(mention_at("map.toml")["near"], serde_json::json!([3]), "{scope}");
+    assert!(mention_at("keys.toml").get("near").is_none(), "{scope}");
 }
 
 #[test]
