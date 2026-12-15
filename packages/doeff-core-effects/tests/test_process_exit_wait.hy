@@ -239,8 +239,10 @@
 
 (defn #^ tuple descriptors-around-a-raced-wait [#^ int pid]
   "To count this process's open fds before and after a raced-away wait on pid (with a never-awaited coroutine an error): #(before after).
-   The count covers the whole process, so the window is measured from a settled state: no ReusedThreads thread is idle (one left idle by an earlier test would otherwise
-   end at its idle limit inside the window and let go of what it holds then - the 12-13 daily run's (29, 25)), and nothing is left for the gc (after is counted after one)."
+   The count covers the whole process, so the window is measured from a settled state: the process-global Await bridge loop is already warm (its epoll and socketpair
+   stay open until process exit, so creating it on the first Await inside the window would add 3 fds), no ReusedThreads thread is idle (one left idle by an earlier test
+   would otherwise end at its idle limit inside the window and let go of what it holds then - the 12-13 daily run's (29, 25)), and nothing is left for the gc (after is counted after one)."
+  (handled (Await (asyncio.sleep 0)))
   (retire-idle-threads 5.0)
   (gc.collect)
   (setv before (open-descriptors))
