@@ -37,6 +37,8 @@ TYPE_CHECKING = False  # do not load typing at startup -- type checkers read the
 if TYPE_CHECKING:
     from typing import Protocol
 
+    from types import ModuleType
+
     from hy.models import Object, Sequence
 
     class Replace(Protocol):
@@ -61,31 +63,31 @@ _LEAF_NAMES = ("Symbol", "Keyword", "String", "Bytes", "Integer", "Float", "Comp
 class _Hy:
     """What the walk reads from hy.models, taken once at install (so the walk does no module lookups per node)."""
 
-    def __init__(self) -> None:
-        import hy.errors
-        import hy.models
+    #: Hy's own ``Sequence.replace`` while the one walk is installed (set by :func:`_put_in_place`, cleared by :func:`uninstall`).
+    original: "Replace | None" = None
 
-        models = vars(hy.models)
-        self.object_type = hy.models.Object
-        self.sequence_type = hy.models.Sequence
-        self.object_replace = hy.models.Object.replace
-        self.as_model = hy.models.as_model
-        seen = models["_seen"]
-        assert isinstance(seen, set)
-        self.seen: set[int] = seen  # pyright: ignore[reportUnknownMemberType] -- the set of ids recwrap marks while converting
-        self.wrapper_error = hy.errors.HyWrapperError
-        self.walked = frozenset(_model_type(models, name) for name in _WALKED_NAMES)
-        self.leaves = frozenset(_model_type(models, name) for name in _LEAF_NAMES)
-        self.original: Replace | None = None
-        #: ``_extra_kwargs`` per sequence type (the constructor keywords Hy passes on from the node being copied).
-        self.extra_names: dict[type, tuple[str, ...]] = {}
+    def __init__(self, models: "ModuleType") -> None:
+        """Read the types, the copy functions and the ``recwrap`` marks the walk uses from the loaded ``hy.models`` module."""
+        names = vars(models)
+        self.object_type = models.Object
+        self.sequence_type = models.Sequence
+        self.object_replace = models.Object.replace
+        self.as_model = models.as_model
+        self.wrapper_error = models.HyWrapperError
+        self.seen: set[int] = names["_seen"]  # pyright: ignore[reportUnknownMemberType] -- the set of ids recwrap marks while converting
+        self.walked = self._kinds(names, _WALKED_NAMES)
+        self.leaves = self._kinds(names, _LEAF_NAMES)
+
+    @staticmethod
+    def _kinds(names: Mapping[str, object], wanted: tuple[str, ...]) -> frozenset[type]:
+        """The model types of Hy's ``hy.models`` namespace called ``wanted``."""
+        kinds = [names[name] for name in wanted]
+        assert all(isinstance(kind, type) for kind in kinds)
+        return frozenset(kind for kind in kinds if isinstance(kind, type))
 
 
-def _model_type(models: Mapping[str, object], name: str) -> type:
-    kind = models[name]
-    assert isinstance(kind, type)
-    return kind
-
+#: ``_extra_kwargs`` per sequence type (the constructor keywords Hy passes on from the node being copied).
+_extra_cache: dict[type, tuple[str, ...]] = {}
 
 #: The automatic entry (:func:`install_if_hy_loaded`) has decided (installed, or left Hy's code with a warning) -- later calls return at once.
 _settled: list[bool] = [False]
@@ -109,29 +111,37 @@ def install_if_hy_loaded() -> None:
 def install() -> bool:
     """Replace ``hy.models.Sequence.replace`` with :func:`one_walk_replace` (only once however often it is called) -- True when it is in place.
     With a Hy other than :data:`VERIFIED_HY_VERSION`, Hy's code stays and a :class:`HyTreeRebuildWarning` names both versions."""
+    _settled[0] = True
+    return installed() or _put_in_place()
+
+
+def _put_in_place() -> bool:
+    """Put the one walk in place when the running Hy is the verified one; otherwise leave Hy's code and warn."""
     import hy.models
 
-    _settled[0] = True
-    if installed():
-        return True
     running = hy.__version__  # set on the first line of hy/__init__.py (readable even while Hy is still loading its core)
     if running != VERIFIED_HY_VERSION:
-        import warnings
-
-        warnings.warn(
-            HyTreeRebuildWarning(
-                f"doeff-hy left Hy's own tree rebuild after macro expansion in place (slower): the running Hy is {running}, "
-                f"and the one-walk rebuild was checked against Hy {VERIFIED_HY_VERSION} "
-                "(doeff_hy_bytecode_guard._tree_rebuild.VERIFIED_HY_VERSION -- check it against the new hy/models.py and raise it with uv.lock)"
-            ),
-            stacklevel=2,
-        )
+        _warn_unverified(running)
         return False
     if not _hy:
-        _hy.append(_Hy())
+        _hy.append(_Hy(hy.models))
     _hy[0].original = hy.models.Sequence.replace
     hy.models.Sequence.replace = one_walk_replace
     return True
+
+
+def _warn_unverified(running: str) -> None:
+    """Say once that Hy's own rebuild stays, naming the running and the verified Hy."""
+    import warnings
+
+    warnings.warn(
+        HyTreeRebuildWarning(
+            f"doeff-hy left Hy's own tree rebuild after macro expansion in place (slower): the running Hy is {running}, "
+            f"and the one-walk rebuild was checked against Hy {VERIFIED_HY_VERSION} "
+            "(doeff_hy_bytecode_guard._tree_rebuild.VERIFIED_HY_VERSION -- check it against the new hy/models.py and raise it with uv.lock)"
+        ),
+        stacklevel=3,
+    )
 
 
 def uninstall() -> None:
@@ -162,22 +172,32 @@ def original_replace() -> "Replace":
 
 def one_walk_replace(self: "Sequence", other: "Object", recursive: bool = True) -> "Sequence":
     """In place of ``hy.models.Sequence.replace`` -- the same answer, made in one walk (module docstring)."""
-    hy_models = _hy[0]
-    if not recursive:
-        hy_models.object_replace(self, other)  # fills self's missing positions in place and returns self
-        return self
-    if type(self).replace is not one_walk_replace:
+    return _BY_RECURSIVE[bool(recursive)](self, other)
+
+
+def _fill_positions(node: "Sequence", other: "Object") -> "Sequence":
+    """``recursive=False``: only fill node's missing positions from other (in place) and answer node."""
+    _hy[0].object_replace(node, other)
+    return node
+
+
+def _walk(node: "Sequence", other: "Object") -> "Sequence":
+    """``recursive=True``: the copy of node made in one walk."""
+    if type(node).replace is not one_walk_replace:
         # A type that overrides replace (FComponent) reaches here through super() -- Hy's code (it throws the copy away).
-        return original_replace()(self, other, True)
-    return _copy(hy_models, self, other)
+        return original_replace()(node, other, True)
+    return _copy(_hy[0], node, other)
+
+
+_BY_RECURSIVE = {False: _fill_positions, True: _walk}
 
 
 def _copy(hy_models: _Hy, node: "Sequence", other: "Object") -> "Sequence":
     """A new node of node's type and extra fields whose children are walked once, with node's positions and, where node has none, other's."""
     kind = type(node)
-    extra_names = hy_models.extra_names.get(kind)
+    extra_names = _extra_cache.get(kind)
     if extra_names is None:
-        extra_names = hy_models.extra_names[kind] = _extra_names(kind)
+        extra_names = _extra_cache[kind] = _extra_names(kind)
     new = kind(
         [_child(hy_models, child, other) for child in node],
         **{name: getattr(node, name) for name in extra_names},
