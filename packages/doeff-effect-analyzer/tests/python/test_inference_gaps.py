@@ -937,6 +937,8 @@ def test_a_slotted_instance_field_call_is_unbound_not_a_descriptor(
     # MemberDescriptorType for each slot.  Returning that descriptor made calling ``s.readiness()``
     # report "neither an effect nor a Program function" instead of "not a module-level name", and
     # kept __slots__ classes with ``self._handler = self.handle`` from reading __init__.
+    # ``Serving()`` leaves the field to its default, so it is read from the class (the slot), not
+    # from what a construction wrote (``test_constructed_record_fields``).
     pkg = tmp_path / "slotted_probe"
     pkg.mkdir()
     (pkg / "__init__.py").write_text("", encoding="utf-8")
@@ -969,7 +971,7 @@ def probe(serving: Serving):
 
 @do
 def call_field():
-    serving = Serving(readiness=None)
+    serving = Serving()
     return (yield probe(serving))
 
 @do
