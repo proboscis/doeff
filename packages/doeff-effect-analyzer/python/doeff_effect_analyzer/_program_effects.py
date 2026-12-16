@@ -3067,9 +3067,10 @@ def _argument_value(argument: ast.expr, scope: _Scope) -> Imported:
 
 
 def _partial_held(argument: ast.expr, scope: _Scope) -> _Held | None:
-    """``functools.partial(g, a…, k=v)`` written as an argument, with a function first: ``g`` and
-    its arguments read here (``_field_calls._held``) — None for any other argument, and for one that
-    spreads (``partial(g, *xs)``: the places of the arguments are not known)."""
+    """The ``functools.partial(g, a…, k=v)`` an argument writes, read here (``_field_calls._held``).
+
+    None for any other argument, and for one that spreads (``partial(g, *xs)``: the places of the
+    arguments are not known)."""
     if not isinstance(argument, ast.Call) or not argument.args:
         return None
     if isinstance(argument.args[0], ast.Starred) or scope.resolve(argument.func) is not functools.partial:
