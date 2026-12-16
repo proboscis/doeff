@@ -5,7 +5,7 @@ loop around the program performs whether or not the program performs RunOutside 
 A bundle of stacked_handlers carries only the first two marks, so a bundle with this handler must not declare them (what it performs around the body would be dropped).
 """
 
-from doeff import stacked_handlers
+from doeff import K, handler, stacked_handlers
 from doeff_core_effects import (
     Cancel,
     CompletePromise,
@@ -54,8 +54,9 @@ def test_a_bundle_with_run_apart_scheduled_declares_nothing_and_stays_unreadable
 
 def test_a_bundle_of_a_handler_with_only_the_two_marks_declares_them() -> None:
     # Counter-example: the bundle is declared as before when the handler has no __doeff_body_effects__.
-    def marked(program):
-        return program
+    @handler
+    def marked(effect: object, k: K):
+        return (yield from ())
 
     marked.__doeff_handles__ = (Spawn,)
     marked.__doeff_effects__ = ()

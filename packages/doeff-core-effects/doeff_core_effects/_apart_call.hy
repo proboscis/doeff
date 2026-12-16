@@ -627,11 +627,24 @@
   ending.value)
 
 
+;; The declaration of doeff-effect-analyzer's __doeff_handles__ / __doeff_effects__ / __doeff_body_effects__, in one place for the factory and the handler it returns (as the factories of http_handlers do):
+;; the effect it answers; the effects its answering clause emits (it runs the carried program where it is applied and emits nothing itself); the effects the loop of _apart-scheduled performs around the
+;; program whether or not the program ever performs RunOutside (so a scheduled is required outside).
+(setv APART-SCHEDULED-HANDLES #(RunOutside)
+      APART-SCHEDULED-EFFECTS #()
+      APART-SCHEDULED-BODY-EFFECTS #(CreateExternalPromise CreatePromise CompletePromise Wait Spawn Cancel ShieldEnter ShieldExit))
+
+
 ;; A factory that returns a handler (its return type is annotated like http-production-handler's: ProgramHandler is a Protocol, which a contract cannot check at run time).
 (defn #^ ProgramHandler run-apart-scheduled [#^ bool [holds-virtual-clock False]]
   "To make a handler that runs a program under a scheduler of its own on another thread: ((run-apart-scheduled) program). Its tasks and the effects its own handlers answer stay there; only the
    effects that get past them are answered at the site where it is applied (header note). holds-virtual-clock = True under a virtual clock."
   (setv applied (_ApartHandler _apart-scheduled holds-virtual-clock)
-        applied.__doeff_handles__ #(RunOutside)
-        applied.__doeff_effects__ #(CreateExternalPromise CreatePromise CompletePromise Wait Spawn Cancel ShieldEnter ShieldExit))
+        applied.__doeff_handles__ APART-SCHEDULED-HANDLES
+        applied.__doeff_effects__ APART-SCHEDULED-EFFECTS
+        applied.__doeff_body_effects__ APART-SCHEDULED-BODY-EFFECTS)
   applied)
+
+(setv run-apart-scheduled.__doeff_handles__ APART-SCHEDULED-HANDLES
+      run-apart-scheduled.__doeff_effects__ APART-SCHEDULED-EFFECTS
+      run-apart-scheduled.__doeff_body_effects__ APART-SCHEDULED-BODY-EFFECTS)

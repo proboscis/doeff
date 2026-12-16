@@ -33,6 +33,7 @@ cannot be read, a factory (or handler value) may declare them:
 
     factory.__doeff_handles__ = (DelayEffect, GetTimeEffect)  # effects it answers
     factory.__doeff_effects__ = (Spawn,)                      # effects its clauses perform
+    factory.__doeff_body_effects__ = (Wait,)                  # effects it performs around its body
 
 When a handler (or Program function it calls) performs an effect only after checking that
 an outer handler answers it (e.g. ``GetOuterHandlers``), it may mark those effect classes
@@ -45,7 +46,10 @@ Every answer says which decided it (``HandlerEffects.basis``: ``clauses`` /
 answers but not what it performs stays ``unread``.  A body wrapper that answers no
 effect but performs some itself around the body (reads a start position, starts
 tasks, then runs the body) declares ``__doeff_handles__ = ()``: what it declares in
-``__doeff_effects__`` is its ``performs`` and goes to the handlers outside it.
+``__doeff_effects__`` is its ``performs`` and goes to the handlers outside it.  A handler that
+answers effects and also performs some around its body whether or not one of them arrives (the loop
+of ``run-apart-scheduled``) declares those in ``__doeff_body_effects__``: they are its ``performs``,
+not what its clauses emit.
 
 ``analyze_env`` reads an env builder — a function (plain, ``defk`` or ``deff``)
 that returns a handler list, outermost first: a list literal, through the names
@@ -395,23 +399,57 @@ def _declared(obj: Any, label: str) -> HandlerEffects | None:
         )
         return _unread(label, *handled.problems, missing)
     performed = _declared_classes(holder, "__doeff_effects__", location)
-    emits = ProgramEffects(
-        target=f"{label} (declared)",
-        effects=tuple(EffectUse(effect, location) for effect in performed.found),
-    )
+    around = _declared_body_effects(holder, location)
+    emits = _declared_program_effects(label, location, performed.found)
     if _answers_nothing(holder):
         # ``__doeff_handles__ = ()``: a body wrapper that answers no effect — what it
         # declares it performs, it performs itself around the body (``performs``).
+        both = _declared_program_effects(label, location, (*performed.found, *around.found))
         return HandlerEffects(
-            label, (), performed.problems, Basis.DECLARED, performs=emits
+            label,
+            (),
+            (*performed.problems, *around.problems),
+            Basis.DECLARED,
+            performs=both,
         )
     clauses = tuple(Clause(cls, emits, location) for cls in handled.found)
     return HandlerEffects(
         label,
         clauses,
-        (*handled.problems, *performed.problems),
+        (*handled.problems, *performed.problems, *around.problems),
         Basis.DECLARED if clauses else Basis.UNREAD,
+        performs=(
+            _declared_program_effects(label, location, around.found) if around.declared else None
+        ),
     )
+
+
+def _declared_program_effects(
+    label: str, location: Location, classes: Iterable[type]
+) -> ProgramEffects:
+    """The effects a declaration names, as the uses of one place."""
+    return ProgramEffects(
+        target=f"{label} (declared)",
+        effects=tuple(EffectUse(effect, location) for effect in classes),
+    )
+
+
+@dataclass(frozen=True)
+class _DeclaredBody:
+    """``__doeff_body_effects__`` of a holder: whether it is there, what it names, the problems."""
+
+    declared: bool
+    found: tuple[type, ...]
+    problems: tuple[Unresolved, ...]
+
+
+def _declared_body_effects(holder: Any, location: Location) -> _DeclaredBody:
+    """The effects a handler performs around its body whether or not an effect it answers
+    arrives (``__doeff_body_effects__``) — they leave it toward the handlers outside."""
+    if getattr(holder, "__doeff_body_effects__", None) is None:
+        return _DeclaredBody(False, (), ())
+    named = _declared_classes(holder, "__doeff_body_effects__", location)
+    return _DeclaredBody(True, named.found, named.problems)
 
 
 def _answers_nothing(holder: Any) -> bool:

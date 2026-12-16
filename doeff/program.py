@@ -600,10 +600,13 @@ class _DeclaredMarks:
 
 def _declared_marks_of(value: object) -> _DeclaredMarks | None:
     """The declared marks of one bundled handler, or ``None`` when it does not
-    declare both (it is read from its clauses or not at all)."""
+    declare both (it is read from its clauses or not at all) or when it performs effects
+    around its body (``__doeff_body_effects__``), which the two marks cannot carry."""
     handles = getattr(value, "__doeff_handles__", None)
     effects = getattr(value, "__doeff_effects__", None)
     if handles is None or effects is None:
+        return None
+    if getattr(value, "__doeff_body_effects__", None) is not None:
         return None
     return _DeclaredMarks(handles=tuple(handles), effects=tuple(effects))
 
