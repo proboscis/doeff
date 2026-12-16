@@ -62,9 +62,6 @@ _LEAF_NAMES = ("Symbol", "Keyword", "String", "Bytes", "Integer", "Float", "Comp
 class _Hy:
     """What the walk reads from hy.models, taken once at install (so the walk does no module lookups per node)."""
 
-    #: Hy's own ``Sequence.replace`` while the one walk is installed (set by :func:`_put_in_place`, cleared by :func:`uninstall`).
-    original: "Replace | None" = None
-
     def __init__(self, models: "ModuleType") -> None:
         """Read the types, the copy functions and the ``recwrap`` marks the walk uses from the loaded ``hy.models`` module."""
         self.object_type = models.Object
@@ -90,8 +87,11 @@ _extra_cache: dict[type, tuple[str, ...]] = {}
 #: The automatic entry (:func:`install_if_hy_loaded`) has decided (installed, or left Hy's code with a warning) -- later calls return at once.
 _settled: list[bool] = [False]
 
-#: Set by the first :func:`install` with the verified Hy. ``original`` is Hy's ``Sequence.replace`` while the one walk is installed.
+#: Set by the first :func:`install` with the verified Hy.
 _hy: list[_Hy] = []
+
+#: Hy's own ``Sequence.replace`` while the one walk is installed (set by :func:`_put_in_place`, emptied by :func:`uninstall`).
+_original: list["Replace"] = []
 
 
 class HyTreeRebuildWarning(RuntimeWarning):
@@ -123,7 +123,7 @@ def _put_in_place() -> bool:
         return False
     if not _hy:
         _hy.append(_Hy(hy.models))
-    _hy[0].original = hy.models.Sequence.replace
+    _original[:] = [hy.models.Sequence.replace]
     hy.models.Sequence.replace = one_walk_replace
     return True
 
@@ -149,7 +149,7 @@ def uninstall() -> None:
     import hy.models
 
     hy.models.Sequence.replace = original_replace()
-    _hy[0].original = None
+    _original.clear()
 
 
 def installed() -> bool:
@@ -160,9 +160,8 @@ def installed() -> bool:
 
 def original_replace() -> "Replace":
     """Hy's own ``Sequence.replace`` (the one in place when the one walk is not)."""
-    held = _hy[0].original if _hy else None
-    if held is not None:
-        return held
+    if _original:
+        return _original[0]
     import hy.models
 
     return hy.models.Sequence.replace

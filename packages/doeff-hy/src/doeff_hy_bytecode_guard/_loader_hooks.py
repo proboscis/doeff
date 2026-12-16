@@ -91,9 +91,10 @@ def installed() -> bool:
 
 
 def install() -> None:
-    """Wrap the two entry points of ``SourceFileLoader`` so Hy modules whose macros changed are recompiled (only once however many times it is called).
+    """Wrap the two entry points of ``SourceFileLoader`` so Hy modules whose macros changed are recompiled, and put the one-walk tree rebuild over an already loaded Hy (each only once however many times it is called).
     Also wraps the module-body execution entry and sets up a memory (:mod:`doeff_hy_bytecode_guard._import_scope`) so that during the outermost execution the check reads file state only once.
-    If dataclasses is already loaded, it also memoizes the compile of per-type function sources (:mod:`doeff_hy_bytecode_guard._dataclass_code`)."""
+    If dataclasses is already loaded, it also memoizes the compile of per-type function sources (:mod:`doeff_hy_bytecode_guard._dataclass_code`).
+    If Hy's models are already loaded, it also replaces ``hy.models.Sequence.replace`` with the one-walk rebuild (:mod:`doeff_hy_bytecode_guard._tree_rebuild` -- with an unverified Hy it leaves Hy's own and emits a ``HyTreeRebuildWarning``)."""
     _remember_dataclass_code()
     tree_rebuild.install_if_hy_loaded()
     if _installation["installed"]:

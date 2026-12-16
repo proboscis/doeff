@@ -155,22 +155,41 @@ def test_only_children_without_a_position_take_the_calls_position() -> None:
     assert (result[0].start_line, result[1].start_line, result[1][1].start_line) == (3, 2, 2)  # pyright: ignore[reportAttributeAccessIssue]
 
 
-def test_a_type_that_overrides_replace_goes_to_hys_own_code(monkeypatch: pytest.MonkeyPatch) -> None:
-    """FComponent.replace calls super().replace and throws the copy away -- the one walk hands it to Hy's Sequence.replace."""
-    original = tree_rebuild.original_replace()
-    received: list[type] = []
+class _KeepsItself(models.Expression):
+    """A sequence subclass defined outside Hy that overrides replace the way FComponent does (super().replace, then itself)."""
 
-    def spying(self: models.Sequence, other: models.Object, recursive: bool = True) -> models.Sequence:
-        received.append(type(self))
-        return original(self, other, recursive)
+    def replace(self, other: models.Object, recursive: bool = False) -> _KeepsItself:  # pyright: ignore[reportIncompatibleMethodOverride] -- FComponent's shape
+        super().replace(other, recursive)
+        return self
 
-    monkeypatch.setattr(tree_rebuild._hy[0], "original", spying)
-    component = models.FComponent([models.Symbol("x")], conversion="r")
-    result = models.replace_hy_obj(models.Expression([models.Symbol("f"), component]), _call())
-    assert received == [models.FComponent]
-    assert isinstance(result[1], models.FComponent)  # pyright: ignore[reportUnknownMemberType]
-    assert result[1].conversion == "r"  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-    assert models.Expression([models.Symbol("x")]).replace(_call(), recursive=False).start_line == 3
+
+def test_a_type_that_overrides_replace_answers_what_hys_own_replace_answers() -> None:
+    """FComponent.replace (and a subclass written the same way) calls super().replace and throws the copy away: replace_hy_obj, the overriding
+    replace called directly and replace(recursive=False) answer the same with and without the one walk."""
+
+    def answer() -> object:
+        component = models.FComponent([models.Symbol("x")], conversion="r")
+        keeps = _KeepsItself([models.Symbol("k"), models.Expression([models.Symbol("y")])])
+        tree = models.Expression([models.Symbol("f"), component, keeps])
+        result = models.replace_hy_obj(tree, _call())
+        inner = result[1]  # pyright: ignore[reportUnknownVariableType]
+        assert isinstance(inner, models.FComponent)
+        assert inner.conversion == "r"  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        direct = keeps.replace(_call(), recursive=True)
+        return {
+            "tree": _shape(result, _leaf_places(tree)),
+            "child is kept": result[2] is keeps,
+            "direct is kept": direct is keeps,
+            "direct": _shape(direct, {}),
+        }
+
+    assert answer() == _without_one_walk(answer)
+
+    def flat() -> str:
+        node = models.Expression([models.Symbol("x")]).replace(_call(), recursive=False)
+        return f"{node.start_line}:{node.start_column}"
+
+    assert flat() == _without_one_walk(flat) == "3:4"
 
 
 def _compiled(source: str, module_name: str) -> types.CodeType:
@@ -221,10 +240,13 @@ def test_compiled_code_is_the_same_with_and_without_the_one_walk() -> None:
     ids=["unwrappable-value", "bad-synthesized-form", "self-referential-list"],
 )
 def test_compile_errors_have_the_same_type_and_text(source: str) -> None:
-    def failure() -> tuple[str, str]:
+    def failure() -> dict[str, str]:
         with pytest.raises(hy.errors.HyLanguageError) as raised:
             _compiled(source, "one_walk_failure")
-        return type(raised.value).__name__, re.sub(r" at 0x[0-9a-f]+", " at <address>", str(raised.value))  # a fresh object each side
+        return {
+            "type": type(raised.value).__name__,
+            "text": re.sub(r" at 0x[0-9a-f]+", " at <address>", str(raised.value)),  # a fresh object each side
+        }
 
     assert failure() == _without_one_walk(failure)
 
