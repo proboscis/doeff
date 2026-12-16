@@ -613,10 +613,22 @@
                  "            sources[target] = None\n"
                  "        continue\n"
                  "    if kind == 'replaced':\n"
-                 "        try:\n"
-                 "            present = hasattr(importlib.import_module(target), name)\n"
-                 "        except ImportError:\n"
-                 "            present = False\n"
+                 "        # The target is a module (hy.importer) or an attribute chain under one (a class whose attribute is replaced — hy.models.Sequence):\n"
+                 "        # import the longest module prefix, then read the rest as attributes.\n"
+                 "        parts = target.split('.')\n"
+                 "        owner = None\n"
+                 "        for cut in range(len(parts), 0, -1):\n"
+                 "            try:\n"
+                 "                owner = importlib.import_module('.'.join(parts[:cut]))\n"
+                 "            except ImportError:\n"
+                 "                continue\n"
+                 "            try:\n"
+                 "                for part in parts[cut:]:\n"
+                 "                    owner = getattr(owner, part)\n"
+                 "            except AttributeError:\n"
+                 "                owner = None\n"
+                 "            break\n"
+                 "        present = owner is not None and hasattr(owner, name)\n"
                  "    elif kind == 'compiler-parameter':\n"
                  "        present = passed\n"
                  "    elif kind == 'compiler-attribute':\n"
@@ -754,6 +766,9 @@
        (val hy-version (run (locked-hy-version repo-root)))
        (val rows [#("a.py" "replaced" "hy.importer" "_could_be_hy_src")
                   #("a.py" "replaced" "hy.importer" "_doeff_no_such_name")
+                  #("b.py" "replaced" "hy.models.Sequence" "replace")
+                  #("b.py" "replaced" "hy.models.Sequence" "_doeff_no_such_name")
+                  #("b.py" "replaced" "hy.models.DoeffNoSuchClass" "replace")
                   #("m.hy" "compiler-parameter" "hy.macros.macroexpand" "_hy_compiler")
                   #("m.hy" "compiler-attribute" "_hy_compiler" "scope")
                   #("m.hy" "compiler-attribute" "_hy_compiler" "doeff_no_such_attribute")
@@ -762,11 +777,15 @@
        (val probed (run (probe-reliances rows hy-version)))
        (assert (= (get probed "missing")
                   [#("a.py" "replaced" "hy.importer" "_doeff_no_such_name")
+                   #("b.py" "replaced" "hy.models.Sequence" "_doeff_no_such_name")
+                   #("b.py" "replaced" "hy.models.DoeffNoSuchClass" "replace")
                    #("m.hy" "compiler-attribute" "_hy_compiler" "doeff_no_such_attribute")]))
        (assert (is (get probed "compiler-failure") None))
        (val messages (run (reliance-violations (get probed "missing") hy-version None)))
        (assert (in "hy.importer._doeff_no_such_name" (get messages 0)) messages)
-       (assert (in "doeff_no_such_attribute" (get messages 1)) messages)
+       (assert (in "hy.models.Sequence._doeff_no_such_name" (get messages 1)) messages)
+       (assert (in "hy.models.DoeffNoSuchClass.replace" (get messages 2)) messages)
+       (assert (in "doeff_no_such_attribute" (get messages 3)) messages)
        (assert (= (run (stack-call-violations "l.py" "hy.macros" (get (get probed "sources") "hy.macros")
                                               (run (light-stack-sample-row "hy.macros"))))
                   []))

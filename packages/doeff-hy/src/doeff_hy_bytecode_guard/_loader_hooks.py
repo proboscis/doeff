@@ -25,6 +25,9 @@ from doeff_hy_bytecode_guard._import_scope import IMPORT_SCOPE, ImportScope, cur
 # Owner of the GC threshold for the duration of the outermost load (a light module that reads only gc, os and _thread -- fine to load at startup).
 from doeff_hy_bytecode_guard import _import_gc as import_gc
 
+# The one-walk rebuild of the tree after macro expansion, put in place once Hy is loaded (a light module that reads only sys -- fine to load at startup).
+from doeff_hy_bytecode_guard import _tree_rebuild as tree_rebuild
+
 TYPE_CHECKING = False  # do not load typing at startup (2 ms) -- type checkers read the branch on this name as true
 
 if TYPE_CHECKING:
@@ -92,6 +95,7 @@ def install() -> None:
     Also wraps the module-body execution entry and sets up a memory (:mod:`doeff_hy_bytecode_guard._import_scope`) so that during the outermost execution the check reads file state only once.
     If dataclasses is already loaded, it also memoizes the compile of per-type function sources (:mod:`doeff_hy_bytecode_guard._dataclass_code`)."""
     _remember_dataclass_code()
+    tree_rebuild.install_if_hy_loaded()
     if _installation["installed"]:
         return
     loader = importlib.machinery.SourceFileLoader
@@ -427,6 +431,7 @@ def _checking_get_code(previous: GetCode):
         if not is_hy_source(path):
             return previous(self, fullname)
         _remember_dataclass_code()  # after a Hy import, dataclasses is already loaded
+        tree_rebuild.install_if_hy_loaded()  # likewise Hy's models -- in place before this module's first expansion
         # A module the import system places runs, so its code is the normal expansion even when a macro of the type-checking expansion
         # imports it while it expands (_expansion.import_expansion) -- the target file of doeff-hy-check is compiled by hy_compile, not here.
         expansion = import_expansion()

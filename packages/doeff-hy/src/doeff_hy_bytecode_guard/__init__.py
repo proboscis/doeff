@@ -37,6 +37,9 @@ and the Python version, so no check is needed; most of the fixed load cost was t
 dataclasses is wrapped only if it is already loaded (at startup in :func:`install`, and at the first read of Hy source).
 It also wraps the module-body execution hook of the same module, raising the GC threshold only during the outermost
 load (:mod:`doeff_hy_bytecode_guard._import_gc` -- each time loading grew the heap, the whole heap was being swept).
+Once Hy is loaded (at install and at the first read of Hy source), it also replaces Hy's ``Sequence.replace`` with a copy made in one
+walk (:mod:`doeff_hy_bytecode_guard._tree_rebuild` -- after each macro expansion Hy rebuilt the answer once per level of its depth; only with the Hy
+version it was checked against, otherwise Hy's own code stays and a warning says why).
 Before returning a Hy module's code, the read hook looks for mistakes such as forgetting to require doeff-hy's macros
 or importing them, and warns with the one line to add (:mod:`doeff_hy_bytecode_guard._macro_hints` -- the
 message is emitted before execution because Python's frames contain no doeff code).

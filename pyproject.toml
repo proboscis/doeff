@@ -614,6 +614,9 @@ tests = [
     "packages/doeff-hy/tests/test_bytecode_guard.py",  # 42.1 s (30 tests, load about 1.6, excluding slot wait — measured 2026-10-12; previously 28 tests in 23.2 s, the 2 added take 4 s)
     "packages/doeff-effect-analyzer/tests/python/test_result_cache.py::test_a_changed_macro_of_a_read_hy_module_analyzes_again",  # 1.9 s (2 tests)
     "packages/doeff-effect-analyzer/tests/python/test_result_cache.py::test_a_changed_reader_macro_of_a_read_hy_module_analyzes_again",
+    # The one-walk rebuild after macro expansion is installed only with the Hy version it was checked against (VERIFIED_HY_VERSION = the uv.lock version):
+    # a Hy change names the constant, and the same file compares the one walk's answers and compiled code with the new Hy's own rebuild.
+    "packages/doeff-hy/tests/test_tree_rebuild.py",  # 2.4 s (30 tests, 2 skipped)
 ]
 
 # The one place in doeff that reads versions from uv.lock (locked_version in scripts/semgrep_locked.py — read by path by the commit hook's semgrep, by
@@ -624,6 +627,7 @@ prefix = "scripts/semgrep_locked.py"
 tests = [
     "docs/adr/defadr_doeff_hy_008_hy_is_not_forked.hy::test_adr_doe_hy_008_judgments_reject_the_counterexamples",  # 0.02 s
     "packages/doeff-hy/tests/test_bytecode_guard.py::test_pypi_hy_alone_keeps_the_old_expansion",  # 1.3 s
+    "packages/doeff-hy/tests/test_tree_rebuild.py::test_the_verified_version_is_the_locked_hy_and_doeff_hys_upper_bound",  # 0.01 s
     "tests/test_hook_finding_baseline.py",  # 24.9 s (28 tests — including the semgrep version-reading checks, load 63)
 ]
 
@@ -633,6 +637,7 @@ tests = [
 prefix = "packages/doeff-hy/pyproject.toml"
 tests = [
     "docs/adr/defadr_doeff_hy_008_hy_is_not_forked.hy::test_adr_doe_hy_008_doeff_hy_caps_hy_at_the_locked_version",  # 6.6 s (load 115, excluding slot wait)
+    "packages/doeff-hy/tests/test_tree_rebuild.py::test_the_verified_version_is_the_locked_hy_and_doeff_hys_upper_bound",  # 0.01 s
 ]
 
 # doeff-domain, which declares Hy without pulling in doeff-hy (ADR-DOE-DOMAIN-001 R1), uses the same version specifier as doeff-hy's Hy declaration —
