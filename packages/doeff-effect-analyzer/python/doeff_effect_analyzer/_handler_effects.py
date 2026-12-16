@@ -1236,7 +1236,9 @@ def check_coverage(
             inner = Residual(
                 tuple(Escape(effect, EffectUse(effect, _nowhere())) for effect in effects)
             )
-        out = pass_through(inner, env, include)
+        # What a carrier no handler answered carries is not dropped: nothing ran it past any
+        # handler, so it is a gap with its carrier (``Residual.unanswered``).
+        out = pass_through(inner, env, include).unanswered()
     gaps = sorted(
         (
             Gap(escape.effect, escape.by or origin)

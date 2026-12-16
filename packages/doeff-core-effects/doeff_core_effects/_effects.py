@@ -250,6 +250,27 @@ def runs_carried_of(effect_type: type) -> frozenset[str]:
     return declared
 
 
+def runs_carried_by_answerer_of(effect_type: type) -> frozenset[str]:
+    """The fields of ``effect_type`` holding a Program (or an effect) the handler that answers it
+    runs outside itself — under the handlers around the place that handler was applied, past the
+    handlers between it and the performing site (``RunOutside``: ``run-apart-scheduled`` runs its
+    ``program`` where it was applied).
+
+    An effect type declares them with the class attribute ``__doeff_runs_carried_by_answerer__``.
+    It names the second place a carried Program runs; ``__doeff_runs_carried__`` names the first
+    (where the effect was performed).  A closure check reads the declared fields as it reads those of
+    ``__doeff_runs_carried__``, and counts what they carry against the handlers outside the one that
+    answers the effect.
+    """
+    declared = getattr(effect_type, "__doeff_runs_carried_by_answerer__", frozenset())
+    if not (isinstance(declared, frozenset) and all(isinstance(name, str) for name in declared)):
+        raise TypeError(
+            f"{effect_type.__name__}.__doeff_runs_carried_by_answerer__ must be a frozenset of "
+            f"field names, got {declared!r}"
+        )
+    return declared
+
+
 @dataclass(frozen=True)
 class Absent(EffectBase[Never]):
     """An expected absence — the Maybe side (ADR-DOE-CORE-EFFECTS-003 R1).

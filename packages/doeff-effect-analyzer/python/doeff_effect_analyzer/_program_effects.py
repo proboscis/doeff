@@ -385,6 +385,10 @@ class Residual:
     escapes: tuple[Escape, ...] = ()
     unknown_handlers: tuple[str, ...] = ()
     unresolved: tuple[Unresolved, ...] = ()
+    #: What carriers declaring ``__doeff_runs_carried_by_answerer__`` (``RunOutside``) carry, each
+    #: waiting for the handler that answers its carrier: it leaves toward the handlers outside that
+    #: handler (``pass_through``), and is a gap when no handler answers it (``check_coverage``).
+    pending_carried: tuple["PendingCarried", ...] = ()
 
     @property
     def effect_types(self) -> frozenset[type]:
@@ -398,13 +402,51 @@ class Residual:
 
     @property
     def empty(self) -> bool:
-        """Nothing leaves: no escape, no unread handler, no unfollowed place."""
-        return not self.escapes and not self.unknown_handlers and not self.unresolved
+        """Nothing leaves: no escape, no unread handler, no unfollowed place, nothing carried
+        waiting for its answerer."""
+        return (
+            not self.escapes
+            and not self.unknown_handlers
+            and not self.unresolved
+            and not self.pending_carried
+        )
+
+    def unanswered(self) -> "Residual":
+        """This residual with what each pending carrier carries let out where it stands — no
+        handler answered the carrier, so nothing ran it past any handler: its escapes, unread
+        handlers and unfollowed places join this residual's own (``check_coverage``)."""
+        flat = [self, *(pending.residual.unanswered() for pending in self.pending_carried)]
+        return Residual(
+            escapes=tuple(escape for part in flat for escape in part.escapes),
+            unknown_handlers=tuple(
+                dict.fromkeys(name for part in flat for name in part.unknown_handlers)
+            ),
+            unresolved=tuple(dict.fromkeys(item for part in flat for item in part.unresolved)),
+        )
+
+
+@dataclass(frozen=True)
+class PendingCarried:
+    """What a carrier declaring ``__doeff_runs_carried_by_answerer__`` carries (``residual`` — read
+    with the same fold), waiting for a handler that answers ``carrier``."""
+
+    carrier: type
+    residual: Residual
 
 
 def _no_carrier(_carrier: Any) -> bool:
     """The default fold: carried Programs run elsewhere unless the caller says otherwise."""
     return False
+
+
+def runs_where_answered(carrier: Any) -> bool:
+    """Whether ``carrier`` is an effect class whose answering handler runs the Program it carries
+    outside itself (``__doeff_runs_carried_by_answerer__``: ``RunOutside``).  What it carries is
+    counted against the handlers outside that handler, whatever the fold (``Residual.pending_carried``)."""
+    if not _is_effect_class(carrier):
+        return False
+    effects = importlib.import_module("doeff_core_effects._effects")
+    return bool(effects.runs_carried_by_answerer_of(carrier))
 
 
 def runs_where_performed(carrier: Any) -> bool:
@@ -461,9 +503,17 @@ class ProgramEffects:
     handled: tuple[HandledProgram, ...] = ()
 
     def residual_with(self, include: Callable[[Any], bool]) -> Residual:
-        """What leaves this Program, folding in carried Programs whose carrier ``include`` accepts."""
+        """What leaves this Program, folding in carried Programs whose carrier ``include`` accepts.
+        A Program a carrier declaring ``__doeff_runs_carried_by_answerer__`` carries is not folded
+        in here whatever ``include`` says: it waits for that carrier's answerer
+        (``Residual.pending_carried``)."""
+        by_answerer = tuple(c for c in self.carried if runs_where_answered(c.carrier))
         inner = [
-            *(c.program.residual_with(include) for c in self.carried if include(c.carrier)),
+            *(
+                c.program.residual_with(include)
+                for c in self.carried
+                if include(c.carrier) and not runs_where_answered(c.carrier)
+            ),
             *(scope.residual_with(include) for scope in self.handled),
         ]
         return Residual(
@@ -475,6 +525,10 @@ class ProgramEffects:
                 dict.fromkeys(name for part in inner for name in part.unknown_handlers)
             ),
             unresolved=(*self.unresolved, *(item for part in inner for item in part.unresolved)),
+            pending_carried=(
+                *(PendingCarried(c.carrier, c.program.residual_with(include)) for c in by_answerer),
+                *(pending for part in inner for pending in part.pending_carried),
+            ),
         )
 
     @property
@@ -568,13 +622,35 @@ def pass_through(
         pending[escape.effect] = _preferred_escape(pending.get(escape.effect), escape)
     unknown = [*inner.unknown_handlers, *(h.name for h in handlers if not h.known)]
     unresolved = list(inner.unresolved)
+    carried = list(inner.pending_carried)
     for depth, handler in reversed(list(enumerate(handlers))):
         if _seals(handler, include):
+            # A sealing handler answers every carrier too: what they carry runs outside it.
+            released, carried = carried, []
             pending.clear()
             unknown = [h.name for h in handlers[:depth] if not h.known]
             unresolved = []
+            for each in released:
+                for escape in each.residual.escapes:
+                    pending[escape.effect] = _preferred_escape(pending.get(escape.effect), escape)
+                unknown.extend(each.residual.unknown_handlers)
+                unresolved.extend(each.residual.unresolved)
+                carried.extend(each.residual.pending_carried)
             continue
         emitted: dict[type, Escape] = {}
+        # What a carrier this handler answers carries runs outside it (``RunOutside`` answered by
+        # ``run-apart-scheduled``): it skips this handler and the ones inside it, as an emit does.
+        waiting: list[PendingCarried] = []
+        for each in carried:
+            if not _answers(handler, each.carrier):
+                waiting.append(each)
+                continue
+            unknown.extend(each.residual.unknown_handlers)
+            unresolved.extend(each.residual.unresolved)
+            waiting.extend(each.residual.pending_carried)
+            for escape in each.residual.escapes:
+                emitted[escape.effect] = _preferred_escape(emitted.get(escape.effect), escape)
+        carried = waiting
         for effect, arriving in list(pending.items()):
             clause = next(
                 (
@@ -599,6 +675,7 @@ def pass_through(
             unresolved.extend(
                 replace(item, via=(handler.name, *item.via)) for item in performed.unresolved
             )
+            carried.extend(performed.pending_carried)
             for escape in performed.escapes:
                 sent = _forwarded_as(escape, arriving)
                 if not sent.use.forwarded:
@@ -609,6 +686,7 @@ def pass_through(
             own = _left_from(handler.performs, include)
             unknown.extend(own.unknown_handlers)
             unresolved.extend(replace(item, via=(handler.name, *item.via)) for item in own.unresolved)
+            carried.extend(own.pending_carried)
             for escape in own.escapes:
                 sent = _as_optional(escape, handler.optional_effects)
                 named = replace(sent, by=escape.by or handler.name)
@@ -616,7 +694,19 @@ def pass_through(
         for effect, escape in emitted.items():
             pending[effect] = _preferred_escape(pending.get(effect), escape)
     return Residual(
-        tuple(pending.values()), tuple(dict.fromkeys(unknown)), tuple(dict.fromkeys(unresolved))
+        tuple(pending.values()),
+        tuple(dict.fromkeys(unknown)),
+        tuple(dict.fromkeys(unresolved)),
+        tuple(carried),
+    )
+
+
+def _answers(handler: HandlerEffects, carrier: type) -> bool:
+    """Whether ``handler`` answers an effect of class ``carrier`` (a clause keyed on it or on a
+    parent class whose guard does not send it on)."""
+    return any(
+        issubclass(carrier, clause.handles) and not clause.passes_on(carrier)
+        for clause in handler.clauses
     )
 
 
@@ -705,7 +795,22 @@ def _holds_no_more(left: Residual, so_far: Residual) -> bool:
         and _required_effects(left) <= _required_effects(so_far)
         and set(left.unknown_handlers) <= set(so_far.unknown_handlers)
         and set(left.unresolved) <= set(so_far.unresolved)
+        and _holds_no_more_carried(left, so_far)
     )
+
+
+def _holds_no_more_carried(left: Residual, so_far: Residual) -> bool:
+    """Whether what ``left`` carries waiting for an answerer names nothing ``so_far``'s does not
+    (by carrier, with what each carrier's residuals hold together)."""
+    carriers = {pending.carrier for pending in left.pending_carried}
+    for carrier in carriers:
+        mine = Residual(pending_carried=tuple(p for p in left.pending_carried if p.carrier is carrier))
+        theirs = Residual(
+            pending_carried=tuple(p for p in so_far.pending_carried if p.carrier is carrier)
+        )
+        if not theirs.pending_carried or not _holds_no_more(mine.unanswered(), theirs.unanswered()):
+            return False
+    return True
 
 
 def _required_effects(residual: Residual) -> frozenset[type]:
@@ -3015,9 +3120,11 @@ def _reads_for_built(function: types.FunctionType) -> bool:
 
 def _declared_fields(cls: type, call: ast.Call) -> tuple[ast.expr, ...]:
     """The arguments of ``call`` that fill a field ``cls`` declares in ``__doeff_runs_carried__``
-    — matched to the parameter names of its constructor."""
+    or ``__doeff_runs_carried_by_answerer__`` — matched to the parameter names of its constructor.
+    Both are read the same way; where what they carry is counted is the fold's
+    (``Residual.pending_carried``)."""
     effects = importlib.import_module("doeff_core_effects._effects")
-    declared = effects.runs_carried_of(cls)
+    declared = effects.runs_carried_of(cls) | effects.runs_carried_by_answerer_of(cls)
     if not declared:
         return ()
     try:

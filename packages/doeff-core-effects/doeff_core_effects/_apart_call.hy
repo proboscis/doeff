@@ -246,6 +246,10 @@
    A promise of the firing run is waited for with a program that reads its .future there, never with (Wait promise.future) built here (header note: it can stop both threads)."
   (#^ (| Program EffectBase) program))
 
+;; The handler that answers RunOutside (run-apart-scheduled) runs program outside itself: a closure check counts what it carries
+;; against the handlers outside that handler, not where RunOutside was performed (doeff_core_effects._effects.runs_carried_by_answerer_of).
+(setv RunOutside.__doeff_runs_carried_by_answerer__ (frozenset #{"program"}))
+
 
 ;; The effects the program's own scheduler answers. The two semaphore effects also carry semaphores of other owners (a cluster's), which are not the scheduler's - own-scheduler-answers?.
 (val SCHEDULER-EFFECTS #(Spawn TaskCompleted Wait Gather Race Cancel Discard ShieldEnter ShieldExit CreatePromise CompletePromise FailPromise
