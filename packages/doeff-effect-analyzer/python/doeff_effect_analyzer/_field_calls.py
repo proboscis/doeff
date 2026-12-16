@@ -30,6 +30,7 @@ from doeff_effect_analyzer._program_effects import (
     _Bound,
     _declared_hint,
     _function_of,
+    _Held,
     _is_control_class,
     _is_effect_class,
     _locate,
@@ -73,17 +74,6 @@ class FieldCall:
     function: types.FunctionType
     call: ast.Call
     scope: _Scope
-
-
-@dataclass(frozen=True)
-class _Held:
-    """The function a field holds and the arguments its builder applied (``partial(g, a…, k=v)``),
-    each read in the builder's body — ``UNBOUND`` where the body does not say what it is."""
-
-    target: Imported
-    function: types.FunctionType
-    args: tuple[Imported, ...]
-    keywords: tuple[tuple[str, Imported], ...]
 
 
 def field_call(

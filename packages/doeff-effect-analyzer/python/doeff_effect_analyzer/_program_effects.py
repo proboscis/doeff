@@ -1160,9 +1160,38 @@ UNBOUND: Any = _Unbound()
 @dataclass(frozen=True)
 class _Instance:
     """``SomeClass(...)`` bound to a name (or ``self`` in a method): attributes resolve to
-    the class's methods, and to what ``__init__`` assigns to ``self``."""
+    the class's methods, and to what ``__init__`` assigns to ``self``.
+
+    A local bound once to the construction keeps it (``construction``, read in ``scope`` — the
+    body that wrote it): handed on as an argument, a dataclass field of it (``apart.layers``) is
+    the expression the construction wrote for the field, read where it was written (the caller's
+    value read in the caller's scope, as ``_ProgramArg`` is)."""
 
     cls: type
+    construction: "ast.Call | None" = field(default=None, compare=False)
+    scope: "_Scope | None" = field(default=None, compare=False)
+
+    @functools.cached_property
+    def written(self) -> "frozenset[int | _Place]":
+        """Its construction's place and the places its scope was bound from (``_Bound.written``):
+        none for an instance the reader keeps no construction of."""
+        if self.construction is None or self.scope is None:
+            return frozenset()
+        return self.scope.bound.written | {_written_at(self.construction, self.scope)}
+
+
+@dataclass(frozen=True)
+class _Held:
+    """A function and the arguments applied to it first (``partial(g, a…, k=v)``), each read
+    where the ``partial`` was written — ``UNBOUND`` where that body does not say what it is.  What a
+    port record's field holds in its builder (``_field_calls``), and what a caller's ``partial``
+    handed as an argument is (``_argument_value``): a call of it is the call of ``g`` with them
+    first (``_field_calls._applied``)."""
+
+    target: Imported
+    function: types.FunctionType
+    args: tuple[Imported, ...]
+    keywords: tuple[tuple[str, Imported], ...]
 
 
 @dataclass(frozen=True)
@@ -1414,7 +1443,7 @@ class _Bound:
         (``_recurs``). A restored read's pending value (``_Pending``) gives the same places from its
         identity, so a body read under it stops the same recursion the real value would."""
         return frozenset().union(
-            *(b.value.written for b in self.bindings if isinstance(b.value, _PROGRAM_VALUES)),
+            *(b.value.written for b in self.bindings if isinstance(b.value, (*_PROGRAM_VALUES, _Instance))),
             *(_identity_written(b.value.identity) for b in self.bindings if isinstance(b.value, _Pending)),
         )
 
@@ -1433,8 +1462,10 @@ _WRITTEN_KINDS = frozenset(
 def _identity_written(identity: _Identity) -> "frozenset[int | _Place]":
     """The places a written value's identity names: its own and those of the written values its
     scope was bound to — what ``written`` of the value it stands for holds."""
-    if identity.kind not in _WRITTEN_KINDS:
-        return frozenset()
+    if identity.kind not in _WRITTEN_KINDS and not (
+        identity.kind is _IdentityKind.INSTANCE and identity.bindings is not None
+    ):
+        return frozenset()  # (an instance with no construction kept is named by its class alone)
     inner = identity.bindings.entries if identity.bindings is not None else frozenset()
     return frozenset({identity.ident}).union(*(_identity_written(entry.identity) for entry in inner))
 
@@ -1731,6 +1762,9 @@ def _written_identity(value: Imported) -> _Identity | None:
             return _Identity(_IdentityKind.LOCAL_FUNCTION, _written_at(node, scope), scope.bound.key)
         case _WrittenArgument(expr=expr, scope=scope):
             return _Identity(_IdentityKind.WRITTEN_ARGUMENT, _written_at(expr, scope), scope.bound.key)
+        case _Instance(construction=ast.Call() as construction, scope=_Scope() as scope):
+            # Two constructions of one type are two values: by where it was constructed.
+            return _Identity(_IdentityKind.INSTANCE, _written_at(construction, scope), scope.bound.key)
         case _:
             return None
 
@@ -2302,7 +2336,10 @@ class _Scope:
                 return UNBOUND
 
     def _local_instance(self, name: str) -> Any:
-        """``runtime = SomeClass(...)`` → an instance of ``SomeClass`` (for its methods)."""
+        """``runtime = SomeClass(...)`` → an instance of ``SomeClass`` (for its methods), keeping the
+        construction and this scope (for its fields — ``_constructed_field``).  A construction
+        reached again through its own scope (a function handing what it built to itself) keeps
+        none: its reading would never end (as ``_recurs``)."""
         value = self.local_values.get(name)
         if not isinstance(value, ast.Call):
             return UNBOUND
@@ -2315,7 +2352,9 @@ class _Scope:
             and not _is_effect_class(cls)
             and not _is_control_class(cls)
         ):
-            return _Instance(cls)
+            if _written_at(value, self) in self.bound.written:
+                return _Instance(cls)
+            return _Instance(cls, value, self)
         return UNBOUND
 
 
@@ -2409,13 +2448,34 @@ _MISSING = object()
 
 def _instance_attribute(instance: _Instance, attr: str) -> Imported:
     """A method (or class attribute) of the instance's class, or what ``__init__``
-    assigns to ``self.<attr>`` (``self._handler = self.handle``)."""
+    assigns to ``self.<attr>`` (``self._handler = self.handle``) — for an instance whose
+    construction the reader keeps, a dataclass field it fills first (``_constructed_field``)."""
+    filled = _constructed_field(instance, attr)
+    if filled is not UNBOUND:
+        return filled
     static = inspect.getattr_static(instance.cls, attr, _MISSING)
     if isinstance(static, (staticmethod, classmethod)):
         return static.__func__
     if static is not _MISSING and not isinstance(static, types.MemberDescriptorType):
         return static
     return _assigned_in_init(instance, attr)
+
+
+def _constructed_field(instance: _Instance, attr: str) -> Imported:
+    """The dataclass field ``attr`` of an instance whose construction the reader keeps: what the
+    construction wrote for it, read in the body that wrote it (``_argument_value``) — ``UNBOUND``
+    when the instance keeps no construction, ``attr`` is no field, or the construction leaves it to
+    its default (the default is read as before, never as what one construction wrote)."""
+    construction, scope = instance.construction, instance.scope
+    if construction is None or scope is None or not dataclasses.is_dataclass(instance.cls):
+        return UNBOUND
+    if attr not in {each.name for each in dataclasses.fields(instance.cls)}:
+        return UNBOUND
+    # ``_field_calls`` reads this module's names, so it is imported when first needed.
+    from doeff_effect_analyzer._field_calls import _filled
+
+    written = _filled(instance.cls, construction, attr)
+    return UNBOUND if written is None else _argument_value(written, scope)
 
 
 def _assigned_in_init(instance: _Instance, attr: str) -> Imported:
@@ -2992,6 +3052,11 @@ def _argument_value(argument: ast.expr, scope: _Scope) -> Imported:
         return UNBOUND if _recurs(local) else local
     if value is not UNBOUND:
         return value
+    held = _partial_held(argument, scope)
+    if held is not None:
+        # ``(partial turn-layers lane …)`` handed on: the callee's call of it is the call of
+        # ``turn-layers`` with these first, read where they were written (``_field_calls._applied``).
+        return held
     sequence = _program_sequence(argument, scope)
     if sequence is not None:
         return UNBOUND if _recurs(sequence) else sequence
@@ -2999,6 +3064,20 @@ def _argument_value(argument: ast.expr, scope: _Scope) -> Imported:
         return value
     program = _ProgramArg(argument, scope)
     return UNBOUND if _recurs(program) else program
+
+
+def _partial_held(argument: ast.expr, scope: _Scope) -> _Held | None:
+    """``functools.partial(g, a…, k=v)`` written as an argument, with a function first: ``g`` and
+    its arguments read here (``_field_calls._held``) — None for any other argument, and for one that
+    spreads (``partial(g, *xs)``: the places of the arguments are not known)."""
+    if not isinstance(argument, ast.Call) or not argument.args:
+        return None
+    if isinstance(argument.args[0], ast.Starred) or scope.resolve(argument.func) is not functools.partial:
+        return None
+    # ``_field_calls`` reads this module's names, so it is imported when first needed.
+    from doeff_effect_analyzer._field_calls import _held
+
+    return _held(argument, scope)
 
 
 def _recurs(value: "_ProgramArg | _ProgramSeq | _LocalFunction") -> bool:
@@ -3047,7 +3126,8 @@ def _is_program_expr(expr: ast.expr, scope: _Scope) -> bool:
     match expr:
         case ast.IfExp(body=body, orelse=orelse):
             return _is_program_expr(body, scope) or _is_program_expr(orelse, scope)
-        case ast.Subscript():
+        case ast.Subscript() | ast.Attribute():
+            # ``ports[0]``; ``apart.layers`` of a record whose construction the reader keeps.
             return isinstance(scope.resolve(expr), (_ProgramArg, _ProgramAnyOf))
         case ast.Name(id=name):
             if isinstance(scope.resolve(expr), (_ProgramArg, _ProgramAnyOf, ReceivedField)):
@@ -3084,7 +3164,7 @@ def _is_program_expr(expr: ast.expr, scope: _Scope) -> bool:
             return head is not UNBOUND and (
                 _is_effect_class(head)
                 or head is _perform_class()
-                or isinstance(head, _LocalFunction)
+                or isinstance(head, (_LocalFunction, _Held))
                 or (not isinstance(head, type) and _function_of(head) is not None)
             )
         case _:
@@ -3690,7 +3770,8 @@ class _Reader:
             return
         if _adds_nothing(expr, scope):
             return
-        if isinstance(expr, ast.Subscript):
+        if isinstance(expr, (ast.Subscript, ast.Attribute)):
+            # ``ports[0]``; ``apart.layers`` — the Program the construction wrote for the field.
             element = scope.resolve(expr)
             if isinstance(element, (_ProgramArg, _ProgramAnyOf)):
                 self._performed_passed(element, facts)
@@ -3783,6 +3864,15 @@ class _Reader:
                     self._program_call(
                         called.target, called.function, called.call, scope, filename, facts, location
                     )
+        elif isinstance(target, _Held):
+            # A ``partial`` a caller handed in (``(layers-of bridge lendings)``): the call of the
+            # function it holds, its arguments first, read where the caller wrote them.
+            from doeff_effect_analyzer._field_calls import _applied
+
+            applied = _applied(target, call, scope)
+            self._program_call(
+                applied.target, applied.function, applied.call, applied.scope, filename, facts, location
+            )
         elif target is None:
             # A parameter left at its default None (``_defaulted``): the call raises TypeError
             # where it runs and performs nothing — the body calls it only on a path where it is set.

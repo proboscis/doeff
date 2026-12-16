@@ -568,6 +568,10 @@ def _written_place(value: object) -> _WrittenAt | None:
     """Where a value written in a body was written (None for any other value)."""
     if isinstance(value, pe._ProgramAnyOf):
         return _WrittenAt(pe._IdentityKind.PROGRAM_ELEMENT, value.sequence.expr, value.sequence.scope)
+    if isinstance(value, pe._Instance) and value.construction is not None and value.scope is not None:
+        # An instance whose construction the reader keeps is named by where it was constructed
+        # (``_program_effects._written_identity``); one with none by its class (``_InstanceOf``).
+        return _WrittenAt(pe._IdentityKind.INSTANCE, value.construction, value.scope)
     kind = _WRITTEN_KINDS.get(type(value))
     if kind is None:
         return None
