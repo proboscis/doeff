@@ -382,7 +382,9 @@ def _unread(label: str, *unresolved: Unresolved) -> HandlerEffects:
 
 
 def _declared(obj: Any, label: str) -> HandlerEffects | None:
-    """The clauses a handler (or its factory) declares with ``__doeff_handles__``."""
+    """The reading of a handler's declaration marks: the clauses with their emits plus the
+    effects performed around the body (``__doeff_body_effects__``), ``UNREAD`` when
+    ``__doeff_effects__`` is missing, ``None`` when nothing is declared."""
     holder = next(
         (c for c in _mark_holders(obj) if getattr(c, "__doeff_handles__", None) is not None), None
     )
@@ -400,26 +402,27 @@ def _declared(obj: Any, label: str) -> HandlerEffects | None:
         return _unread(label, *handled.problems, missing)
     performed = _declared_classes(holder, "__doeff_effects__", location)
     around = _declared_body_effects(holder, location)
+    around_found = () if around is None else around.found
+    around_problems = () if around is None else around.problems
     emits = _declared_program_effects(label, location, performed.found)
     if _answers_nothing(holder):
         # ``__doeff_handles__ = ()``: a body wrapper that answers no effect — what it
         # declares it performs, it performs itself around the body (``performs``).
-        both = _declared_program_effects(label, location, (*performed.found, *around.found))
         return HandlerEffects(
             label,
             (),
-            (*performed.problems, *around.problems),
+            (*performed.problems, *around_problems),
             Basis.DECLARED,
-            performs=both,
+            performs=_declared_program_effects(label, location, (*performed.found, *around_found)),
         )
     clauses = tuple(Clause(cls, emits, location) for cls in handled.found)
     return HandlerEffects(
         label,
         clauses,
-        (*handled.problems, *performed.problems, *around.problems),
+        (*handled.problems, *performed.problems, *around_problems),
         Basis.DECLARED if clauses else Basis.UNREAD,
         performs=(
-            _declared_program_effects(label, location, around.found) if around.declared else None
+            None if around is None else _declared_program_effects(label, location, around_found)
         ),
     )
 
@@ -434,22 +437,12 @@ def _declared_program_effects(
     )
 
 
-@dataclass(frozen=True)
-class _DeclaredBody:
-    """``__doeff_body_effects__`` of a holder: whether it is there, what it names, the problems."""
-
-    declared: bool
-    found: tuple[type, ...]
-    problems: tuple[Unresolved, ...]
-
-
-def _declared_body_effects(holder: Any, location: Location) -> _DeclaredBody:
-    """The effects a handler performs around its body whether or not an effect it answers
-    arrives (``__doeff_body_effects__``) — they leave it toward the handlers outside."""
+def _declared_body_effects(holder: Any, location: Location) -> "_DeclaredClasses | None":
+    """The effects ``holder`` performs around its body whether or not an effect it answers
+    arrives (``__doeff_body_effects__``), or ``None`` when it does not declare them."""
     if getattr(holder, "__doeff_body_effects__", None) is None:
-        return _DeclaredBody(False, (), ())
-    named = _declared_classes(holder, "__doeff_body_effects__", location)
-    return _DeclaredBody(True, named.found, named.problems)
+        return None
+    return _declared_classes(holder, "__doeff_body_effects__", location)
 
 
 def _answers_nothing(holder: Any) -> bool:

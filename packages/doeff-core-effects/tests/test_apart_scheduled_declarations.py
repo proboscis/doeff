@@ -18,15 +18,13 @@ from doeff_core_effects import (
     Wait,
     run_apart_scheduled,
 )
-from doeff_core_effects import _apart_call
 
 
-def test_the_factory_and_its_value_declare_the_same_module_constants() -> None:
+def test_the_factory_and_its_value_declare_the_same_effects() -> None:
     applied = run_apart_scheduled()
-    for holder in (run_apart_scheduled, applied):
-        assert holder.__doeff_handles__ is _apart_call.APART_SCHEDULED_HANDLES
-        assert holder.__doeff_effects__ is _apart_call.APART_SCHEDULED_EFFECTS
-        assert holder.__doeff_body_effects__ is _apart_call.APART_SCHEDULED_BODY_EFFECTS
+    for mark in ("__doeff_handles__", "__doeff_effects__", "__doeff_body_effects__"):
+        assert getattr(applied, mark) == getattr(run_apart_scheduled, mark), mark
+        assert isinstance(getattr(applied, mark), tuple), mark
 
 
 def test_the_declared_effects_are_the_ones_the_loop_performs() -> None:
