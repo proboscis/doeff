@@ -16,7 +16,7 @@ use doeff_linter::project::type_substitutes::{self as substitutes, SubstituteCou
 use doeff_linter::project::typed_values::substitute_hits;
 use serde::Serialize;
 
-use crate::base_tables::{base_approvals, base_shapes, base_text, ledger_at, BaseApprovalsRead};
+use crate::base_tables::{base_approvals, base_shapes, base_text, declared_ledger, BaseApprovalsRead};
 use crate::declaration::{spelling_now, BaseDeclaration};
 use crate::git::{BaseTree, ChangedTree, FileRead};
 use crate::timings::Clock;
@@ -71,7 +71,7 @@ impl<'a> AtBase<'a> {
     }
 
     fn substitutes(&self) -> Result<&SubstituteCounts, String> {
-        Self::once(&self.substitutes, || ledger_at(self.base, self.decl().existing_substitutes.as_deref(), SubstituteCounts::parse))
+        Self::once(&self.substitutes, || declared_ledger(self.base, &self.decl().existing_substitutes.as_deref().into(), SubstituteCounts::parse))
     }
 
     fn approvals(&self) -> Result<&BaseApprovalsRead, String> {
