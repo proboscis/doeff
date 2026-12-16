@@ -552,6 +552,8 @@ _WRITTEN_KINDS = {
     pe._ProgramSeq: pe._IdentityKind.PROGRAM_SEQUENCE,
     pe._LocalFunction: pe._IdentityKind.LOCAL_FUNCTION,
     pe._WrittenArgument: pe._IdentityKind.WRITTEN_ARGUMENT,
+    # Named by where it was constructed (``_program_effects._written_identity``).
+    pe._ConstructedInstance: pe._IdentityKind.CONSTRUCTED_INSTANCE,
 }
 
 
@@ -566,17 +568,19 @@ class _WrittenAt:
 
 def _written_place(value: object) -> _WrittenAt | None:
     """Where a value written in a body was written (None for any other value)."""
-    if isinstance(value, pe._ProgramAnyOf):
-        return _WrittenAt(pe._IdentityKind.PROGRAM_ELEMENT, value.sequence.expr, value.sequence.scope)
-    if isinstance(value, pe._Instance) and value.construction is not None and value.scope is not None:
-        # An instance whose construction the reader keeps is named by where it was constructed
-        # (``_program_effects._written_identity``); one with none by its class (``_InstanceOf``).
-        return _WrittenAt(pe._IdentityKind.INSTANCE, value.construction, value.scope)
-    kind = _WRITTEN_KINDS.get(type(value))
-    if kind is None:
-        return None
-    node = value.node if isinstance(value, pe._LocalFunction) else value.expr
-    return _WrittenAt(kind, node, value.scope)
+    match value:
+        case pe._ProgramAnyOf(sequence=sequence):
+            return _WrittenAt(pe._IdentityKind.PROGRAM_ELEMENT, sequence.expr, sequence.scope)
+        case (
+            pe._ProgramArg(expr=node, scope=scope)
+            | pe._ProgramSeq(expr=node, scope=scope)
+            | pe._LocalFunction(node=node, scope=scope)
+            | pe._WrittenArgument(expr=node, scope=scope)
+            | pe._ConstructedInstance(construction=node, scope=scope)
+        ):
+            return _WrittenAt(_WRITTEN_KINDS[type(value)], node, scope)
+        case _:
+            return None
 
 
 def _portable(value: object) -> _Portable:

@@ -2,7 +2,7 @@
 
 ``(val apart (Apart :layers (layers-of bridge)))`` … ``(Spawn (held apart))`` — the record is built once
 in a body and handed through functions to one that performs ``apart.layers``.  The reader keeps the
-construction with the instance (``_Instance.construction``), so the field is the expression written
+construction with the instance (``_ConstructedInstance``), so the field is the expression written
 there, read in the scope it was written in: a Program built there, or the call of a ``partial`` an outer
 caller wrote and handed in (``(partial turn-layers lane)``), read as the call of the function it holds.
 
