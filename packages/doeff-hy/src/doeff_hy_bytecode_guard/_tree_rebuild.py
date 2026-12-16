@@ -30,7 +30,6 @@ when Hy is already loaded.
 """
 
 import sys
-from collections.abc import Mapping
 
 TYPE_CHECKING = False  # do not load typing at startup -- type checkers read the branch on this name as true
 
@@ -68,20 +67,19 @@ class _Hy:
 
     def __init__(self, models: "ModuleType") -> None:
         """Read the types, the copy functions and the ``recwrap`` marks the walk uses from the loaded ``hy.models`` module."""
-        names = vars(models)
         self.object_type = models.Object
         self.sequence_type = models.Sequence
         self.object_replace = models.Object.replace
         self.as_model = models.as_model
         self.wrapper_error = models.HyWrapperError
-        self.seen: set[int] = names["_seen"]  # pyright: ignore[reportUnknownMemberType] -- the set of ids recwrap marks while converting
-        self.walked = self._kinds(names, _WALKED_NAMES)
-        self.leaves = self._kinds(names, _LEAF_NAMES)
+        self.seen: set[int] = vars(models)["_seen"]  # pyright: ignore[reportUnknownMemberType] -- the set of ids recwrap marks while converting
+        self.walked = self._kinds(models, _WALKED_NAMES)
+        self.leaves = self._kinds(models, _LEAF_NAMES)
 
     @staticmethod
-    def _kinds(names: Mapping[str, object], wanted: tuple[str, ...]) -> frozenset[type]:
+    def _kinds(models: "ModuleType", wanted: tuple[str, ...]) -> frozenset[type]:
         """The model types of Hy's ``hy.models`` namespace called ``wanted``."""
-        kinds = [names[name] for name in wanted]
+        kinds = [vars(models)[name] for name in wanted]
         assert all(isinstance(kind, type) for kind in kinds)
         return frozenset(kind for kind in kinds if isinstance(kind, type))
 
@@ -116,7 +114,7 @@ def install() -> bool:
 
 
 def _put_in_place() -> bool:
-    """Put the one walk in place when the running Hy is the verified one; otherwise leave Hy's code and warn."""
+    """Put the one walk in place -- False, after a warning, when the running Hy is not the verified one."""
     import hy.models
 
     running = hy.__version__  # set on the first line of hy/__init__.py (readable even while Hy is still loading its core)
