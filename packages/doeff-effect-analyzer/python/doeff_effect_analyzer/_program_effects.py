@@ -411,18 +411,17 @@ class Residual:
             and not self.pending_carried
         )
 
-    def unanswered(self) -> "Residual":
-        """This residual with what each pending carrier carries let out where it stands — no
-        handler answered the carrier, so nothing ran it past any handler: its escapes, unread
-        handlers and unfollowed places join this residual's own (``check_coverage``)."""
-        flat = [self, *(pending.residual.unanswered() for pending in self.pending_carried)]
-        return Residual(
-            escapes=tuple(escape for part in flat for escape in part.escapes),
-            unknown_handlers=tuple(
-                dict.fromkeys(name for part in flat for name in part.unknown_handlers)
-            ),
-            unresolved=tuple(dict.fromkeys(item for part in flat for item in part.unresolved)),
-        )
+
+def unanswered(residual: Residual) -> Residual:
+    """``residual`` with what each pending carrier carries let out where it stands — no handler
+    answered the carrier, so nothing ran it past any handler: its escapes, unread handlers and
+    unfollowed places join the residual's own (``check_coverage``)."""
+    flat = [residual, *(unanswered(pending.residual) for pending in residual.pending_carried)]
+    return Residual(
+        escapes=tuple(escape for part in flat for escape in part.escapes),
+        unknown_handlers=tuple(dict.fromkeys(name for part in flat for name in part.unknown_handlers)),
+        unresolved=tuple(dict.fromkeys(item for part in flat for item in part.unresolved)),
+    )
 
 
 @dataclass(frozen=True)
@@ -808,7 +807,7 @@ def _holds_no_more_carried(left: Residual, so_far: Residual) -> bool:
         theirs = Residual(
             pending_carried=tuple(p for p in so_far.pending_carried if p.carrier is carrier)
         )
-        if not theirs.pending_carried or not _holds_no_more(mine.unanswered(), theirs.unanswered()):
+        if not theirs.pending_carried or not _holds_no_more(unanswered(mine), unanswered(theirs)):
             return False
     return True
 

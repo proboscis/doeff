@@ -134,6 +134,7 @@ from doeff_effect_analyzer._program_effects import (
     read_emits,
     resolve_target,
     supplied_declarations,
+    unanswered,
 )
 
 if TYPE_CHECKING:
@@ -1238,7 +1239,7 @@ def check_coverage(
             )
         # What a carrier no handler answered carries is not dropped: nothing ran it past any
         # handler, so it is a gap with its carrier (``Residual.unanswered``).
-        out = pass_through(inner, env, include).unanswered()
+        out = unanswered(pass_through(inner, env, include))
     gaps = sorted(
         (
             Gap(escape.effect, escape.by or origin)

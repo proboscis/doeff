@@ -241,10 +241,15 @@ def runs_carried_of(effect_type: type) -> frozenset[str]:
     performing site, and a declared function's body as the Program it builds
     (#2973).
     """
-    declared = getattr(effect_type, "__doeff_runs_carried__", frozenset())
+    return _declared_field_names(effect_type, "__doeff_runs_carried__")
+
+
+def _declared_field_names(effect_type: type, attribute: str) -> frozenset[str]:
+    """The frozenset of field names ``effect_type`` declares in the class attribute ``attribute``."""
+    declared = getattr(effect_type, attribute, frozenset())
     if not (isinstance(declared, frozenset) and all(isinstance(name, str) for name in declared)):
         raise TypeError(
-            f"{effect_type.__name__}.__doeff_runs_carried__ must be a frozenset of field names, "
+            f"{effect_type.__name__}.{attribute} must be a frozenset of field names, "
             f"got {declared!r}"
         )
     return declared
@@ -262,13 +267,7 @@ def runs_carried_by_answerer_of(effect_type: type) -> frozenset[str]:
     ``__doeff_runs_carried__``, and counts what they carry against the handlers outside the one that
     answers the effect.
     """
-    declared = getattr(effect_type, "__doeff_runs_carried_by_answerer__", frozenset())
-    if not (isinstance(declared, frozenset) and all(isinstance(name, str) for name in declared)):
-        raise TypeError(
-            f"{effect_type.__name__}.__doeff_runs_carried_by_answerer__ must be a frozenset of "
-            f"field names, got {declared!r}"
-        )
-    return declared
+    return _declared_field_names(effect_type, "__doeff_runs_carried_by_answerer__")
 
 
 @dataclass(frozen=True)
