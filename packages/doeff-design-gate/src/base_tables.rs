@@ -47,6 +47,7 @@ pub(crate) enum NamedLedger<'a> {
 }
 
 impl<'a> From<Option<&'a str>> for NamedLedger<'a> {
+    /// A declaration's optional path read as the case it is.
     fn from(rel: Option<&'a str>) -> Self {
         rel.map_or(NamedLedger::Absent, NamedLedger::At)
     }
