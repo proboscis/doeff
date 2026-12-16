@@ -156,10 +156,10 @@ def test_only_children_without_a_position_take_the_calls_position() -> None:
 
 
 class _KeepsItself(models.Expression):
-    """A sequence subclass defined outside Hy that overrides replace the way FComponent does (super().replace, then itself)."""
+    """A sequence subclass defined outside Hy that overrides replace the way FComponent does (the inherited replace, then itself)."""
 
     def replace(self, other: models.Object, recursive: bool = False) -> _KeepsItself:  # pyright: ignore[reportIncompatibleMethodOverride] -- FComponent's shape
-        super().replace(other, recursive)
+        models.Expression.replace(self, other, recursive)
         return self
 
 
