@@ -16,7 +16,7 @@ use doeff_linter::project::type_substitutes::{self as substitutes, SubstituteCou
 use doeff_linter::project::typed_values::substitute_hits;
 use serde::Serialize;
 
-use crate::base_tables::{base_approvals, base_shapes, base_text, parsed, BaseApprovalsRead};
+use crate::base_tables::{base_approvals, base_shapes, base_text, ledger_at, BaseApprovalsRead};
 use crate::declaration::{spelling_now, BaseDeclaration};
 use crate::git::{BaseTree, ChangedTree, FileRead};
 use crate::timings::Clock;
@@ -47,19 +47,19 @@ struct AtBase<'a> {
     review_pattern: Option<regex::Regex>,
 }
 
-/// The value of `cell`, made by `make` on the first call.
-fn once<T>(cell: &OnceCell<T>, make: impl FnOnce() -> Result<T, String>) -> Result<&T, String> {
-    if let Some(known) = cell.get() {
-        return Ok(known);
-    }
-    let made = make()?;
-    Ok(cell.get_or_init(|| made))
-}
-
 impl<'a> AtBase<'a> {
     fn load(base: &'a BaseTree, declaration: &'a BaseDeclaration) -> AtBase<'a> {
         let review_pattern = declaration.decl.review_pattern.as_deref().and_then(|p| regex::Regex::new(p).ok());
         AtBase { base, declaration, shapes: OnceCell::new(), substitutes: OnceCell::new(), approvals: OnceCell::new(), review_pattern }
+    }
+
+    /// The value of `cell`, made by `make` on the first call.
+    fn once<T>(cell: &OnceCell<T>, make: impl FnOnce() -> Result<T, String>) -> Result<&T, String> {
+        if let Some(known) = cell.get() {
+            return Ok(known);
+        }
+        let made = make()?;
+        Ok(cell.get_or_init(|| made))
     }
 
     fn decl(&self) -> &DesignEvidenceDecl {
@@ -67,16 +67,15 @@ impl<'a> AtBase<'a> {
     }
 
     fn shapes(&self) -> Result<&ExistingShapes, String> {
-        once(&self.shapes, || base_shapes(self.base, self.decl()))
+        Self::once(&self.shapes, || base_shapes(self.base, self.decl()))
     }
 
     fn substitutes(&self) -> Result<&SubstituteCounts, String> {
-        let rel = self.decl().existing_substitutes.as_deref();
-        once(&self.substitutes, || parsed(rel, base_text(self.base, rel)?, SubstituteCounts::parse))
+        Self::once(&self.substitutes, || ledger_at(self.base, self.decl().existing_substitutes.as_deref(), SubstituteCounts::parse))
     }
 
     fn approvals(&self) -> Result<&BaseApprovalsRead, String> {
-        once(&self.approvals, || base_approvals(self.base, self.decl()))
+        Self::once(&self.approvals, || base_approvals(self.base, self.decl()))
     }
 }
 
@@ -96,7 +95,7 @@ fn from_guard(rule: &'static str, hits: Vec<GuardHit>) -> impl Iterator<Item = H
 
 /// The base's version of a file as a source (None if the base has no such file).
 fn base_source(at: &AtBase, rel: &str) -> Result<Option<String>, String> {
-    base_text(at.base, Some(rel))
+    base_text(at.base, rel)
 }
 
 /// The ledger one module is judged with: the base ledger's lines of the module, then every type of the base's version of the module in its base shape (a type unchanged
@@ -251,7 +250,7 @@ pub(crate) fn judge_undeclared(base: &BaseTree, now: &ChangedTree, paths: &[Stri
     for rel in modules(now, paths, None) {
         match now.read(&rel) {
             FileRead::Present(source) => {
-                let was = base_text(base, Some(&rel))?;
+                let was = base_text(base, &rel)?;
                 let evidence_rel = evidence::evidence_rel(&rel);
                 hits.extend(cohesion::judge(&rel, &source, was.as_deref(), &approvals)?.into_iter().map(|h| Hit {
                     rel: rel.clone(),

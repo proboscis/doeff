@@ -1,5 +1,5 @@
 //! `cohesion --include-base-rules <watched>`: the machine rules of the base that a change's review must not tell its author to break — the types the
-//! base's shapes ledger holds in the dirs of the changed paths (changed or not) with the fields the base's approvals let each grow (DOEFF212), and the file
+//! base's shapes ledger holds in the dirs of the changed paths (changed or not) with the fields the base's approvals let each grow (DOEFF212) plus the file
 //! sets the base's layer tests watch (`<watched>`, a TOML the repo owns, passed as it is). The ledgers are opened by the same reads the judgment uses
 //! (`crate::base_tables`), so the review is given what the change will be judged by.
 //!
@@ -7,8 +7,9 @@
 //! (the shapes or the watched file are larger than the bound — nothing is cut silently), `undeclared` (the base declares no `:design-evidence`) and
 //! `unreadable` (a ledger at the base cannot be read or parsed). All four are written with exit 0: the reason travels in the JSON, where the caller reads it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use doeff_linter::project::ledger_guard::ApprovalLedger;
 use serde::Serialize;
 
 use crate::base_tables::{base_approvals, base_shapes};
@@ -84,11 +85,15 @@ pub(super) fn base_rules(base: &BaseTree, watched: &str, paths: &[String]) -> Ba
     if !over.is_empty() {
         return BaseRules::OverLimit(over.join("; "));
     }
+    let mut approved: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for a in approvals.raw.approval.iter().filter(|a| a.ledger == ApprovalLedger::Fields && a.problem(approvals.pattern.as_ref()).is_none()) {
+        approved.entry(a.key.as_str()).or_default().insert(a.value.as_str());
+    }
     let shapes = sites
         .into_iter()
-        .map(|site| {
-            let approved: BTreeSet<String> = approvals.spelled.fields_of(site).map(str::to_string).collect();
-            ShapeRules { site: site.to_string(), approved: approved.into_iter().collect() }
+        .map(|site| ShapeRules {
+            site: site.to_string(),
+            approved: approved.get(site).into_iter().flatten().map(|field| field.to_string()).collect(),
         })
         .collect();
     BaseRules::Declared { shapes, watched }
