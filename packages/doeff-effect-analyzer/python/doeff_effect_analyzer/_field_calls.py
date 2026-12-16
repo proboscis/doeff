@@ -6,9 +6,9 @@ read, and the expression it wrote for the field (with the builder's scope) is th
 static default when it leaves the field out (an empty tuple).  A field that is not called (``x.f`` as a
 handler a list places or spreads) is that expression.  ``field_call`` is what the reader
 (``_program_effects._Reader``) asks about a call ``x.f(…)`` whose target it cannot resolve: the same
-expression, read as what it holds when called and applied to the call (``_program_effects._held`` and
-``_applied``, which a caller's ``partial`` handed on shares).  Anything it cannot read gives None — the
-place stays one the reader cannot follow, never read as closed.
+expression, read as what it holds when called (``_program_effects._held``) applied to the call (``_Held.applied``,
+which a caller's ``partial`` handed on shares).  Anything it cannot read gives None — the place stays one
+the reader cannot follow, never read as closed.
 """
 
 import ast
@@ -21,7 +21,6 @@ from doeff_effect_analyzer._port_builders import PortBuilder
 from doeff_effect_analyzer._program_effects import (
     _NO_BINDINGS,
     Unresolved,
-    _applied,
     _AppliedCall,
     _declared_hint,
     _filled,
@@ -69,7 +68,7 @@ def field_call(
     held = _held(found.expr, found.scope)
     if held is None:
         return None  # not a function (an empty-tuple default, a value the builder cannot name)
-    return _applied(held, call, scope)
+    return held.applied(call, scope)
 
 
 @dataclass(frozen=True)

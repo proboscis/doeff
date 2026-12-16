@@ -1167,12 +1167,14 @@ class _Instance:
 
 @dataclass(frozen=True, eq=False)
 class _ConstructedInstance:
-    """A local bound once to ``SomeClass(...)``, with that construction and the body that wrote
-    it: its methods resolve as an ``_Instance``'s do, and a dataclass field of it (``apart.layers``)
-    is the expression the construction wrote for the field, read where it was written (as a
-    ``_ProgramArg`` is).  A written value: named by where it was constructed and that body's
-    bindings (``_IdentityKind.CONSTRUCTED_INSTANCE``), so two constructions of one type are two
-    values."""
+    """A local bound once to ``SomeClass(...)``, kept with that construction in the body that
+    wrote it.
+
+    Its methods resolve as an ``_Instance``'s do.  A dataclass field of it (``apart.layers``) is
+    the expression the construction wrote for the field, read where it was written (as a
+    ``_ProgramArg`` is).  It is a written value, named by where it was constructed with that
+    body's bindings (``_IdentityKind.CONSTRUCTED_INSTANCE``): two constructions of one type are
+    two values."""
 
     cls: type
     construction: ast.Call
@@ -1196,25 +1198,121 @@ class _Held:
     where the ``partial`` was written — ``UNBOUND`` where that body does not say what it is.  What a
     port record's field holds in its builder (``_field_calls``), and what a caller's ``partial``
     handed as an argument is (``_argument_value``): a call of it is the call of ``g`` with them
-    first (``_applied``)."""
+    first (``_Held.applied``)."""
 
     target: Imported
     function: types.FunctionType
     args: tuple[Imported, ...]
     keywords: tuple[tuple[str, Imported], ...]
 
+    def applied(self, call: ast.Call, scope: "_Scope") -> "_AppliedCall":
+        """``call`` of this in ``scope``: the call of the function with the arguments applied first
+        (bound in ``scope`` under names no source writes) then the call's own."""
+        tag = f"<applied {id(call)}"
+        args = [ast.Name(id=f"{tag} {index}>", ctx=ast.Load()) for index in range(len(self.args))]
+        replaced = {keyword.arg for keyword in call.keywords if keyword.arg is not None}
+        kept = [(name, value) for name, value in self.keywords if name not in replaced]
+        keywords = [
+            ast.keyword(arg=name, value=ast.Name(id=f"{tag} {name}>", ctx=ast.Load()))
+            for name, _ in kept
+        ]
+        bound = _Bound(
+            tuple(
+                Binding(name.id, value)
+                for name, value in (
+                    *zip(args, self.args, strict=True),
+                    *((keyword.value, value) for keyword, (_, value) in zip(keywords, kept, strict=True)),
+                )
+                if value is not UNBOUND and isinstance(name, ast.Name)
+            )
+        )
+        written = ast.copy_location(
+            ast.Call(
+                func=ast.Name(id=f"{tag} function>", ctx=ast.Load()),
+                args=[*args, *call.args],
+                keywords=[*keywords, *call.keywords],
+            ),
+            call,
+        )
+        ast.fix_missing_locations(written)
+        function_bound = _Bound((Binding(f"{tag} function>", self.target),))
+        merged = dataclasses.replace(scope, bound=scope.bound.plus(bound).plus(function_bound))
+        return _AppliedCall(self.target, self.function, written, merged)
+
 
 @dataclass(frozen=True)
 class _AppliedCall:
-    """A call of a ``_Held`` (``_applied``): the call of the function it holds, written with the
-    arguments applied first (names bound in ``scope`` to what they were read as where the
-    ``partial`` was written) followed by the caller's own, in the caller's scope extended with
-    those names."""
+    """A call of a ``_Held`` (``_Held.applied``): the call of the function it holds, written
+    with the arguments applied first (names bound in ``scope`` to what they were read as where
+    the ``partial`` was written) followed by the caller's own, in the caller's scope extended
+    with those names."""
 
     target: Imported
     function: types.FunctionType
     call: ast.Call
     scope: "_Scope"
+
+
+def _held(value: ast.expr, scope: "_Scope") -> _Held | None:
+    """What ``value`` written in ``scope`` holds when called (``partial(g, a…)`` written there or
+    bound to a local it names, or a function's name) — None for anything else or a spread."""
+    if isinstance(value, ast.Name) and value.id in scope.local_calls and _is_partial(
+        scope.local_calls[value.id], scope
+    ):
+        value = scope.local_calls[value.id]  # ``run = partial(…)`` … ``Desk(run=run)``
+    if isinstance(value, ast.Call) and _is_partial(value, scope):
+        if any(isinstance(a, ast.Starred) for a in value.args) or any(
+            k.arg is None for k in value.keywords
+        ):
+            return None  # a spread: the places of the arguments are not known
+        function = _called(value.args[0], scope)
+        if function is None:
+            return None
+        return _Held(
+            scope.resolve(value.args[0]),
+            function,
+            tuple(_applied_value(a, scope) for a in value.args[1:]),
+            tuple((str(k.arg), _applied_value(k.value, scope)) for k in value.keywords),
+        )
+    function = _called(value, scope)
+    if function is not None:
+        return _Held(scope.resolve(value), function, (), ())
+    return None
+
+
+def _is_partial(call: ast.Call, scope: "_Scope") -> bool:
+    """Whether ``call`` is ``functools.partial(g, …)`` with a function first."""
+    return (
+        bool(call.args)
+        and not isinstance(call.args[0], ast.Starred)
+        and scope.resolve(call.func) is functools.partial
+    )
+
+
+def _called(expr: ast.expr, scope: "_Scope") -> types.FunctionType | None:
+    """The function ``expr`` names in ``scope``, when it is one a call of runs (not a class)."""
+    target = scope.resolve(expr)
+    if target is UNBOUND or isinstance(target, type) or _is_effect_class(target):
+        return None
+    if _is_control_class(target):
+        return None
+    return _function_of(target)
+
+
+def _applied_value(argument: ast.expr, scope: "_Scope") -> Imported:
+    """What an argument a ``partial`` applies denotes, read where it was written: the value when
+    known, the expression itself when that body can read it (a call of a module-level function, a
+    local it binds), else ``UNBOUND`` (a parameter of that body)."""
+    value = _argument_value(argument, scope)
+    if value is not UNBOUND:
+        return value
+    match argument:
+        case ast.Call(func=func) if scope.resolve(func) is not UNBOUND:
+            return _WrittenArgument(argument, scope)
+        case ast.Name(id=name) if name in scope.local_values:
+            return _WrittenArgument(argument, scope)
+        case _:
+            return UNBOUND
 
 
 @dataclass(frozen=True)
@@ -3104,7 +3202,7 @@ def _argument_value(argument: ast.expr, scope: _Scope) -> Imported:
     held = _partial_held(argument, scope)
     if held is not None:
         # ``(partial turn-layers lane …)`` handed on: the callee's call of it is the call of
-        # ``turn-layers`` with these first, read where they were written (``_applied``).
+        # ``turn-layers`` with these first, read where they were written (``_Held.applied``).
         return held
     sequence = _program_sequence(argument, scope)
     if sequence is not None:
@@ -3123,104 +3221,6 @@ def _partial_held(argument: ast.expr, scope: _Scope) -> _Held | None:
     if not isinstance(argument, ast.Call) or not _is_partial(argument, scope):
         return None
     return _held(argument, scope)
-
-
-def _held(value: ast.expr, scope: _Scope) -> _Held | None:
-    """What ``value`` written in ``scope`` holds when called: ``partial(g, a…)`` (written there, or
-    bound to a local it names) or a function's name — None for anything else, and for a ``partial``
-    that spreads (the places of its arguments are not known)."""
-    if isinstance(value, ast.Name) and value.id in scope.local_calls and _is_partial(
-        scope.local_calls[value.id], scope
-    ):
-        value = scope.local_calls[value.id]  # ``run = partial(…)`` … ``Desk(run=run)``
-    if isinstance(value, ast.Call) and _is_partial(value, scope):
-        if any(isinstance(a, ast.Starred) for a in value.args) or any(
-            k.arg is None for k in value.keywords
-        ):
-            return None  # a spread: the places of the arguments are not known
-        function = _called(value.args[0], scope)
-        if function is None:
-            return None
-        return _Held(
-            scope.resolve(value.args[0]),
-            function,
-            tuple(_applied_value(a, scope) for a in value.args[1:]),
-            tuple((str(k.arg), _applied_value(k.value, scope)) for k in value.keywords),
-        )
-    function = _called(value, scope)
-    if function is not None:
-        return _Held(scope.resolve(value), function, (), ())
-    return None
-
-
-def _is_partial(call: ast.Call, scope: _Scope) -> bool:
-    """Whether ``call`` is ``functools.partial(g, …)`` with a function first."""
-    return (
-        bool(call.args)
-        and not isinstance(call.args[0], ast.Starred)
-        and scope.resolve(call.func) is functools.partial
-    )
-
-
-def _called(expr: ast.expr, scope: _Scope) -> types.FunctionType | None:
-    """The function ``expr`` names in ``scope``, when it is one a call of runs (not a class)."""
-    target = scope.resolve(expr)
-    if target is UNBOUND or isinstance(target, type) or _is_effect_class(target):
-        return None
-    if _is_control_class(target):
-        return None
-    return _function_of(target)
-
-
-def _applied_value(argument: ast.expr, scope: _Scope) -> Imported:
-    """What an argument a ``partial`` applied denotes, read where it was written: the value when
-    known, the expression written there when that body can read it (a call of a module-level
-    function, a local it binds), else ``UNBOUND`` (a parameter of that body)."""
-    value = _argument_value(argument, scope)
-    if value is not UNBOUND:
-        return value
-    match argument:
-        case ast.Call(func=func) if scope.resolve(func) is not UNBOUND:
-            return _WrittenArgument(argument, scope)
-        case ast.Name(id=name) if name in scope.local_values:
-            return _WrittenArgument(argument, scope)
-        case _:
-            return UNBOUND
-
-
-def _applied(held: _Held, call: ast.Call, scope: _Scope) -> _AppliedCall:
-    """The call of ``held``'s function: the arguments applied first (read where the ``partial``
-    was written, bound in the caller's scope under names no source writes) then the caller's own."""
-    tag = f"<applied {id(call)}"
-    args = [ast.Name(id=f"{tag} {index}>", ctx=ast.Load()) for index in range(len(held.args))]
-    replaced = {keyword.arg for keyword in call.keywords if keyword.arg is not None}
-    kept = [(name, value) for name, value in held.keywords if name not in replaced]
-    keywords = [
-        ast.keyword(arg=name, value=ast.Name(id=f"{tag} {name}>", ctx=ast.Load()))
-        for name, _ in kept
-    ]
-    bound = _Bound(
-        tuple(
-            Binding(name.id, value)
-            for name, value in (
-                *zip(args, held.args, strict=True),
-                *((keyword.value, value) for keyword, (_, value) in zip(keywords, kept, strict=True)),
-            )
-            if value is not UNBOUND and isinstance(name, ast.Name)
-        )
-    )
-    written = ast.copy_location(
-        ast.Call(
-            func=ast.Name(id=f"{tag} function>", ctx=ast.Load()),
-            args=[*args, *call.args],
-            keywords=[*keywords, *call.keywords],
-        ),
-        call,
-    )
-    ast.fix_missing_locations(written)
-    function_bound = _Bound((Binding(f"{tag} function>", held.target),))
-    merged = dataclasses.replace(scope, bound=scope.bound.plus(bound).plus(function_bound))
-    return _AppliedCall(held.target, held.function, written, merged)
 
 
 def _recurs(value: "_ProgramArg | _ProgramSeq | _LocalFunction") -> bool:
@@ -4010,7 +4010,7 @@ class _Reader:
         elif isinstance(target, _Held):
             # A ``partial`` a caller handed in (``(layers-of bridge lendings)``): the call of the
             # function it holds, its arguments first, read where the caller wrote them.
-            applied = _applied(target, call, scope)
+            applied = target.applied(call, scope)
             self._program_call(
                 applied.target, applied.function, applied.call, applied.scope, filename, facts, location
             )
