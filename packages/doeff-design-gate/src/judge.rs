@@ -16,6 +16,7 @@ use doeff_linter::project::type_substitutes::{self as substitutes, SubstituteCou
 use doeff_linter::project::typed_values::substitute_hits;
 use serde::Serialize;
 
+use crate::base_tables::{base_approvals, base_shapes, base_text, parsed, BaseApprovalsRead};
 use crate::declaration::{spelling_now, BaseDeclaration};
 use crate::git::{BaseTree, ChangedTree, FileRead};
 use crate::timings::Clock;
@@ -34,13 +35,6 @@ const LEDGER_GUARD: &str = "DOEFF214";
 /// The value of a `declaration` approval that lets the declaration be removed.
 const REMOVED_DECLARATION: &str = "absent";
 
-/// The approvals at the base as written and as their pattern spells them.
-struct BaseApprovalsRead {
-    raw: Approvals,
-    spelled: BaseApprovals,
-    pattern: Option<regex::Regex>,
-}
-
 /// What the base holds for the judgment, each ledger read and parsed on its first use and once (a change that touches no module of the population and no ledger
 /// parses none of the ledgers — they are a megabyte or more on a large repo, and a fifth of a run's fixed time). A ledger at the base that cannot be parsed fails
 /// the judgment that needs it.
@@ -51,21 +45,6 @@ struct AtBase<'a> {
     substitutes: OnceCell<SubstituteCounts>,
     approvals: OnceCell<BaseApprovalsRead>,
     review_pattern: Option<regex::Regex>,
-}
-
-fn base_text(base: &BaseTree, rel: Option<&str>) -> Result<Option<String>, String> {
-    match rel.map(|rel| (rel, base.read(rel))) {
-        None | Some((_, FileRead::Absent)) => Ok(None),
-        Some((_, FileRead::Present(text))) => Ok(Some(text)),
-        Some((rel, FileRead::Unreadable(reason))) => Err(format!("{} at the base cannot be read: {}", rel, reason)),
-    }
-}
-
-fn parsed<T: Default>(rel: Option<&str>, text: Option<String>, parse: impl Fn(&str) -> Result<T, String>) -> Result<T, String> {
-    match text {
-        None => Ok(T::default()),
-        Some(text) => parse(&text).map_err(|reason| format!("{} at the base cannot be parsed: {}", rel.unwrap_or(""), reason)),
-    }
 }
 
 /// The value of `cell`, made by `make` on the first call.
@@ -88,8 +67,7 @@ impl<'a> AtBase<'a> {
     }
 
     fn shapes(&self) -> Result<&ExistingShapes, String> {
-        let rel = self.decl().existing.as_deref();
-        once(&self.shapes, || parsed(rel, base_text(self.base, rel)?, ExistingShapes::parse))
+        once(&self.shapes, || base_shapes(self.base, self.decl()))
     }
 
     fn substitutes(&self) -> Result<&SubstituteCounts, String> {
@@ -98,14 +76,7 @@ impl<'a> AtBase<'a> {
     }
 
     fn approvals(&self) -> Result<&BaseApprovalsRead, String> {
-        once(&self.approvals, || {
-            let guard = self.decl().guard.as_ref();
-            let rel = guard.and_then(|g| g.approvals.as_deref());
-            let raw = parsed(rel, base_text(self.base, rel)?, Approvals::parse)?;
-            let pattern = guard.and_then(guard::approval_pattern);
-            let spelled = raw.clone().spelled(pattern.as_ref());
-            Ok(BaseApprovalsRead { raw, spelled, pattern })
-        })
+        once(&self.approvals, || base_approvals(self.base, self.decl()))
     }
 }
 

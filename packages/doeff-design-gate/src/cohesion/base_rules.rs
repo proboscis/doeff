@@ -1,0 +1,95 @@
+//! `cohesion --include-base-rules <watched>`: the machine rules of the base that a change's review must not tell its author to break — the types the
+//! base's shapes ledger holds in the dirs of the changed paths (changed or not) with the fields the base's approvals let each grow (DOEFF212), and the file
+//! sets the base's layer tests watch (`<watched>`, a TOML the repo owns, passed as it is). The ledgers are opened by the same reads the judgment uses
+//! (`crate::base_tables`), so the review is given what the change will be judged by.
+//!
+//! `base_rules` is one of four cases, each its own variant so a reader cannot take a missing part for an empty one: `declared` (both read), `over-limit`
+//! (the shapes or the watched file are larger than the bound — nothing is cut silently), `undeclared` (the base declares no `:design-evidence`) and
+//! `unreadable` (a ledger at the base cannot be read or parsed). All four are written with exit 0: the reason travels in the JSON, where the caller reads it.
+
+use std::collections::BTreeSet;
+
+use serde::Serialize;
+
+use crate::base_tables::{base_approvals, base_shapes};
+use crate::declaration::{self, Declaration};
+use crate::git::{BaseTree, FileRead};
+use crate::timings::Clock;
+
+/// The most types of the shapes ledger, over all the dirs of the changed paths, one outcome carries (the two largest dirs of agora-controllers, 1,349 and
+/// 1,172 types, fit together).
+pub(super) const MAX_BASE_SHAPES: usize = 2_600;
+/// The most bytes of the watched file one outcome carries.
+pub(super) const MAX_WATCHED_BYTES: usize = 65_536;
+
+/// The machine rules of the base (the module comment).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum BaseRules {
+    Declared { shapes: Vec<ShapeRules>, watched: Watched },
+    OverLimit(String),
+    Undeclared(String),
+    Unreadable(String),
+}
+
+/// One type of the shapes ledger: `site` = its ledger key (`<rel>::<Type>`), `approved` = the fields the base's approvals let it grow (sorted).
+#[derive(Debug, Serialize)]
+pub(super) struct ShapeRules {
+    site: String,
+    approved: Vec<String>,
+}
+
+/// The watched file at the base: its text as it is, or why the base has none.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Watched {
+    Present(String),
+    Absent(String),
+}
+
+/// The dir of a path from the repo root ("" for a file at the root).
+fn dir_of(rel: &str) -> &str {
+    rel.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// The base rules for the changed `paths`, with the watched file `watched` (a path from the repo root).
+pub(super) fn base_rules(base: &BaseTree, watched: &str, paths: &[String]) -> BaseRules {
+    let declared = match declaration::at_base(base, &Clock::start()) {
+        Ok(Declaration::Declared(declared)) => declared,
+        Ok(Declaration::Absent(why)) => return BaseRules::Undeclared(why),
+        Err(why) => return BaseRules::Unreadable(why),
+    };
+    let (shapes, approvals) = match base_shapes(base, &declared.decl).and_then(|shapes| Ok((shapes, base_approvals(base, &declared.decl)?))) {
+        Ok(read) => read,
+        Err(why) => return BaseRules::Unreadable(why),
+    };
+    let dirs: BTreeSet<&str> = paths.iter().map(|rel| dir_of(rel)).collect();
+    let sites: Vec<&str> = shapes.lines().map(|(key, _)| key).filter(|key| key.split_once("::").is_some_and(|(rel, _)| dirs.contains(dir_of(rel)))).collect();
+    let watched = match base.read(watched) {
+        FileRead::Present(text) => Watched::Present(text),
+        FileRead::Absent => Watched::Absent(format!("{} is not at the base", watched)),
+        FileRead::Unreadable(why) => return BaseRules::Unreadable(format!("{} at the base cannot be read: {}", watched, why)),
+    };
+    let watched_bytes = match &watched {
+        Watched::Present(text) => text.len(),
+        Watched::Absent(_) => 0,
+    };
+    let over: Vec<String> = [
+        (sites.len() > MAX_BASE_SHAPES).then(|| format!("{} types in the dirs of the changed paths (at most {})", sites.len(), MAX_BASE_SHAPES)),
+        (watched_bytes > MAX_WATCHED_BYTES).then(|| format!("the watched file is {} bytes (at most {})", watched_bytes, MAX_WATCHED_BYTES)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !over.is_empty() {
+        return BaseRules::OverLimit(over.join("; "));
+    }
+    let shapes = sites
+        .into_iter()
+        .map(|site| {
+            let approved: BTreeSet<String> = approvals.spelled.fields_of(site).map(str::to_string).collect();
+            ShapeRules { site: site.to_string(), approved: approved.into_iter().collect() }
+        })
+        .collect();
+    BaseRules::Declared { shapes, watched }
+}

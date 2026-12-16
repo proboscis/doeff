@@ -19,6 +19,9 @@
 //!   change added that no component holds (`unplaced` — a type a Bag Hub hides from the components). A Hy path with a base is read against it: the base's
 //!   effects decide which answer types are shared, so an effect added beside them does not regroup them. Each is left out when empty, so a path with no
 //!   effect added and no component moved is written as it was;
+//! - `--include-base-rules <watched>` (with `--base`) adds `base_rules`: the types the base's shapes ledger holds in the dirs of the changed paths with
+//!   the fields the base's approvals let each grow, and the watched file `<watched>` at the base (src/cohesion/base_rules.rs). Without it the outcome is what
+//!   it was;
 //! - the outcome carries `measure_version` (`MEASURE_VERSION`), so a reader can refuse the facts of an older reading that lacks the fields above.
 //!
 //! The measures are facts: the exit code is 0 when they were written, 2 when the trees or the arguments cannot be read (a file one reader cannot parse is
@@ -37,11 +40,12 @@ use crate::git::{BaseTree, ChangedTree, FileRead, ReadSource};
 use evidence::{Ask, Evidence, Reading, Scope};
 use crate::moves::{moved_paths, Moved};
 
+mod base_rules;
 mod evidence;
 mod meso;
 
 const USAGE: &str =
-    "usage: doeff-design-gate cohesion [--repo <dir>] (--files <path>… | --base <commit> [--index | --head <commit>] [--include-meso] [--include-evidence] --paths <path>…)";
+    "usage: doeff-design-gate cohesion [--repo <dir>] (--files <path>… | --base <commit> [--index | --head <commit>] [--include-meso] [--include-evidence] [--include-base-rules <watched>] --paths <path>…)";
 
 /// One finding of the measures on one entity.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -190,6 +194,9 @@ struct ChangeOutcome {
     /// With `--include-evidence`: what the tree after the change still says about the modules the change removed names from.
     #[serde(skip_serializing_if = "Option::is_none")]
     scope: Option<Scope>,
+    /// With `--include-base-rules`: the machine rules of the base (src/cohesion/base_rules.rs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_rules: Option<base_rules::BaseRules>,
 }
 
 fn kind_name(kind: EntityKind) -> &'static str {
@@ -378,13 +385,14 @@ enum Meso {
 
 enum Mode {
     Files(Vec<String>),
-    Change { base: String, source: ReadSource, paths: Vec<String>, meso: Meso, evidence: Ask },
+    Change { base: String, source: ReadSource, paths: Vec<String>, meso: Meso, evidence: Ask, watched: Option<String> },
 }
 
 fn parse(given: impl Iterator<Item = String>) -> Result<(PathBuf, Mode), String> {
     let (mut repo, mut base, mut source, mut files, mut paths) = (PathBuf::from("."), None, ReadSource::Worktree, None::<Vec<String>>, Vec::new());
     let mut meso = Meso::Left;
     let mut evidence = Ask::Left;
+    let mut watched = None;
     let mut given = given.peekable();
     while let Some(word) = given.next() {
         match word.as_str() {
@@ -394,6 +402,7 @@ fn parse(given: impl Iterator<Item = String>) -> Result<(PathBuf, Mode), String>
             "--head" => source = ReadSource::Commit(given.next().ok_or("--head needs a commit")?),
             "--include-meso" => meso = Meso::Included,
             "--include-evidence" => evidence = Ask::Included,
+            "--include-base-rules" => watched = Some(given.next().ok_or("--include-base-rules needs the watched file")?),
             "--files" => files = Some(given.by_ref().collect()),
             "--paths" => paths.extend(given.by_ref()),
             other => return Err(format!("unknown argument {} ({})", other, USAGE)),
@@ -402,11 +411,12 @@ fn parse(given: impl Iterator<Item = String>) -> Result<(PathBuf, Mode), String>
     match (files, base) {
         (Some(_), None) if matches!(meso, Meso::Included) => Err(format!("--include-meso needs --base ({})", USAGE)),
         (Some(_), None) if matches!(evidence, Ask::Included) => Err(format!("--include-evidence needs --base ({})", USAGE)),
+        (Some(_), None) if watched.is_some() => Err(format!("--include-base-rules needs --base ({})", USAGE)),
         (Some(files), None) => Ok((repo, Mode::Files(files))),
         (None, Some(_)) if matches!(evidence, Ask::Included) && !matches!(source, ReadSource::Commit(_)) => {
             Err(format!("--include-evidence reads the tree after the change at a commit: give --head ({})", USAGE))
         }
-        (None, Some(base)) => Ok((repo, Mode::Change { base, source, paths, meso, evidence })),
+        (None, Some(base)) => Ok((repo, Mode::Change { base, source, paths, meso, evidence, watched })),
         _ => Err(format!("give --files or --base, one of them ({})", USAGE)),
     }
 }
@@ -436,7 +446,7 @@ fn run(repo: PathBuf, mode: Mode) -> Result<ExitCode, String> {
                 .collect();
             Ok(write(&FilesOutcome { modules }))
         }
-        Mode::Change { base, source, paths, meso, evidence } => {
+        Mode::Change { base, source, paths, meso, evidence, watched } => {
             let tree = BaseTree::open(&repo, &base)?;
             let now = ChangedTree::open(&tree, source)?;
             let mut changes = Vec::new();
@@ -466,7 +476,8 @@ fn run(repo: PathBuf, mode: Mode) -> Result<ExitCode, String> {
                     entry.new_findings.extend(found.remove(&entry.path).unwrap_or_default());
                 }
             }
-            Ok(write(&ChangeOutcome { measure_version: MEASURE_VERSION, base, modules, scope }))
+            let base_rules = watched.map(|watched| base_rules::base_rules(&tree, &watched, &paths));
+            Ok(write(&ChangeOutcome { measure_version: MEASURE_VERSION, base, modules, scope, base_rules }))
         }
     }
 }

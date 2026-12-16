@@ -175,6 +175,12 @@ impl BaseApprovals {
     pub fn covers(&self, ledger: ApprovalLedger, key: &str, value: &str) -> bool {
         self.approval.iter().any(|a| a.ledger == ledger && a.key == key && a.value == value)
     }
+
+    /// The fields the approvals let a type of the shapes ledger (key = `<rel>::<Type>`) grow — the values of its `fields` approvals, in the written order
+    /// (read by the review of a change, which must not tell an author to add a field DOEFF212 refuses).
+    pub fn fields_of<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.approval.iter().filter(move |a| a.ledger == ApprovalLedger::Fields && a.key == key).map(|a| a.value.as_str())
+    }
 }
 
 /// The declared spelling of a request id (None = not declared, or not a regex — then any non-empty review is of the spelling).

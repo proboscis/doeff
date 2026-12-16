@@ -25,6 +25,7 @@
 //! the changed paths as one JSON object (src/cohesion.rs) — facts only, read from the source alone.
 #![forbid(unsafe_code)]
 
+mod base_tables;
 mod cohesion;
 mod declaration;
 mod facts;
