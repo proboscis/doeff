@@ -214,3 +214,27 @@ def test_the_json_goes_out_and_comes_back_as_the_same_declaration() -> None:
 def test_two_spellings_of_one_repo_are_one_identity() -> None:
     assert doeff_job.url_location("https://GitHub.com/o/n.git") == doeff_job.url_location("git@github.com:o/n")
     assert doeff_job.url_location("/a/b") == doeff_job.LocalPath(path="/a/b")
+
+
+def test_the_dependency_key_reads_the_source_key_of_a_wheel_built_from_the_projects_own_repo_instead_of_its_commit() -> None:
+    def declared(commit: str, source_key: str | None):
+        wheel = doeff_job.NativeWheel(package="w", repo="app", paths=("n",), source_key=source_key)
+        project = doeff_job.PythonProject(repo="app", path=".", lock_sha256=LOCK, python="3.14", native=(wheel,))
+        repos = (doeff_job.RepoCheckout(name="app", url="u", commit=commit), doeff_job.RepoCheckout(name="lib", url="v", commit="c" * 40))
+        return doeff_job.RuntimeEnv(repos=repos, project=project, import_roots=("app/.",))
+
+    one, other = "1" * 64, "2" * 64
+    assert doeff_job.dependency_key(declared(SHA, one), "p") == doeff_job.dependency_key(declared("d" * 40, one), "p")
+    assert doeff_job.dependency_key(declared(SHA, one), "p") != doeff_job.dependency_key(declared(SHA, other), "p")
+    assert doeff_job.env_key(declared(SHA, one), "p") != doeff_job.env_key(declared("d" * 40, one), "p")
+    assert doeff_job.dependency_key(declared(SHA, None), "p") != doeff_job.dependency_key(declared("d" * 40, None), "p")
+    assert doeff_job.runtime_env_of_json(doeff_job.runtime_env_to_json(declared(SHA, one))) == declared(SHA, one)
+    assert doeff_job.runtime_env_to_json(declared(SHA, one))["project"]["native"][0]["sourceKey"] == one
+
+
+def test_a_wheel_with_no_source_key_is_spelled_and_keyed_as_before() -> None:
+    plain = doeff_job.NativeWheel(package="lib-native", repo="lib", paths=("native/core",))
+    assert plain.source_key is None
+    assert doeff_job.runtime_env_to_json(an_env())["project"]["native"] == [{"package": "lib-native", "repo": "lib", "paths": ["native/core"]}]
+    assert doeff_job.env_key(an_env(), "linux-x86_64") == "f394d97f13171295c9314fef"  # the key before source_key was added
+    assert doeff_job.dependency_key(an_env(), "linux-x86_64") == "06e5820b170175e0b99e33dd"

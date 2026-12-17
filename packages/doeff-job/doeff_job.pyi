@@ -396,7 +396,8 @@ class NativeWheel:
     package: str
     repo: str
     paths: tuple[str, ...]
-    def __init__(self, *, package: str, repo: str, paths: tuple[str, ...]) -> None: ...
+    source_key: str | None
+    def __init__(self, *, package: str, repo: str, paths: tuple[str, ...], source_key: str | None = None) -> None: ...
 
 class PythonProject:
     __dataclass_fields__: ClassVar[dict[str, Field[Any]]]

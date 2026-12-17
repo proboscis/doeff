@@ -155,6 +155,10 @@ fn empty_text(py: Python<'_>) -> PyResult<Py<PyAny>> {
     Ok(PyString::new(py, "").into_any().unbind())
 }
 
+fn no_value(py: Python<'_>) -> PyResult<Py<PyAny>> {
+    Ok(py.None())
+}
+
 fn format_one(py: Python<'_>) -> PyResult<Py<PyAny>> {
     Ok(RUNTIME_ENV_FORMAT.into_pyobject(py)?.into_any().unbind())
 }
@@ -338,8 +342,11 @@ fn check_repo_checkout(py: Python<'_>, v: &[Bound<'_, PyAny>]) -> PyResult<()> {
 record!(RepoCheckout, "RepoCheckout", "doeff_cluster._shared.intent.runtime_env_model", check_repo_checkout, [(name, None), (url, None), (commit, None)]);
 
 fn check_native_wheel(py: Python<'_>, v: &[Bound<'_, PyAny>]) -> PyResult<()> {
-    let (package, repo, paths) = (&v[0], &v[1], &v[2]);
+    let (package, repo, paths, source_key) = (&v[0], &v[1], &v[2], &v[3]);
     check_name(py, "native の package", package)?;
+    if !(source_key.is_none() || text(source_key).is_some_and(|k| is_sha256(&k))) {
+        return Err(invalid(py, "bad-sha256", format!("native {} の source_key は None か 16 進 64 桁: {}", package.str()?, repr_of(source_key)?)));
+    }
     check_name(py, "native の repo", repo)?;
     let items = tuple_of("NativeWheel.paths", paths, Item::Str)?;
     if items.is_empty() {
@@ -351,7 +358,12 @@ fn check_native_wheel(py: Python<'_>, v: &[Bound<'_, PyAny>]) -> PyResult<()> {
     Ok(())
 }
 
-record!(NativeWheel, "NativeWheel", "doeff_cluster._shared.intent.runtime_env_model", check_native_wheel, [(package, None), (repo, None), (paths, None)]);
+// `source_key`: the digest of the wheel's sources, given only for a wheel built from the project's own repo; the dependency key reads it in place of
+// that repo's commit. `None` (a wheel of another repo) is left out of the key and the JSON, so such a wheel is keyed and spelled as before the field.
+record!(
+    NativeWheel, "NativeWheel", "doeff_cluster._shared.intent.runtime_env_model", check_native_wheel,
+    [(package, None), (repo, None), (paths, None), (source_key, Some(no_value))]
+);
 
 fn check_python_project(py: Python<'_>, v: &[Bound<'_, PyAny>]) -> PyResult<()> {
     let (repo, path, lock, python, groups, native) = (&v[0], &v[1], &v[2], &v[3], &v[4], &v[5]);
@@ -502,10 +514,12 @@ fn key_material<'py>(py: Python<'py>, env: &RuntimeEnv, platform: &str) -> PyRes
     let native = PyList::empty(py);
     for wheel in project.native.bind(py).cast::<PyTuple>()?.iter() {
         let wheel = wheel.cast::<NativeWheel>()?.get();
-        native.append(record_dict(
-            py,
-            vec![("package", wheel.package.bind(py).clone()), ("repo", wheel.repo.bind(py).clone()), ("paths", strings_of(py, wheel.paths.bind(py))?.into_any())],
-        )?)?;
+        let mut fields =
+            vec![("package", wheel.package.bind(py).clone()), ("repo", wheel.repo.bind(py).clone()), ("paths", strings_of(py, wheel.paths.bind(py))?.into_any())];
+        if !wheel.source_key.bind(py).is_none() {
+            fields.push(("sourceKey", wheel.source_key.bind(py).clone()));
+        }
+        native.append(record_dict(py, fields)?)?;
     }
     let project_dict = record_dict(
         py,
@@ -544,7 +558,9 @@ pub fn env_key(py: Python<'_>, env: &Bound<'_, RuntimeEnv>, platform: &str) -> P
 }
 
 /// The key of what the venv holds: the key's material without the commit of the project's own repo (that commit changes the source tree and the bytecode
-/// only), unless a native wheel is built from that repo (then the wheel changes with the commit). Two declarations that differ only in that commit share it.
+/// only), unless a native wheel is built from that repo with no `source_key` (then the wheel changes with the commit). A wheel of that repo with a
+/// `source_key` keeps its key in the material, so the venv changes with the wheel's sources and not with the commit. Two declarations that differ only in
+/// that commit share it.
 #[pyfunction]
 pub fn dependency_key(py: Python<'_>, env: &Bound<'_, RuntimeEnv>, platform: &str) -> PyResult<String> {
     let env = env.get();
@@ -552,7 +568,8 @@ pub fn dependency_key(py: Python<'_>, env: &Bound<'_, RuntimeEnv>, platform: &st
     let project = env.project.bind(py).cast::<PythonProject>()?.get();
     let mut own_repo = true;
     for wheel in project.native.bind(py).cast::<PyTuple>()?.iter() {
-        if wheel.cast::<NativeWheel>()?.get().repo.bind(py).eq(project.repo.bind(py))? {
+        let wheel = wheel.cast::<NativeWheel>()?.get();
+        if wheel.repo.bind(py).eq(project.repo.bind(py))? && wheel.source_key.bind(py).is_none() {
             own_repo = false;
         }
     }
@@ -624,7 +641,8 @@ fn read_env<'py>(py: Python<'py>, value: &Bound<'py, PyAny>) -> PyResult<Bound<'
     for wheel in list_default(py, &project, "native")?.try_iter()? {
         let wheel = wheel?;
         let (package, repo, paths) = (wheel.get_item("package")?, wheel.get_item("repo")?, tuple_from(py, &wheel.get_item("paths")?)?);
-        wheels.push(NativeWheel::build(py, vec![package, repo, paths.into_any()])?.into_any());
+        let source_key = wheel.call_method1("get", ("sourceKey", py.None()))?;
+        wheels.push(NativeWheel::build(py, vec![package, repo, paths.into_any(), source_key])?.into_any());
     }
     let project = PythonProject::build(py, vec![repo, path, lock, python, groups.into_any(), PyTuple::new(py, wheels)?.into_any()])?;
     let import_roots = tuple_from(py, &value.get_item("importRoots")?)?;

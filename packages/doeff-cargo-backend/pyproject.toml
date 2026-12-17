@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+# doeff's build entry for Rust packages (tools/doeff_cargo_backend.py — ADR-DOE-BUILD-001) as a package of its own, so a Rust package outside this repo
+# can name it in [build-system] requires and get the same entry, store and builder as doeff-vm (a path or git source of this dir). The module is a
+# symlink to the one real file in tools/, so the entry still has a single source.
+[project]
+name = "doeff-cargo-backend"
+version = "0.1.0"
+description = "doeff's PEP 517 build entry for Rust (maturin) packages: the wheel store keyed by the source hash and the off-machine builder"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [
+    {name = "Proboscis", email = "3684241+proboscis@users.noreply.github.com"}
+]
+dependencies = ["maturin>=1.9.3,<2"]
+
+[tool.hatch.build.targets.wheel]
+only-include = ["doeff_cargo_backend.py"]
+
+[tool.hatch.build.targets.sdist]
+only-include = ["doeff_cargo_backend.py", "pyproject.toml"]

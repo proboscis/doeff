@@ -12,6 +12,7 @@ resolution-markers = [
 members = [
     "doeff",
     "doeff-adr",
+    "doeff-cargo-backend",
     "doeff-core-effects",
     "doeff-docker",
     "doeff-domain",
@@ -738,6 +739,17 @@ requires-dist = [
     { name = "pytest", specifier = ">=8.1.1" },
     { name = "pyyaml", specifier = ">=6.0" },
 ]
+
+[[package]]
+name = "doeff-cargo-backend"
+version = "0.1.0"
+source = { editable = "packages/doeff-cargo-backend" }
+dependencies = [
+    { name = "maturin" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "maturin", specifier = ">=1.9.3,<2" }]
 
 [[package]]
 name = "doeff-core-effects"
