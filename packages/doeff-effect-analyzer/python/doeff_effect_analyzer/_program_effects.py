@@ -1172,6 +1172,15 @@ def _perform_class() -> type:
     return Perform
 
 
+def _pure_class() -> type:
+    """The doeff-vm Pure type -- ``Pure(value)`` builds a Program that performs nothing and answers ``value``
+    (when passed as an argument it is a Program argument that adds no effect -- ``_is_program_expr``; yielded, a
+    control call ``_performed_call`` reads as it is)."""
+    from doeff import Pure
+
+    return Pure
+
+
 def _is_effect_class(obj: Any) -> bool:
     return isinstance(obj, type) and issubclass(obj, _effect_base())
 
@@ -3410,9 +3419,12 @@ def _is_program_expr(expr: ast.expr, scope: _Scope) -> bool:
             # ``on_raise(…)(<local def>())``) is read as ``_local_call`` reads it.
             # ``Perform(effect)`` handed on (``(timed-stage name (Perform effect))``) is read
             # where it runs, as the same call yielded there is (``_performed_call``).
+            # ``Pure(value)`` handed on (``(question-page-read … (Pure (ReadFailure …)))``) is a
+            # Program that performs nothing: running it where the callee yields it adds no effect.
             return head is not UNBOUND and (
                 _is_effect_class(head)
                 or head is _perform_class()
+                or head is _pure_class()
                 or isinstance(head, (_LocalFunction, _Held))
                 or (not isinstance(head, type) and _function_of(head) is not None)
             )
