@@ -49,6 +49,7 @@ import sys
 TYPE_CHECKING = False  # do not load typing at startup -- type checkers read the branch on this name as true
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from typing import Protocol
 
     from types import ModuleType
@@ -99,9 +100,6 @@ class _Hy:
 #: ``_extra_kwargs`` per sequence type (the constructor keywords Hy passes on from the node being copied).
 _extra_cache: dict[type, tuple[str, ...]] = {}
 
-#: The automatic entry (:func:`install_if_hy_loaded`) has decided (installed, or left Hy's code with a warning) -- later calls return at once.
-_settled: list[bool] = [False]
-
 #: Set by the first :func:`install` with the verified Hy.
 _hy: list[_Hy] = []
 
@@ -119,30 +117,86 @@ class HyTreeRebuildWarning(RuntimeWarning):
     """The one-walk rebuild was not installed (the running Hy is not the version it was checked against) -- expansion uses Hy's own, slower rebuild."""
 
 
+class _Unsettled:
+    """No install has decided yet -- the next automatic entry with Hy loaded installs the workaround."""
+
+    __slots__ = ()
+
+
+class _AwaitingMacroSkips:
+    """The one walk is in place but ``hy.macros`` was still running its imports, so its two names are not replaced yet -- the next automatic
+    entry replaces them."""
+
+    __slots__ = ()
+
+
+class _Settled:
+    """Decided: the whole workaround is in place, Hy's code was kept with a warning, or :func:`uninstall` put Hy's code back -- the automatic
+    entry returns at once."""
+
+    __slots__ = ()
+
+
+#: Where the automatic entry stands in installing the workaround (one closed sum -- :data:`_ON_HY_LOADED` dispatches on it).
+_InstallState = _Unsettled | _AwaitingMacroSkips | _Settled
+
+_UNSETTLED = _Unsettled()
+_AWAITING_MACRO_SKIPS = _AwaitingMacroSkips()
+_SETTLED = _Settled()
+
+#: The current install state (one cell, set only by :func:`install`, the awaiting step and :func:`uninstall`).
+_state: list[_InstallState] = [_UNSETTLED]
+
+
 def install_if_hy_loaded() -> None:
-    """Install the one walk once Hy's models are loaded (called by every entry of the bytecode guard -- does nothing before Hy is loaded,
-    and nothing after the first decision)."""
+    """Move the install state one step once Hy's models are loaded (called by every entry of the bytecode guard): install the workaround if
+    nothing has decided yet, replace the ``hy.macros`` names if the first install came while that module was still loading, else return."""
     if "hy.models" not in sys.modules:
         return
-    if not _settled[0]:
-        install()
-    elif installed() and not macro_copies_skipped():
-        _skip_macro_copies()  # the first install came while hy.macros was still loading its imports
+    _ON_HY_LOADED[type(_state[0])]()
 
 
 def install() -> bool:
-    """Replace ``hy.models.Sequence.replace`` with :func:`one_walk_replace` (only once however often it is called) -- True when it is in place.
+    """Put the tree-rebuild workaround in place -- :func:`one_walk_replace` as ``hy.models.Sequence.replace`` and the ``hy.macros`` copy skips
+    (:func:`macro_argument`, :func:`expansion_result`) -- only once however often it is called; True when the one walk is in place.
     With a Hy other than :data:`VERIFIED_HY_VERSION`, Hy's code stays and a :class:`HyTreeRebuildWarning` names both versions."""
-    _settled[0] = True
     if installed():
-        if not macro_copies_skipped():
-            _skip_macro_copies()  # the first install came while hy.macros was still loading its imports
-        return True
-    return _put_in_place()
+        _skip_macro_copies()  # an earlier install may have come while hy.macros was still loading its imports
+        in_place = True
+    else:
+        in_place = _put_in_place()
+    _state[0] = _state_after_install()
+    return in_place
+
+
+def _replace_the_awaited_macro_names() -> None:
+    """The awaiting step: replace the ``hy.macros`` names the first install could not (while the one walk is still in place), then settle
+    once they are in place."""
+    if installed():
+        _skip_macro_copies()
+    _state[0] = _state_after_install()
+
+
+def _stay_settled() -> None:
+    """The settled step: nothing to do."""
+
+
+#: The step of :func:`install_if_hy_loaded` for each install state.
+_ON_HY_LOADED: "dict[type[_InstallState], Callable[[], None]]" = {
+    _Unsettled: install,
+    _AwaitingMacroSkips: _replace_the_awaited_macro_names,
+    _Settled: _stay_settled,
+}
+
+
+def _state_after_install() -> _InstallState:
+    """Awaiting while the one walk is in place without the ``hy.macros`` skips, else settled."""
+    return _AWAITING_MACRO_SKIPS if installed() and not macro_copies_skipped() else _SETTLED
 
 
 def _put_in_place() -> bool:
-    """Put the one walk in place -- False, after a warning, when the running Hy is not the verified one."""
+    """Apply the tree-rebuild workaround -- the one walk as ``Sequence.replace`` and the ``hy.macros`` copy skips (left to the next entry
+    while ``hy.macros`` is still loading) -- or, with a Hy other than the verified one, warn and answer False."""
     import hy.models
 
     running = hy.__version__  # set on the first line of hy/__init__.py (readable even while Hy is still loading its core)
@@ -187,14 +241,21 @@ def _warn_unverified(running: str) -> None:
 
 
 def uninstall() -> None:
-    """Put Hy's ``Sequence.replace`` back (the automatic entry does not install it again in this process; :func:`install` does)."""
+    """Take the whole tree-rebuild workaround out -- Hy's own ``Sequence.replace`` and the ``hy.macros`` names :func:`install` replaced
+    go back -- and settle (the automatic entry does not install it again in this process; :func:`install` does)."""
     if not installed():
         return
+    _restore_replace()
+    _restore_macro_copies()
+    _state[0] = _SETTLED
+
+
+def _restore_replace() -> None:
+    """Put Hy's own ``Sequence.replace`` back on the class."""
     import hy.models
 
     hy.models.Sequence.replace = original_replace()
     _original.clear()
-    _restore_macro_copies()
 
 
 def _restore_macro_copies() -> None:

@@ -69,11 +69,9 @@ def _without_one_walk(build: Callable[[], _T]) -> _T:
 
 def _with_one_walk_only(build: Callable[[], _T]) -> _T:
     """build() with the one walk but Hy's own as_model and replace_hy_obj in hy.macros (main before the macro copies were skipped)."""
-    originals = dict(tree_rebuild._original_macro_names)  # pyright: ignore[reportPrivateUsage]
-    assert set(originals) == {"as_model", "replace_hy_obj"}
     try:
-        for name, original in originals.items():
-            setattr(hy.macros, name, original)
+        hy.macros.as_model = models.as_model
+        hy.macros.replace_hy_obj = models.replace_hy_obj
         assert tree_rebuild.installed()
         assert not tree_rebuild.macro_copies_skipped()
         return build()
@@ -312,8 +310,11 @@ def test_installing_again_does_not_wrap_twice() -> None:
     assert vars(models.Sequence)["replace"] is tree_rebuild.one_walk_replace
     assert tree_rebuild.original_replace() is original is not tree_rebuild.one_walk_replace
     assert original.__module__ == "hy.models"
-    assert tree_rebuild._original_macro_names == {"as_model": models.as_model, "replace_hy_obj": models.replace_hy_obj}  # pyright: ignore[reportPrivateUsage]
     assert (hy.macros.as_model, hy.macros.replace_hy_obj) == (tree_rebuild.macro_argument, tree_rebuild.expansion_result)
+    assert tree_rebuild.macro_copies_skipped()
+    tree_rebuild.uninstall()  # what was held for hy.macros is Hy's own pair, held once (a second wrap would put the skips back here)
+    assert (hy.macros.as_model, hy.macros.replace_hy_obj) == (models.as_model, models.replace_hy_obj)
+    assert not tree_rebuild.macro_copies_skipped()
 
 
 def test_an_entry_while_hy_macros_still_loads_puts_the_skips_on_the_next_entry(monkeypatch: pytest.MonkeyPatch) -> None:
