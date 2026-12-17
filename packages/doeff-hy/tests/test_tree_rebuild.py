@@ -23,6 +23,7 @@ from typing import TypeVar
 import hy
 import hy.compiler
 import hy.errors
+import hy.macros
 import pytest
 from doeff_hy_bytecode_guard import _loader_hooks as loader_hooks
 from doeff_hy_bytecode_guard import _records as records
@@ -55,13 +56,30 @@ def _one_walk_in_place() -> Iterator[None]:
 
 
 def _without_one_walk(build: Callable[[], _T]) -> _T:
-    """build() with Hy's own Sequence.replace (the state before this change), then the one walk again."""
+    """build() with Hy's own Sequence.replace, as_model and replace_hy_obj (the state before the one walk), then all of them again."""
     tree_rebuild.uninstall()
     try:
         assert not tree_rebuild.installed()
+        assert not tree_rebuild.macro_copies_skipped()
         return build()
     finally:
         assert tree_rebuild.install()
+        assert tree_rebuild.macro_copies_skipped()
+
+
+def _with_one_walk_only(build: Callable[[], _T]) -> _T:
+    """build() with the one walk but Hy's own as_model and replace_hy_obj in hy.macros (main before the macro copies were skipped)."""
+    originals = dict(tree_rebuild._original_macro_names)  # pyright: ignore[reportPrivateUsage]
+    assert set(originals) == {"as_model", "replace_hy_obj"}
+    try:
+        for name, original in originals.items():
+            setattr(hy.macros, name, original)
+        assert tree_rebuild.installed()
+        assert not tree_rebuild.macro_copies_skipped()
+        return build()
+    finally:
+        assert tree_rebuild.install()
+        assert tree_rebuild.macro_copies_skipped()
 
 
 # ---------------------------------------------------------------------------
@@ -294,6 +312,23 @@ def test_installing_again_does_not_wrap_twice() -> None:
     assert vars(models.Sequence)["replace"] is tree_rebuild.one_walk_replace
     assert tree_rebuild.original_replace() is original is not tree_rebuild.one_walk_replace
     assert original.__module__ == "hy.models"
+    assert tree_rebuild._original_macro_names == {"as_model": models.as_model, "replace_hy_obj": models.replace_hy_obj}  # pyright: ignore[reportPrivateUsage]
+    assert (hy.macros.as_model, hy.macros.replace_hy_obj) == (tree_rebuild.macro_argument, tree_rebuild.expansion_result)
+
+
+def test_an_entry_while_hy_macros_still_loads_puts_the_skips_on_the_next_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A first install from inside Hy's own loading (hy.macros not past its imports) leaves the skips to the next entry -- not silently off."""
+    tree_rebuild.uninstall()
+    loading = types.ModuleType("hy.macros")  # what hy.macros is before its `from hy.models import ...` line ran
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "hy.macros", loading)
+        patch.setattr(hy, "macros", loading)
+        assert tree_rebuild.install()
+        assert tree_rebuild.installed()
+        assert not hasattr(loading, "as_model")
+    assert not tree_rebuild.macro_copies_skipped()
+    tree_rebuild.install_if_hy_loaded()
+    assert tree_rebuild.macro_copies_skipped()
 
 
 def test_uninstall_puts_hys_own_replace_back() -> None:
@@ -301,10 +336,13 @@ def test_uninstall_puts_hys_own_replace_back() -> None:
     tree_rebuild.uninstall()
     assert vars(models.Sequence)["replace"] is original
     assert not tree_rebuild.installed()
+    assert (hy.macros.as_model, hy.macros.replace_hy_obj) == (models.as_model, models.replace_hy_obj)
+    assert not tree_rebuild.macro_copies_skipped()
     tree_rebuild.install_if_hy_loaded()  # the automatic entry does not undo an uninstall
     assert not tree_rebuild.installed()
     assert tree_rebuild.install()
     assert tree_rebuild.installed()
+    assert tree_rebuild.macro_copies_skipped()
 
 
 # ---------------------------------------------------------------------------
@@ -318,6 +356,8 @@ def test_another_hy_version_keeps_hys_code_and_says_why(monkeypatch: pytest.Monk
         assert not tree_rebuild.install()
     assert not tree_rebuild.installed()
     assert vars(models.Sequence)["replace"] is tree_rebuild.original_replace()
+    assert not tree_rebuild.macro_copies_skipped()
+    assert (hy.macros.as_model, hy.macros.replace_hy_obj) == (models.as_model, models.replace_hy_obj)
 
 
 def test_the_verified_version_is_the_locked_hy_and_doeff_hys_upper_bound() -> None:
@@ -370,7 +410,7 @@ def test_every_entry_puts_the_one_walk_in_place_by_default(tmp_path: Path, entry
         """\
         import sys, warnings
         from doeff_hy_bytecode_guard import _tree_rebuild
-        print(_tree_rebuild.installed(), 'one_walk_user' not in sys.modules or sys.modules['one_walk_user'].value)
+        print(_tree_rebuild.installed() and _tree_rebuild.macro_copies_skipped(), 'one_walk_user' not in sys.modules or sys.modules['one_walk_user'].value)
         """
     )
     flags = ["-S"] if site == "no-site" else []
@@ -387,7 +427,7 @@ def test_every_entry_puts_the_one_walk_in_place_by_default(tmp_path: Path, entry
 def test_the_first_hy_read_installs_before_its_own_expansion(tmp_path: Path) -> None:
     """With the .pth and Hy loaded but no Hy source read yet, the first module read is already expanded with the one walk -- its macro sees it in place."""
     (tmp_path / "one_walk_probe.hy").write_text(
-        "(defmacro in-place? [] (import doeff_hy_bytecode_guard._tree_rebuild :as t) (t.installed))\n"
+        "(defmacro in-place? [] (import doeff_hy_bytecode_guard._tree_rebuild :as t) (and (t.installed) (t.macro_copies_skipped)))\n"
         "(setv value (in-place?))\n",
         encoding="utf-8",
     )
@@ -410,3 +450,133 @@ def test_the_module_reads_no_hy_at_startup() -> None:
     )
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.split() == ["False", "False", "True"]
+
+
+# ---------------------------------------------------------------------------
+# The macro call: an argument that is already a model tree is not copied, the expansion is copied once
+
+
+def _macro_trees() -> dict[str, Callable[[], object]]:
+    """Inputs on which hy.macros' as_model and replace_hy_obj must go to Hy's own function (or answer what it answers)."""
+
+    def raw_values() -> object:
+        return models.Expression([models.Symbol("f"), [models.Symbol("x"), 1, None], ("t", 2.5), {"k": True}])
+
+    def component() -> object:
+        return hy.read('(print f"{x !r :>{w}}")')
+
+    def foreign_subclass() -> object:
+        return models.Expression([models.Symbol("g"), _KeepsItself([models.Symbol("k"), models.Expression([models.Symbol("y")])])])
+
+    def extra_field() -> object:
+        node = models.Expression([models.Symbol("h"), models.Symbol("z")])
+        node.mark = "kept by Hy's copy? no"  # pyright: ignore[reportAttributeAccessIssue] -- a field as_model does not carry over
+        return models.Expression([models.Symbol("wrap"), node])
+
+    def plain() -> object:
+        # a macro's argument: a subtree of a read form (the top-level form itself carries the reader's source fields, so it goes to Hy's copy)
+        return hy.read("\n  (wrap (do (defn f [a] (if a (g a) [1 #{2} {:k 3}])) #(4 5)))")[1]
+
+    return {"raw-values": raw_values, "component": component, "foreign-subclass": foreign_subclass, "extra-field": extra_field, "plain": plain}
+
+
+@pytest.mark.parametrize("name", sorted(_macro_trees()))
+@pytest.mark.parametrize("entry", ["as_model", "replace_hy_obj"])
+def test_the_macro_names_answer_what_hys_own_answer(name: str, entry: str) -> None:
+    build = _macro_trees()[name]
+
+    def answer() -> object:
+        tree = build()
+        inputs = _leaf_places(tree)
+        result = hy.macros.as_model(tree) if entry == "as_model" else hy.macros.replace_hy_obj(tree, _call())
+        return _shape(result, inputs)
+
+    assert answer() == _without_one_walk(answer)
+
+
+@pytest.mark.parametrize("entry", ["as_model", "replace_hy_obj"])
+def test_a_self_referential_tree_raises_what_hy_raises(entry: str) -> None:
+    def failure() -> dict[str, str]:
+        inner: list[object] = [models.Symbol("x")]
+        tree = models.Expression([models.Symbol("f"), inner])
+        inner.append(tree)
+        with pytest.raises(models.HyWrapperError) as raised:
+            hy.macros.as_model(tree) if entry == "as_model" else hy.macros.replace_hy_obj(tree, _call())
+        return {"type": type(raised.value).__name__, "text": re.sub(r" at 0x[0-9a-f]+", "", str(raised.value))}
+
+    assert failure() == _without_one_walk(failure)
+
+
+def test_a_model_argument_is_the_macros_argument_and_others_are_copied() -> None:
+    """The fast path is taken for reader trees (not silently Hy's copy) and only for them."""
+    plain = _macro_trees()["plain"]()
+    assert hy.macros.as_model(plain) is plain
+    for name in ("raw-values", "component", "foreign-subclass", "extra-field"):
+        tree = _macro_trees()[name]()
+        assert hy.macros.as_model(tree) is not tree, name
+
+
+@pytest.mark.parametrize("depth", [10, 40])
+def test_the_macro_call_builds_no_argument_and_one_expansion_node(monkeypatch: pytest.MonkeyPatch, depth: int) -> None:
+    """Depth D: as_model of a built argument builds nothing; replace_hy_obj of a built expansion builds D (Hy's own: D for as_model, then D for the walk)."""
+    call = _call()
+    chain = _chain(depth)
+    assert _expressions_built(monkeypatch, lambda: hy.macros.as_model(chain)) == 0
+    assert _expressions_built(monkeypatch, lambda: hy.macros.replace_hy_obj(chain, call)) == depth
+    assert _with_one_walk_only(lambda: _expressions_built(monkeypatch, lambda: hy.macros.replace_hy_obj(chain, call))) == 2 * depth
+
+
+#: A fixed module group: nested do, defn, if, doeff-hy's defk, and a user macro that wraps its argument at each level.
+_EXPANSION_SOURCES = (
+    _DOEFF_SOURCE,
+    """\
+(defmacro wrap [x] `(do (setv _w 1) ~x))
+(defn outer [a]
+  (do
+    (if (> a 0)
+        (wrap (wrap (wrap (do (setv b (+ a 1)) (if b (wrap [b {:k #{b}}]) None)))))
+        (do (when a (cond (= a 1) "one" True (wrap (lfor i (range a) (* i 2)))))))))
+""",
+    """\
+(require doeff-hy.macros [defk <- do!])
+(defk nested-k [n]
+  {:pre [(: n int)] :post [(: % int)]}
+  (<- a (pure-value n))
+  (if (> a 1)
+      (do (<- b (pure-value (- a 1))) (setv c (+ a b)) c)
+      (do (setv d (when (> a 0) (unless (< a 0) a))) (or d 0))))
+""",
+)
+
+#: Upper bound on the Expressions built while compiling _EXPANSION_SOURCES with the skips (each module read before counting).
+#: Measured with Hy 1.3.1: the skips 1946, the one walk alone 2980 (main before the skips), Hy's own 5420.
+_EXPANSION_BUILT_LIMIT = 2000
+
+
+def _expansion_built(monkeypatch: pytest.MonkeyPatch) -> int:
+    total = 0
+    for index, source in enumerate(_EXPANSION_SOURCES):
+        forms = hy.read_many(source, filename=f"<expansion_{index}>")
+        module = types.ModuleType(f"expansion_{index}")
+        total += _expressions_built(monkeypatch, lambda: hy.compiler.hy_compile(forms, module))  # noqa: B023 -- called at once
+    return total
+
+
+def test_the_fixed_modules_expand_with_at_most_the_fixed_number_of_new_expressions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The regression bound: with the skips the fixed modules build at most _EXPANSION_BUILT_LIMIT expressions and at most 70% of the one walk
+    alone; with the one walk alone and with Hy's own code they build more than the bound (the test fails on the state before this change)."""
+    skips = _expansion_built(monkeypatch)
+    one_walk_only = _with_one_walk_only(lambda: _expansion_built(monkeypatch))
+    hys_own = _without_one_walk(lambda: _expansion_built(monkeypatch))
+    print(f"expressions built: skips={skips} one_walk_only={one_walk_only} hys_own={hys_own}")
+    assert skips <= _EXPANSION_BUILT_LIMIT, (skips, one_walk_only, hys_own)
+    assert skips <= 0.70 * one_walk_only, (skips, one_walk_only)
+    assert one_walk_only > _EXPANSION_BUILT_LIMIT
+    assert hys_own > _EXPANSION_BUILT_LIMIT
+
+
+def test_the_fixed_modules_compile_to_the_same_code_with_and_without_the_skips() -> None:
+    for index, source in enumerate(_EXPANSION_SOURCES):
+        name = f"skips_{index}"
+        assert _code_picture(_compiled(source, name)) == _code_picture(_with_one_walk_only(lambda: _compiled(source, name)))  # noqa: B023
+        assert _code_picture(_compiled(source, name)) == _code_picture(_without_one_walk(lambda: _compiled(source, name)))  # noqa: B023

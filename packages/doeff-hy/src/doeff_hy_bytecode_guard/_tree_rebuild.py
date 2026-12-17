@@ -19,6 +19,21 @@ What goes to Hy's own code (the answer is unchanged by definition there):
 - Children that are not one of the sequence types Hy 1.3.1 copies with a same-type wrapper (raw Python values such as lists and
   ints, ``FComponent``, sequence subclasses defined outside Hy) -- ``as_model(child).replace(call)``, exactly as the original.
 
+It also replaces two names in ``hy.macros`` that ``macroexpand`` calls around each macro (only the names in that module --
+``hy.models.as_model`` itself, the reader and ``hy.as-model`` in user code keep Hy's own function):
+
+- ``as_model`` on each argument of a macro call (:func:`macro_argument`): an argument that is already a model tree is copied by
+  Hy before the macro sees it -- once per enclosing macro call, so a deep tree is copied once per level again.
+- ``replace_hy_obj`` on the expansion (:func:`expansion_result`): Hy copies the answer with ``as_model`` and then once more with
+  ``replace`` (the one walk above).
+
+Both skip the ``as_model`` copy only when the tree is the copy itself (:func:`_only_models`): every sequence node is of a walked type
+(not a subclass) with no instance field but its positions, every other node is a leaf model of those types, and no node is marked by an
+``as_model`` in progress (such a tree cannot contain itself -- :func:`_only_models`). Then ``as_model`` would answer an equal tree with the same leaves, the same types and the
+same positions -- the only difference is that the sequence nodes are new objects. Anything else (raw Python values, ``FComponent``,
+subclasses defined outside Hy, a node carrying other fields, a node an ``as_model`` in progress has marked) goes to Hy's own function, so its answer and its errors
+are unchanged.
+
 It is only installed when the running Hy is the version this was checked against (:data:`VERIFIED_HY_VERSION` -- the
 version of doeff's uv.lock and doeff-hy's upper bound on Hy; packages/doeff-hy/tests/test_tree_rebuild.py checks the three agree).
 With another Hy it leaves Hy's code in place and says why once with a :class:`HyTreeRebuildWarning`.
@@ -90,6 +105,12 @@ _settled: list[bool] = [False]
 #: Set by the first :func:`install` with the verified Hy.
 _hy: list[_Hy] = []
 
+#: The instance fields ``as_model`` copies onto a new sequence node (``Object.properties`` -- the positions).
+_POSITION_FIELDS = frozenset(("_start_line", "_end_line", "_start_column", "_end_column"))
+
+#: Hy's own ``as_model`` and ``replace_hy_obj`` as bound in ``hy.macros`` while the skips are in place (set by :func:`_put_in_place`, emptied by :func:`uninstall`).
+_original_macro_names: dict[str, object] = {}
+
 #: Hy's own ``Sequence.replace`` while the one walk is installed (set by :func:`_put_in_place`, emptied by :func:`uninstall`).
 _original: list["Replace"] = []
 
@@ -101,16 +122,23 @@ class HyTreeRebuildWarning(RuntimeWarning):
 def install_if_hy_loaded() -> None:
     """Install the one walk once Hy's models are loaded (called by every entry of the bytecode guard -- does nothing before Hy is loaded,
     and nothing after the first decision)."""
-    if _settled[0] or "hy.models" not in sys.modules:
+    if "hy.models" not in sys.modules:
         return
-    install()
+    if not _settled[0]:
+        install()
+    elif installed() and not macro_copies_skipped():
+        _skip_macro_copies()  # the first install came while hy.macros was still loading its imports
 
 
 def install() -> bool:
     """Replace ``hy.models.Sequence.replace`` with :func:`one_walk_replace` (only once however often it is called) -- True when it is in place.
     With a Hy other than :data:`VERIFIED_HY_VERSION`, Hy's code stays and a :class:`HyTreeRebuildWarning` names both versions."""
     _settled[0] = True
-    return installed() or _put_in_place()
+    if installed():
+        if not macro_copies_skipped():
+            _skip_macro_copies()  # the first install came while hy.macros was still loading its imports
+        return True
+    return _put_in_place()
 
 
 def _put_in_place() -> bool:
@@ -125,7 +153,23 @@ def _put_in_place() -> bool:
         _hy.append(_Hy(hy.models))
     _original[:] = [hy.models.Sequence.replace]
     hy.models.Sequence.replace = one_walk_replace
+    _skip_macro_copies()
     return True
+
+
+def _skip_macro_copies() -> None:
+    """Put :func:`macro_argument` and :func:`expansion_result` in place of ``hy.macros``' ``as_model`` and ``replace_hy_obj``
+    (imported here, not left to the order hy/__init__ loads its modules in)."""
+    import hy.macros
+
+    names = vars(hy.macros)
+    if "replace_hy_obj" not in names:  # hy.macros is still running its own imports (a first read from inside Hy's loading) -- the next entry puts them
+        return
+    for name, replacement in _MACRO_NAMES.items():
+        current = names[name]
+        if current is not replacement:
+            _original_macro_names[name] = current
+            setattr(hy.macros, name, replacement)
 
 
 def _warn_unverified(running: str) -> None:
@@ -150,6 +194,17 @@ def uninstall() -> None:
 
     hy.models.Sequence.replace = original_replace()
     _original.clear()
+    macros = sys.modules.get("hy.macros")
+    if macros is not None:
+        for name, original in _original_macro_names.items():
+            setattr(macros, name, original)
+    _original_macro_names.clear()
+
+
+def macro_copies_skipped() -> bool:
+    """Whether ``hy.macros``' ``as_model`` and ``replace_hy_obj`` are :func:`macro_argument` and :func:`expansion_result` in this process."""
+    macros = sys.modules.get("hy.macros")
+    return macros is not None and all(vars(macros).get(name) is replacement for name, replacement in _MACRO_NAMES.items())
 
 
 def installed() -> bool:
@@ -228,3 +283,42 @@ def _child(hy_models: _Hy, child: object, other: "Object") -> object:
         finally:
             hy_models.seen.remove(id(child))
     return hy_models.as_model(child).replace(other)
+
+
+def _only_models(hy_models: _Hy, node: object) -> bool:
+    """Whether ``as_model(node)`` would answer a tree equal to node itself (module docstring) -- walked once, building nothing.
+
+    A tree of walked sequences and leaves cannot contain itself: a sequence is a tuple, built from children that exist before it, so a
+    cycle needs a mutable raw value (a list) on it, and a raw value sends the whole tree to Hy's ``as_model``, which reports the cycle."""
+    kind = type(node)
+    if kind in hy_models.leaves:
+        return True
+    if kind not in hy_models.walked or not _POSITION_FIELDS.issuperset(vars(node)):
+        return False
+    if id(node) in hy_models.seen:
+        return False  # an as_model in progress is converting it (it is inside a raw value being converted) -- Hy's as_model reports it
+    for child in node:  # pyright: ignore[reportGeneralTypeIssues] -- a walked type is a Sequence (a tuple)
+        if not _only_models(hy_models, child):
+            return False
+    return True
+
+
+def macro_argument(x: object) -> "Object":
+    """In place of ``hy.macros.as_model`` (each argument of a macro call): the argument itself when it is already the tree ``as_model``
+    would build, else Hy's ``as_model``."""
+    hy_models = _hy[0]
+    if _only_models(hy_models, x):
+        return x  # pyright: ignore[reportReturnType] -- _only_models answered True: x is a model
+    return hy_models.as_model(x)
+
+
+def expansion_result(obj: object, other: "Object") -> "Object":
+    """In place of ``hy.macros.replace_hy_obj`` (the expansion of a macro): ``obj.replace(other)`` without the ``as_model`` copy first when
+    obj is already the tree ``as_model`` would build (the replace is the one walk, which builds a new tree), else Hy's ``replace_hy_obj``."""
+    hy_models = _hy[0]
+    if _only_models(hy_models, obj):
+        return obj.replace(other)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType] -- a model
+    return _original_macro_names["replace_hy_obj"](obj, other)  # pyright: ignore[reportCallIssue, reportUnknownVariableType]
+
+
+_MACRO_NAMES = {"as_model": macro_argument, "replace_hy_obj": expansion_result}
