@@ -57,6 +57,7 @@ pub(crate) fn rust_items(source: &str) -> Result<RustItems, String> {
     Ok(items)
 }
 
+/// Walks the items of one scope: functions are listed, an inline `mod` opens its own scope.
 fn collect(list: &[syn::Item], module: Option<usize>, out: &mut RustItems) {
     for item in list {
         match item {
@@ -90,6 +91,7 @@ fn collect(list: &[syn::Item], module: Option<usize>, out: &mut RustItems) {
     }
 }
 
+/// Adds one function with a body to the table, with the byte ranges of its signature and of its body.
 fn push_fn(sig: &syn::Signature, block: &syn::Block, impl_type: Option<String>, module: Option<usize>, out: &mut RustItems) {
     let body = block.brace_token.span.open().byte_range().start..block.brace_token.span.close().byte_range().end;
     let signature = sig.ident.span().byte_range().end..body.start;

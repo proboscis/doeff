@@ -65,9 +65,10 @@ struct Function {
     calls: BTreeSet<String>,
     /// Rust: the type of the `impl` block the function is a method of (`impl T` / `impl Trait for T`); None for a free function and for Hy.
     impl_type: Option<String>,
-    /// Rust: the innermost inline `mod` the function is in (an index into `RustItems::mods`); None = the top level of the file, and always None for Hy.
-    module: Option<usize>,
 }
+
+/// A function with the innermost inline `mod` it is in (an index into `RustItems::mods`; None = the top level of the file, and always None for Hy).
+type Placed = (Option<usize>, Function);
 
 fn normal(name: &str) -> String {
     name.replace('-', "_")
@@ -82,18 +83,19 @@ pub fn cohesion_of(rel: &str, source: &str) -> Result<Vec<Cohesion>, String> {
 
 /// The functions of the file and the module scope of each shape (the innermost inline `mod` the type is defined in; None = the top level). A type is measured with
 /// the functions of its own scope only.
-fn read_module(rel: &str, source: &str, shapes: &[RecordShape]) -> Result<(Vec<Function>, Vec<Option<usize>>), String> {
+fn read_module(rel: &str, source: &str, shapes: &[RecordShape]) -> Result<(Vec<Placed>, Vec<Option<usize>>), String> {
     if rel.ends_with(".rs") {
         let items = rust_items(source)?;
         let scopes = shapes.iter().map(|s| items.module_at(s.start)).collect();
         Ok((rust_functions(source, &items), scopes))
     } else {
-        Ok((hy_functions(source)?, vec![None; shapes.len()]))
+        Ok((hy_functions(source)?.into_iter().map(|f| (None, f)).collect(), vec![None; shapes.len()]))
     }
 }
 
-fn in_scope(functions: &[Function], scope: Option<usize>) -> Vec<&Function> {
-    functions.iter().filter(|f| f.module == scope).collect()
+/// Selects the functions that sit in one module scope.
+fn in_scope(functions: &[Placed], scope: Option<usize>) -> Vec<&Function> {
+    functions.iter().filter(|(module, _)| *module == scope).map(|(_, f)| f).collect()
 }
 
 /// Whether LCOM4 `after` the change is worse than `before` (None = the base has no such type): above max(1, before).
@@ -248,7 +250,7 @@ fn hy_walk(source: &str, form: &Form, function: &mut Function) {
 // ---- Rust ----
 
 /// The functions of a Rust file: the item boundaries come from `items`, the references from the tokens of the source.
-fn rust_functions(source: &str, items: &RustItems) -> Vec<Function> {
+fn rust_functions(source: &str, items: &RustItems) -> Vec<Placed> {
     let tokens = tokenize_rust(source);
     // The index of the first token that starts at or after the byte `at`.
     let token_at = |at: usize| tokens.partition_point(|t| t.start < at);
@@ -256,10 +258,10 @@ fn rust_functions(source: &str, items: &RustItems) -> Vec<Function> {
         .fns
         .iter()
         .map(|f| {
-            let mut function = Function { name: f.name.clone(), impl_type: f.impl_type.clone(), module: f.module, ..Function::default() };
+            let mut function = Function { name: f.name.clone(), impl_type: f.impl_type.clone(), ..Function::default() };
             // The `}` closing the body is the last token of the body: the reading stops before it.
             rust_read(&tokens, source, token_at(f.signature.start), token_at(f.body.start), token_at(f.body.end.saturating_sub(1)), f.impl_type.as_deref(), &mut function);
-            function
+            (f.module, function)
         })
         .collect()
 }

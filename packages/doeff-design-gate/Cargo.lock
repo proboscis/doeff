@@ -315,14 +315,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "doeff-complexity"
+version = "0.1.0"
+dependencies = [
+ "doeff-indexer",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "doeff-design-gate"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "doeff-indexer",
  "doeff-linter",
  "regex",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "toml",
 ]
@@ -351,11 +363,13 @@ dependencies = [
  "chrono",
  "clap",
  "colored",
+ "doeff-complexity",
  "doeff-indexer",
  "libc",
  "memchr",
  "mimalloc",
  "once_cell",
+ "proc-macro2",
  "rayon",
  "regex",
  "regex-syntax",
@@ -365,6 +379,7 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "sha2",
+ "syn 2.0.119",
  "toml",
  "ureq",
  "walkdir",
