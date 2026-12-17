@@ -155,6 +155,7 @@ fn empty_text(py: Python<'_>) -> PyResult<Py<PyAny>> {
     Ok(PyString::new(py, "").into_any().unbind())
 }
 
+/// The default of a field that is absent: `None`.
 fn no_value(py: Python<'_>) -> PyResult<Py<PyAny>> {
     Ok(py.None())
 }
@@ -641,7 +642,7 @@ fn read_env<'py>(py: Python<'py>, value: &Bound<'py, PyAny>) -> PyResult<Bound<'
     for wheel in list_default(py, &project, "native")?.try_iter()? {
         let wheel = wheel?;
         let (package, repo, paths) = (wheel.get_item("package")?, wheel.get_item("repo")?, tuple_from(py, &wheel.get_item("paths")?)?);
-        let source_key = wheel.call_method1("get", ("sourceKey", py.None()))?;
+        let source_key = wheel.call_method1("get", ("sourceKey", no_value(py)?))?;
         wheels.push(NativeWheel::build(py, vec![package, repo, paths.into_any(), source_key])?.into_any());
     }
     let project = PythonProject::build(py, vec![repo, path, lock, python, groups.into_any(), PyTuple::new(py, wheels)?.into_any()])?;
