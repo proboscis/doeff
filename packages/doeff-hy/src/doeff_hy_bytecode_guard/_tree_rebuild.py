@@ -153,7 +153,8 @@ def install_if_hy_loaded() -> None:
     nothing has decided yet, replace the ``hy.macros`` names if the first install came while that module was still loading, else return."""
     if "hy.models" not in sys.modules:
         return
-    _ON_HY_LOADED[type(_state[0])]()
+    step = _ON_HY_LOADED[type(_state[0])]
+    step()
 
 
 def install() -> bool:
