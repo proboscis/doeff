@@ -45,6 +45,13 @@ is taken off the inner nodes, which leaves the same tree as the copy (:func:`_se
 foreign type from a reader macro, an inner node without a position, other fields, an ``FString`` or ``FComponent`` form -- whose
 ``replace`` passes fields to its components) goes to Hy's own ``fill_pos``.
 
+And it replaces ``hy.models.Symbol.__new__`` (:func:`symbol_from_text`): ``Symbol(text)`` checks the text by reading it again with the
+reader's ``as_identifier`` -- on every call, and the compiler calls it for each symbol it compiles (``compile_atom``'s ``copy.copy`` builds
+the copy through ``Symbol.__new__``, and ``compile_symbol`` builds ``Symbol("...")`` to compare). ``as_identifier`` reads only the text (no
+reader is passed), and for a legal symbol it answers a new plain ``Symbol`` of the same text. A text it has answered so for once in this
+process (:data:`_legal_symbol_texts`) builds that new ``Symbol`` directly; any other text, ``from_parser`` aside, and a subclass go to Hy's
+own ``__new__``, so their answers and errors are unchanged.
+
 It is only installed when the running Hy is the version this was checked against (:data:`VERIFIED_HY_VERSION` -- the
 version of doeff's uv.lock and doeff-hy's upper bound on Hy; packages/doeff-hy/tests/test_tree_rebuild.py checks the three agree).
 With another Hy it leaves Hy's code in place and says why once with a :class:`HyTreeRebuildWarning`.
@@ -106,6 +113,7 @@ class _Hy:
         }
         #: The types of a read form the reader may keep instead of copying (FString and FComponent pass fields to their components).
         self.read_forms = frozenset(kind for kind in self.walked if kind.__name__ not in _COPIED_FIELDS)
+        self.symbol_type: type = models.Symbol
 
     @staticmethod
     def _kinds(models: "ModuleType", wanted: tuple[str, ...]) -> frozenset[type]:
@@ -133,6 +141,15 @@ _COPIED_FIELDS = {
 
 #: The field ``HyReader.parse_one_form`` puts on each form it returns (the copy of an enclosing form does not carry it).
 _READER_FIELD = "reader"
+
+#: The place of Hy's own ``Symbol.__new__`` (the key of :data:`_original_names`).
+_SYMBOL_NEW = "hy.models.Symbol.__new__"
+
+#: Texts Hy's ``Symbol.__new__`` has answered in this process with a new plain ``Symbol`` of the same text (no other text is added).
+_legal_symbol_texts: set[str] = set()
+
+#: At most this many texts are kept (a process compiles far fewer distinct symbols -- past it, texts go to Hy's own check).
+_LEGAL_SYMBOL_TEXTS_LIMIT = 1 << 18
 
 #: Hy's own functions as bound in their places while the skips are in place, by place name (set by :func:`_skip_copies`, emptied by
 #: :func:`uninstall`).
@@ -188,7 +205,7 @@ def install_if_hy_loaded() -> None:
 
 def install() -> bool:
     """Put the tree-rebuild workaround in place -- :func:`one_walk_replace` as ``hy.models.Sequence.replace`` and the copy skips
-    (:func:`macro_argument`, :func:`expansion_result`, :func:`form_positions`) -- only once however often it is called (True when the one
+    (:func:`macro_argument`, :func:`expansion_result`, :func:`form_positions`, :func:`symbol_from_text`) -- only once however often it is called (True when the one
     walk is in place). With a Hy other than :data:`VERIFIED_HY_VERSION`, Hy's code stays and a :class:`HyTreeRebuildWarning` names both
     versions."""
     if installed():
@@ -260,7 +277,7 @@ class _CopySkip:
 
 
 def _skip_copies() -> _InstallState:
-    """Put the copy skips in place of Hy's ``hy.macros.as_model``, ``hy.macros.replace_hy_obj`` and ``HyReader.fill_pos`` (their modules
+    """Put the copy skips in place of Hy's ``hy.macros.as_model``, ``hy.macros.replace_hy_obj``, ``HyReader.fill_pos`` and ``Symbol.__new__`` (their modules
     imported here, not left to the order hy/__init__ loads them in) -- answering the install state that leaves."""
     import hy.macros
     import hy.reader.hy_reader  # noqa: F401 -- loads the module the reader skip is bound in
@@ -321,7 +338,8 @@ def _restore_copy_skips() -> None:
 
 
 def copies_skipped() -> bool:
-    """Whether all the copy skips (:func:`macro_argument`, :func:`expansion_result`, :func:`form_positions`) are in place in this process."""
+    """Whether all the copy skips (:func:`macro_argument`, :func:`expansion_result`, :func:`form_positions`, :func:`symbol_from_text`) are in place
+    in this process."""
     for skip in _COPY_SKIPS:
         holder = skip.place()
         if holder is None or vars(holder)[skip.name] is not skip.replacement:
@@ -492,9 +510,31 @@ def form_positions(reader: object, model: "Object", start: tuple[int, int]) -> "
     return _original_names["hy.reader.hy_reader.HyReader.fill_pos"](reader, model, start)  # pyright: ignore[reportCallIssue, reportUnknownVariableType]
 
 
-#: The Hy functions the copy skips stand in for (put by :func:`_skip_copies`, put back by :func:`uninstall`).
+def symbol_from_text(cls: type, s: object, from_parser: bool = False) -> "Object":
+    """In place of ``hy.models.Symbol.__new__``: a ``Symbol`` of a text Hy has already found legal (or one the reader builds, which Hy does
+    not check) is built directly; anything else goes to Hy's own ``__new__``, and a text it answers with a new plain ``Symbol`` of the same
+    text is kept (module docstring)."""
+    text = str(s)
+    symbol_type = _hy[0].symbol_type
+    if from_parser or (cls is symbol_type and text in _legal_symbol_texts):
+        return str.__new__(cls, text)  # pyright: ignore[reportArgumentType, reportReturnType] -- what Hy's __new__ builds (Object has no __new__)
+    symbol = _original_names[_SYMBOL_NEW](cls, text, from_parser)  # pyright: ignore[reportCallIssue, reportUnknownVariableType] -- Hy's staticmethod
+    if (
+        cls is symbol_type
+        and type(symbol) is symbol_type  # pyright: ignore[reportUnknownArgumentType]
+        and str(symbol) == text  # pyright: ignore[reportUnknownArgumentType]
+        and not vars(symbol)  # pyright: ignore[reportUnknownArgumentType]
+        and len(_legal_symbol_texts) < _LEGAL_SYMBOL_TEXTS_LIMIT
+    ):
+        _legal_symbol_texts.add(text)
+    return symbol  # pyright: ignore[reportUnknownVariableType]
+
+
+#: The Hy functions the copy skips stand in for (put by :func:`_skip_copies`, put back by :func:`uninstall`). ``__new__`` is bound as a
+#: staticmethod, as Hy's own is.
 _COPY_SKIPS = (
     _CopySkip("hy.macros", None, "as_model", macro_argument),
     _CopySkip("hy.macros", None, "replace_hy_obj", expansion_result),
     _CopySkip("hy.reader.hy_reader", "HyReader", "fill_pos", form_positions),
+    _CopySkip("hy.models", "Symbol", "__new__", staticmethod(symbol_from_text)),
 )

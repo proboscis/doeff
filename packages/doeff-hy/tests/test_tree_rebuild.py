@@ -38,6 +38,7 @@ LOCK_READER = ROOT / "scripts" / "semgrep_locked.py"
 DOEFF_HY_PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
 _T = TypeVar("_T")
 _FILL_POS = "hy.reader.hy_reader.HyReader.fill_pos"
+_SYMBOL_NEW = "hy.models.Symbol.__new__"
 POSITIONS = ("_start_line", "_end_line", "_start_column", "_end_column")
 
 
@@ -72,12 +73,13 @@ def _without_one_walk(build: Callable[[], _T]) -> _T:
 
 
 def _with_one_walk_only(build: Callable[[], _T]) -> _T:
-    """build() with the one walk but Hy's own as_model and replace_hy_obj in hy.macros and Hy's own HyReader.fill_pos (main before the
-    copies were skipped)."""
+    """build() with the one walk but Hy's own as_model and replace_hy_obj in hy.macros, Hy's own HyReader.fill_pos and Hy's own
+    Symbol.__new__ (main before the copies were skipped)."""
     try:
         hy.macros.as_model = models.as_model
         hy.macros.replace_hy_obj = models.replace_hy_obj
         HyReader.fill_pos = tree_rebuild._original_names[_FILL_POS]  # pyright: ignore[reportAttributeAccessIssue] -- Hy's own, held by the install
+        models.Symbol.__new__ = tree_rebuild._original_names[_SYMBOL_NEW]  # pyright: ignore[reportAttributeAccessIssue] -- Hy's own staticmethod
         assert tree_rebuild.installed()
         assert not tree_rebuild.copies_skipped()
         return build()
@@ -318,10 +320,12 @@ def test_installing_again_does_not_wrap_twice() -> None:
     assert original.__module__ == "hy.models"
     assert (hy.macros.as_model, hy.macros.replace_hy_obj) == (tree_rebuild.macro_argument, tree_rebuild.expansion_result)
     assert vars(HyReader)["fill_pos"] is tree_rebuild.form_positions
+    assert vars(models.Symbol)["__new__"].__func__ is tree_rebuild.symbol_from_text
     assert tree_rebuild.copies_skipped()
     tree_rebuild.uninstall()  # what was held is Hy's own, held once (a second wrap would put the skips back here)
     assert (hy.macros.as_model, hy.macros.replace_hy_obj) == (models.as_model, models.replace_hy_obj)
     assert _hys_own_fill_pos()
+    assert _hys_own_symbol_new()
     assert not tree_rebuild.copies_skipped()
 
 
@@ -360,6 +364,12 @@ def _hys_own_fill_pos() -> bool:
     return fill_pos is not tree_rebuild.form_positions and fill_pos.__module__ == "hy.reader.hy_reader"
 
 
+def _hys_own_symbol_new() -> bool:
+    """Whether Symbol.__new__ is Hy's own (a staticmethod of a function defined in hy.models)."""
+    new = vars(models.Symbol)["__new__"]
+    return isinstance(new, staticmethod) and new.__func__.__module__ == "hy.models"
+
+
 def test_uninstall_puts_hys_own_replace_back() -> None:
     original = tree_rebuild.original_replace()
     tree_rebuild.uninstall()
@@ -367,6 +377,7 @@ def test_uninstall_puts_hys_own_replace_back() -> None:
     assert not tree_rebuild.installed()
     assert (hy.macros.as_model, hy.macros.replace_hy_obj) == (models.as_model, models.replace_hy_obj)
     assert _hys_own_fill_pos()
+    assert _hys_own_symbol_new()
     assert not tree_rebuild.copies_skipped()
     tree_rebuild.install_if_hy_loaded()  # the automatic entry does not undo an uninstall
     assert not tree_rebuild.installed()
@@ -389,6 +400,7 @@ def test_another_hy_version_keeps_hys_code_and_says_why(monkeypatch: pytest.Monk
     assert not tree_rebuild.copies_skipped()
     assert (hy.macros.as_model, hy.macros.replace_hy_obj) == (models.as_model, models.replace_hy_obj)
     assert _hys_own_fill_pos()
+    assert _hys_own_symbol_new()
 
 
 def test_the_verified_version_is_the_locked_hy_and_doeff_hys_upper_bound() -> None:
@@ -726,3 +738,79 @@ def test_reader_macros_compile_to_the_same_code_and_value_with_and_without_the_s
     assert _code_picture(_compiled(_READER_MACRO_SOURCE, "reader_macros")) == _code_picture(
         _without_one_walk(lambda: _compiled(_READER_MACRO_SOURCE, "reader_macros"))
     )
+
+
+# ---------------------------------------------------------------------------
+# Symbol(text): a text Hy has found legal once is not read again
+
+
+class _NamedSymbol(models.Symbol):
+    """A subclass defined outside Hy (Hy's __new__ answers a plain Symbol for it -- the skip leaves it to Hy)."""
+
+
+_SYMBOL_TEXTS = ("x", "foo-bar?", "None", "...", ".", "..", "a.b", ".a", "a.", "a..b", "1", "1_000", "1j", "j", "", "a b", ":k", "#x", "x(y")
+
+
+@dataclass(frozen=True)
+class _SymbolAnswer:
+    """What building a symbol from a text answered: the type, the text and the fields, or the error's type and text."""
+
+    kind: str
+    text: str
+    fields: tuple[tuple[str, object], ...]
+
+
+def _symbol_answer(build: Callable[[], object]) -> _SymbolAnswer:
+    try:
+        value = build()
+    except Exception as error:  # noqa: BLE001 -- the answer compared is the error itself
+        return _SymbolAnswer(type(error).__name__, str(error), ())
+    return _SymbolAnswer(type(value).__name__, str(value), tuple(sorted(vars(value).items())) if hasattr(value, "__dict__") else ())
+
+
+def _symbol_answers(text: str) -> tuple[_SymbolAnswer, ...]:
+    """Symbol(text) twice (the second after the text may have been kept), a subclass, the reader's Symbol and copy.copy of a positioned one."""
+    import copy
+
+    read = models.Symbol(text, from_parser=True)
+    read.start_line = 3
+    return (
+        _symbol_answer(lambda: models.Symbol(text)),
+        _symbol_answer(lambda: models.Symbol(text)),
+        _symbol_answer(lambda: _NamedSymbol(text)),
+        _symbol_answer(lambda: models.Symbol(text, True)),
+        _symbol_answer(lambda: copy.copy(read)),
+    )
+
+
+@pytest.mark.parametrize("text", _SYMBOL_TEXTS)
+def test_a_symbol_from_text_answers_what_hys_own_answers(text: str) -> None:
+    """Legal and illegal texts, texts that read as numbers or dotted forms: the same type, text, fields and errors as Hy's own __new__."""
+    tree_rebuild._legal_symbol_texts.discard(text)
+    assert _symbol_answers(text) == _without_one_walk(lambda: _symbol_answers(text))
+    assert (text in tree_rebuild._legal_symbol_texts) == (_symbol_answer(lambda: models.Symbol(text)).kind == "Symbol")
+
+
+def test_a_legal_symbol_text_is_read_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """100 Symbol(text) of one text read it once (Hy's own reads it every time); an illegal text is read every time."""
+    import hy.reader.hy_reader as hy_reader
+
+    read: list[str] = []
+    as_identifier = hy_reader.as_identifier
+
+    def counted(ident: str, reader: object = None) -> object:
+        read.append(ident)
+        return as_identifier(ident, reader)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(hy_reader, "as_identifier", counted)
+    tree_rebuild._legal_symbol_texts.discard("read-once")
+    for _ in range(100):
+        models.Symbol("read-once")
+    assert read.count("read-once") == 1
+    for _ in range(3):
+        with pytest.raises(ValueError, match="illegal"):
+            models.Symbol("not legal")
+    assert read.count("not legal") == 3
+    read.clear()
+    _without_one_walk(lambda: [models.Symbol("read-once") for _ in range(5)])
+    assert read.count("read-once") == 5
