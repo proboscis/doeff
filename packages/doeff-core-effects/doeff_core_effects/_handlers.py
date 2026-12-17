@@ -692,7 +692,14 @@ class _StepTimedAwaitable:
                         yielded = inner.send(sent)
                     else:
                         error, thrown = thrown, None
-                        yielded = inner.throw(error)
+                        # Drop the local before the error leaves this frame: the traceback of an error
+                        # raised back out holds this frame, and a frame holding the error is a cycle
+                        # that only the cycle collector frees (one per cancelled Await; a busy process
+                        # left 200,000 such objects per collection).
+                        try:
+                            yielded = inner.throw(error)
+                        finally:
+                            del error
                 except StopIteration as stop:
                     return stop.value
                 finally:

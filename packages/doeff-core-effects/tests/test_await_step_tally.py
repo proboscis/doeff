@@ -231,3 +231,43 @@ def test_take_empties_the_book() -> None:
     _run(_await_once(_three_sleeps()))
     assert len(book.take()) == 1
     assert book.take() == ()
+
+
+def test_a_cancelled_timed_await_does_not_keep_its_error_in_its_frame() -> None:
+    """An error thrown into the inner awaitable and raised back out is not held by the awaitable's frame.
+
+    Failure case: keeping the thrown error in a local of ``_StepTimedAwaitable.__await__`` makes
+    error -> traceback -> frame -> error a cycle per cancelled Await, which only the cycle
+    collector frees (about 22 objects each — 200,000 objects per collection on a busy process).
+    The frame is read directly: counting garbage with gc.collect does not work under pytest.
+    """
+    from types import FrameType
+
+    from doeff_core_effects._handlers import (
+        _StepTimedAwaitable,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    async def waits_forever(started: asyncio.Future[None]) -> None:
+        started.set_result(None)
+        await asyncio.get_running_loop().create_future()
+
+    async def cancelled_error() -> BaseException:
+        started: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        task = asyncio.ensure_future(_StepTimedAwaitable(waits_forever(started)))
+        await started
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError as error:
+            return error
+        raise AssertionError("the cancelled Await finished")
+
+    error = asyncio.run(cancelled_error())
+    frames: list[FrameType] = []
+    tb = error.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code.co_name == "__await__":
+            frames.append(tb.tb_frame)
+        tb = tb.tb_next
+    assert frames, "the traceback does not pass through _StepTimedAwaitable.__await__"
+    assert not any(value is error for frame in frames for value in frame.f_locals.values())
