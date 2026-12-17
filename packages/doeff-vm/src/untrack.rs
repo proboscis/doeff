@@ -79,7 +79,7 @@ struct SettleWalk {
     all_untracked: bool,
 }
 
-/// `tp_traverse` visitor: settles each referent and stops the walk at the first one left tracked.
+/// `tp_traverse` visitor that settles one referent of the owner being walked.
 unsafe extern "C" fn settle_visit(op: *mut ffi::PyObject, arg: *mut c_void) -> c_int {
     // SAFETY: `arg` is the `SettleWalk` on `settle`'s stack for this traverse.
     let walk = unsafe { &mut *arg.cast::<SettleWalk>() };
