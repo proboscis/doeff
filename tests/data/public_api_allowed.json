@@ -3287,6 +3287,13 @@
   {
    "package": "doeff-effect-analyzer",
    "module": "doeff_effect_analyzer",
+   "name": "PortBuilder",
+   "group": "Allowed — effect value type",
+   "basis": "ADR-DOE-API-001 R2"
+  },
+  {
+   "package": "doeff-effect-analyzer",
+   "module": "doeff_effect_analyzer",
    "name": "SuppliedDeclaration",
    "group": "Allowed — effect value type",
    "basis": "ADR-DOE-API-001 R2"
