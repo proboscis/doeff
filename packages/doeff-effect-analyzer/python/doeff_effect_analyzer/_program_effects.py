@@ -1680,6 +1680,14 @@ class _Bound:
         same recursion the real value would."""
         return frozenset().union(
             *(b.value.written for b in self.bindings if isinstance(b.value, _WRITTEN_VALUES)),
+            # The functions a name may be (``_local_alternatives``) were written in a caller too.
+            *(
+                each.written
+                for b in self.bindings
+                if isinstance(b.value, _Candidates)
+                for each in b.value.values
+                if isinstance(each, _LocalFunction)
+            ),
             *(_identity_written(b.value.identity) for b in self.bindings if isinstance(b.value, _Pending)),
         )
 
@@ -3314,6 +3322,9 @@ def _argument_value(argument: ast.expr, scope: _Scope) -> Imported:
         return UNBOUND if _recurs(local) else local
     if value is not UNBOUND:
         return value
+    alternatives = _local_alternatives(argument, scope)
+    if alternatives is not None:
+        return alternatives
     held = _partial_held(argument, scope)
     if held is not None:
         # ``(partial turn-layers lane …)`` handed on: the callee's call of it is the call of
@@ -3326,6 +3337,30 @@ def _argument_value(argument: ast.expr, scope: _Scope) -> Imported:
         return value
     program = _ProgramArg(argument, scope)
     return UNBOUND if _recurs(program) else program
+
+
+def _local_alternatives(argument: ast.expr, scope: _Scope) -> "_Candidates | None":
+    """The functions a name handed on may be, when it is only a choice among functions written
+    here (``ask-of`` in ``(val ask-of (match scope A (fn […] …) B (fn […] …)))``: Hy binds each
+    branch's function to one anonymous local, and the name stands for that local).  The callee's
+    call of it is the call of whichever was chosen, so each is read where it was written, as both
+    branches of a conditional are (``_candidate_call``).  None unless every value the name may hold
+    is a lambda or a def written in this body (a ``None`` Hy puts first holds nothing to call): one
+    the reader cannot read leaves the name unread, as before."""
+    if not isinstance(argument, ast.Name):
+        return None
+    ends = tuple(
+        end
+        for end in scope.reaching(argument.id)
+        if not (isinstance(end, ast.Constant) and end.value is None)
+    )
+    functions: list[_LocalFunction] = []
+    for end in ends:
+        found = _LocalFunction(end, scope) if isinstance(end, ast.Lambda) else scope.resolve(end)
+        if not isinstance(found, _LocalFunction) or _recurs(found):
+            return None
+        functions.append(found)
+    return _Candidates(_distinct(functions)) if functions else None
 
 
 def _partial_held(argument: ast.expr, scope: _Scope) -> _Held | None:
@@ -3412,7 +3447,8 @@ def _is_program_expr(expr: ast.expr, scope: _Scope) -> bool:
             if isinstance(head, _Candidates) and not head.sequence:
                 # A callable picked out of a tuple, called here: it builds one of the values' Programs.
                 return any(
-                    value is not None and _entry_call(value, call) is not None
+                    isinstance(value, _LocalFunction)
+                    or (value is not None and _entry_call(value, call) is not None)
                     for value in head.values
                 )
             # A lambda / nested def called here (``(on-raise (do! …) …)`` expands to
@@ -4185,6 +4221,10 @@ class _Reader:
         the reader cannot follow."""
         for value in candidates.values:
             if value is None:
+                continue
+            if isinstance(value, _LocalFunction):
+                # A function written in a caller's body (``_local_alternatives``).
+                self._local_call(value, call, scope, facts)
                 continue
             called = _entry_call(value, call)
             if called is None or _is_control_class(called.target):

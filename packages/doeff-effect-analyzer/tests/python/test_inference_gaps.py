@@ -368,6 +368,7 @@ PROGRAMS_HY = """\
 
 OUTCOMES_HY = """\
 (require doeff-hy.macros [defk defeffect do! <- absent-as on-raise])
+(import collections.abc [Callable])
 (import dataclasses [dataclass])
 (import doeff [Ok Err])
 (import doeff_core_effects._effects [Absent])
@@ -464,6 +465,42 @@ OUTCOMES_HY = """\
   {:pre [(: flag bool)] :post [(: % str)] :tags {:context "analyzer-test" :role "program"}}
   (val ask (match flag True (Tick) _ (looking)))
   (<- r (on-raise ask (Down d) d))
+  r)
+
+;; A function handed to a callee that runs its call inside on-raise (pages-joined's ask-of).  The
+;; callee's call of the parameter is the call of the function the caller wrote.
+(defk asked-guarded [ask-of]
+  {:pre [(: ask-of Callable)] :post [(: % str)] :tags {:context "analyzer-test" :role "program"}}
+  (<- r (on-raise (ask-of 1) (Down d) d))
+  r)
+
+;; The function chosen by a match bound to a name first: Hy binds each branch's function to one
+;; anonymous local (a def when the parameters are annotated, a lambda when not) and the name
+;; stands for that local.
+(defk asked-by-match [flag]
+  {:pre [(: flag bool)] :post [(: % str)] :tags {:context "analyzer-test" :role "program"}}
+  (val ask-of (match flag
+                True (fn [#^ int n] (looking))
+                _ (fn [n] (looking-or-refused))))
+  (<- r (asked-guarded ask-of))
+  r)
+
+;; Counter-examples: a branch performs a Tick nothing answers, and a branch holds a function the
+;; reader cannot read (a parameter's).  Neither may be dropped.
+(defk asked-by-match-ticking [flag]
+  {:pre [(: flag bool)] :post [(: % str)] :tags {:context "analyzer-test" :role "program"}}
+  (val ask-of (match flag
+                True (fn [#^ int n] (Tick))
+                _ (fn [n] (looking))))
+  (<- r (asked-guarded ask-of))
+  r)
+
+(defk asked-by-match-unreadable [flag other]
+  {:pre [(: flag bool) (: other Callable)] :post [(: % str)] :tags {:context "analyzer-test" :role "program"}}
+  (val ask-of (match flag
+                True (fn [#^ int n] (looking))
+                _ other))
+  (<- r (asked-guarded ask-of))
   r)
 """
 
@@ -928,6 +965,37 @@ def test_an_effect_without_answer_in_a_branch_handed_to_on_raise_is_a_gap(pkg: s
         assert report.residual.unresolved == (), name
         assert "Tick" in _types(report.effect_types), name
         assert "Tick" in _types(gap.effect for gap in check_coverage(report, env).gaps), name
+
+
+def test_functions_a_match_chooses_between_are_read_where_the_callee_calls_them(pkg: str) -> None:
+    # (val ask-of (match … (fn …) (fn …))) handed to a callee that calls it inside on-raise: the
+    # call is the call of either function, so the on-raise installs its handler on the Program it
+    # is handed.  The name used to be read as no function, so the on-raise was no install and the
+    # call yielded "a call whose target is not a module-level name: _doeff_on_raise(…)".
+    chosen = analyze_program(f"{pkg}.outcomes:asked_by_match")
+
+    assert chosen.residual.unresolved == ()
+    [scope] = chosen.handled
+    assert {"Lookup", "Raise"} <= _types(scope.program.effect_types)
+    assert "Raise" not in _types(chosen.effect_types)
+
+
+def test_an_effect_without_answer_in_a_chosen_function_is_a_gap(pkg: str) -> None:
+    # Counter-example: the branch performing Tick has no answer in the handlers: it stays in the
+    # report as the effect of the call, not dropped with the choice.
+    env = analyze_env(f"{pkg}.envs:production_handlers")
+    report = analyze_program(f"{pkg}.outcomes:asked_by_match_ticking")
+
+    assert "Tick" in _types(report.effect_types)
+    assert "Tick" in _types(gap.effect for gap in check_coverage(report, env).gaps)
+
+
+def test_a_match_with_a_function_the_reader_cannot_read_stays_unresolved(pkg: str) -> None:
+    # Counter-example: one branch hands a function the reader cannot read (a parameter): the name
+    # is not read as the functions written here alone — the unreadable place still shows.
+    report = analyze_program(f"{pkg}.outcomes:asked_by_match_unreadable")
+
+    assert report.residual.unresolved != ()
 
 
 def test_a_slotted_instance_field_call_is_unbound_not_a_descriptor(
