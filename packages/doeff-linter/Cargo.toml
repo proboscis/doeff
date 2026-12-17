@@ -50,6 +50,10 @@ mimalloc = { version = "0.1", default-features = false }
 # Decides whether to add more threads that stack up waiting by whether the thread requested disk reads (ru_inblock of getrusage's RUSAGE_THREAD) (Widen in bulk_read.rs).
 # Already in Cargo.lock via dependencies such as mimalloc (no new crate is added).
 libc = "0.2"
+# The item table of a Rust file (project/rust_items.rs): where a function ends, which type an `impl` is for, which inline `mod` an item is in -- one standard parse in place of
+# hand-written token scans. Byte ranges come from the spans of proc-macro2. Both are already in Cargo.lock via serde_derive and clap_derive (no new crate is added).
+syn = { version = "2", default-features = false, features = ["full", "parsing"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 
 [dev-dependencies]
 tempfile = "3.10"

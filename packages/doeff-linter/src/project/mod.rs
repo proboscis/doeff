@@ -85,6 +85,7 @@ pub mod assembly_shape;
 pub mod invariants;
 pub mod system_access;
 pub mod record_waits;
+pub(crate) mod rust_items;
 pub mod timed_refetch;
 #[cfg(test)]
 pub(crate) mod perf_counters;

@@ -3,8 +3,9 @@
 //! one source (docs/design/srp-design-gate/artifacts/v1/design.md of agora-controllers, S2).
 //!
 //! LCOM4 of a type T in its defining file:
-//! - the functions of T are the file's top-level functions (Hy: `defn`, `defk`, `deff`, `defp`, `defh`, `defhandler`; Rust: `fn` at the top level or in an `impl`
-//!   block — not in an inline `mod`) whose text names T (Rust: also `Self` in an `impl T`);
+//! - the functions of T are the functions of the module that defines T (Hy: the file's `defn`, `defk`, `deff`, `defp`, `defh`, `defhandler`; Rust: `fn` at the top
+//!   level or in an `impl` block — of the file's top level, or of the same inline `mod` T is defined in, never of another `mod`) whose text names T (Rust: also
+//!   the signature, and `Self` in an `impl T`);
 //! - a function touches a field `f` of T when its text reads or writes it — Hy: a dotted symbol `x.f` or `(. x f)`, a keyword `:f`, `(getattr x "f")`; Rust: `.f`,
 //!   or `f` as a member of a `T { … }` / `Self { … }` literal or pattern (kebab and snake spellings are one name);
 //! - two functions of T are joined when they touch a common field of T or one calls the other by name;
@@ -23,6 +24,7 @@ use doeff_indexer::hy_index::reader::{Form, Node, Reader};
 use super::design_evidence::{shapes_of, tokenize_rust, RecordShape, ShapeKind, Token, TokenKind};
 use super::entity_cohesion::graph::{lcom4_groups, MethodRef};
 use super::entity_cohesion::ir::{Method, TypeShape};
+use super::rust_items::{rust_items, RustItems};
 
 /// The heads of the Hy forms that define a function.
 const HY_FUNCTION_HEADS: &[&str] = &["defn", "defn/a", "defk", "deff", "defp", "defh", "defhandler"];
@@ -63,6 +65,8 @@ struct Function {
     calls: BTreeSet<String>,
     /// Rust: the type of the `impl` block the function is a method of (`impl T` / `impl Trait for T`); None for a free function and for Hy.
     impl_type: Option<String>,
+    /// Rust: the innermost inline `mod` the function is in (an index into `RustItems::mods`); None = the top level of the file, and always None for Hy.
+    module: Option<usize>,
 }
 
 fn normal(name: &str) -> String {
@@ -72,8 +76,24 @@ fn normal(name: &str) -> String {
 /// The cohesion of every record and struct the file defines (Err if the source cannot be read).
 pub fn cohesion_of(rel: &str, source: &str) -> Result<Vec<Cohesion>, String> {
     let shapes = shapes_of(rel, source)?;
-    let functions = if rel.ends_with(".rs") { rust_functions(source) } else { hy_functions(source)? };
-    Ok(shapes.iter().filter(|s| s.kind != ShapeKind::Enum).map(|shape| cohesion(shape, &functions)).collect())
+    let (functions, scopes) = read_module(rel, source, &shapes)?;
+    Ok(shapes.iter().zip(&scopes).filter(|(s, _)| s.kind != ShapeKind::Enum).map(|(shape, scope)| cohesion(shape, &in_scope(&functions, *scope))).collect())
+}
+
+/// The functions of the file and the module scope of each shape (the innermost inline `mod` the type is defined in; None = the top level). A type is measured with
+/// the functions of its own scope only.
+fn read_module(rel: &str, source: &str, shapes: &[RecordShape]) -> Result<(Vec<Function>, Vec<Option<usize>>), String> {
+    if rel.ends_with(".rs") {
+        let items = rust_items(source)?;
+        let scopes = shapes.iter().map(|s| items.module_at(s.start)).collect();
+        Ok((rust_functions(source, &items), scopes))
+    } else {
+        Ok((hy_functions(source)?, vec![None; shapes.len()]))
+    }
+}
+
+fn in_scope(functions: &[Function], scope: Option<usize>) -> Vec<&Function> {
+    functions.iter().filter(|f| f.module == scope).collect()
 }
 
 /// Whether LCOM4 `after` the change is worse than `before` (None = the base has no such type): above max(1, before).
@@ -92,7 +112,7 @@ pub fn degraded(before: &[Cohesion], after: &[Cohesion]) -> Vec<Lcom4Degraded> {
         .collect()
 }
 
-fn cohesion(shape: &RecordShape, functions: &[Function]) -> Cohesion {
+fn cohesion(shape: &RecordShape, functions: &[&Function]) -> Cohesion {
     let fields: Vec<(String, String)> = shape.fields.iter().map(|f| (f.name.clone(), normal(&f.name))).collect();
     let field_names: BTreeSet<&str> = fields.iter().map(|(_, n)| n.as_str()).collect();
     let unused_fields = if functions.is_empty() {
@@ -106,9 +126,10 @@ fn cohesion(shape: &RecordShape, functions: &[Function]) -> Cohesion {
 
 /// The functions of a type as LCOM4 reads them: those that name it, with the fields of it they touch and the names they call. A method of another type's
 /// `impl` block (`impl Other { fn new() -> Self { … T { … } … } }`) is that type's, not T's, even when its text builds a T.
-fn methods_of<'a>(shape: &RecordShape, field_names: &BTreeSet<&'a str>, functions: &'a [Function]) -> Vec<MethodRef<'a>> {
+fn methods_of<'a>(shape: &RecordShape, field_names: &BTreeSet<&'a str>, functions: &[&'a Function]) -> Vec<MethodRef<'a>> {
     functions
         .iter()
+        .copied()
         .filter(|f| f.types.contains(&shape.name) && f.impl_type.as_ref().is_none_or(|own| *own == shape.name))
         .map(|f| MethodRef {
             name: &f.name,
@@ -121,15 +142,17 @@ fn methods_of<'a>(shape: &RecordShape, field_names: &BTreeSet<&'a str>, function
 /// The records and structs of a .hy or .rs file with the functions of each, as the EntityCohesionIR's type granularity reads them (one reading with DOEFF217).
 pub(crate) fn type_shapes(rel: &str, source: &str) -> Result<Vec<TypeShape>, String> {
     let shapes = shapes_of(rel, source)?;
-    let functions = if rel.ends_with(".rs") { rust_functions(source) } else { hy_functions(source)? };
+    let (functions, scopes) = read_module(rel, source, &shapes)?;
     let lines = |at: usize| source[..at.min(source.len())].matches('\n').count() + 1;
     Ok(shapes
         .iter()
-        .filter(|s| s.kind != ShapeKind::Enum)
-        .map(|shape| {
+        .zip(&scopes)
+        .filter(|(s, _)| s.kind != ShapeKind::Enum)
+        .map(|(shape, scope)| {
+            let own = in_scope(&functions, *scope);
             let fields: Vec<String> = shape.fields.iter().map(|f| normal(&f.name)).collect();
             let field_names: BTreeSet<&str> = fields.iter().map(String::as_str).collect();
-            let methods = methods_of(shape, &field_names, &functions)
+            let methods = methods_of(shape, &field_names, &own)
                 .into_iter()
                 .map(|m| Method { name: m.name.to_string(), fields: m.fields.iter().map(|f| f.to_string()).collect(), calls: m.calls.clone() })
                 .collect();
@@ -224,97 +247,21 @@ fn hy_walk(source: &str, form: &Form, function: &mut Function) {
 
 // ---- Rust ----
 
-fn rust_functions(source: &str) -> Vec<Function> {
+/// The functions of a Rust file: the item boundaries come from `items`, the references from the tokens of the source.
+fn rust_functions(source: &str, items: &RustItems) -> Vec<Function> {
     let tokens = tokenize_rust(source);
-    let ident = |i: usize| match tokens.get(i).map(|t| &t.kind) {
-        Some(TokenKind::Ident(name)) => Some(name.as_str()),
-        _ => None,
-    };
-    let punct = |i: usize, c: char| matches!(tokens.get(i).map(|t| &t.kind), Some(TokenKind::Punct(p)) if *p == c);
-    let text = |i: usize| tokens.get(i).map(|t| source.get(t.start..t.end).unwrap_or("")).unwrap_or("");
-    // The index of the `}` matching the `{` at `open`.
-    let close = |open: usize| {
-        let mut depth = 0i32;
-        for (i, t) in tokens.iter().enumerate().skip(open) {
-            match t.kind {
-                TokenKind::Punct('{') => depth += 1,
-                TokenKind::Punct('}') => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return i;
-                    }
-                }
-                _ => {}
-            }
-        }
-        tokens.len().saturating_sub(1)
-    };
-    let mut out = Vec::new();
-    // (end of the impl block, the impl's type)
-    let mut impls: Vec<(usize, String)> = Vec::new();
-    let mut i = 0;
-    while i < tokens.len() {
-        impls.retain(|(end, _)| *end > i);
-        match ident(i) {
-            Some("mod") if ident(i + 1).is_some() && punct(i + 2, '{') => {
-                i = close(i + 2) + 1;
-                continue;
-            }
-            Some("impl") => {
-                let mut j = i + 1;
-                let (mut angle, mut target) = (0i32, None::<String>);
-                while j < tokens.len() && !(angle == 0 && punct(j, '{')) && !punct(j, ';') {
-                    match &tokens[j].kind {
-                        TokenKind::Punct('<') => angle += 1,
-                        TokenKind::Punct('>') if !punct(j.saturating_sub(1), '-') => angle -= 1,
-                        TokenKind::Ident(name) if angle == 0 && name == "for" => {
-                            target = None;
-                        }
-                        TokenKind::Ident(name) if angle == 0 && name != "dyn" && name != "where" && target.is_none() => {
-                            target = Some(name.clone());
-                        }
-                        TokenKind::Punct(':') if angle == 0 && punct(j + 1, ':') => target = None,
-                        _ => {}
-                    }
-                    j += 1;
-                }
-                if punct(j, '{') {
-                    if let Some(target) = target {
-                        impls.push((close(j), target));
-                    }
-                }
-                i = j + 1;
-                continue;
-            }
-            Some("fn") if ident(i + 1).is_some() => {
-                let name = text(i + 1).to_string();
-                let mut j = i + 2;
-                let mut paren = 0i32;
-                while j < tokens.len() && !(paren == 0 && (punct(j, '{') || punct(j, ';'))) {
-                    if punct(j, '(') {
-                        paren += 1;
-                    } else if punct(j, ')') {
-                        paren -= 1;
-                    }
-                    j += 1;
-                }
-                if !punct(j, '{') {
-                    i = j + 1;
-                    continue;
-                }
-                let end = close(j);
-                let own_type = impls.last().map(|(_, t)| t.clone());
-                let mut function = Function { name, impl_type: own_type.clone(), ..Function::default() };
-                rust_read(&tokens, source, i + 2, j, end, own_type.as_deref(), &mut function);
-                out.push(function);
-                i = end + 1;
-                continue;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    out
+    // The index of the first token that starts at or after the byte `at`.
+    let token_at = |at: usize| tokens.partition_point(|t| t.start < at);
+    items
+        .fns
+        .iter()
+        .map(|f| {
+            let mut function = Function { name: f.name.clone(), impl_type: f.impl_type.clone(), module: f.module, ..Function::default() };
+            // The `}` closing the body is the last token of the body: the reading stops before it.
+            rust_read(&tokens, source, token_at(f.signature.start), token_at(f.body.start), token_at(f.body.end.saturating_sub(1)), f.impl_type.as_deref(), &mut function);
+            function
+        })
+        .collect()
 }
 
 fn rust_read(tokens: &[Token], source: &str, from: usize, body: usize, to: usize, own_type: Option<&str>, function: &mut Function) {
@@ -533,6 +480,75 @@ impl LiveFakes {
         let source = "struct S { a: u8, b: u8 }\nimpl Clone for S { fn clone(&self) -> Self { S { a: self.a, b: self.b } } }\n";
         let shapes = type_shapes("a.rs", source).unwrap();
         assert_eq!(shapes[0].methods.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), vec!["clone"]);
+    }
+
+    /// The shape of `Entry` / `index` of a real change: the return type holds an array `[T; N]` (its `;` is not the end of the declaration), and the type name
+    /// appears in the argument type only, not in the body.
+    const RS_ARRAY_RETURN: &str = r#"
+struct State;
+struct Entry<'a> { name: &'a str, state: State }
+
+fn index<'a>(entries: &'a [Entry<'a>]) -> io::Result<[&'a State; 8]> {
+    let e = &entries[0];
+    let _ = (e.name, &e.state);
+    todo!()
+}
+"#;
+
+    #[test]
+    fn rust_a_function_returning_an_array_type_is_read_and_a_type_named_in_its_arguments_only_is_paired_with_it() {
+        let cohesion = cohesion_of("a.rs", RS_ARRAY_RETURN).unwrap();
+        let entry = cohesion.iter().find(|c| c.type_name == "Entry").unwrap();
+        assert_eq!(entry.unused_fields, Vec::<String>::new(), "{:?}", entry);
+        assert_eq!((entry.lcom4, entry.groups.clone()), (1, vec![vec!["index".to_string()]]), "{:?}", entry);
+    }
+
+    /// The shape of `TestDb` of a real change: a struct and its impls inside an inline `#[cfg(test)] mod tests`, next to a type of the file's top level.
+    const RS_INLINE_MOD_TYPE: &str = r#"
+pub struct Real { a: u8 }
+
+fn real(r: &Real) -> u8 { r.a }
+
+#[cfg(test)]
+mod tests {
+    pub struct TestDb { db: u8, _dir: u8 }
+
+    impl TestDb {
+        fn open() -> Self { Self { db: 1, _dir: 2 } }
+        fn seen(&self) -> u8 { self.db }
+    }
+
+    impl Handle for TestDb {
+        fn with_db(&self) -> u8 { self.db }
+    }
+}
+"#;
+
+    #[test]
+    fn rust_a_type_in_an_inline_mod_is_measured_with_the_functions_of_that_mod() {
+        let cohesion = cohesion_of("a.rs", RS_INLINE_MOD_TYPE).unwrap();
+        let db = cohesion.iter().find(|c| c.type_name == "TestDb").unwrap();
+        assert_eq!(db.unused_fields, Vec::<String>::new(), "{:?}", db);
+        assert_eq!(db.lcom4, 1, "{:?}", db);
+        assert_eq!(db.groups, vec![vec!["open".to_string(), "seen".to_string(), "with_db".to_string()]], "{:?}", db);
+        // The type of the top level is still measured with the functions of the top level only.
+        let real = cohesion.iter().find(|c| c.type_name == "Real").unwrap();
+        assert_eq!((real.lcom4, real.unused_fields.len()), (1, 0), "{:?}", real);
+        let shapes = type_shapes("a.rs", RS_INLINE_MOD_TYPE).unwrap();
+        let db = shapes.iter().find(|s| s.name == "TestDb").unwrap();
+        assert_eq!(db.methods.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), vec!["open", "seen", "with_db"], "{:?}", db);
+    }
+
+    #[test]
+    fn rust_two_types_of_one_name_in_different_mods_are_not_mixed() {
+        let source = "struct S { a: u8 }\nfn top(s: &S) -> u8 { s.a }\nmod m {\n    struct S { b: u8 }\n    fn inner(s: &S) -> u8 { s.b }\n}\n";
+        let cohesion = cohesion_of("a.rs", source).unwrap();
+        assert_eq!(cohesion.len(), 2, "{:?}", cohesion);
+        for c in &cohesion {
+            assert_eq!((c.lcom4, c.unused_fields.len(), c.groups.len()), (1, 0, 1), "{:?}", c);
+        }
+        assert_eq!(cohesion[0].groups, vec![vec!["top".to_string()]]);
+        assert_eq!(cohesion[1].groups, vec![vec!["inner".to_string()]]);
     }
 
     #[test]
