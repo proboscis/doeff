@@ -4,7 +4,8 @@ Hy 1.3.1's ``Sequence.replace(call, recursive=True)`` copies each child's subtre
 which copies the grandchildren again -- the work is the size of the tree times its depth. The replacement makes the same copy in one walk.
 These tests pin down: the answer is the same as Hy's own (types, extra fields, positions, which leaves are shared, errors), a nested tree is
 copied once per node, the entries of the bytecode guard put it in place whether or not Hy is already loaded, another Hy version keeps Hy's code
-and says so, and uninstall puts Hy's code back.
+and says so, and uninstall puts Hy's code back. The copy skips around each macro call and in the reader answer what Hy's own functions answer
+and build no copy of a tree that is already the copy.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import sys
 import textwrap
 import types
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from typing import TypeVar
@@ -29,11 +31,13 @@ from doeff_hy_bytecode_guard import _loader_hooks as loader_hooks
 from doeff_hy_bytecode_guard import _records as records
 from doeff_hy_bytecode_guard import _tree_rebuild as tree_rebuild
 from hy import models
+from hy.reader.hy_reader import HyReader
 
 ROOT = Path(__file__).resolve().parents[3]
 LOCK_READER = ROOT / "scripts" / "semgrep_locked.py"
 DOEFF_HY_PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
 _T = TypeVar("_T")
+_FILL_POS = "hy.reader.hy_reader.HyReader.fill_pos"
 POSITIONS = ("_start_line", "_end_line", "_start_column", "_end_column")
 
 
@@ -60,24 +64,26 @@ def _without_one_walk(build: Callable[[], _T]) -> _T:
     tree_rebuild.uninstall()
     try:
         assert not tree_rebuild.installed()
-        assert not tree_rebuild.macro_copies_skipped()
+        assert not tree_rebuild.copies_skipped()
         return build()
     finally:
         assert tree_rebuild.install()
-        assert tree_rebuild.macro_copies_skipped()
+        assert tree_rebuild.copies_skipped()
 
 
 def _with_one_walk_only(build: Callable[[], _T]) -> _T:
-    """build() with the one walk but Hy's own as_model and replace_hy_obj in hy.macros (main before the macro copies were skipped)."""
+    """build() with the one walk but Hy's own as_model and replace_hy_obj in hy.macros and Hy's own HyReader.fill_pos (main before the
+    copies were skipped)."""
     try:
         hy.macros.as_model = models.as_model
         hy.macros.replace_hy_obj = models.replace_hy_obj
+        HyReader.fill_pos = tree_rebuild._original_names[_FILL_POS]  # pyright: ignore[reportAttributeAccessIssue] -- Hy's own, held by the install
         assert tree_rebuild.installed()
-        assert not tree_rebuild.macro_copies_skipped()
+        assert not tree_rebuild.copies_skipped()
         return build()
     finally:
         assert tree_rebuild.install()
-        assert tree_rebuild.macro_copies_skipped()
+        assert tree_rebuild.copies_skipped()
 
 
 # ---------------------------------------------------------------------------
@@ -311,10 +317,12 @@ def test_installing_again_does_not_wrap_twice() -> None:
     assert tree_rebuild.original_replace() is original is not tree_rebuild.one_walk_replace
     assert original.__module__ == "hy.models"
     assert (hy.macros.as_model, hy.macros.replace_hy_obj) == (tree_rebuild.macro_argument, tree_rebuild.expansion_result)
-    assert tree_rebuild.macro_copies_skipped()
-    tree_rebuild.uninstall()  # what was held for hy.macros is Hy's own pair, held once (a second wrap would put the skips back here)
+    assert vars(HyReader)["fill_pos"] is tree_rebuild.form_positions
+    assert tree_rebuild.copies_skipped()
+    tree_rebuild.uninstall()  # what was held is Hy's own, held once (a second wrap would put the skips back here)
     assert (hy.macros.as_model, hy.macros.replace_hy_obj) == (models.as_model, models.replace_hy_obj)
-    assert not tree_rebuild.macro_copies_skipped()
+    assert _hys_own_fill_pos()
+    assert not tree_rebuild.copies_skipped()
 
 
 def test_an_entry_while_hy_macros_still_loads_puts_the_skips_on_the_next_entry(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -327,9 +335,29 @@ def test_an_entry_while_hy_macros_still_loads_puts_the_skips_on_the_next_entry(m
         assert tree_rebuild.install()
         assert tree_rebuild.installed()
         assert not hasattr(loading, "as_model")
-    assert not tree_rebuild.macro_copies_skipped()
+    assert not tree_rebuild.copies_skipped()
     tree_rebuild.install_if_hy_loaded()
-    assert tree_rebuild.macro_copies_skipped()
+    assert tree_rebuild.copies_skipped()
+
+
+def test_an_entry_while_the_reader_still_loads_puts_its_skip_on_the_next_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same for hy.reader.hy_reader (a first install before its HyReader class is defined): the reader skip waits for the next entry."""
+    tree_rebuild.uninstall()
+    loading = types.ModuleType("hy.reader.hy_reader")  # what the module is before its class statement ran
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "hy.reader.hy_reader", loading)
+        assert tree_rebuild.install()
+        assert (hy.macros.as_model, hy.macros.replace_hy_obj) == (tree_rebuild.macro_argument, tree_rebuild.expansion_result)
+        assert not tree_rebuild.copies_skipped()
+    assert _hys_own_fill_pos()
+    tree_rebuild.install_if_hy_loaded()
+    assert tree_rebuild.copies_skipped()
+
+
+def _hys_own_fill_pos() -> bool:
+    """Whether HyReader.fill_pos is Hy's own function (defined in hy.reader.hy_reader)."""
+    fill_pos = vars(HyReader)["fill_pos"]
+    return fill_pos is not tree_rebuild.form_positions and fill_pos.__module__ == "hy.reader.hy_reader"
 
 
 def test_uninstall_puts_hys_own_replace_back() -> None:
@@ -338,12 +366,13 @@ def test_uninstall_puts_hys_own_replace_back() -> None:
     assert vars(models.Sequence)["replace"] is original
     assert not tree_rebuild.installed()
     assert (hy.macros.as_model, hy.macros.replace_hy_obj) == (models.as_model, models.replace_hy_obj)
-    assert not tree_rebuild.macro_copies_skipped()
+    assert _hys_own_fill_pos()
+    assert not tree_rebuild.copies_skipped()
     tree_rebuild.install_if_hy_loaded()  # the automatic entry does not undo an uninstall
     assert not tree_rebuild.installed()
     assert tree_rebuild.install()
     assert tree_rebuild.installed()
-    assert tree_rebuild.macro_copies_skipped()
+    assert tree_rebuild.copies_skipped()
 
 
 # ---------------------------------------------------------------------------
@@ -357,8 +386,9 @@ def test_another_hy_version_keeps_hys_code_and_says_why(monkeypatch: pytest.Monk
         assert not tree_rebuild.install()
     assert not tree_rebuild.installed()
     assert vars(models.Sequence)["replace"] is tree_rebuild.original_replace()
-    assert not tree_rebuild.macro_copies_skipped()
+    assert not tree_rebuild.copies_skipped()
     assert (hy.macros.as_model, hy.macros.replace_hy_obj) == (models.as_model, models.replace_hy_obj)
+    assert _hys_own_fill_pos()
 
 
 def test_the_verified_version_is_the_locked_hy_and_doeff_hys_upper_bound() -> None:
@@ -411,7 +441,7 @@ def test_every_entry_puts_the_one_walk_in_place_by_default(tmp_path: Path, entry
         """\
         import sys, warnings
         from doeff_hy_bytecode_guard import _tree_rebuild
-        print(_tree_rebuild.installed() and _tree_rebuild.macro_copies_skipped(), 'one_walk_user' not in sys.modules or sys.modules['one_walk_user'].value)
+        print(_tree_rebuild.installed() and _tree_rebuild.copies_skipped(), 'one_walk_user' not in sys.modules or sys.modules['one_walk_user'].value)
         """
     )
     flags = ["-S"] if site == "no-site" else []
@@ -428,7 +458,7 @@ def test_every_entry_puts_the_one_walk_in_place_by_default(tmp_path: Path, entry
 def test_the_first_hy_read_installs_before_its_own_expansion(tmp_path: Path) -> None:
     """With the .pth and Hy loaded but no Hy source read yet, the first module read is already expanded with the one walk -- its macro sees it in place."""
     (tmp_path / "one_walk_probe.hy").write_text(
-        "(defmacro in-place? [] (import doeff_hy_bytecode_guard._tree_rebuild :as t) (and (t.installed) (t.macro_copies_skipped)))\n"
+        "(defmacro in-place? [] (import doeff_hy_bytecode_guard._tree_rebuild :as t) (and (t.installed) (t.copies_skipped)))\n"
         "(setv value (in-place?))\n",
         encoding="utf-8",
     )
@@ -476,7 +506,7 @@ def _macro_trees() -> dict[str, Callable[[], object]]:
 
     def plain() -> object:
         # a macro's argument: a subtree of a read form (the top-level form itself carries the reader's source fields, so it goes to Hy's copy)
-        return hy.read("\n  (wrap (do (defn f [a] (if a (g a) [1 #{2} {:k 3}])) #(4 5)))")[1]
+        return hy.read("\n  (wrap (do (defn f [a] (if a (g a) [1 #{2} {:k 3}])) #(4 5) f\"{a !r :>{w}} t\" #[x[{b}]x]))")[1]
 
     return {"raw-values": raw_values, "component": component, "foreign-subclass": foreign_subclass, "extra-field": extra_field, "plain": plain}
 
@@ -550,8 +580,9 @@ _EXPANSION_SOURCES = (
 )
 
 #: Upper bound on the Expressions built while compiling _EXPANSION_SOURCES with the skips (each module read before counting).
-#: Measured with Hy 1.3.1: the skips 1946, the one walk alone 2980 (main before the skips), Hy's own 5420.
-_EXPANSION_BUILT_LIMIT = 2000
+#: Measured with Hy 1.3.1: the skips 1673 (1946 before the reader skip and FString in the macro skips), the one walk alone 2980 (main before
+#: the skips), Hy's own 5420.
+_EXPANSION_BUILT_LIMIT = 1700
 
 
 def _expansion_built(monkeypatch: pytest.MonkeyPatch) -> int:
@@ -581,3 +612,117 @@ def test_the_fixed_modules_compile_to_the_same_code_with_and_without_the_skips()
         name = f"skips_{index}"
         assert _code_picture(_compiled(source, name)) == _code_picture(_with_one_walk_only(lambda: _compiled(source, name)))  # noqa: B023
         assert _code_picture(_compiled(source, name)) == _code_picture(_without_one_walk(lambda: _compiled(source, name)))  # noqa: B023
+
+
+# ---------------------------------------------------------------------------
+# The reader: a read form is kept instead of copied when the copy would only rebuild it
+
+
+def _read_shape(value: object) -> object:
+    """_shape plus the names of every node's own fields (so a ``reader`` field the copy drops shows) and whether two places share a node."""
+    fields = tuple(sorted(vars(value))) if hasattr(value, "__dict__") else ()
+    if isinstance(value, models.Sequence):
+        return (_shape(value, {}), fields, tuple(_read_shape(child) for child in value))
+    return (_shape(value, {}), fields)
+
+
+_READ_SOURCES = {
+    "nested": "(defn f [a]\n  (if a (g a) [1 #{2} {:k 3}]))\n(setv x #(4 5))",
+    "quotes": "(setv q '(quote-me (x y)) r `(c ~d ~@[e (f)]))",
+    "fstrings": '(print f"a{b !r :>{w}}c" (str f"{(+ 1 2)}") #[x[raw]x] #[f[{(g)}]f])',
+    "template": '(print t"v={(f x)!s}")',
+    "unpack": "(f #* args #** kwargs (fn [#* a] a))",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_READ_SOURCES))
+def test_the_reader_answers_what_hys_own_fill_pos_answers(name: str) -> None:
+    """Every read form (types, positions, fields -- the reader field only on what parse_one_form returned last, leaves) is the same as with Hy's
+    own fill_pos, and with the main before the copies were skipped."""
+
+    def answer() -> object:
+        return [_read_shape(form) for form in hy.read_many(_READ_SOURCES[name], filename="<read>")]
+
+    assert answer() == _without_one_walk(answer) == _with_one_walk_only(answer)
+
+
+def _reader() -> HyReader:
+    reader = HyReader()
+    reader._pos = (9, 9)  # pyright: ignore[reportAttributeAccessIssue] -- where the reader stands after a form (fill_pos reads it as the end)
+    return reader
+
+
+def _positioned(node: models.Object, line: int) -> models.Object:
+    node.start_line, node.start_column, node.end_line, node.end_column = line, 1, line, 2
+    return node
+
+
+def _fill_pos_forms() -> dict[str, Callable[[], models.Object]]:
+    """Forms a reader handler or reader macro may hand fill_pos: the reader's own shape (kept), and every shape that goes to Hy's fill_pos."""
+    expression, symbol = models.Expression, models.Symbol
+
+    def inner() -> models.Expression:
+        node = _positioned(expression([symbol("g"), _positioned(symbol("y"), 2)]), 2)
+        node.reader = "the reader"  # pyright: ignore[reportAttributeAccessIssue] -- what parse_one_form puts on a form it returns
+        return node  # pyright: ignore[reportReturnType]
+
+    return {
+        "read": lambda: expression([symbol("f"), inner(), _positioned(models.List([inner(), models.Integer(1)]), 2)]),
+        "raw-value": lambda: expression([symbol("f"), [inner(), 1]]),  # pyright: ignore[reportArgumentType] -- a reader macro's raw list
+        "unpositioned-inner": lambda: expression([symbol("f"), expression([symbol("g")])]),
+        "extra-field": lambda: expression([symbol("f"), _with_mark(inner())]),
+        "foreign-subclass": lambda: expression([symbol("f"), _KeepsItself([symbol("k")])]),
+        "fstring-form": lambda: hy.read('f"{x !r :>{w}}"'),
+        "component-form": lambda: models.FComponent([inner()], conversion="r", expression="x"),
+    }
+
+
+def _with_mark(node: models.Object) -> models.Object:
+    node.mark = "a field the copy does not carry"  # pyright: ignore[reportAttributeAccessIssue]
+    return node
+
+
+@dataclass(frozen=True)
+class _FillPosAnswer:
+    """What fill_pos answered for a form: the picture of the answer and whether it is the form itself."""
+
+    shape: object
+    kept: bool
+
+
+@pytest.mark.parametrize("name", sorted(_fill_pos_forms()))
+def test_fill_pos_answers_what_hys_own_answers_and_keeps_only_the_readers_own_shape(name: str) -> None:
+    """The answer is the same as Hy's fill_pos for every shape; the form itself is kept for the reader's own shape only (not silently Hy's
+    copy for it, and never for the other shapes)."""
+
+    def answer() -> _FillPosAnswer:
+        form = _fill_pos_forms()[name]()
+        result = _reader().fill_pos(form, (3, 4))
+        return _FillPosAnswer(_read_shape(result), result is form)
+
+    ours, hys = answer(), _without_one_walk(answer)
+    assert ours.shape == hys.shape
+    assert not hys.kept or name == "component-form"  # FComponent.replace answers itself in Hy's own code too
+    assert ours.kept == (name in {"read", "component-form"}), name
+
+
+@pytest.mark.parametrize("depth", [10, 40])
+def test_reading_a_nested_form_builds_each_expression_once(monkeypatch: pytest.MonkeyPatch, depth: int) -> None:
+    """Depth D: the reader builds D expressions (Hy's own fill_pos copies each enclosing form again -- about D squared)."""
+    source = "(f " * depth + "x" + ")" * depth
+    assert _expressions_built(monkeypatch, lambda: hy.read(source)) == depth
+    assert _with_one_walk_only(lambda: _expressions_built(monkeypatch, lambda: hy.read(source))) > depth * depth // 2
+
+
+_READER_MACRO_SOURCE = """\
+(defreader twice-list (setv x (.parse-one-form &reader)) [x x])
+(defreader bare (hy.models.Expression [(hy.models.Symbol "list") (hy.models.Expression [(hy.models.Symbol "quote") (.parse-one-form &reader)])]))
+(setv value [(quote (wrap #twice-list (f y))) #bare (g z) f"{(h 1) !r}"])
+"""
+
+
+def test_reader_macros_compile_to_the_same_code_and_value_with_and_without_the_skips() -> None:
+    """A reader macro that answers a raw list and one that answers an unpositioned form: the same code (positions included) as Hy's own."""
+    assert _code_picture(_compiled(_READER_MACRO_SOURCE, "reader_macros")) == _code_picture(
+        _without_one_walk(lambda: _compiled(_READER_MACRO_SOURCE, "reader_macros"))
+    )

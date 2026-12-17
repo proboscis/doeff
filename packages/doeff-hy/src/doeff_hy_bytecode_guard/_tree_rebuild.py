@@ -28,11 +28,22 @@ It also replaces two names in ``hy.macros`` that ``macroexpand`` calls around ea
   ``replace`` (the one walk above).
 
 Both skip the ``as_model`` copy only when the tree is the copy itself (:func:`_only_models`): every sequence node is of a walked type
-(not a subclass) with no instance field but its positions, every other node is a leaf model of those types, and no node is marked by an
-``as_model`` in progress (such a tree cannot contain itself -- :func:`_only_models`). Then ``as_model`` would answer an equal tree with the same leaves, the same types and the
-same positions -- the only difference is that the sequence nodes are new objects. Anything else (raw Python values, ``FComponent``,
-subclasses defined outside Hy, a node carrying other fields, a node an ``as_model`` in progress has marked) goes to Hy's own function, so its answer and its errors
-are unchanged.
+or ``FComponent`` (not a subclass) with no instance field but its positions and the constructor fields Hy's wrapper carries over
+(:data:`_COPIED_FIELDS` -- FString's brackets and is_tstring, FComponent's conversion, expression and is_tstring), every other node is a
+leaf model of those types, and no node is marked by an ``as_model`` in progress (such a tree cannot contain itself -- :func:`_only_models`).
+Then ``as_model`` would answer an equal tree with the same leaves, the same types, the same fields and the same positions -- the only
+difference is that the sequence nodes are new objects. Anything else (raw Python values, subclasses defined outside Hy, a node carrying
+other fields, a node an ``as_model`` in progress has marked -- and for the expansion, an ``FComponent`` at the top, whose ``replace``
+answers itself, not a copy) goes to Hy's own function, so its answer and its errors are unchanged.
+
+And it replaces ``hy.reader.hy_reader.HyReader.fill_pos`` (:func:`form_positions`): the reader sets the positions of each form it has
+read and then calls ``model.replace(model)``, which copies the whole form -- once per enclosing form, so a deep form is copied once per
+level again. The copy keeps each sequence node's positions, fills the missing positions of leaves in place (they are not copied), and
+drops the ``reader`` field the reader put on each inner form it returned. When every inner sequence node already has all four
+positions (:func:`_read_form`), the reader keeps the form itself: the leaves are filled in place as before and the ``reader`` field
+is taken off the inner nodes, which leaves the same tree as the copy (:func:`_settle_read_form`). Anything else (a raw value or a
+foreign type from a reader macro, an inner node without a position, other fields, an ``FString`` or ``FComponent`` form -- whose
+``replace`` passes fields to its components) goes to Hy's own ``fill_pos``.
 
 It is only installed when the running Hy is the version this was checked against (:data:`VERIFIED_HY_VERSION` -- the
 version of doeff's uv.lock and doeff-hy's upper bound on Hy; packages/doeff-hy/tests/test_tree_rebuild.py checks the three agree).
@@ -88,6 +99,13 @@ class _Hy:
         self.seen: set[int] = vars(models)["_seen"]  # pyright: ignore[reportUnknownMemberType] -- the set of ids recwrap marks while converting
         self.walked = self._kinds(models, _WALKED_NAMES)
         self.leaves = self._kinds(models, _LEAF_NAMES)
+        self.fcomponent: type = models.FComponent
+        #: The instance fields as_model's copy of a node of each type carries over (positions and the wrapper's constructor fields).
+        self.copied_fields = {
+            kind: _POSITION_FIELDS | _COPIED_FIELDS.get(kind.__name__, frozenset()) for kind in (*self.walked, self.fcomponent)
+        }
+        #: The types of a read form the reader may keep instead of copying (FString and FComponent pass fields to their components).
+        self.read_forms = frozenset(kind for kind in self.walked if kind.__name__ not in _COPIED_FIELDS)
 
     @staticmethod
     def _kinds(models: "ModuleType", wanted: tuple[str, ...]) -> frozenset[type]:
@@ -106,8 +124,19 @@ _hy: list[_Hy] = []
 #: The instance fields ``as_model`` copies onto a new sequence node (``Object.properties`` -- the positions).
 _POSITION_FIELDS = frozenset(("_start_line", "_end_line", "_start_column", "_end_column"))
 
-#: Hy's own ``as_model`` and ``replace_hy_obj`` as bound in ``hy.macros`` while the skips are in place (set by :func:`_put_in_place`, emptied by :func:`uninstall`).
-_original_macro_names: dict[str, object] = {}
+#: The constructor fields Hy 1.3.1's ``as_model`` wrapper carries over to the copy, per type name (``FString``'s wrapper passes them, and
+#: ``FComponent.replace(x, recursive=False)`` sets them back from the node being copied).
+_COPIED_FIELDS = {
+    "FString": frozenset(("brackets", "is_tstring")),
+    "FComponent": frozenset(("conversion", "expression", "is_tstring")),
+}
+
+#: The field ``HyReader.parse_one_form`` puts on each form it returns (the copy of an enclosing form does not carry it).
+_READER_FIELD = "reader"
+
+#: Hy's own functions as bound in their places while the skips are in place, by place name (set by :func:`_skip_copies`, emptied by
+#: :func:`uninstall`).
+_original_names: dict[str, object] = {}
 
 #: Hy's own ``Sequence.replace`` while the one walk is installed (set by :func:`_put_in_place`, emptied by :func:`uninstall`).
 _original: list["Replace"] = []
@@ -123,9 +152,9 @@ class _Unsettled:
     __slots__ = ()
 
 
-class _AwaitingMacroSkips:
-    """The one walk is in place but ``hy.macros`` was still running its imports, so its two names are not replaced yet -- the next automatic
-    entry replaces them."""
+class _AwaitingCopySkips:
+    """The one walk is in place but ``hy.macros`` or ``hy.reader.hy_reader`` was still running its imports, so the copy skips are not all in
+    place yet -- the next automatic entry puts the rest."""
 
     __slots__ = ()
 
@@ -138,19 +167,19 @@ class _Settled:
 
 
 #: Where the automatic entry stands in installing the workaround (one closed sum -- :data:`_ON_HY_LOADED` dispatches on it).
-_InstallState = _Unsettled | _AwaitingMacroSkips | _Settled
+_InstallState = _Unsettled | _AwaitingCopySkips | _Settled
 
 _UNSETTLED = _Unsettled()
-_AWAITING_MACRO_SKIPS = _AwaitingMacroSkips()
+_AWAITING_COPY_SKIPS = _AwaitingCopySkips()
 _SETTLED = _Settled()
 
-#: The current install state (one cell, set from what :func:`_skip_macro_copies` answers, on the warning and by :func:`uninstall`).
+#: The current install state (one cell, set from what :func:`_skip_copies` answers, on the warning and by :func:`uninstall`).
 _state: list[_InstallState] = [_UNSETTLED]
 
 
 def install_if_hy_loaded() -> None:
     """Move the install state one step once Hy's models are loaded (called by every entry of the bytecode guard): install the workaround if
-    nothing has decided yet, replace the ``hy.macros`` names if the first install came while that module was still loading, else return."""
+    nothing has decided yet, put the copy skips the first install could not put (their module was still loading), else return."""
     if "hy.models" not in sys.modules:
         return
     step = _ON_HY_LOADED[type(_state[0])]
@@ -158,18 +187,19 @@ def install_if_hy_loaded() -> None:
 
 
 def install() -> bool:
-    """Put the tree-rebuild workaround in place -- :func:`one_walk_replace` as ``hy.models.Sequence.replace`` and the ``hy.macros`` copy skips
-    (:func:`macro_argument`, :func:`expansion_result`) -- only once however often it is called (True when the one walk is in place).
-    With a Hy other than :data:`VERIFIED_HY_VERSION`, Hy's code stays and a :class:`HyTreeRebuildWarning` names both versions."""
+    """Put the tree-rebuild workaround in place -- :func:`one_walk_replace` as ``hy.models.Sequence.replace`` and the copy skips
+    (:func:`macro_argument`, :func:`expansion_result`, :func:`form_positions`) -- only once however often it is called (True when the one
+    walk is in place). With a Hy other than :data:`VERIFIED_HY_VERSION`, Hy's code stays and a :class:`HyTreeRebuildWarning` names both
+    versions."""
     if installed():
-        _state[0] = _skip_macro_copies()  # an earlier install may have come while hy.macros was still loading its imports
+        _state[0] = _skip_copies()  # an earlier install may have come while hy.macros or the reader was still loading its imports
         return True
     return _put_in_place()
 
 
-def _replace_the_awaited_macro_names() -> None:
-    """The awaiting step: the ``hy.macros`` names the first install could not replace are replaced while the one walk is still in place."""
-    _state[0] = _skip_macro_copies() if installed() else _SETTLED
+def _put_the_awaited_skips() -> None:
+    """The awaiting step: the copy skips the first install could not put are put while the one walk is still in place."""
+    _state[0] = _skip_copies() if installed() else _SETTLED
 
 
 def _stay_settled() -> None:
@@ -179,14 +209,14 @@ def _stay_settled() -> None:
 #: The step of :func:`install_if_hy_loaded` for each install state.
 _ON_HY_LOADED: "dict[type[_InstallState], Callable[[], None]]" = {
     _Unsettled: install,
-    _AwaitingMacroSkips: _replace_the_awaited_macro_names,
+    _AwaitingCopySkips: _put_the_awaited_skips,
     _Settled: _stay_settled,
 }
 
 
 def _put_in_place() -> bool:
-    """Apply the tree-rebuild workaround -- the one walk as ``Sequence.replace`` and the ``hy.macros`` copy skips (left to the next entry
-    while ``hy.macros`` is still loading) -- or, with a Hy other than the verified one, warn and answer False."""
+    """Apply the tree-rebuild workaround -- the one walk as ``Sequence.replace`` and the copy skips (left to the next entry while their
+    module is still loading) -- or, with a Hy other than the verified one, warn and answer False."""
     import hy.models
 
     running = hy.__version__  # set on the first line of hy/__init__.py (readable even while Hy is still loading its core)
@@ -198,24 +228,54 @@ def _put_in_place() -> bool:
         _hy.append(_Hy(hy.models))
     _original[:] = [hy.models.Sequence.replace]
     hy.models.Sequence.replace = one_walk_replace
-    _state[0] = _skip_macro_copies()
+    _state[0] = _skip_copies()
     return True
 
 
-def _skip_macro_copies() -> _InstallState:
-    """Put :func:`macro_argument` and :func:`expansion_result` in place of ``hy.macros``' ``as_model`` and ``replace_hy_obj``
-    (imported here, not left to the order hy/__init__ loads its modules in) -- answering the install state that leaves."""
-    import hy.macros
+class _CopySkip:
+    """One Hy function a copy skip stands in for: the module and (for a method) the class it is bound in, its name, and the replacement."""
 
-    names = vars(hy.macros)
-    if "replace_hy_obj" not in names:  # hy.macros is still running its own imports (a first read from inside Hy's loading) -- the next entry puts them
-        return _AWAITING_MACRO_SKIPS
-    for name, replacement in _MACRO_NAMES.items():
-        current = names[name]
-        if current is not replacement:
-            _original_macro_names[name] = current
-            setattr(hy.macros, name, replacement)
-    return _SETTLED
+    __slots__ = ("module", "owner", "name", "replacement")
+
+    def __init__(self, module: str, owner: "str | None", name: str, replacement: object) -> None:
+        """Name the place (``owner`` is the class in ``module`` for a method, None for a module-level name) and the replacement."""
+        self.module = module
+        self.owner = owner
+        self.name = name
+        self.replacement = replacement
+
+    @property
+    def key(self) -> str:
+        """The dotted place, the key of :data:`_original_names`."""
+        return ".".join(part for part in (self.module, self.owner, self.name) if part)
+
+    def place(self) -> object:
+        """The loaded module or class the name is bound in, or None while that module is still running its imports."""
+        module = sys.modules.get(self.module)
+        if module is None:
+            return None
+        names = vars(module)
+        holder = module if self.owner is None else names.get(self.owner)
+        return holder if holder is not None and self.name in vars(holder) else None
+
+
+def _skip_copies() -> _InstallState:
+    """Put the copy skips in place of Hy's ``hy.macros.as_model``, ``hy.macros.replace_hy_obj`` and ``HyReader.fill_pos`` (their modules
+    imported here, not left to the order hy/__init__ loads them in) -- answering the install state that leaves."""
+    import hy.macros
+    import hy.reader.hy_reader  # noqa: F401 -- loads the module the reader skip is bound in
+
+    waiting = False
+    for skip in _COPY_SKIPS:
+        holder = skip.place()
+        if holder is None:  # its module is still running its own imports (a first read from inside Hy's loading) -- the next entry puts it
+            waiting = True
+            continue
+        current = vars(holder)[skip.name]
+        if current is not skip.replacement:
+            _original_names[skip.key] = current
+            setattr(holder, skip.name, skip.replacement)
+    return _AWAITING_COPY_SKIPS if waiting else _SETTLED
 
 
 def _warn_unverified(running: str) -> None:
@@ -233,12 +293,12 @@ def _warn_unverified(running: str) -> None:
 
 
 def uninstall() -> None:
-    """Take the whole tree-rebuild workaround out -- Hy's own ``Sequence.replace`` and the ``hy.macros`` names :func:`install` replaced
-    go back -- and settle (the automatic entry does not install it again in this process; :func:`install` does)."""
+    """Take the whole tree-rebuild workaround out -- Hy's own ``Sequence.replace`` and the functions the copy skips stood in for go back --
+    and settle (the automatic entry does not install it again in this process; :func:`install` does)."""
     if not installed():
         return
     _restore_replace()
-    _restore_macro_copies()
+    _restore_copy_skips()
     _state[0] = _SETTLED
 
 
@@ -250,19 +310,23 @@ def _restore_replace() -> None:
     _original.clear()
 
 
-def _restore_macro_copies() -> None:
-    """Put the ``hy.macros`` names :func:`_skip_macro_copies` replaced back to Hy's own."""
-    macros = sys.modules.get("hy.macros")
-    if macros is not None:
-        for name, original in _original_macro_names.items():
-            setattr(macros, name, original)
-    _original_macro_names.clear()
+def _restore_copy_skips() -> None:
+    """Put the functions :func:`_skip_copies` replaced back to Hy's own."""
+    for skip in _COPY_SKIPS:
+        original = _original_names.get(skip.key)
+        holder = skip.place()
+        if original is not None and holder is not None:
+            setattr(holder, skip.name, original)
+    _original_names.clear()
 
 
-def macro_copies_skipped() -> bool:
-    """Whether ``hy.macros``' ``as_model`` and ``replace_hy_obj`` are :func:`macro_argument` and :func:`expansion_result` in this process."""
-    macros = sys.modules.get("hy.macros")
-    return macros is not None and all(vars(macros).get(name) is replacement for name, replacement in _MACRO_NAMES.items())
+def copies_skipped() -> bool:
+    """Whether all the copy skips (:func:`macro_argument`, :func:`expansion_result`, :func:`form_positions`) are in place in this process."""
+    for skip in _COPY_SKIPS:
+        holder = skip.place()
+        if holder is None or vars(holder)[skip.name] is not skip.replacement:
+            return False
+    return True
 
 
 def installed() -> bool:
@@ -351,11 +415,12 @@ def _only_models(hy_models: _Hy, node: object) -> bool:
     kind = type(node)
     if kind in hy_models.leaves:
         return True
-    if kind not in hy_models.walked or not _POSITION_FIELDS.issuperset(vars(node)):
+    fields = hy_models.copied_fields.get(kind)
+    if fields is None or not fields.issuperset(vars(node)):
         return False
     if id(node) in hy_models.seen:
         return False  # an as_model in progress is converting it (it is inside a raw value being converted) -- Hy's as_model reports it
-    for child in node:  # pyright: ignore[reportGeneralTypeIssues] -- a walked type is a Sequence (a tuple)
+    for child in node:  # pyright: ignore[reportGeneralTypeIssues] -- a walked type or FComponent is a Sequence (a tuple)
         if not _only_models(hy_models, child):
             return False
     return True
@@ -372,11 +437,64 @@ def macro_argument(x: object) -> "Object":
 
 def expansion_result(obj: object, other: "Object") -> "Object":
     """In place of ``hy.macros.replace_hy_obj`` (the expansion of a macro): ``obj.replace(other)`` without the ``as_model`` copy first when
-    obj is already the tree ``as_model`` would build (the replace is the one walk, which builds a new tree), else Hy's ``replace_hy_obj``."""
+    obj is already the tree ``as_model`` would build (the replace is the one walk, which builds a new tree), else Hy's ``replace_hy_obj``.
+    An ``FComponent`` at the top goes to Hy's (its ``replace`` answers itself, so only Hy's ``as_model`` makes the new node)."""
     hy_models = _hy[0]
-    if _only_models(hy_models, obj):
+    if type(obj) is not hy_models.fcomponent and _only_models(hy_models, obj):
         return obj.replace(other)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType] -- a model
-    return _original_macro_names["replace_hy_obj"](obj, other)  # pyright: ignore[reportCallIssue, reportUnknownVariableType]
+    return _original_names["hy.macros.replace_hy_obj"](obj, other)  # pyright: ignore[reportCallIssue, reportUnknownVariableType]
 
 
-_MACRO_NAMES = {"as_model": macro_argument, "replace_hy_obj": expansion_result}
+def _read_form(hy_models: _Hy, node: object, inner: bool) -> bool:
+    """Whether ``node.replace(form)`` inside the reader's ``fill_pos`` copies node into the same tree that :func:`_settle_read_form` leaves
+    in place (module docstring) -- walked once, building nothing. Inner sequence nodes must have all four positions (the copy keeps them;
+    the copy under an ``FComponent`` would not fill missing ones) and no field but those the copy carries over and the reader's own."""
+    kind = type(node)
+    if kind in hy_models.leaves:
+        return True
+    fields = hy_models.copied_fields.get(kind)
+    if fields is None:
+        return False
+    own = vars(node)
+    if inner:
+        if not _POSITION_FIELDS.issubset(own) or not all(name in fields or name == _READER_FIELD for name in own):
+            return False
+    elif not fields.issuperset(own):
+        return False
+    if id(node) in hy_models.seen:
+        return False
+    for child in node:  # pyright: ignore[reportGeneralTypeIssues] -- a walked type or FComponent is a Sequence (a tuple)
+        if not _read_form(hy_models, child, True):
+            return False
+    return True
+
+
+def _settle_read_form(hy_models: _Hy, node: "Sequence", form: "Object") -> None:
+    """What the copy in ``fill_pos`` changes, done on the form itself: leaves take the form's positions where they have none (the copy
+    does this in place too) and inner sequence nodes lose the ``reader`` field (the copy does not carry it)."""
+    for child in node:
+        if type(child) in hy_models.leaves:
+            hy_models.object_replace(child, form)
+        else:
+            vars(child).pop(_READER_FIELD, None)
+            _settle_read_form(hy_models, child, form)  # pyright: ignore[reportArgumentType] -- _read_form answered True: a sequence
+
+
+def form_positions(reader: object, model: "Object", start: tuple[int, int]) -> "Object":
+    """In place of ``hy.reader.hy_reader.HyReader.fill_pos`` (each form the reader has read): set the form's positions as Hy does and keep
+    the form itself when the copy ``model.replace(model)`` would only rebuild it (:func:`_read_form`), else Hy's ``fill_pos``."""
+    hy_models = _hy[0]
+    if type(model) in hy_models.read_forms and _read_form(hy_models, model, False):
+        model.start_line, model.start_column = start
+        model.end_line, model.end_column = reader.pos  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType] -- a HyReader
+        _settle_read_form(hy_models, model, model)  # pyright: ignore[reportArgumentType] -- a read_forms type is a Sequence
+        return model
+    return _original_names["hy.reader.hy_reader.HyReader.fill_pos"](reader, model, start)  # pyright: ignore[reportCallIssue, reportUnknownVariableType]
+
+
+#: The Hy functions the copy skips stand in for (put by :func:`_skip_copies`, put back by :func:`uninstall`).
+_COPY_SKIPS = (
+    _CopySkip("hy.macros", None, "as_model", macro_argument),
+    _CopySkip("hy.macros", None, "replace_hy_obj", expansion_result),
+    _CopySkip("hy.reader.hy_reader", "HyReader", "fill_pos", form_positions),
+)
