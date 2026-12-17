@@ -194,6 +194,11 @@ def uninstall() -> None:
 
     hy.models.Sequence.replace = original_replace()
     _original.clear()
+    _restore_macro_copies()
+
+
+def _restore_macro_copies() -> None:
+    """Put the ``hy.macros`` names :func:`_skip_macro_copies` replaced back to Hy's own."""
     macros = sys.modules.get("hy.macros")
     if macros is not None:
         for name, original in _original_macro_names.items():
