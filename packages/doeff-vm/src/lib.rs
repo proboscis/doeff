@@ -138,18 +138,18 @@ fn doeff_vm(m: &Bound<'_, PyModule>) -> PyResult<()> {
     /// a reference to any of them past the walk (see `gc::gc_type_counts`). Needs
     /// CPython 3.12+ (NotImplementedError on 3.11). Like `gc_traverse_zeroed_visits`,
     /// callers import it from `doeff_vm.doeff_vm`.
-    /// Untrack the immutable values of `values` (frozen dataclasses, tuples, frozensets)
-    /// whose referents are all untracked, nested values first, and answer how many of
-    /// `values` are untracked afterwards (see `gc::untrack_frozen`). Callers import it
-    /// from `doeff_vm.doeff_vm`.
-    #[pyfn(m)]
-    fn gc_untrack_frozen(values: &Bound<'_, PyAny>) -> PyResult<usize> {
-        untrack::untrack_frozen(values)
-    }
-
     #[pyfn(m)]
     fn gc_type_counts(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types::PyDict>> {
         gc::gc_type_counts(py)
+    }
+
+    /// Untrack the immutable values of `values` (frozen dataclasses, tuples, frozensets)
+    /// whose referents are all untracked, nested values first, and answer how many of
+    /// `values` are untracked afterwards (see `untrack::untrack_frozen`). Callers import
+    /// it from `doeff_vm.doeff_vm`.
+    #[pyfn(m)]
+    fn gc_untrack_frozen(values: &Bound<'_, PyAny>) -> PyResult<usize> {
+        untrack::untrack_frozen(values)
     }
 
     Ok(())
