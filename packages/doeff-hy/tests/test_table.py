@@ -3,7 +3,9 @@
 Failure case: with a table that rewrites its base in place (_InPlaceTable below), a reader holding an old table reads the new rows -- the same check turns red.
 """
 
+import gc
 from collections.abc import Callable
+from dataclasses import dataclass
 from itertools import accumulate
 from typing import NamedTuple
 
@@ -714,3 +716,63 @@ def test_first_children_made_at_once_from_threads_give_the_parent_one_line() -> 
         for child in children:
             for other in children:
                 assert (child == other) is (child is other)
+
+
+# --- Rows out of the cycle collector (header "Rows out of the cycle collector" of _table.hy) ---
+# Failure case: a Table without gc-untrack-frozen leaves every row tracked (red on the first three checks); an untrack that does not look at the
+# row's contents untracks the row holding a dict (red on the last check — a cycle through that dict would never be collected).
+
+
+@dataclass(frozen=True, slots=True)
+class _Atomic:
+    key: str
+    n: int
+    note: str | None = None
+
+
+@dataclass(frozen=True)
+class _Nested:
+    key: str
+    parts: tuple[_Atomic, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _HoldsDict:
+    key: str
+    extra: dict[str, int]
+
+
+@dataclass
+class _Mutable:
+    key: str
+
+
+def test_atomic_rows_are_untracked_on_every_write_path() -> None:
+    made = table_of((TableWrite(key="a", value=_Atomic("a", 1)),))
+    written = made.with_writes((TableWrite(key="b", value=_Atomic("b", 2, "x")),))
+    draft = draft_of(_table(MIN_DELTA * 2))
+    draft.put("c", _Atomic("c", 3))
+    frozen = draft.freeze()
+    assert not gc.is_tracked(made.row("a"))
+    assert not gc.is_tracked(written.row("b"))
+    assert not gc.is_tracked(frozen.row("c"))
+
+
+def test_nested_immutable_rows_are_untracked_from_the_inside() -> None:
+    parts = tuple(_Atomic(f"p{i}", i) for i in range(3))
+    made = table_of((TableWrite(key="n", value=_Nested("n", parts)), TableWrite(key="t", value=("x", 1, frozenset({"y"})))))
+    assert not gc.is_tracked(made.row("n"))
+    assert not gc.is_tracked(parts)
+    assert not any(gc.is_tracked(part) for part in parts)
+    assert not gc.is_tracked(made.row("t"))
+
+
+def test_rows_holding_mutable_values_stay_tracked() -> None:
+    made = table_of((
+        TableWrite(key="d", value=_HoldsDict("d", {"n": 1})),
+        TableWrite(key="m", value=_Mutable("m")),
+        TableWrite(key="l", value=("x", ["y"])),
+    ))
+    assert gc.is_tracked(made.row("d"))
+    assert gc.is_tracked(made.row("m"))
+    assert gc.is_tracked(made.row("l"))

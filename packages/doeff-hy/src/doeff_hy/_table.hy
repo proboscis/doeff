@@ -26,9 +26,16 @@
 ;;; What small tables hold: agora's screen holds 450,000 small per-row tables (reply lists, card relations and tags), and each table's empty delta dict, empty
 ;;; frozenset, and lineage (holding a dict and a Lock) took about 0.9 GB. The empty delta and the removed keys share one empty value per module
 ;;; (_NO-DELTA, _NO-REMOVED), and the lineage is created when the first child is made (a table that never makes a child has no lineage: _line is None).
+;;;
+;;; Rows out of the cycle collector: every row that enters a table (table-of, with-writes, and the draft's freeze through _with-pending) and every set of removed
+;;; keys goes through gc-untrack-frozen (doeff-vm), which untracks immutable values (frozen dataclasses, tuples, frozensets) whose contents are all
+;;; untracked, nested values first. On the free-threaded build the collector has no generations and walks every tracked object while all threads
+;;; are stopped: agora's screen held 1.3M tracked objects, mostly cached rows, and stopped 0.34-1.5 s per collection (2026-12-17). An immutable row
+;;; holding only atomic values can never be in a cycle, so untracking it frees nothing less. Rows holding a mutable value stay tracked.
 (import dataclasses [dataclass])
 (import collections.abc [Mapping])
 (import threading [Lock])
+(import doeff._vm [native])  ; gc-untrack-frozen (header "Rows out of the cycle collector")
 (import typing [Generic TypeVar])
 
 (setv V (TypeVar "V"))
@@ -87,6 +94,7 @@
     ;; Replace the empty delta and removed keys with the shared empty values (see "What small tables hold" in the header comment; the table does not keep the caller's empty values).
     (object.__setattr__ self "_delta" (if delta delta _NO-DELTA))
     (object.__setattr__ self "_removed" (if removed removed _NO-REMOVED))
+    (native.gc-untrack-frozen #(self._removed))
     (object.__setattr__ self "_flat" None)
     (object.__setattr__ self "_line" None)
     (object.__setattr__ self "_at" 0)
@@ -138,6 +146,7 @@
       (return self))
     ;; For a small table, apply the writes directly to the copy (do not build an intermediate key -> row dict; same result as the small-table path of _with-pending).
     (when (and (< (len self._base) MIN-DELTA) (not self._delta) (not self._removed))
+      (native.gc-untrack-frozen (gfor write writes write.value))
       (setv written (dict self._base))
       (for [write writes]
         (if (is write.value None)
@@ -275,6 +284,7 @@
   ;; If every write is identical to the current row (by identity; a delete write is for a key with no row), return the table as is.
   (when (all (gfor #(key value) (.items pending) (is (.row table key) value)))
     (return table))
+  (native.gc-untrack-frozen (.values pending))
   ;; A small table (no delta layer, base under MIN-DELTA rows) copies the base and writes to it; the cost of a delta layer is higher than the copy (see the header comment).
   ;; There are few writes (a few per tick), so apply them to the copy one at a time without building comprehensions and set operations.
   (when (and (< (len table._base) MIN-DELTA) (not table._delta) (not table._removed))
@@ -298,7 +308,9 @@
 
 (defn #^ (get Table V) table-of [#^ (get tuple #((get TableWrite V) ...)) rows]
   "Builds a Table from a sequence of rows (rows with value = None are not included)."
-  (Table (dfor write rows :if (is-not write.value None) write.key write.value) _NO-DELTA _NO-REMOVED))
+  (setv base (dfor write rows :if (is-not write.value None) write.key write.value))
+  (native.gc-untrack-frozen (.values base))
+  (Table base _NO-DELTA _NO-REMOVED))
 
 
 ;;; Draft (TableDraft): for a writer that rereads, within the same tick, rows it wrote in that tick.
