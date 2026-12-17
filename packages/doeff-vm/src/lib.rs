@@ -12,6 +12,7 @@ use pyo3::types::PyType;
 
 pub mod do_expr;
 pub mod gc;
+pub mod untrack;
 pub mod python_generator_stream;
 pub mod pyvm;
 pub mod result;
@@ -143,7 +144,7 @@ fn doeff_vm(m: &Bound<'_, PyModule>) -> PyResult<()> {
     /// from `doeff_vm.doeff_vm`.
     #[pyfn(m)]
     fn gc_untrack_frozen(values: &Bound<'_, PyAny>) -> PyResult<usize> {
-        gc::untrack_frozen(values)
+        untrack::untrack_frozen(values)
     }
 
     #[pyfn(m)]
