@@ -85,7 +85,8 @@ _OPENED_EFF = (
 ], ids=["<-", "do!", "defp", "deftest", "for/do", "traverse", "defhandler"])
 def test_four_element_bind_emits_isinstance_everywhere(code):
     expanded = _expand(code)
-    assert re.search(r"\(setv x " + _OPENED_EFF + r"\)", expanded), expanded
+    # A typed bind keeps its declared type as a local annotation (4c6e8c0b9).
+    assert re.search(r'\(setv \(annotate x "str"\) ' + _OPENED_EFF + r"\)", expanded), expanded
     assert "(assert (isinstance x str)" in expanded, expanded
 
 
