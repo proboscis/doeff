@@ -26,6 +26,7 @@
 #![forbid(unsafe_code)]
 
 mod base_tables;
+mod call_span;
 mod cohesion;
 mod declaration;
 mod facts;
@@ -300,11 +301,48 @@ fn judge_at(base: &git::BaseTree, args: Args, report: &Report, clock: &Clock) ->
     (verdict, facts, state)
 }
 
+/// What the first word of a call names: a subcommand, or the judgment of changed paths (`Gate`) when it names none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Subcommand {
+    Cohesion,
+    Gate,
+}
+
+impl Subcommand {
+    /// The subcommand the first word of a call names (the judgment of changed paths for any other word or none).
+    fn of(first: Option<&str>) -> Subcommand {
+        match first {
+            Some("cohesion") => Subcommand::Cohesion,
+            Some(_) | None => Subcommand::Gate,
+        }
+    }
+
+    /// The name its span carries.
+    fn name(self) -> &'static str {
+        match self {
+            Subcommand::Cohesion => "cohesion",
+            Subcommand::Gate => "gate",
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let mut given = std::env::args().skip(1).peekable();
-    if given.peek().map(String::as_str) == Some("cohesion") {
-        return cohesion::main(given.skip(1));
+    let subcommand = Subcommand::of(given.peek().map(String::as_str));
+    let _span = call_span::CallSpan::open(subcommand.name());
+    dispatch(subcommand, given)
+}
+
+/// Runs the subcommand on the words of the call: a named one reads the words after its name.
+fn dispatch(subcommand: Subcommand, given: impl Iterator<Item = String>) -> ExitCode {
+    match subcommand {
+        Subcommand::Cohesion => cohesion::main(given.skip(1)),
+        Subcommand::Gate => judge_paths(given),
     }
+}
+
+/// The outcome of the judgment of the changed paths: its verdict in the format asked for, its stage times on stderr when `--timings` asks, its exit code.
+fn judge_paths(given: impl Iterator<Item = String>) -> ExitCode {
     let clock = Clock::start();
     let (verdict, facts, declared, format, timings) = match args(given) {
         Ok((args, report)) => {

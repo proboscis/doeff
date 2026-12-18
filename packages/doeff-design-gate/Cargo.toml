@@ -21,6 +21,10 @@ serde_json = "1.0"
 regex = "1.10"
 # The needles of every moved module found in a line by one pass over it (the same crate `regex` finds literals with).
 aho-corasick = "1.1"
+# One OpenTelemetry span around a whole call (src/call_span.rs): the API and the SDK. The exporter is the gate's own (stderr, one JSON line), since opentelemetry-stdout writes
+# readable text to stdout, which would mix with the answer of the call.
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
 # The sha256 of a form's own bytes (the evidence of `cohesion --include-evidence`).
 sha2 = "0.10"
 
