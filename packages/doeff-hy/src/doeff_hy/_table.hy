@@ -67,7 +67,7 @@
 
 
 (defn #^ None _seal [#^ object table #^ tuple parts]
-  "Takes a Table whose slots are all set out of the cycle collector (header \"Tables out of the cycle collector\"): the parts first, and the Table only when every part is out."
+  "Takes a Table whose slots are all set out of the cycle collector once its parts are out (header \"Tables out of the cycle collector\")."
   (when (native.gc-untrack-sealed-parts parts)
     (native.gc-untrack-owner table)))
 

@@ -126,8 +126,20 @@ unsafe fn settle(op: *mut ffi::PyObject, depth: u32) -> bool {
         if !walk.all_untracked {
             return false;
         }
-        ffi::PyObject_GC_UnTrack(op.cast::<c_void>());
+        untrack_tracked(op);
         true
+    }
+}
+
+/// Take a live, tracked GC object out of the cycle collector (the one place
+/// this module calls `PyObject_GC_UnTrack`; a no-op when `op` is not tracked).
+///
+/// SAFETY: the caller holds the thread state and a strong reference to `op`.
+unsafe fn untrack_tracked(op: *mut ffi::PyObject) {
+    unsafe {
+        if ffi::PyObject_GC_IsTracked(op) != 0 {
+            ffi::PyObject_GC_UnTrack(op.cast::<c_void>());
+        }
     }
 }
 
@@ -160,9 +172,9 @@ fn dict_holds_only_untracked(dict: &Bound<'_, pyo3::types::PyDict>) -> bool {
     true
 }
 
-/// Untrack each sealed part whose contents are all untracked, and answer
-/// whether every part is untracked afterwards.
+/// Untrack each sealed part whose contents are all untracked.
 ///
+/// Answers whether every part is untracked afterwards.
 /// A part that is an exact dict is untracked when its keys and values are all
 /// untracked (immutable values are settled first, as in `untrack_frozen`); any
 /// other part is settled as in `untrack_frozen`.
@@ -188,8 +200,8 @@ pub fn untrack_sealed_parts(parts: &Bound<'_, PyAny>) -> PyResult<bool> {
         let untracked = match part.cast_exact::<pyo3::types::PyDict>() {
             Ok(dict) => {
                 if dict_holds_only_untracked(dict) {
-                    // SAFETY: `dict` is a live, tracked GC object.
-                    unsafe { ffi::PyObject_GC_UnTrack(dict.as_ptr().cast::<c_void>()) };
+                    // SAFETY: `dict` holds a strong reference and we hold the thread state.
+                    unsafe { untrack_tracked(dict.as_ptr()) };
                     true
                 } else {
                     false
@@ -212,9 +224,5 @@ pub fn untrack_sealed_parts(parts: &Bound<'_, PyAny>) -> PyResult<bool> {
 /// only leak a cycle; it cannot free a live object.
 pub fn untrack_owner(owner: &Bound<'_, PyAny>) {
     // SAFETY: `owner` holds a strong reference and we hold the thread state.
-    unsafe {
-        if ffi::PyObject_GC_IsTracked(owner.as_ptr()) != 0 {
-            ffi::PyObject_GC_UnTrack(owner.as_ptr().cast::<c_void>());
-        }
-    }
+    unsafe { untrack_tracked(owner.as_ptr()) };
 }
