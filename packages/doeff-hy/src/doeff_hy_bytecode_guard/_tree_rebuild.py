@@ -63,6 +63,7 @@ when Hy is already loaded.
 """
 
 import sys
+from collections import namedtuple
 
 TYPE_CHECKING = False  # do not load typing at startup -- type checkers read the branch on this name as true
 
@@ -249,17 +250,10 @@ def _put_in_place() -> bool:
     return True
 
 
-class _CopySkip:
-    """One Hy function a copy skip stands in for: the module and (for a method) the class it is bound in, its name, and the replacement."""
+class _CopySkip(namedtuple("_CopySkipFields", ("module", "owner", "name", "replacement"))):
+    """One Hy function a copy skip stands in for, named by its module, the class it is bound in (None for a module-level name), its name and the replacement."""
 
-    __slots__ = ("module", "owner", "name", "replacement")
-
-    def __init__(self, module: str, owner: "str | None", name: str, replacement: object) -> None:
-        """Name the place (``owner`` is the class in ``module`` for a method, None for a module-level name) and the replacement."""
-        self.module = module
-        self.owner = owner
-        self.name = name
-        self.replacement = replacement
+    __slots__ = ()
 
     @property
     def key(self) -> str:
@@ -510,15 +504,22 @@ def form_positions(reader: object, model: "Object", start: tuple[int, int]) -> "
     return _original_names["hy.reader.hy_reader.HyReader.fill_pos"](reader, model, start)  # pyright: ignore[reportCallIssue, reportUnknownVariableType]
 
 
-def symbol_from_text(cls: type, s: object, from_parser: bool = False) -> "Object":
-    """In place of ``hy.models.Symbol.__new__``: a ``Symbol`` of a text Hy has already found legal (or one the reader builds, which Hy does
-    not check) is built directly; anything else goes to Hy's own ``__new__``, and a text it answers with a new plain ``Symbol`` of the same
-    text is kept (module docstring)."""
-    text = str(s)
+def symbol_from_text(cls: type, s: object, *positional: bool, **named: bool) -> "Object":
+    """In place of ``hy.models.Symbol.__new__`` (``Symbol(text)`` and the reader's ``Symbol(text, from_parser=True)``): the way to build it is picked once, by whether the reader builds it."""
+    return _SYMBOL_WAYS[any(positional) or any(named.values())](cls, str(s), *positional, **named)
+
+
+def _reader_symbol(cls: type, text: str, *positional: bool, **named: bool) -> "Object":
+    """A ``Symbol`` the reader builds, which Hy's ``__new__`` does not check, made directly."""
+    return str.__new__(cls, text)  # pyright: ignore[reportArgumentType, reportReturnType] -- what Hy's __new__ builds (Object has no __new__)
+
+
+def _checked_symbol(cls: type, text: str, *positional: bool, **named: bool) -> "Object":
+    """A ``Symbol`` of a text Hy has found legal is made directly, and any other text goes to Hy's own ``__new__`` (module docstring)."""
     symbol_type = _hy[0].symbol_type
-    if from_parser or (cls is symbol_type and text in _legal_symbol_texts):
+    if cls is symbol_type and text in _legal_symbol_texts:
         return str.__new__(cls, text)  # pyright: ignore[reportArgumentType, reportReturnType] -- what Hy's __new__ builds (Object has no __new__)
-    symbol = _original_names[_SYMBOL_NEW](cls, text, from_parser)  # pyright: ignore[reportCallIssue, reportUnknownVariableType] -- Hy's staticmethod
+    symbol = _original_names[_SYMBOL_NEW](cls, text, *positional, **named)  # pyright: ignore[reportCallIssue, reportUnknownVariableType] -- Hy's staticmethod
     if (
         cls is symbol_type
         and type(symbol) is symbol_type  # pyright: ignore[reportUnknownArgumentType]
@@ -528,6 +529,9 @@ def symbol_from_text(cls: type, s: object, from_parser: bool = False) -> "Object
     ):
         _legal_symbol_texts.add(text)
     return symbol  # pyright: ignore[reportUnknownVariableType]
+
+
+_SYMBOL_WAYS = {True: _reader_symbol, False: _checked_symbol}
 
 
 #: The Hy functions the copy skips stand in for (put by :func:`_skip_copies`, put back by :func:`uninstall`). ``__new__`` is bound as a
