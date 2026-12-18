@@ -776,3 +776,65 @@ def test_rows_holding_mutable_values_stay_tracked() -> None:
     assert gc.is_tracked(made.row("d"))
     assert gc.is_tracked(made.row("m"))
     assert gc.is_tracked(made.row("l"))
+
+
+# --- Tables out of the cycle collector (header "Tables out of the cycle collector" of _table.hy) ---
+# Failure case: a Table that only untracks its rows leaves the Table and its row dicts tracked (red on the first two tests); an untrack that
+# ignores the rows' state untracks a Table holding a mutable row (red on the third test - a cycle through that row would never be collected).
+
+
+@dataclass(frozen=True)
+class _HoldsTable:
+    key: str
+    replies: Table[_Atomic]
+
+
+class _Box:
+    """A plain mutable row (not a dataclass) that can point back at the table holding it."""
+
+    table: object = None
+
+
+def _sealed(table: Table[object]) -> list[str]:
+    """The parts of table still tracked (empty = the table, its dicts, and its removed keys are all out of the collector)."""
+    parts: dict[str, object] = {"table": table, "base": table._base, "delta": table._delta, "removed": table._removed}
+    if table._flat is not None:
+        parts["flat"] = table._flat
+    return [name for name, part in parts.items() if gc.is_tracked(part)]
+
+
+def test_tables_of_atomic_rows_are_untracked_on_every_write_path() -> None:
+    small = table_of((TableWrite(key="a", value=_Atomic("a", 1)),))
+    small_child = small.with_writes((TableWrite(key="b", value=_Atomic("b", 2)),))
+    big = table_of(tuple(TableWrite(key=f"k{i}", value=_Atomic(f"k{i}", i)) for i in range(MIN_DELTA * 2)))
+    delta_child = big.with_writes((TableWrite(key="k0", value=None), TableWrite(key="z", value=_Atomic("z", 0))))
+    delta_child.rows()
+    compacted = big.with_writes(tuple(TableWrite(key=f"k{i}", value=None) for i in range(MIN_DELTA + 1)))
+    draft = draft_of(big)
+    draft.put("c", _Atomic("c", 3))
+    frozen = draft.freeze()
+    tables: dict[str, Table[_Atomic]] = {"small": small, "small_child": small_child, "big": big, "delta_child": delta_child,
+                                         "compacted": compacted, "frozen": frozen}
+    for name, table in tables.items():
+        assert _sealed(table) == [], name
+
+
+def test_a_row_holding_a_table_of_atomic_rows_is_untracked() -> None:
+    replies = table_of((TableWrite(key="r", value=_Atomic("r", 1)),))
+    made = table_of((TableWrite(key="h", value=_HoldsTable("h", replies)),))
+    assert not gc.is_tracked(made.row("h"))
+    assert _sealed(made) == []
+
+
+def test_a_table_holding_a_mutable_row_stays_tracked_and_its_cycle_is_collected() -> None:
+    import weakref
+
+    row = _Box()
+    made = table_of((TableWrite(key="m", value=row),))
+    assert gc.is_tracked(made)
+    assert gc.is_tracked(made._base)
+    row.table = made  # a cycle through the table
+    seen = weakref.ref(row)
+    del row, made
+    gc.collect()
+    assert seen() is None

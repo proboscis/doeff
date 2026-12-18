@@ -145,3 +145,72 @@ pub fn untrack_frozen(values: &Bound<'_, PyAny>) -> PyResult<usize> {
     }
     Ok(untracked)
 }
+
+/// Whether the dict holds only untracked keys and values (settling the
+/// immutable values first). Reads the dict under its critical section on the
+/// free-threaded build through pyo3's iterator.
+fn dict_holds_only_untracked(dict: &Bound<'_, pyo3::types::PyDict>) -> bool {
+    for (key, value) in dict.iter() {
+        // SAFETY: `key` and `value` hold strong references and we hold the thread state.
+        let settled = unsafe { settle(key.as_ptr(), UNTRACK_DEPTH) && settle(value.as_ptr(), UNTRACK_DEPTH) };
+        if !settled {
+            return false;
+        }
+    }
+    true
+}
+
+/// Untrack the sealed `parts` of `owner`, then `owner` itself, when nothing
+/// reachable through them is tracked. Answers whether every part (and `owner`,
+/// unless it is None) is untracked afterwards.
+///
+/// A part that is an exact dict is untracked when its keys and values are all
+/// untracked (immutable values are settled first, as in `untrack_frozen`); any
+/// other part is settled as in `untrack_frozen`.
+///
+/// The caller promises two things the collector cannot check: (1) no part is
+/// ever modified after this call (CPython 3.14 no longer re-tracks a dict when
+/// a tracked value is stored into it), and (2) `owner`'s referents other than
+/// `parts` can never reach `owner` again. Breaking either can only leak a cycle
+/// (an untracked object inside a cycle is never seen by the collector); it
+/// cannot free a live object.
+///
+/// Why: doeff-hy's Table is immutable, but neither a dict nor a slotted class
+/// is one of the immutable kinds `untrack_frozen` recognises, so every Table and
+/// its row dicts stayed tracked: agora's screen still held 525k tracked objects
+/// (Table 156k, dict 258k) after its rows were untracked, and a full
+/// collection stopped every thread for 1.26-1.61 s (2026-12-18).
+pub fn untrack_sealed(owner: &Bound<'_, PyAny>, parts: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let mut all_untracked = true;
+    for part in parts.try_iter()? {
+        let part = part?;
+        // SAFETY: `part` holds a strong reference and we hold the thread state.
+        if unsafe { ffi::PyObject_GC_IsTracked(part.as_ptr()) } == 0 {
+            continue;
+        }
+        let untracked = match part.cast_exact::<pyo3::types::PyDict>() {
+            Ok(dict) => {
+                if dict_holds_only_untracked(dict) {
+                    // SAFETY: `dict` is a live, tracked GC object.
+                    unsafe { ffi::PyObject_GC_UnTrack(dict.as_ptr().cast::<c_void>()) };
+                    true
+                } else {
+                    false
+                }
+            }
+            // SAFETY: as above.
+            Err(_) => unsafe { settle(part.as_ptr(), UNTRACK_DEPTH) },
+        };
+        all_untracked &= untracked;
+    }
+    if !all_untracked || owner.is_none() {
+        return Ok(all_untracked);
+    }
+    // SAFETY: `owner` holds a strong reference and we hold the thread state.
+    unsafe {
+        if ffi::PyObject_GC_IsTracked(owner.as_ptr()) != 0 {
+            ffi::PyObject_GC_UnTrack(owner.as_ptr().cast::<c_void>());
+        }
+    }
+    Ok(true)
+}

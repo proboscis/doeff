@@ -32,6 +32,14 @@
 ;;; untracked, nested values first. On the free-threaded build the collector has no generations and walks every tracked object while all threads
 ;;; are stopped: agora's screen held 1.3M tracked objects, mostly cached rows, and stopped 0.34-1.5 s per collection (2026-12-17). An immutable row
 ;;; holding only atomic values can never be in a cycle, so untracking it frees nothing less. Rows holding a mutable value stay tracked.
+;;;
+;;; Tables out of the cycle collector: a Table is immutable, but a dict and a slotted class are not kinds gc-untrack-frozen recognises, so after the rows
+;;; were untracked the screen still held 525k tracked objects (Table 156k, dict 258k) and a full collection stopped every thread for 1.26-1.61 s
+;;; (2026-12-18). Every Table, once its slots are set (__init__ and _base-only-table), goes through gc-untrack-sealed (doeff-vm): its base, delta, and
+;;; removed keys are untracked when they hold only untracked rows, and then the Table itself. The dicts are never modified after the Table is built
+;;; (this module copies before writing), and the Table's other referents (the lineage: a dict of key tuples and a Lock) never reach a Table, so no cycle
+;;; can pass through an untracked Table. The flat copy (_flat-rows) goes through the same call. A Table holding a mutable row stays tracked; a frozen row
+;;; holding an untracked Table is then untracked by gc-untrack-frozen in turn.
 (import dataclasses [dataclass])
 (import collections.abc [Mapping])
 (import threading [Lock])
@@ -94,14 +102,16 @@
     ;; Replace the empty delta and removed keys with the shared empty values (see "What small tables hold" in the header comment; the table does not keep the caller's empty values).
     (object.__setattr__ self "_delta" (if delta delta _NO-DELTA))
     (object.__setattr__ self "_removed" (if removed removed _NO-REMOVED))
-    (native.gc-untrack-frozen #(self._removed))
     (object.__setattr__ self "_flat" None)
     (object.__setattr__ self "_line" None)
     (object.__setattr__ self "_at" 0)
     ;; Row count = base rows - removed base rows + delta rows not in the base. Counted in proportion to the delta and removed keys (does not iterate all base keys; `&` iterates the smaller side.
     ;; `(- (.keys delta) (.keys base))`, which iterates all base keys, was 65-96% of the cost of a one-row write; card E0).
     (object.__setattr__ self "_size" (+ (- (len base) (len (& removed (.keys base))))
-                                        (- (len delta) (len (& (.keys delta) (.keys base)))))))
+                                        (- (len delta) (len (& (.keys delta) (.keys base))))))
+    ;; Out of the cycle collector (header "Tables out of the cycle collector").
+    (native.gc-untrack-sealed self #(self._base self._delta self._removed))
+    None)
 
   (defn #^ (get dict #(str V)) _flat-rows [self]
     "A dict of all rows (base and delta combined, excluding removed keys), built only once per Table; the source for keys, rows, and items. Read only, never modified."
@@ -114,6 +124,7 @@
       (setv flat (dict flat)))
     (for [key self._removed]
       (.pop flat key None))
+    (native.gc-untrack-sealed None #(flat))
     (object.__setattr__ self "_flat" flat)
     flat)
 
@@ -240,6 +251,7 @@
   (object.__setattr__ table "_flat" None)
   (object.__setattr__ table "_line" None)
   (object.__setattr__ table "_at" 0)
+  (native.gc-untrack-sealed table #(base _NO-DELTA _NO-REMOVED))
   table)
 
 
