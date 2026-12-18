@@ -485,9 +485,11 @@ def _read_form(hy_models: _Hy, form: "Sequence") -> bool:
 
 
 def _read_inner(hy_models: _Hy, node: object) -> bool:
-    """Whether a node inside a read form is copied into the same node :func:`_settle_read_form` leaves: a leaf, or a sequence node with all
-    four positions (the copy keeps them; the copy under an ``FComponent`` would not fill missing ones), no field but those the copy carries
-    over and the reader's own, and children that are read the same way."""
+    """Whether the copy in ``fill_pos`` rebuilds a node inside a read form as the node :func:`_settle_read_form` leaves in place.
+
+    Leaves always are. A sequence node is when it has all four positions (the copy keeps them; the copy under an ``FComponent`` would not
+    fill missing ones), carries no field but those the copy carries over or the reader's own, is not marked by an ``as_model`` in progress
+    -- the same holding for every child."""
     kind = type(node)
     if kind in hy_models.leaves:
         return True
