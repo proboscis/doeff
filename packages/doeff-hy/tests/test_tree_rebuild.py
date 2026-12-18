@@ -827,3 +827,225 @@ def test_a_legal_symbol_text_is_read_once(monkeypatch: pytest.MonkeyPatch) -> No
     read.clear()
     _without_one_walk(lambda: [models.Symbol(text) for _ in range(5)])
     assert read.count(text) == 5
+
+
+# ---------------------------------------------------------------------------
+# defk's _route-returns: the body is walked once, with the positions the per-level rebuild gave
+
+
+def _doeff_macros() -> types.ModuleType:
+    """doeff_hy.macros (a Hy module -- importing doeff_hy puts the Hy import hook in place first)."""
+    import doeff_hy  # noqa: F401 -- the Hy import hook
+    import doeff_hy.macros
+
+    return doeff_hy.macros
+
+
+def _is_head(form: object, names: object) -> bool:
+    return (
+        isinstance(form, models.Expression)
+        and len(form) > 0
+        and isinstance(form[0], models.Symbol)
+        and str(form[0]) in names  # pyright: ignore[reportOperatorIssue] -- a set or a tuple of names
+    )
+
+
+def _route_returns_per_level(form: object, exit_forms: list[object]) -> object:
+    """_route-returns as it was before the one walk: each container level copies its whole new subtree with a recursive ``.replace form``
+    (the work is the size of the body times its depth). The reference the one-walk version must answer the same as."""
+    macros = _doeff_macros()
+    if _is_head(form, ("return",)):
+        assert isinstance(form, models.Expression)
+        value = _route_returns_per_level(form[1], exit_forms) if len(form) > 1 else models.Symbol("None")
+        routed = models.Expression(
+            [
+                models.Symbol("do"),
+                macros._exit_binding(value, form),
+                *exit_forms,
+                models.Expression([models.Symbol("return"), models.Symbol("_contract_result")]),
+            ]
+        )
+        return routed.replace(form)
+    if _is_head(form, macros._NESTED_EXIT_HEADS):
+        return form
+    if isinstance(form, models.Expression | models.List | models.Set | models.Dict | models.Tuple):
+        return type(form)([_route_returns_per_level(child, exit_forms) for child in form]).replace(form)
+    return form
+
+
+def _unlocated(form: object) -> object:
+    """A copy of form without any position (what a macro that builds the body leaves -- synthesized nodes)."""
+    if isinstance(form, models.Sequence):
+        return type(form)([_unlocated(child) for child in form])  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]
+    if isinstance(form, models.Object):
+        return type(form)(form)  # pyright: ignore[reportCallIssue] -- a leaf model built from its own value
+    return form
+
+
+def _route_bodies() -> dict[str, Callable[[], list[object]]]:
+    """Fresh defk bodies (leaves are filled in place, so each side builds its own): read bodies with returns at several depths, inside nested
+    definitions and quotes, synthesized containers without positions around read ones, a return without a position, partly located nodes and raw
+    Python values a macro splices in."""
+    expression, symbol = models.Expression, models.Symbol
+
+    def read() -> list[object]:
+        return list(
+            hy.read_many(
+                "(setv a 1)\n"
+                "(when (> a 0)\n  (for [i [1 2]] (if (= i 2) (return [i #{a} {:k (return a)}]) (print #(i a)))))\n"
+                "(fn [z] (return z))\n"
+                "'(return q)\n"
+                "(return)\n"
+                "a",
+                filename="<route_read>",
+            )
+        )
+
+    def synthesized() -> list[object]:
+        user = hy.read("\n\n  (if (> x 0) (return (+ x 1)) (setv y 2))")
+        wrapped = expression([symbol("do"), user, models.List([symbol("k"), expression([symbol("return"), symbol("w")])])])
+        bare = _unlocated(hy.read("(when b (do (return (f (g 1)))))"))
+        return [wrapped, bare, expression([symbol("do"), _unlocated(user)]), symbol("x")]
+
+    def partly_located() -> list[object]:
+        located = expression([symbol("g"), expression([symbol("return"), symbol("y")])])
+        located.start_line, located.start_column = 7, 3  # only the start, as a macro that copies some fields would leave it
+        outer = hy.read("\n\n\n (do)")
+        return [expression([symbol("h"), located, models.Dict([models.Keyword("k"), located])]).replace(outer, recursive=False), symbol("r")]
+
+    def raw_values() -> list[object]:
+        container = hy.read("(do (return 1))")
+        mixed = expression([symbol("f"), [models.Integer(1), "s"], 2.5, expression([symbol("return"), None])])
+        return [models.Expression([*container, mixed]).replace(container, recursive=False), symbol("r")]
+
+    def deep() -> list[object]:
+        return [hy.read(_nested_return_source(12))]
+
+    return {"read": read, "synthesized": synthesized, "partly-located": partly_located, "raw-values": raw_values, "deep": deep}
+
+
+@dataclass(frozen=True)
+class _BothWays:
+    """The answer of the one-walk _route-returns and of the per-level rebuild for the same input."""
+
+    one_walk: object
+    per_level: object
+
+
+def _exit_forms() -> list[object]:
+    """What _build-fn-with-contracts passes: the guard statement and the :post check, synthesized (no positions)."""
+    return [
+        models.Expression([models.Symbol("do")]),
+        models.Expression([models.Symbol("let"), models.List([models.Symbol("%"), models.Symbol("_contract_result")]), models.Symbol("check")]),
+    ]
+
+
+def _routed(route: Callable[[object, list[object]], object], build: Callable[[], list[object]]) -> object:
+    body, exit_forms = build(), _exit_forms()
+    inputs = _leaf_places(body)
+    inputs.update({key: f"exit{place}" for key, place in _leaf_places(exit_forms).items()})
+    return [_shape(route(form, exit_forms), inputs) for form in body]
+
+
+@pytest.mark.parametrize("name", sorted(_route_bodies()))
+@pytest.mark.parametrize("walk", ["one-walk", "hys-own"])
+def test_route_returns_answers_what_the_per_level_rebuild_answers(name: str, walk: str) -> None:
+    """The same types, children, positions (also of nodes without their own) and shared leaves as the per-level rebuild -- with the one walk in
+    place and with Hy's own replace (the container levels never fall back to a recursive copy)."""
+    macros, build = _doeff_macros(), _route_bodies()[name]
+
+    def both() -> _BothWays:
+        return _BothWays(_routed(macros._route_returns, build), _routed(_route_returns_per_level, build))
+
+    answers = both() if walk == "one-walk" else _without_one_walk(both)
+    assert answers.one_walk == answers.per_level
+
+
+_ROUTED_DEFK_SOURCE = """\
+(require doeff-hy.macros [defk])
+(import doeff [do :as _doeff-do])
+(defmacro synthesized-body [x]
+  (import hy)
+  (hy.models.Expression [(hy.models.Symbol "when") x
+    (hy.models.Expression [(hy.models.Symbol "return")
+      (hy.models.Expression [(hy.models.Symbol "+") x (hy.models.Integer 1)])])]))
+(defk routed [x]
+  {:pre [(: x int)] :post [(: % int)]}
+  (when (> x 3)
+    (for [i (range x)]
+      (if (= i 2) (return i) (print [i {:k #{x}}]))))
+  (synthesized-body x)
+  (fn [z] (return z))
+  x)
+"""
+
+
+@pytest.mark.parametrize("walk", ["one-walk", "hys-own"])
+def test_a_defk_with_returns_compiles_to_the_same_code_as_the_per_level_rebuild(monkeypatch: pytest.MonkeyPatch, walk: str) -> None:
+    """Code objects (bytes, constants, line table, positions) of a defk with returns, nested definitions and a macro-made body without positions
+    are the same as with the per-level _route-returns."""
+    macros = _doeff_macros()
+
+    def both() -> _BothWays:
+        one_walk = _code_picture(_compiled(_ROUTED_DEFK_SOURCE, "routed_defk"))
+        with monkeypatch.context() as patch:
+            patch.setattr(macros, "_route_returns", _route_returns_per_level)
+            per_level = _code_picture(_compiled(_ROUTED_DEFK_SOURCE, "routed_defk"))
+        return _BothWays(one_walk, per_level)
+
+    answers = both() if walk == "one-walk" else _without_one_walk(both)
+    assert answers.one_walk == answers.per_level
+
+
+def _nested_return_source(depth: int) -> str:
+    """A body form with a return at depth ``depth``: (if c0 (if c1 ... (return x) ...) None) -- ``depth`` + 1 expressions."""
+    body = "(return x)"
+    for level in reversed(range(depth)):
+        body = f"(if c{level} {body} None)"
+    return body
+
+
+#: Upper bounds of the regression. _route-returns alone builds one node per container and the return's exit (measured with
+#: Hy 1.3.1: depth + 8 -- depth 40 builds 48; the per-level rebuild builds about depth squared / 2, 902 at depth 40).
+_ROUTE_BUILT_OVER_DEPTH = 10
+_ROUTE_BUILT_AT_40 = 100
+#: A whole defk expansion and compile at depth 40 builds at most this many times what depth 10 builds (linear in the body).
+_DEFK_BUILT_RATIO_40_TO_10 = 5
+
+
+def _route_built(monkeypatch: pytest.MonkeyPatch, route: Callable[[object, list[object]], object], depth: int) -> int:
+    form, exit_forms = hy.read(_nested_return_source(depth)), _exit_forms()
+    return _expressions_built(monkeypatch, lambda: route(form, exit_forms))
+
+
+def _defk_built(monkeypatch: pytest.MonkeyPatch, depth: int) -> int:
+    source = (
+        "(require doeff-hy.macros [defk])\n(import doeff [do :as _doeff-do])\n"
+        f"(defk nested [x]\n  {{:pre [(: x int)] :post [(: % int)]}}\n  {_nested_return_source(depth)}\n  x)\n"
+    )
+    forms = hy.read_many(source, filename=f"<nested_{depth}>")
+    module = types.ModuleType(f"nested_{depth}")
+    return _expressions_built(monkeypatch, lambda: hy.compiler.hy_compile(forms, module))
+
+
+@pytest.mark.parametrize("depth", [10, 40])
+def test_route_returns_builds_each_container_of_a_nested_body_once(monkeypatch: pytest.MonkeyPatch, depth: int) -> None:
+    """A return at depth 10 and 40: _route-returns builds at most depth + _ROUTE_BUILT_OVER_DEPTH expressions (one per container, then the exit),
+    with the one walk and with Hy's own replace; the per-level rebuild builds more than depth squared / 4 (the test fails on the state before)."""
+    macros = _doeff_macros()
+    built = _route_built(monkeypatch, macros._route_returns, depth)
+    hys_own = _without_one_walk(lambda: _route_built(monkeypatch, macros._route_returns, depth))
+    per_level = _route_built(monkeypatch, _route_returns_per_level, depth)
+    print(f"route-returns depth={depth}: built={built} hys_own={hys_own} per_level={per_level}")
+    assert built <= depth + _ROUTE_BUILT_OVER_DEPTH, (built, per_level)
+    assert hys_own <= depth + _ROUTE_BUILT_OVER_DEPTH, (hys_own, per_level)
+    if depth == 40:
+        assert built <= _ROUTE_BUILT_AT_40, built
+    assert per_level > depth * depth // 4, per_level
+
+
+def test_a_defk_expansion_grows_linearly_with_the_depth_of_its_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The whole defk (expansion and compile) at depth 40 builds at most _DEFK_BUILT_RATIO_40_TO_10 times what depth 10 builds."""
+    at_10, at_40 = _defk_built(monkeypatch, 10), _defk_built(monkeypatch, 40)
+    print(f"defk expressions built: depth10={at_10} depth40={at_40}")
+    assert at_40 <= _DEFK_BUILT_RATIO_40_TO_10 * at_10, (at_10, at_40)

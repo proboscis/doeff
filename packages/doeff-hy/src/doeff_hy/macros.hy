@@ -862,23 +862,46 @@ defk {name}: :post type annotation cannot be an empty string.
   #{"fn" "fn/a" "fnk" "defn" "defn/a" "defk" "deff" "defp" "defpp" "defclass" "defmacro" "defhandler" "deftest"
     "quote" "quasiquote"})
 
-(defn _route-returns [form exit-forms]
+(defn _position-source [form around]
+  "The object whose positions fill what a node of `form`'s level lacks: `form`'s own positions and, for each one `form` lacks, `around`'s (the same source
+   one level up, None at the top). Each enclosing level used to copy its whole subtree with `.replace form` (recursive), so a node without a position took
+   each missing one from the nearest enclosing form that had it — this object answers that once instead of once per level."
+  (cond
+    (or (is around None) (not (isinstance form hy.models.Object))) form
+    (all (gfor name hy.models.Object.properties (hasattr form name))) form
+    (not (any (gfor name hy.models.Object.properties (hasattr form name)))) around
+    True (.replace (.replace (hy.models.Object) form) around)))
+
+(defn _filled [form around]
+  "A subtree `_route-returns` keeps as it is, with the positions it lacks taken from `around` (what the enclosing levels' recursive `.replace` used to give it).
+   A raw Python value becomes a model as `replace_hy_obj` makes it. At the top (`around` None) the form is answered unchanged."
+  (cond
+    (is around None) form
+    (isinstance form hy.models.Object) (.replace form around)
+    True (hy.models.replace_hy_obj form around)))
+
+(defn _route-returns [form exit-forms [around None]]
   "Rewrite `(return x)` inside the body forms to the same exit as the last expression — put into `_contract_result`, passed through the guard and the :post checks,
    and then returned (an intermediate return used to leave the function before the checks). `exit-forms` is the sequence of statements placed after the result is put into
-   `_contract_result`. Definitions of other functions and classes and the inside of quote are not rewritten (their return is not an exit of the outer definition)."
+   `_contract_result`. Definitions of other functions and classes and the inside of quote are not rewritten (their return is not an exit of the outer definition).
+   `around` is the position source of the enclosing level (`_position-source`). A container is rebuilt once with `.replace :recursive False` — its children
+   already carry their positions — so the body is walked once, not once per enclosing level; the positions are the ones the per-level
+   recursive `.replace` gave."
   (cond
     (and (isinstance form hy.models.Expression) (> (len form) 0)
          (isinstance (get form 0) hy.models.Symbol) (= (str (get form 0)) "return"))
-      (.replace `(do ~(_exit-binding (if (> (len form) 1) (_route-returns (get form 1) exit-forms) 'None) form)
-                     ~@exit-forms
-                     (return _contract_result))
-                form)
+      (let [here (_position-source form around)]
+        (.replace `(do ~(_exit-binding (if (> (len form) 1) (_route-returns (get form 1) exit-forms here) 'None) form)
+                       ~@exit-forms
+                       (return _contract_result))
+                  here))
     (and (isinstance form hy.models.Expression) (> (len form) 0)
          (isinstance (get form 0) hy.models.Symbol) (in (str (get form 0)) _NESTED-EXIT-HEADS))
-      form
+      (_filled form around)
     (isinstance form (tuple [hy.models.Expression hy.models.List hy.models.Set hy.models.Dict hy.models.Tuple]))
-      (.replace ((type form) (lfor f form (_route-returns f exit-forms))) form)
-    True form))
+      (let [here (_position-source form around)]
+        (.replace ((type form) (lfor f form (_route-returns f exit-forms here))) here :recursive False))
+    True (_filled form around)))
 
 (defn _build-fn-with-contracts [decorators name params pre-checks post-checks real-body [type-params #()]]
   "Build a defn form with pre/post assertion wrappers.
