@@ -40,8 +40,11 @@
 ;;; (this module copies before writing), and the Table's other referents (the lineage: a dict of key tuples and a Lock) never reach a Table, so no cycle
 ;;; can pass through an untracked Table. The flat copy (_flat-rows) goes through the same call. A Table holding a mutable row stays tracked; a frozen row
 ;;; holding an untracked Table is then untracked by gc-untrack-frozen in turn.
+;;; The base is walked once, where it is built (table-of, the compaction of _with-pending, _base-only-table); a child sharing its parent's base reads only
+;;; whether that base is tracked, so a write stays O(delta) even when the shared base holds a mutable row.
 (import dataclasses [dataclass])
 (import collections.abc [Mapping])
+(import gc)
 (import threading [Lock])
 (import doeff._vm [native])  ; gc-untrack-frozen (header "Rows out of the cycle collector")
 (import typing [Generic TypeVar])
@@ -66,9 +69,10 @@
 (setv TABLE-MAPPING-EQ-REFUSAL "Do not compare a Table with a dict / Mapping using ==; it silently turns into false. To compare, convert to a dict such as (dict (zip (.keys t) (.rows t))) first (card E0)")
 
 
-(defn #^ None _seal [#^ object table #^ tuple parts]
-  "Takes a Table whose slots are all set out of the cycle collector once its parts are out (header \"Tables out of the cycle collector\")."
-  (when (native.gc-untrack-sealed-parts parts)
+(defn #^ None _seal [#^ object table #^ tuple fresh #^ object base]
+  "Takes a Table whose slots are all set out of the cycle collector once its fresh parts and its already walked base are out (header \"Tables out of the cycle collector\")."
+  ;; The base is never walked here (O(1)): a new base was walked where it was built, and a shared base was walked when its first Table was made.
+  (when (and (not (gc.is-tracked base)) (native.gc-untrack-sealed-parts fresh))
     (native.gc-untrack-owner table)))
 
 
@@ -116,7 +120,7 @@
     (object.__setattr__ self "_size" (+ (- (len base) (len (& removed (.keys base))))
                                         (- (len delta) (len (& (.keys delta) (.keys base))))))
     ;; Out of the cycle collector (header "Tables out of the cycle collector").
-    (_seal self #(self._base self._delta self._removed))
+    (_seal self #(self._delta self._removed) self._base)
     None)
 
   (defn #^ (get dict #(str V)) _flat-rows [self]
@@ -257,7 +261,8 @@
   (object.__setattr__ table "_flat" None)
   (object.__setattr__ table "_line" None)
   (object.__setattr__ table "_at" 0)
-  (_seal table #(base _NO-DELTA _NO-REMOVED))
+  (native.gc-untrack-sealed-parts #(base))
+  (_seal table #(_NO-DELTA _NO-REMOVED) base)
   table)
 
 
@@ -319,7 +324,7 @@
   ;; The child joins the parent's lineage (including a child that rebuilt the base; a lineage holds only the keys written between two tables, regardless of the base).
   (_on-line table
             (if (> (+ (len delta) (len removed)) (max MIN-DELTA (// (len table._base) COMPACT-RATIO)))
-                (Table (| (dfor #(key value) (.items table._base) :if (not-in key removed) key value) delta) _NO-DELTA _NO-REMOVED)
+                (_sealed-base-table (| (dfor #(key value) (.items table._base) :if (not-in key removed) key value) delta))
                 (Table table._base delta (frozenset removed)))
             (tuple pending)))
 
@@ -328,6 +333,12 @@
   "Builds a Table from a sequence of rows (rows with value = None are not included)."
   (setv base (dfor write rows :if (is-not write.value None) write.key write.value))
   (native.gc-untrack-frozen (.values base))
+  (_sealed-base-table base))
+
+
+(defn #^ (get Table V) _sealed-base-table [#^ (get dict #(str V)) base]
+  "A Table over a base just built inside this module, with the base walked once out of the cycle collector first (header \"Tables out of the cycle collector\")."
+  (native.gc-untrack-sealed-parts #(base))
   (Table base _NO-DELTA _NO-REMOVED))
 
 
