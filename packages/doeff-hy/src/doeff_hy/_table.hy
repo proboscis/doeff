@@ -40,7 +40,7 @@
 ;;; (this module copies before writing), and the Table's other referents (the lineage: a dict of key tuples and a Lock) never reach a Table, so no cycle
 ;;; can pass through an untracked Table. The flat copy (_flat-rows) goes through the same call. A Table holding a mutable row stays tracked; a frozen row
 ;;; holding an untracked Table is then untracked by gc-untrack-frozen in turn.
-;;; The base is walked once, where it is built (table-of, the compaction of _with-pending, _base-only-table); a child sharing its parent's base reads only
+;;; The base is walked once, where it is built (_base-only-table: table-of, the compaction of _with-pending, a small table's write); a child sharing its parent's base reads only
 ;;; whether that base is tracked, so a write stays O(delta) even when the shared base holds a mutable row.
 (import dataclasses [dataclass])
 (import collections.abc [Mapping])
@@ -251,8 +251,9 @@
 
 
 (defn #^ (get Table V) _base-only-table [#^ (get dict #(str V)) base]
-  "Builds a table without a delta layer (base only) without recounting rows via set operations. This is the write path for small tables (row count = number of base rows).
-   base accepts only a copy made inside this module (it is never modified after being built)."
+  "Builds a table without a delta layer (base only) over a base just built inside this module, without recounting rows via set operations (row count = number of base rows).
+   The path of table-of, the compaction of _with-pending, and the write to a small table. base accepts only a dict made inside this module (it is never modified after
+   being built); it is walked here once out of the cycle collector (header \"Tables out of the cycle collector\")."
   (setv table (object.__new__ Table))
   (object.__setattr__ table "_base" base)
   (object.__setattr__ table "_delta" _NO-DELTA)
@@ -324,7 +325,7 @@
   ;; The child joins the parent's lineage (including a child that rebuilt the base; a lineage holds only the keys written between two tables, regardless of the base).
   (_on-line table
             (if (> (+ (len delta) (len removed)) (max MIN-DELTA (// (len table._base) COMPACT-RATIO)))
-                (_sealed-base-table (| (dfor #(key value) (.items table._base) :if (not-in key removed) key value) delta))
+                (_base-only-table (| (dfor #(key value) (.items table._base) :if (not-in key removed) key value) delta))
                 (Table table._base delta (frozenset removed)))
             (tuple pending)))
 
@@ -333,13 +334,7 @@
   "Builds a Table from a sequence of rows (rows with value = None are not included)."
   (setv base (dfor write rows :if (is-not write.value None) write.key write.value))
   (native.gc-untrack-frozen (.values base))
-  (_sealed-base-table base))
-
-
-(defn #^ (get Table V) _sealed-base-table [#^ (get dict #(str V)) base]
-  "A Table over a base just built inside this module, with the base walked once out of the cycle collector first (header \"Tables out of the cycle collector\")."
-  (native.gc-untrack-sealed-parts #(base))
-  (Table base _NO-DELTA _NO-REMOVED))
+  (_base-only-table base))
 
 
 ;;; Draft (TableDraft): for a writer that rereads, within the same tick, rows it wrote in that tick.
