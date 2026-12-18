@@ -25,7 +25,7 @@ pub struct ImportForm {
     pub names: Vec<String>,
 }
 
-/// The modules every `import` and `require` form of `text` names, in source order; `None` when the source is not readable to its end.
+/// The modules every `import` and `require` form of `text` names, in source order, or `None` when the source is not readable to its end.
 pub fn import_forms(text: &str) -> Option<Vec<ImportForm>> {
     let mut reader = Reader::new(text, 0, text.len());
     let forms = reader.read_all();
@@ -39,6 +39,7 @@ pub fn import_forms(text: &str) -> Option<Vec<ImportForm>> {
     Some(found)
 }
 
+/// The text of a form that is a symbol, or `None` for any other form.
 fn symbol_text<'a>(src: &'a str, form: &Form) -> Option<&'a str> {
     match form.node {
         Node::Symbol => Some(&src[form.span.start..form.span.end]),
@@ -51,11 +52,12 @@ fn visible(items: &[Form]) -> Vec<&Form> {
     items.iter().filter(|item| !matches!(item.node, Node::Discarded)).collect()
 }
 
-/// Hy reads a symbol with a dot inside or in front (`a.b`, `.a`) as an expression `(. a b)`, so it is not a symbol there; a symbol of dots only (`.`, `..`) stays one.
+/// Whether Hy still reads the text as a symbol: one with a dot inside or in front (`a.b`, `.a`) becomes the expression `(. a b)`, while dots only (`.`, `..`) stay a symbol.
 fn is_symbol_in_hy(text: &str) -> bool {
     !text.contains('.') || text.chars().all(|c| c == '.')
 }
 
+/// Finds the import and require forms in `form` and in every form below it, appending them to `found` in source order.
 fn walk(src: &str, form: &Form, found: &mut Vec<ImportForm>) {
     match &form.node {
         Node::Seq { delim, items } => {
