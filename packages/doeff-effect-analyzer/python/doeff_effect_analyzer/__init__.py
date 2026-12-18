@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from doeff_effect_analyzer._handler_effects import Gap as Gap
     from doeff_effect_analyzer._port_builders import PortBuilder as PortBuilder
     from doeff_effect_analyzer._program_effects import Basis as Basis
+    from doeff_effect_analyzer._program_effects import ExactDeclaration as ExactDeclaration
     from doeff_effect_analyzer._program_effects import HandlerEffects as HandlerEffects
     from doeff_effect_analyzer._program_effects import ProgramEffects as ProgramEffects
     from doeff_effect_analyzer._program_effects import SuppliedDeclaration as SuppliedDeclaration
@@ -36,6 +37,7 @@ _LAZY_EXPORTS: dict[str, str] = {
     "CheckCoverage": "doeff_effect_analyzer._effects",
     "Coverage": "doeff_effect_analyzer._handler_effects",
     "FoldCarried": "doeff_effect_analyzer._effects",
+    "ExactDeclaration": "doeff_effect_analyzer._program_effects",
     "Gap": "doeff_effect_analyzer._handler_effects",
     "HandlerEffects": "doeff_effect_analyzer._program_effects",
     "PortBuilder": "doeff_effect_analyzer._port_builders",

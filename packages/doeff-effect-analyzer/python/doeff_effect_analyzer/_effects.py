@@ -30,11 +30,12 @@ from doeff_effect_analyzer._handler_effects import (
 )
 from doeff_effect_analyzer._port_builders import PortBuilder, table_digest, table_for
 from doeff_effect_analyzer._program_effects import (
+    Declaration,
     HandlerEffects,
     ProgramEffects,
-    SuppliedDeclaration,
     _function_of,
     analyze_program,
+    declaration_key,
     qualified_name,
     resolve_target,
     runs_where_performed,
@@ -133,7 +134,7 @@ class CheckCoverage(EffectBase[Coverage]):
     program: ProgramEffects | AnalyzeProgram
     env: tuple[HandlerEffects, ...]
     fold: FoldCarried
-    supplied: tuple[SuppliedDeclaration, ...]
+    supplied: tuple[Declaration, ...]
 
     def __init__(
         self,
@@ -141,7 +142,7 @@ class CheckCoverage(EffectBase[Coverage]):
         env: tuple[HandlerEffects, ...] = (),
         bindings: Mapping[str, object] | None = None,
         fold: FoldCarried = _FOLD_NONE,
-        supplied: tuple[SuppliedDeclaration, ...] = (),
+        supplied: tuple[Declaration, ...] = (),
     ) -> None:
         """Hold the Program to check as one of the two kinds (read before / read here)."""
         object.__setattr__(self, "program", _coverage_target(program, bindings))
@@ -272,7 +273,7 @@ def _identity(
     target: object,
     bound: Mapping[str, object],
     fold: FoldCarried,
-    supplied: tuple[SuppliedDeclaration, ...],
+    supplied: tuple[Declaration, ...],
     port_builders: str,
 ) -> tuple[str, ...] | None:
     """The name of a coverage check in the result cache: the function and each binding by the name that
@@ -288,7 +289,7 @@ def _identity(
         f"fold={'declared' if fold.declared else '-'}:{','.join(fold.names)}",
         *(
             "supplied={}:{}:{}".format(
-                d.part,
+                declaration_key(d),
                 ",".join(map(qualified_name, d.handles)),
                 ",".join(map(qualified_name, d.effects)),
             )

@@ -29,7 +29,7 @@ from doeff_effect_analyzer._handler_effects import (
     check_coverage,
     residual,
 )
-from doeff_effect_analyzer._program_effects import SuppliedDeclaration, analyze_program
+from doeff_effect_analyzer._program_effects import ExactDeclaration, SuppliedDeclaration, analyze_program
 
 pytest.importorskip("hy")
 pytest.importorskip("doeff_hy")
@@ -716,6 +716,34 @@ def test_a_supplied_declaration_reads_an_unreadable_handler_where_it_is_placed(p
     # A declaration for another name leaves it unknown.
     other = (SuppliedDeclaration("other_handler(", (effects.Nap,), (effects.Ping,)),)
     assert check_coverage(report, env, supplied=other).unknown_handlers == ("table_handler()",)
+
+
+def test_an_exact_declaration_reads_only_the_handler_of_that_name(pkg: str) -> None:
+    # ExactDeclaration.name is the whole name of the handler, where SuppliedDeclaration.part
+    # is a part of it: a handler whose name only contains the text is not declared.
+    effects = importlib.import_module(f"{pkg}.effects")
+    report = analyze_program(f"{pkg}.programs:unreadable_scoped")
+    env = [
+        analyze_handler(f"{pkg}.handlers:raw_world"),
+        analyze_handler(f"{pkg}.handlers:translate"),
+        analyze_handler(f"{pkg}.handlers:ticker"),
+    ]
+    handler_name = "table_handler()"
+
+    exact = (ExactDeclaration(handler_name, (effects.Nap,), (effects.Ping,)),)
+    answered = check_coverage(report, env, supplied=exact)
+    assert answered.unknown_handlers == ()
+    assert answered.complete, answered
+
+    # Counter-example: the same text as a part of the name declares it (the old meaning kept) ...
+    contained = (SuppliedDeclaration("table_handler", (effects.Nap,), (effects.Ping,)),)
+    assert check_coverage(report, env, supplied=contained).unknown_handlers == ()
+    # ... but as a whole name, a text the handler's name only contains declares nothing.
+    for text in ("table_handler", "able_handler()", f"wrapped({handler_name})"):
+        partial = (ExactDeclaration(text, (effects.Nap,), (effects.Ping,)),)
+        unread = check_coverage(report, env, supplied=partial)
+        assert unread.unknown_handlers == (handler_name,), text
+        assert _types(gap.effect for gap in unread.gaps) == {"Nap"}, text
 
 
 def test_a_declaration_that_disagrees_with_the_clauses_is_reported(pkg: str) -> None:

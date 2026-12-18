@@ -852,15 +852,48 @@ class SuppliedDeclaration:
     effects: tuple[type, ...]
 
 
-_SUPPLIED: contextvars.ContextVar[tuple[SuppliedDeclaration, ...]] = contextvars.ContextVar(
+@dataclass(frozen=True)
+class ExactDeclaration:
+    """The same declaration as ``SuppliedDeclaration`` for the one handler whose name *is*
+    ``name`` (the whole name, not a part of it): a handler whose name only contains ``name``
+    — a longer expression that happens to mention it — is not declared and stays unread
+    (unknown).  ``SuppliedDeclaration.part`` keeps meaning "a part of the name"; this is a
+    separate type so the two matches are never read from one field."""
+
+    name: str
+    handles: tuple[type, ...]
+    effects: tuple[type, ...]
+
+
+Declaration = SuppliedDeclaration | ExactDeclaration
+
+
+def declaration_key(declaration: Declaration) -> str:
+    """The name a declaration matches by, with the kind of match (``part`` = contained in the
+    handler's name, ``name`` = equal to it): two declarations with the same text but a
+    different kind are different declarations."""
+    if isinstance(declaration, ExactDeclaration):
+        return f"name={declaration.name}"
+    return f"part={declaration.part}"
+
+
+def _declares(declaration: Declaration, handler: HandlerEffects) -> bool:
+    """Whether ``declaration`` is the one for ``handler`` (equal name / contained part)."""
+    if isinstance(declaration, ExactDeclaration):
+        return declaration.name == handler.name
+    return declaration.part in handler.name
+
+
+_SUPPLIED: contextvars.ContextVar[tuple[Declaration, ...]] = contextvars.ContextVar(
     "doeff_effect_analyzer_supplied", default=()
 )
 
 
 @contextlib.contextmanager
-def supplied_declarations(declarations: Sequence[SuppliedDeclaration]) -> Iterator[None]:
+def supplied_declarations(declarations: Sequence[Declaration]) -> Iterator[None]:
     """Read the handlers that could not be read from ``declarations`` while the block runs
-    (the first declaration whose ``part`` is in the handler's name)."""
+    (the first declaration for the handler: a ``SuppliedDeclaration`` whose ``part`` is in its
+    name, an ``ExactDeclaration`` whose ``name`` is its name)."""
     token = _SUPPLIED.set(tuple(declarations))
     try:
         yield
@@ -872,10 +905,10 @@ def _supplied_for(handler: HandlerEffects) -> HandlerEffects:
     """``handler`` read from the declaration supplied for it, when it could not be read."""
     if handler.known:
         return handler
-    declaration = next((d for d in _SUPPLIED.get() if d.part in handler.name), None)
+    declaration = next((d for d in _SUPPLIED.get() if _declares(d, handler)), None)
     if declaration is None:
         return handler
-    location = Location(f"<supplied for {declaration.part}>", 0)
+    location = Location(f"<supplied for {declaration_key(declaration)}>", 0)
     emits = ProgramEffects(
         target=f"{handler.name} (supplied)",
         effects=tuple(EffectUse(effect, location) for effect in declaration.effects),

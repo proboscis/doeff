@@ -89,6 +89,7 @@ from doeff_effect_analyzer._program_effects import (
     Binding,
     ClassTest,
     Clause,
+    Declaration,
     EffectUse,
     Escape,
     FunctionNode,
@@ -99,7 +100,6 @@ from doeff_effect_analyzer._program_effects import (
     ProgramEffects,
     ReceivedEffect,
     Residual,
-    SuppliedDeclaration,
     UnknownTest,
     Unresolved,
     _bind_expression,
@@ -1214,7 +1214,7 @@ def check_coverage(
     *,
     origin: str = "program",
     include: Callable[[Any], bool] = _no_carrier,
-    supplied: Sequence[SuppliedDeclaration] = (),
+    supplied: Sequence[Declaration] = (),
 ) -> Coverage:
     """Run ``effects`` through ``env`` (outermost first) from the innermost handler out.
 
