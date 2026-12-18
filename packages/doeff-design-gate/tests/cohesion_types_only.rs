@@ -129,7 +129,10 @@ fn the_same_diffs_on_a_module_of_another_layer_are_still_islands_findings() {
 
     let parented = changed(CORE_PATH, &core, &under_an_empty_parent(&(core.clone() + ASK_ROOM_TICK)));
     assert!(islands_found(&parented), "an empty parent type does not gather the islands: {} {}", parented["after"]["module"], parented["new_findings"]);
+}
 
+#[test]
+fn an_empty_parent_type_gathers_nothing_in_a_types_only_module_either() {
     let intent_parented = changed(EFFECTS_PATH, EFFECTS, &under_an_empty_parent(&(EFFECTS.to_string() + ASK_ROOM_TICK)));
     assert!(!islands_found(&intent_parented), "in the types-only module the parent changes nothing either: {}", intent_parented["new_findings"]);
 }

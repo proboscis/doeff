@@ -10,7 +10,7 @@
 use std::path::Path;
 
 use doeff_linter::project::architecture::Architecture;
-use doeff_linter::project::{declared_layers, layer_of_module};
+use doeff_linter::project::declared_layers::DeclaredLayers;
 
 use super::{BaseOrigin, Change, ChangedEntry, Measure};
 use crate::declaration::declaration_files;
@@ -28,7 +28,7 @@ pub(super) fn keep_types_only_islands_as_facts(tree: &BaseTree, changes: &[Chang
         let files = files.ok_or_else(|| "no declaration at the base".to_string())?;
         let sources: Vec<(&Path, &str)> = files.iter().map(|(rel, text)| (Path::new(rel.as_str()), text.as_str())).collect();
         let arch = Architecture::parse_sources(&sources, tree.repo()).map_err(|problems| problems.join("; "))?;
-        declared_layers(&arch).map_err(|problems| problems.join("; "))
+        DeclaredLayers::from_declaration(&arch).map_err(|problems| problems.join("; "))
     });
     let layers = match layers {
         Ok(layers) => layers,
@@ -39,7 +39,7 @@ pub(super) fn keep_types_only_islands_as_facts(tree: &BaseTree, changes: &[Chang
     };
     for (change, entry) in changes.iter().zip(modules.iter_mut()) {
         let Some(now) = change.now.as_deref() else { continue };
-        if !layer_of_module(&change.rel, now, &layers).is_some_and(|layer| layer.types_only) {
+        if !layers.layer_of(&change.rel, now).is_some_and(|layer| layer.types_only) {
             continue;
         }
         entry.new_findings.retain(|f| f.kind != ISLANDS);
