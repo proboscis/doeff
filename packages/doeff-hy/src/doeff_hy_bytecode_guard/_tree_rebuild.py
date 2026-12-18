@@ -250,24 +250,41 @@ def _put_in_place() -> bool:
     return True
 
 
-class _CopySkip(namedtuple("_CopySkipFields", ("module", "owner", "name", "replacement"))):
-    """One Hy function a copy skip stands in for, named by its module, the class it is bound in (None for a module-level name), its name and the replacement."""
+class _ModuleSkip(namedtuple("_ModuleSkipFields", ("module", "name", "replacement"))):
+    """A copy skip for a name bound at module level, named by its module, its name and the replacement."""
 
     __slots__ = ()
 
     @property
     def key(self) -> str:
         """The dotted place, the key of :data:`_original_names`."""
-        return ".".join(part for part in (self.module, self.owner, self.name) if part)
+        return f"{self.module}.{self.name}"
 
     def place(self) -> object:
-        """The loaded module or class the name is bound in, or None while that module is still running its imports."""
+        """The loaded module the name is bound in, or None while that module is still running its imports."""
         module = sys.modules.get(self.module)
-        if module is None:
-            return None
-        names = vars(module)
-        holder = module if self.owner is None else names.get(self.owner)
+        return module if module is not None and self.name in vars(module) else None
+
+
+class _ClassSkip(namedtuple("_ClassSkipFields", ("module", "owner", "name", "replacement"))):
+    """A copy skip for a name bound in a class, named by the class's module, the class, its name and the replacement."""
+
+    __slots__ = ()
+
+    @property
+    def key(self) -> str:
+        """The dotted place, the key of :data:`_original_names`."""
+        return f"{self.module}.{self.owner}.{self.name}"
+
+    def place(self) -> object:
+        """The class the name is bound in, or None while its module is still running its imports."""
+        module = sys.modules.get(self.module)
+        holder = None if module is None else vars(module).get(self.owner)
         return holder if holder is not None and self.name in vars(holder) else None
+
+
+#: One Hy function a copy skip stands in for (one closed sum: a name bound at module level or in a class).
+_CopySkip = _ModuleSkip | _ClassSkip
 
 
 def _skip_copies() -> _InstallState:
@@ -457,10 +474,20 @@ def expansion_result(obj: object, other: "Object") -> "Object":
     return _original_names["hy.macros.replace_hy_obj"](obj, other)  # pyright: ignore[reportCallIssue, reportUnknownVariableType]
 
 
-def _read_form(hy_models: _Hy, node: object, inner: bool) -> bool:
-    """Whether ``node.replace(form)`` inside the reader's ``fill_pos`` copies node into the same tree that :func:`_settle_read_form` leaves
-    in place (module docstring) -- walked once, building nothing. Inner sequence nodes must have all four positions (the copy keeps them;
-    the copy under an ``FComponent`` would not fill missing ones) and no field but those the copy carries over and the reader's own."""
+def _read_form(hy_models: _Hy, form: "Sequence") -> bool:
+    """Whether ``form.replace(form)`` inside the reader's ``fill_pos`` copies the form into the same tree that :func:`_settle_read_form`
+    leaves in place (module docstring) -- walked once, building nothing. The form carries no field but those the copy carries over, and
+    each child is read by :func:`_read_inner`."""
+    fields = hy_models.copied_fields.get(type(form))
+    if fields is None or not fields.issuperset(vars(form)) or id(form) in hy_models.seen:
+        return False
+    return all(_read_inner(hy_models, child) for child in form)
+
+
+def _read_inner(hy_models: _Hy, node: object) -> bool:
+    """Whether a node inside a read form is copied into the same node :func:`_settle_read_form` leaves: a leaf, or a sequence node with all
+    four positions (the copy keeps them; the copy under an ``FComponent`` would not fill missing ones), no field but those the copy carries
+    over and the reader's own, and children that are read the same way."""
     kind = type(node)
     if kind in hy_models.leaves:
         return True
@@ -468,17 +495,11 @@ def _read_form(hy_models: _Hy, node: object, inner: bool) -> bool:
     if fields is None:
         return False
     own = vars(node)
-    if inner:
-        if not _POSITION_FIELDS.issubset(own) or not all(name in fields or name == _READER_FIELD for name in own):
-            return False
-    elif not fields.issuperset(own):
+    if not _POSITION_FIELDS.issubset(own) or not all(name in fields or name == _READER_FIELD for name in own):
         return False
     if id(node) in hy_models.seen:
         return False
-    for child in node:  # pyright: ignore[reportGeneralTypeIssues] -- a walked type or FComponent is a Sequence (a tuple)
-        if not _read_form(hy_models, child, True):
-            return False
-    return True
+    return all(_read_inner(hy_models, child) for child in node)  # pyright: ignore[reportGeneralTypeIssues] -- a walked type or FComponent is a Sequence (a tuple)
 
 
 def _settle_read_form(hy_models: _Hy, node: "Sequence", form: "Object") -> None:
@@ -496,7 +517,7 @@ def form_positions(reader: object, model: "Object", start: tuple[int, int]) -> "
     """In place of ``hy.reader.hy_reader.HyReader.fill_pos`` (each form the reader has read): set the form's positions as Hy does and keep
     the form itself when the copy ``model.replace(model)`` would only rebuild it (:func:`_read_form`), else Hy's ``fill_pos``."""
     hy_models = _hy[0]
-    if type(model) in hy_models.read_forms and _read_form(hy_models, model, False):
+    if type(model) in hy_models.read_forms and _read_form(hy_models, model):  # pyright: ignore[reportArgumentType] -- a read_forms type is a Sequence
         model.start_line, model.start_column = start
         model.end_line, model.end_column = reader.pos  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType] -- a HyReader
         _settle_read_form(hy_models, model, model)  # pyright: ignore[reportArgumentType] -- a read_forms type is a Sequence
@@ -536,9 +557,9 @@ _SYMBOL_WAYS = {True: _reader_symbol, False: _checked_symbol}
 
 #: The Hy functions the copy skips stand in for (put by :func:`_skip_copies`, put back by :func:`uninstall`). ``__new__`` is bound as a
 #: staticmethod, as Hy's own is.
-_COPY_SKIPS = (
-    _CopySkip("hy.macros", None, "as_model", macro_argument),
-    _CopySkip("hy.macros", None, "replace_hy_obj", expansion_result),
-    _CopySkip("hy.reader.hy_reader", "HyReader", "fill_pos", form_positions),
-    _CopySkip("hy.models", "Symbol", "__new__", staticmethod(symbol_from_text)),
+_COPY_SKIPS: "tuple[_CopySkip, ...]" = (
+    _ModuleSkip("hy.macros", "as_model", macro_argument),
+    _ModuleSkip("hy.macros", "replace_hy_obj", expansion_result),
+    _ClassSkip("hy.reader.hy_reader", "HyReader", "fill_pos", form_positions),
+    _ClassSkip("hy.models", "Symbol", "__new__", staticmethod(symbol_from_text)),
 )

@@ -37,8 +37,6 @@ ROOT = Path(__file__).resolve().parents[3]
 LOCK_READER = ROOT / "scripts" / "semgrep_locked.py"
 DOEFF_HY_PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
 _T = TypeVar("_T")
-_FILL_POS = "hy.reader.hy_reader.HyReader.fill_pos"
-_SYMBOL_NEW = "hy.models.Symbol.__new__"
 POSITIONS = ("_start_line", "_end_line", "_start_column", "_end_column")
 
 
@@ -74,12 +72,17 @@ def _without_one_walk(build: Callable[[], _T]) -> _T:
 
 def _with_one_walk_only(build: Callable[[], _T]) -> _T:
     """build() with the one walk but Hy's own as_model and replace_hy_obj in hy.macros, Hy's own HyReader.fill_pos and Hy's own
-    Symbol.__new__ (main before the copies were skipped)."""
+    Symbol.__new__ (main before the copies were skipped) -- Hy's own functions are read where uninstall puts them back."""
+    tree_rebuild.uninstall()
+    assert _hys_own_fill_pos()
+    assert _hys_own_symbol_new()
+    fill_pos, symbol_new = vars(HyReader)["fill_pos"], vars(models.Symbol)["__new__"]
     try:
+        assert tree_rebuild.install()
         hy.macros.as_model = models.as_model
         hy.macros.replace_hy_obj = models.replace_hy_obj
-        HyReader.fill_pos = tree_rebuild._original_names[_FILL_POS]  # pyright: ignore[reportAttributeAccessIssue] -- Hy's own, held by the install
-        models.Symbol.__new__ = tree_rebuild._original_names[_SYMBOL_NEW]  # pyright: ignore[reportAttributeAccessIssue] -- Hy's own staticmethod
+        HyReader.fill_pos = fill_pos
+        models.Symbol.__new__ = symbol_new
         assert tree_rebuild.installed()
         assert not tree_rebuild.copies_skipped()
         return build()
@@ -783,16 +786,8 @@ def _symbol_answers(text: str) -> tuple[_SymbolAnswer, ...]:
     )
 
 
-@pytest.mark.parametrize("text", _SYMBOL_TEXTS)
-def test_a_symbol_from_text_answers_what_hys_own_answers(text: str) -> None:
-    """Legal and illegal texts, texts that read as numbers or dotted forms: the same type, text, fields and errors as Hy's own __new__."""
-    tree_rebuild._legal_symbol_texts.discard(text)
-    assert _symbol_answers(text) == _without_one_walk(lambda: _symbol_answers(text))
-    assert (text in tree_rebuild._legal_symbol_texts) == (_symbol_answer(lambda: models.Symbol(text)).kind == "Symbol")
-
-
-def test_a_legal_symbol_text_is_read_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    """100 Symbol(text) of one text read it once (Hy's own reads it every time); an illegal text is read every time."""
+def _identifier_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The texts the reader's as_identifier reads from here on (Hy's own Symbol.__new__ reads each text it checks with it)."""
     import hy.reader.hy_reader as hy_reader
 
     read: list[str] = []
@@ -803,14 +798,32 @@ def test_a_legal_symbol_text_is_read_once(monkeypatch: pytest.MonkeyPatch) -> No
         return as_identifier(ident, reader)  # pyright: ignore[reportArgumentType]
 
     monkeypatch.setattr(hy_reader, "as_identifier", counted)
-    tree_rebuild._legal_symbol_texts.discard("read-once")
+    return read
+
+
+@pytest.mark.parametrize("text", _SYMBOL_TEXTS)
+def test_a_symbol_from_text_answers_what_hys_own_answers(text: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Legal and illegal texts, texts that read as numbers or dotted forms: the same type, text, fields and errors as Hy's own __new__ --
+    and once built, a text is not read again exactly when it answers a plain Symbol."""
+    assert _symbol_answers(text) == _without_one_walk(lambda: _symbol_answers(text))
+    read = _identifier_reads(monkeypatch)
+    answer = _symbol_answer(lambda: models.Symbol(text))
+    assert (read.count(text) == 0) == (answer.kind == "Symbol")
+
+
+def test_a_legal_symbol_text_is_read_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """100 Symbol(text) of a text not built before read it once (Hy's own reads it every time); an illegal text is read every time."""
+    import uuid
+
+    read = _identifier_reads(monkeypatch)
+    text = f"read-once-{uuid.uuid4().hex}"
     for _ in range(100):
-        models.Symbol("read-once")
-    assert read.count("read-once") == 1
+        models.Symbol(text)
+    assert read.count(text) == 1
     for _ in range(3):
         with pytest.raises(ValueError, match="illegal"):
             models.Symbol("not legal")
     assert read.count("not legal") == 3
     read.clear()
-    _without_one_walk(lambda: [models.Symbol("read-once") for _ in range(5)])
-    assert read.count("read-once") == 5
+    _without_one_walk(lambda: [models.Symbol(text) for _ in range(5)])
+    assert read.count(text) == 5
