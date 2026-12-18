@@ -841,9 +841,12 @@ def test_a_table_holding_a_mutable_row_stays_tracked_and_its_cycle_is_collected(
     assert seen() is None
 
 
-# --- Enum members and rows past a tracked neighbour (SettleKind::Permanent and the full walk of untrack.rs) ---
+# --- Enum members, rows beside a mutable row, and the walk that stops at a tracked object (SettleKind::Permanent and the module header of
+# untrack.rs) ---
 # Failure case: an untrack that counts an Enum member as tracked keeps every row holding one, and every Table of such rows, tracked (red on the
-# first test); an untrack that stops at the first tracked referent leaves the atomic rows after a mutable one tracked (red on the second test).
+# first test); a table that settles its rows as one holder instead of one by one leaves the atomic rows after a mutable one tracked (red on the
+# second test); an untrack that walks past a referent that stays tracked untracks the atomic parts after it, and walks the whole holder again on
+# every later write (red on the third test — the screen's loop spent twice the CPU per step, 2026-12-18).
 
 
 class _Level(enum.Enum):
@@ -870,3 +873,11 @@ def test_atomic_rows_beside_a_mutable_row_are_untracked() -> None:
     assert gc.is_tracked(made.row("m"))
     assert not any(gc.is_tracked(made.row(f"k{i}")) for i in range(3))
     assert gc.is_tracked(made)
+
+
+def test_a_walk_stops_at_the_first_referent_that_stays_tracked() -> None:
+    later = tuple(_Atomic(f"p{i}", i) for i in range(3))
+    holder = ("h", _Mutable("m"), *later)
+    made = table_of((TableWrite(key="h", value=holder),))
+    assert gc.is_tracked(made.row("h"))
+    assert all(gc.is_tracked(part) for part in later)

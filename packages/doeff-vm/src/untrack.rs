@@ -14,6 +14,17 @@
 //! keeps even that from happening: only exact immutable kinds are untracked,
 //! and only after every referent is already untracked or is an Enum member
 //! (which lives as long as its class and never refers back to its holders).
+//!
+//! Walks stop at the first tracked object: `settle_visit` stops at the first
+//! referent of its owner that stays tracked, and `dict_holds_only_untracked` at
+//! the first entry that stays tracked. Such an object stays tracked on the next
+//! call too, and a row or Table holding one is settled again on every write and
+//! every Table built over it, so walking past it re-walks the whole subtree of
+//! every such row on each call. doeff 3dddbaa9 walked past it, and agora's
+//! screen spent twice the CPU per step of its loop (3.4 ms -> 7-12 ms, main
+//! thread 50% -> 75-88%) and kept clients waiting 8-20 s (2026-12-18). The rows
+//! a full walk could add (atomic referents after a mutable one) are not worth a
+//! cost paid again on every call.
 
 use std::os::raw::{c_int, c_void};
 
@@ -123,13 +134,13 @@ unsafe extern "C" fn settle_visit(op: *mut ffi::PyObject, arg: *mut c_void) -> c
         return 0;
     }
     // SAFETY: `op` is a referent the owner holds a strong reference to.
-    // Keeps walking after a referent that stays tracked, so the owner's other
-    // referents are still settled (they may be shared with rows that can be
-    // untracked).
-    if unsafe { !settle(op, walk.depth) } {
+    // Stops at the first referent that stays tracked (module header).
+    if unsafe { settle(op, walk.depth) } {
+        0
+    } else {
         walk.all_untracked = false;
+        1
     }
-    0
 }
 
 /// Untrack `op` (after its referents) when it is immutable and holds only
@@ -201,16 +212,15 @@ pub fn untrack_frozen(values: &Bound<'_, PyAny>) -> PyResult<usize> {
 /// immutable values first). Reads the dict under its critical section on the
 /// free-threaded build through pyo3's iterator.
 fn dict_holds_only_untracked(dict: &Bound<'_, pyo3::types::PyDict>) -> bool {
-    // Settles every entry even after one stays tracked, so the rows that can be
-    // untracked are untracked whatever the order of the dict.
-    let mut all_untracked = true;
+    // Stops at the first entry that stays tracked (module header).
     for (key, value) in dict.iter() {
         // SAFETY: `key` and `value` hold strong references and we hold the thread state.
-        let key_settled = unsafe { settle(key.as_ptr(), UNTRACK_DEPTH) };
-        let value_settled = unsafe { settle(value.as_ptr(), UNTRACK_DEPTH) };
-        all_untracked &= key_settled && value_settled;
+        let settled = unsafe { settle(key.as_ptr(), UNTRACK_DEPTH) && settle(value.as_ptr(), UNTRACK_DEPTH) };
+        if !settled {
+            return false;
+        }
     }
-    all_untracked
+    true
 }
 
 /// Untrack each sealed part whose contents are all untracked.
