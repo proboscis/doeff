@@ -12,7 +12,8 @@
 //! The worst a wrong call can do is leak (an untracked object inside a cycle is
 //! never seen by the collector); it cannot free a live object. The check below
 //! keeps even that from happening: only exact immutable kinds are untracked,
-//! and only after every referent is already untracked.
+//! and only after every referent is already untracked or is an Enum member
+//! (which lives as long as its class and never refers back to its holders).
 
 use std::os::raw::{c_int, c_void};
 
@@ -24,26 +25,40 @@ use pyo3::types::PyType;
 /// is depth 2; deeper nesting stays tracked).
 const UNTRACK_DEPTH: u32 = 6;
 
-/// Per-type answer of "instances of this type are immutable": exact tuple and
-/// frozenset, tuple subclasses without an instance dict (named tuples), and
-/// frozen dataclasses. Keyed by the type's address and holding a reference to
-/// the type so the address is never reused while cached.
-static IMMUTABLE_TYPES: std::sync::Mutex<
-    Option<std::collections::HashMap<usize, (Py<PyType>, bool)>>,
+/// What `settle` may do with an instance of a type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettleKind {
+    /// Immutable (exact tuple and frozenset, tuple subclasses without an
+    /// instance dict, frozen dataclasses): untracked once its referents are.
+    Immutable,
+    /// An Enum member: it lives as long as its class and never refers to the
+    /// rows that hold it, so a row holding one cannot be part of a cycle
+    /// through it. It counts as untracked for its holder and is itself left
+    /// tracked. Why: agora's screen rows held `Priority` members, which kept
+    /// 8k-15k rows and every Table holding them tracked (census 2026-12-18).
+    Permanent,
+    /// Anything else: stays tracked and keeps its holder tracked.
+    Other,
+}
+
+/// Per-type `SettleKind`, keyed by the type's address and holding a reference
+/// to the type so the address is never reused while cached.
+static SETTLE_KINDS: std::sync::Mutex<
+    Option<std::collections::HashMap<usize, (Py<PyType>, SettleKind)>>,
 > = std::sync::Mutex::new(None);
 
-/// Whether instances of `ty` are immutable, answered once per type and cached.
-fn type_is_immutable(ty: &Bound<'_, PyType>) -> bool {
+/// The `SettleKind` of instances of `ty`, answered once per type and cached.
+fn settle_kind(ty: &Bound<'_, PyType>) -> SettleKind {
     let key = ty.as_ptr() as usize;
-    if let Some(map) = IMMUTABLE_TYPES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+    if let Some(map) = SETTLE_KINDS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         if let Some((_, answer)) = map.get(&key) {
             return *answer;
         }
     }
     // Computed outside the lock: reading attributes may run Python code, and a
     // thread blocked on a Rust mutex would stall a stop-the-world collection.
-    let answer = immutable_kind(ty);
-    IMMUTABLE_TYPES
+    let answer = kind_of_type(ty);
+    SETTLE_KINDS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(std::collections::HashMap::new)
@@ -52,7 +67,28 @@ fn type_is_immutable(ty: &Bound<'_, PyType>) -> bool {
     answer
 }
 
-/// Computes the per-type answer behind `type_is_immutable` (no caching).
+/// Computes the per-type answer behind `settle_kind` (no caching).
+fn kind_of_type(ty: &Bound<'_, PyType>) -> SettleKind {
+    if is_enum_class(ty) {
+        return SettleKind::Permanent;
+    }
+    if immutable_kind(ty) {
+        SettleKind::Immutable
+    } else {
+        SettleKind::Other
+    }
+}
+
+/// Whether `ty` is an Enum class (its metaclass derives from `enum.EnumType`).
+fn is_enum_class(ty: &Bound<'_, PyType>) -> bool {
+    let py = ty.py();
+    py.import("enum")
+        .and_then(|module| module.getattr("EnumType"))
+        .and_then(|meta| ty.get_type().is_subclass(&meta))
+        .unwrap_or(false)
+}
+
+/// Whether instances of `ty` are immutable (the `SettleKind::Immutable` kinds).
 fn immutable_kind(ty: &Bound<'_, PyType>) -> bool {
     let raw = ty.as_type_ptr();
     // SAFETY: `raw` is a live type object owned by `ty`.
@@ -87,12 +123,13 @@ unsafe extern "C" fn settle_visit(op: *mut ffi::PyObject, arg: *mut c_void) -> c
         return 0;
     }
     // SAFETY: `op` is a referent the owner holds a strong reference to.
-    if unsafe { settle(op, walk.depth) } {
-        0
-    } else {
+    // Keeps walking after a referent that stays tracked, so the owner's other
+    // referents are still settled (they may be shared with rows that can be
+    // untracked).
+    if unsafe { !settle(op, walk.depth) } {
         walk.all_untracked = false;
-        1
     }
+    0
 }
 
 /// Untrack `op` (after its referents) when it is immutable and holds only
@@ -111,8 +148,10 @@ unsafe fn settle(op: *mut ffi::PyObject, depth: u32) -> bool {
         let py = Python::assume_attached();
         let ty_ptr = ffi::Py_TYPE(op);
         let ty = Bound::from_borrowed_ptr(py, ty_ptr.cast::<ffi::PyObject>()).cast_into_unchecked::<PyType>();
-        if !type_is_immutable(&ty) {
-            return false;
+        match settle_kind(&ty) {
+            SettleKind::Permanent => return true,
+            SettleKind::Other => return false,
+            SettleKind::Immutable => {}
         }
         let Some(traverse) = (*ty_ptr).tp_traverse else {
             return false;
@@ -162,14 +201,16 @@ pub fn untrack_frozen(values: &Bound<'_, PyAny>) -> PyResult<usize> {
 /// immutable values first). Reads the dict under its critical section on the
 /// free-threaded build through pyo3's iterator.
 fn dict_holds_only_untracked(dict: &Bound<'_, pyo3::types::PyDict>) -> bool {
+    // Settles every entry even after one stays tracked, so the rows that can be
+    // untracked are untracked whatever the order of the dict.
+    let mut all_untracked = true;
     for (key, value) in dict.iter() {
         // SAFETY: `key` and `value` hold strong references and we hold the thread state.
-        let settled = unsafe { settle(key.as_ptr(), UNTRACK_DEPTH) && settle(value.as_ptr(), UNTRACK_DEPTH) };
-        if !settled {
-            return false;
-        }
+        let key_settled = unsafe { settle(key.as_ptr(), UNTRACK_DEPTH) };
+        let value_settled = unsafe { settle(value.as_ptr(), UNTRACK_DEPTH) };
+        all_untracked &= key_settled && value_settled;
     }
-    true
+    all_untracked
 }
 
 /// Untrack each sealed part whose contents are all untracked.

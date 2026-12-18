@@ -3,6 +3,7 @@
 Failure case: with a table that rewrites its base in place (_InPlaceTable below), a reader holding an old table reads the new rows -- the same check turns red.
 """
 
+import enum
 import gc
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -838,3 +839,34 @@ def test_a_table_holding_a_mutable_row_stays_tracked_and_its_cycle_is_collected(
     del row, made
     gc.collect()
     assert seen() is None
+
+
+# --- Enum members and rows past a tracked neighbour (SettleKind::Permanent and the full walk of untrack.rs) ---
+# Failure case: an untrack that counts an Enum member as tracked keeps every row holding one, and every Table of such rows, tracked (red on the
+# first test); an untrack that stops at the first tracked referent leaves the atomic rows after a mutable one tracked (red on the second test).
+
+
+class _Level(enum.Enum):
+    LOW = "low"
+    HIGH = "high"
+
+
+@dataclass(frozen=True, slots=True)
+class _Ranked:
+    key: str
+    level: _Level
+
+
+def test_rows_holding_enum_members_and_their_tables_are_untracked() -> None:
+    made = table_of(tuple(TableWrite(key=f"k{i}", value=_Ranked(f"k{i}", _Level.HIGH)) for i in range(3)))
+    assert not gc.is_tracked(made.row("k0"))
+    assert _sealed(made) == []
+    assert gc.is_tracked(_Level.HIGH)
+
+
+def test_atomic_rows_beside_a_mutable_row_are_untracked() -> None:
+    made = table_of((TableWrite(key="m", value=_Mutable("m")),
+                     *(TableWrite(key=f"k{i}", value=_Nested(f"k{i}", (_Atomic(f"p{i}", i),))) for i in range(3))))
+    assert gc.is_tracked(made.row("m"))
+    assert not any(gc.is_tracked(made.row(f"k{i}")) for i in range(3))
+    assert gc.is_tracked(made)
