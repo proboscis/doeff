@@ -64,6 +64,13 @@ fn text_of(tree: &CommitTree<'_>, rel: &str) -> Result<String, String> {
 /// Why nothing was measured, as the one sentence the review is given.
 struct Unmeasured(String);
 
+impl Unmeasured {
+    /// The sentence.
+    fn reason(self) -> String {
+        self.0
+    }
+}
+
 /// The unmeasured reason for a tree git cannot read.
 fn unreadable(reason: String) -> Unmeasured {
     Unmeasured(format!("the tree of the rev cannot be read: {}", reason))
@@ -134,7 +141,7 @@ fn extract(args: &Args) -> Result<Extracted, Unmeasured> {
 
 /// The outcome the call writes: the list, or the one reason it is unmeasured.
 fn measure(args: &Args) -> Outcome {
-    extract(args).map_or_else(|Unmeasured(reason)| Outcome::Unmeasured(reason), Outcome::Extracted)
+    extract(args).map_or_else(|unmeasured| Outcome::Unmeasured(unmeasured.reason()), Outcome::Extracted)
 }
 
 /// The `inventory` subcommand (the words after it): one JSON line on stdout with exit 0 (the list, or the reason it is unmeasured). A misused call exits 2 with the reason on stderr,
