@@ -35,4 +35,9 @@ cache-keys = [
     { file = "src/**/*.rs" },
     { file = "doeff_job.pyi" },
     { file = "py.typed" },
+    # The Rust Hy reader of doeff-indexer is compiled into this module (the wheel store key must change with it).
+    { file = "../doeff-indexer/Cargo.toml" },
+    { file = "../doeff-indexer/Cargo.lock" },
+    { file = "../doeff-indexer/src/**/*.rs" },
+    { file = "../doeff-indexer/data/**/*.json" },
 ]

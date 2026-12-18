@@ -6,6 +6,7 @@
 
 pub mod context;
 pub mod fingerprint;
+pub mod hy_import;
 pub mod lease;
 pub mod notice;
 pub mod stop;
@@ -58,6 +59,7 @@ fn version() -> &'static str {
 #[pymodule(gil_used = false)]
 fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(hy_import::hy_import_forms, m)?)?;
     m.add_function(wrap_pyfunction!(job_spec::spec_hash, m)?)?;
     m.add_function(wrap_pyfunction!(job_spec::set_default_handover, m)?)?;
     m.add_function(wrap_pyfunction!(wire::spec_json, m)?)?;

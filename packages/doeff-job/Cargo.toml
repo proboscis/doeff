@@ -27,6 +27,8 @@ sha2 = "0.10"
 serde_json = "1"
 # The notice pipe (fstat, fcntl), the stop signal (sigaction, poll) of a job that is a Rust binary.
 libc = "0.2"
+# The Rust Hy reader (`hy_import_forms` reads a source's import and require forms with it): the library only, as doeff-linter takes it — doeff-indexer's own Python face is not part of this module.
+doeff-indexer = { path = "../doeff-indexer", default-features = false }
 
 [profile.release]
 opt-level = "s"
