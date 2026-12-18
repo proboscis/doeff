@@ -2,7 +2,8 @@
 //!   * without the flag the JSON is the flagged JSON less its `meso-*` findings, and no `meso-*` word is written;
 //!   * cutting `Doc` over `xml.rs` and a new `xml/scan.rs` (`use super::*;` and twelve `pub(super)` methods) gives `meso-split-impl` on both files and
 //!     `meso-use-super-glob` and `meso-depth-degraded` on `scan.rs`, read from the work tree and from a commit (`--head`);
-//!   * a change to a crate that already has that debt and does not deepen it gives no `meso-*` finding, and a test file's `use super::*;` is not one.
+//!   * a change to a crate that already has that debt and does not deepen it gives no `meso-*` finding, and a test file's `use super::*;` is not one;
+//!   * a table of `pub const`s of one type gaining a row is not `meso-depth-degraded`, while a module of thin `pub fn`s gaining one still is.
 
 use std::path::Path;
 use std::process::Command;
@@ -202,4 +203,37 @@ fn the_flag_is_refused_without_a_base() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("--include-meso needs --base"));
+}
+
+/// A module of `n` rows, each `row(i)`, under a module doc.
+fn rows(doc: &str, n: usize, row: impl Fn(usize) -> String) -> String {
+    format!("//! {}\n{}", doc, (0..n).map(row).collect::<String>())
+}
+
+/// The `meso-depth-degraded` findings of a change growing `pkg/src/table.rs` from `was` to `now`.
+fn depth_findings_of_growing(was: &str, now: &str) -> Vec<(String, String, String)> {
+    let lib = "//! The crate.\npub mod api;\npub mod table;\n";
+    let api = "//! The API shape.\npub struct JobApi {\n    pub name: &'static str,\n    pub path: &'static str,\n}\n";
+    let dir = repo_with(&[("pkg/src/lib.rs", lib), ("pkg/src/api.rs", api), ("pkg/src/table.rs", was)]);
+    let root = dir.path();
+    write(root, &[("pkg/src/table.rs", now)]);
+    let outcome = measure(root, &["--base", "main", "--include-meso", "--paths", "pkg/src/table.rs"]);
+    meso_findings(&outcome).into_iter().filter(|(_, kind, _)| kind == "meso-depth-degraded").collect()
+}
+
+#[test]
+fn a_table_of_consts_of_one_type_gaining_a_row_of_the_same_shape_is_not_a_shallower_boundary() {
+    let table = |n: usize| {
+        let row = |i: usize| format!("/// The API {i}.\npub const API_{i}: JobApi = JobApi {{ name: \"api{i}\", path: \"/api/{i}\" }};\n");
+        rows("The APIs of the service.\nuse crate::api::JobApi;", n, row)
+    };
+    assert_eq!(depth_findings_of_growing(&table(10), &table(11)), vec![]);
+}
+
+#[test]
+fn a_module_of_thin_pub_fns_gaining_one_more_is_still_a_shallower_boundary() {
+    let row = |i: usize| format!("pub fn path_{i}() -> String {{\n    format!(\"{{ROOT}}/{i}\")\n}}\n");
+    let module = |n: usize| rows("The paths of the service.\nconst ROOT: &str = \"/api\";", n, row);
+    let at = |kind: &str, entity: &str| ("pkg/src/table.rs".to_string(), kind.to_string(), entity.to_string());
+    assert_eq!(depth_findings_of_growing(&module(10), &module(11)), vec![at("meso-depth-degraded", "module:pkg/src/table.rs")]);
 }

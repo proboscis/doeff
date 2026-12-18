@@ -3,14 +3,16 @@
 //! - `meso-split-impl` (on `type:<name>`): a type whose inherent `impl` blocks are in two or more files, in a file the base did not have them in;
 //! - `meso-use-super-glob` (on `module:<path>`): a changed file holding `use super::*;` outside its inline modules, which it did not at the base;
 //! - `meso-depth-degraded` (on `module:<path>`): a changed module exposing `MIN_EXPOSED` definitions or more whose effective depth is under `SHALLOW_DEPTH`,
-//!   and lower than at the base (or the module is new) — a small module, or a shallow one the change did not make shallower, is not a finding.
+//!   and lower than at the base (or the module is new) — a small module, or a shallow one the change did not make shallower, is not a finding; nor is a
+//!   declaration table, a module whose every exposed definition is a value (`const` or `static` — doeff-linter's `EntityKind::Value`): the depth measures
+//!   a boundary hiding behaviour, and a table of values hides none, so each row it gains would lower its depth by construction.
 //!
 //! A crate is the `.rs` files under the first `src/` of a changed `.rs` path; test files (`tests.rs`, `test.rs`, `*_tests.rs`, `*_test.rs`, under a `tests/`
 //! dir) are not read. The files the change does not name are read once, at the base, for both sides; a file no reader can parse is left out of its side.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use doeff_linter::project::entity_cohesion::{self, measure_meso, MesoCohesion};
+use doeff_linter::project::entity_cohesion::{self, measure_meso, EntityKind, MesoCohesion, ModuleIr};
 
 use super::{Change, Finding};
 use crate::git::{BaseTree, FileRead};
@@ -44,15 +46,26 @@ pub(super) fn new_findings(tree: &BaseTree, changes: &[Change]) -> Result<BTreeM
             before.extend(read(change.was.as_deref()));
             after.extend(read(change.now.as_deref()));
         }
-        for (rel, finding) in compare(&measure_meso(&before), &measure_meso(&after), &changed) {
+        let tables = declaration_tables(&after);
+        for (rel, finding) in compare(&measure_meso(&before), &measure_meso(&after), &changed, &tables) {
             out.entry(rel).or_default().push(finding);
         }
     }
     Ok(out)
 }
 
-/// The findings of `now` that `was` did not have, each with the changed path it is added to.
-fn compare(was: &MesoCohesion, now: &MesoCohesion, changed: &BTreeMap<&str, &Change>) -> Vec<(String, Finding)> {
+/// The modules whose every exposed definition is a value (`const`, `static`): tables of declarations, which expose no behaviour for a depth to hide.
+fn declaration_tables(modules: &[ModuleIr]) -> BTreeSet<String> {
+    let table = |m: &ModuleIr| {
+        let mut exposed = m.defs.iter().filter(|d| d.visibility.exposed()).peekable();
+        exposed.peek().is_some() && exposed.all(|d| d.kind == EntityKind::Value)
+    };
+    modules.iter().filter(|m| table(m)).map(|m| m.rel.clone()).collect()
+}
+
+/// The findings of `now` that `was` did not have, each with the changed path it is added to (`tables` = the declaration tables after the change, whose
+/// depth is not judged).
+fn compare(was: &MesoCohesion, now: &MesoCohesion, changed: &BTreeMap<&str, &Change>, tables: &BTreeSet<String>) -> Vec<(String, Finding)> {
     let mut out = Vec::new();
     for split in &now.split_impl_types {
         // Matched by the type's name alone, so a change moving the definition between the files of an old split is not a new one.
@@ -70,7 +83,9 @@ fn compare(was: &MesoCohesion, now: &MesoCohesion, changed: &BTreeMap<&str, &Cha
     for rel in now.use_super_glob_files.iter().filter(|f| changed.contains_key(f.as_str()) && !was.use_super_glob_files.contains(f)) {
         out.push((rel.clone(), Finding { entity: format!("module:{}", rel), kind: "meso-use-super-glob", detail: "use super::*;".to_string() }));
     }
-    let shallow = now.boundaries.iter().filter(|b| changed.contains_key(b.path.as_str()) && b.exposed_items >= MIN_EXPOSED && b.effective_depth < SHALLOW_DEPTH);
+    let shallow = now.boundaries.iter().filter(|b| {
+        changed.contains_key(b.path.as_str()) && !tables.contains(&b.path) && b.exposed_items >= MIN_EXPOSED && b.effective_depth < SHALLOW_DEPTH
+    });
     for b in shallow {
         let old = was.boundaries.iter().find(|o| o.path == b.path);
         if old.is_some_and(|o| o.effective_depth <= b.effective_depth) {
