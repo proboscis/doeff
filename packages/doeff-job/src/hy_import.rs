@@ -4,7 +4,7 @@
 //! `hy.read-many` just to learn the names it imports. The rules are those of that walk, one for one:
 //! - a form is an Expression whose first item is the symbol `import` or `require`; the walk goes on into every sequence, so a form nested in `when`, a quote, a tag or a
 //!   `#(…)` is found too (a form inside `#_` is not read, as in Hy);
-//! - a keyword item is skipped (its value after it is not: `(import a :as b)` names `a` and `b`, as the walk always did);
+//! - a keyword item is skipped together with the item after it (its value): `(import a :as b)` names `a` only, as the walk does — it steps over the keyword and the value;
 //! - a symbol item names a module: its leading dots are the dot count, the rest is the raw name;
 //! - an expression item `(. a b)` is a dotted module (`a.b` is read by Hy as `(. a b)`), `(. None b)` and `(.. None a b)` are relative ones whose dot count is the length of the
 //!   head symbol; a `[…]` list right after a module names what to take from it (its symbols).
@@ -98,9 +98,13 @@ fn walk(src: &str, form: &Form, found: &mut Vec<ImportForm>) {
 /// The items after `import` or `require`.
 fn collect(src: &str, items: &[&Form], found: &mut Vec<ImportForm>) {
     let mut current: Option<usize> = None;
-    for item in items {
+    let mut at = 0;
+    while at < items.len() {
+        let item = items[at];
+        at += 1;
         match &item.node {
-            Node::Keyword => {}
+            // The walk steps over the keyword and the item after it (the value of `:as`).
+            Node::Keyword => at += 1,
             Node::Symbol => {
                 let text = &src[item.span.start..item.span.end];
                 let name = text.trim_start_matches('.');
@@ -120,10 +124,10 @@ fn collect(src: &str, items: &[&Form], found: &mut Vec<ImportForm>) {
                 }
             }
             Node::Seq { delim: Delim::Bracket, items: taken } => {
-                if let Some(at) = current {
+                if let Some(owner) = current {
                     for part in visible(taken) {
                         if let Some(text) = symbol_text(src, part).filter(|text| is_symbol_in_hy(text)) {
-                            found[at].names.push(text.to_string());
+                            found[owner].names.push(text.to_string());
                         }
                     }
                 }
@@ -208,8 +212,10 @@ mod tests {
     }
 
     #[test]
-    fn a_keyword_is_skipped_but_the_name_after_it_is_a_name() {
-        assert_eq!(forms("(import a.b :as c)"), vec![form(0, "a.b", &[]), form(0, "c", &[])]);
+    fn a_keyword_is_skipped_with_the_value_after_it() {
+        assert_eq!(forms("(import a.b :as c)"), vec![form(0, "a.b", &[])]);
+        assert_eq!(forms("(import a :as c d)"), vec![form(0, "a", &[]), form(0, "d", &[])]);
+        assert_eq!(forms("(require m :readers [r] [x])"), vec![form(0, "m", &["x"])]);
     }
 
     #[test]

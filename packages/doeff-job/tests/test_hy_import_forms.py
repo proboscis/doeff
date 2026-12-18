@@ -21,10 +21,15 @@ HY_SUFFIXES = {".hy", ".hyk", ".hyp"}
 
 
 def import_rows(items: list) -> tuple[tuple[int, str, tuple[str, ...]], ...]:
-    """The rows of one `import` or `require` form's items (the keyword skipped, a module opening a row, a list after it filling the row's taken names)."""
+    """The rows of one `import` or `require` form's items (a keyword skipped together with its value, a module opening a row, a list after it filling the row's taken names)."""
     rows: tuple[tuple[int, str, tuple[str, ...]], ...] = ()
+    skip = False
     for item in items:
+        if skip:
+            skip = False
+            continue
         if isinstance(item, hy.models.Keyword):
+            skip = True
             continue
         if isinstance(item, hy.models.Symbol):
             name = str(item)
@@ -123,6 +128,7 @@ EXAMPLES = {
     "a quoted form": "'(import q)\n`(import ~x)",
     "a form in an f-string": 'f"{(import fz)}"',
     "a star": "(import a *)",
+    "a keyword and its value": "(import a :as b c)\n(require m :readers [r] [x])",
 }
 
 
