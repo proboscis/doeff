@@ -24,10 +24,8 @@ from doeff_effect_analyzer import (
     AnalyzeProgram,
     CheckCoverage,
     Coverage,
-    ExactDeclaration,
     FoldCarried,
     ProgramEffects,
-    SuppliedDeclaration,
     effect_analysis,
 )
 from doeff_effect_analyzer import _effects as effects
@@ -221,25 +219,6 @@ def test_a_kept_coverage_answer_is_read_again_while_the_program_is_the_same(
     answered(CheckCoverage(functools.partial(jobs.job)), result_cache=True)
     answered(CheckCoverage(functools.partial(jobs.job)), result_cache=True)
     assert reads.call_count == 4  # a partial has no name to key it on
-
-
-def test_the_kind_of_match_of_a_declaration_is_part_of_the_cache_identity() -> None:
-    """A ``SuppliedDeclaration`` (a part of the name) and an ``ExactDeclaration`` (the whole name)
-    with the same text, effects and handles read a handler differently, so an answer kept for one
-    must not answer the other."""
-    handles, performs = (Try,), (Try,)
-
-    def identity(*supplied: SuppliedDeclaration | ExactDeclaration) -> tuple[str, ...] | None:
-        target = doeff_effect_analyzer.effect_analysis
-        return effects._identity(target, {}, FoldCarried(), supplied, "digest")
-
-    part = identity(SuppliedDeclaration("handler(", handles, performs))
-    exact = identity(ExactDeclaration("handler(", handles, performs))
-    assert part is not None and exact is not None
-    assert part != exact
-    # The same declaration is the same identity, and a different text is a different one.
-    assert exact == identity(ExactDeclaration("handler(", handles, performs))
-    assert exact != identity(ExactDeclaration("other(", handles, performs))
 
 
 def test_a_changed_program_is_analyzed_again(

@@ -18,8 +18,11 @@ foundation" check (#833, foundation_check.hy), whose fixture had to fall back to
 """
 
 import importlib
+from pathlib import Path
+from unittest import mock
 
 import pytest
+from doeff_effect_analyzer import CheckCoverage, effect_analysis
 from doeff_effect_analyzer._cli import main
 from doeff_effect_analyzer._handler_effects import (
     Basis,
@@ -29,7 +32,11 @@ from doeff_effect_analyzer._handler_effects import (
     check_coverage,
     residual,
 )
-from doeff_effect_analyzer._program_effects import ExactDeclaration, SuppliedDeclaration, analyze_program
+from doeff_effect_analyzer._program_effects import (
+    ExactDeclaration,
+    SuppliedDeclaration,
+    analyze_program,
+)
 
 pytest.importorskip("hy")
 pytest.importorskip("doeff_hy")
@@ -744,6 +751,43 @@ def test_an_exact_declaration_reads_only_the_handler_of_that_name(pkg: str) -> N
         unread = check_coverage(report, env, supplied=partial)
         assert unread.unknown_handlers == (handler_name,), text
         assert _types(gap.effect for gap in unread.gaps) == {"Nap"}, text
+
+
+def test_a_kept_answer_for_one_kind_of_declaration_does_not_answer_the_other(
+    pkg: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The same text as a part of the name (``SuppliedDeclaration``) declares the unreadable
+    # table_handler(); as the whole name (``ExactDeclaration``) it declares nothing.  An answer
+    # kept in the result cache for one must not be given for the other.
+    from doeff import run
+
+    monkeypatch.setenv("DOEFF_EFFECT_ANALYZER_CACHE", str(tmp_path / "cache"))
+    monkeypatch.delenv("DOEFF_EFFECT_ANALYZER_RESULT_CACHE", raising=False)
+    effects = importlib.import_module(f"{pkg}.effects")
+    target = f"{pkg}.programs:unreadable_scoped"
+    handles, performs = (effects.Nap,), (effects.Ping,)
+
+    def checked(declaration: SuppliedDeclaration | ExactDeclaration):
+        asked = CheckCoverage(target, supplied=(declaration,))
+        return run(effect_analysis(result_cache=True)(asked))
+
+    reads = mock.Mock(wraps=analyze_program)
+    monkeypatch.setattr("doeff_effect_analyzer._effects.analyze_program", reads)
+
+    part = SuppliedDeclaration("table_handler", handles, performs)
+    exact = ExactDeclaration("table_handler", handles, performs)
+    declared = checked(part)
+    assert declared.unknown_handlers == ()
+    assert checked(part) == declared
+    assert reads.call_count == 1  # the second answer was kept
+    # Counter-example: the same text as a whole name must read the Program again and leave the
+    # handler unknown, not answer from what was kept for the part.
+    undeclared = checked(exact)
+    assert reads.call_count == 2
+    assert undeclared.unknown_handlers == ("table_handler()",)
+    assert undeclared != declared
+    assert checked(exact) == undeclared
+    assert reads.call_count == 2
 
 
 def test_a_declaration_that_disagrees_with_the_clauses_is_reported(pkg: str) -> None:
