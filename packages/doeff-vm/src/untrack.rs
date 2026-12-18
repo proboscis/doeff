@@ -160,27 +160,24 @@ fn dict_holds_only_untracked(dict: &Bound<'_, pyo3::types::PyDict>) -> bool {
     true
 }
 
-/// Untrack the sealed `parts` of `owner`, then `owner` itself, when nothing
-/// reachable through them is tracked. Answers whether every part (and `owner`,
-/// unless it is None) is untracked afterwards.
+/// Untrack each sealed part whose contents are all untracked, and answer
+/// whether every part is untracked afterwards.
 ///
 /// A part that is an exact dict is untracked when its keys and values are all
 /// untracked (immutable values are settled first, as in `untrack_frozen`); any
 /// other part is settled as in `untrack_frozen`.
 ///
-/// The caller promises two things the collector cannot check: (1) no part is
-/// ever modified after this call (CPython 3.14 no longer re-tracks a dict when
-/// a tracked value is stored into it), and (2) `owner`'s referents other than
-/// `parts` can never reach `owner` again. Breaking either can only leak a cycle
-/// (an untracked object inside a cycle is never seen by the collector); it
-/// cannot free a live object.
+/// The caller promises that no part is ever modified after this call (CPython
+/// 3.14 no longer re-tracks a dict when a tracked value is stored into it).
+/// Breaking it can only leak a cycle (an untracked object inside a cycle is
+/// never seen by the collector); it cannot free a live object.
 ///
-/// Why: doeff-hy's Table is immutable, but neither a dict nor a slotted class
-/// is one of the immutable kinds `untrack_frozen` recognises, so every Table and
-/// its row dicts stayed tracked: agora's screen still held 525k tracked objects
-/// (Table 156k, dict 258k) after its rows were untracked, and a full
-/// collection stopped every thread for 1.26-1.61 s (2026-12-18).
-pub fn untrack_sealed(owner: &Bound<'_, PyAny>, parts: &Bound<'_, PyAny>) -> PyResult<bool> {
+/// Why: doeff-hy's Table is immutable, but a dict is not one of the immutable
+/// kinds `untrack_frozen` recognises, so every Table's row dicts stayed
+/// tracked: agora's screen still held 525k tracked objects (Table 156k, dict
+/// 258k) after its rows were untracked, and a full collection stopped every
+/// thread for 1.26-1.61 s (2026-12-18).
+pub fn untrack_sealed_parts(parts: &Bound<'_, PyAny>) -> PyResult<bool> {
     let mut all_untracked = true;
     for part in parts.try_iter()? {
         let part = part?;
@@ -203,14 +200,21 @@ pub fn untrack_sealed(owner: &Bound<'_, PyAny>, parts: &Bound<'_, PyAny>) -> PyR
         };
         all_untracked &= untracked;
     }
-    if !all_untracked || owner.is_none() {
-        return Ok(all_untracked);
-    }
+    Ok(all_untracked)
+}
+
+/// Untrack `owner` itself (a slotted object such as doeff-hy's Table, which
+/// `untrack_frozen` does not recognise as immutable).
+///
+/// The caller promises that every referent of `owner` that could ever reach
+/// `owner` again is already untracked (for a Table: its row dicts, answered by
+/// `untrack_sealed_parts`), so no cycle passes through `owner`. Breaking it can
+/// only leak a cycle; it cannot free a live object.
+pub fn untrack_owner(owner: &Bound<'_, PyAny>) {
     // SAFETY: `owner` holds a strong reference and we hold the thread state.
     unsafe {
         if ffi::PyObject_GC_IsTracked(owner.as_ptr()) != 0 {
             ffi::PyObject_GC_UnTrack(owner.as_ptr().cast::<c_void>());
         }
     }
-    Ok(true)
 }

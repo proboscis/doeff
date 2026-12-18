@@ -35,7 +35,7 @@
 ;;;
 ;;; Tables out of the cycle collector: a Table is immutable, but a dict and a slotted class are not kinds gc-untrack-frozen recognises, so after the rows
 ;;; were untracked the screen still held 525k tracked objects (Table 156k, dict 258k) and a full collection stopped every thread for 1.26-1.61 s
-;;; (2026-12-18). Every Table, once its slots are set (__init__ and _base-only-table), goes through gc-untrack-sealed (doeff-vm): its base, delta, and
+;;; (2026-12-18). Every Table, once its slots are set (__init__ and _base-only-table), goes through _seal (gc-untrack-sealed-parts and gc-untrack-owner of doeff-vm): its base, delta, and
 ;;; removed keys are untracked when they hold only untracked rows, and then the Table itself. The dicts are never modified after the Table is built
 ;;; (this module copies before writing), and the Table's other referents (the lineage: a dict of key tuples and a Lock) never reach a Table, so no cycle
 ;;; can pass through an untracked Table. The flat copy (_flat-rows) goes through the same call. A Table holding a mutable row stays tracked; a frozen row
@@ -64,6 +64,12 @@
 (setv _LINE-BIRTH (Lock))
 
 (setv TABLE-MAPPING-EQ-REFUSAL "Do not compare a Table with a dict / Mapping using ==; it silently turns into false. To compare, convert to a dict such as (dict (zip (.keys t) (.rows t))) first (card E0)")
+
+
+(defn #^ None _seal [#^ object table #^ tuple parts]
+  "Takes a Table whose slots are all set out of the cycle collector (header \"Tables out of the cycle collector\"): the parts first, and the Table only when every part is out."
+  (when (native.gc-untrack-sealed-parts parts)
+    (native.gc-untrack-owner table)))
 
 
 (defclass [(dataclass :frozen True)] TableWrite [(get Generic V)]
@@ -110,7 +116,7 @@
     (object.__setattr__ self "_size" (+ (- (len base) (len (& removed (.keys base))))
                                         (- (len delta) (len (& (.keys delta) (.keys base))))))
     ;; Out of the cycle collector (header "Tables out of the cycle collector").
-    (native.gc-untrack-sealed self #(self._base self._delta self._removed))
+    (_seal self #(self._base self._delta self._removed))
     None)
 
   (defn #^ (get dict #(str V)) _flat-rows [self]
@@ -124,7 +130,7 @@
       (setv flat (dict flat)))
     (for [key self._removed]
       (.pop flat key None))
-    (native.gc-untrack-sealed None #(flat))
+    (native.gc-untrack-sealed-parts #(flat))
     (object.__setattr__ self "_flat" flat)
     flat)
 
@@ -251,7 +257,7 @@
   (object.__setattr__ table "_flat" None)
   (object.__setattr__ table "_line" None)
   (object.__setattr__ table "_at" 0)
-  (native.gc-untrack-sealed table #(base _NO-DELTA _NO-REMOVED))
+  (_seal table #(base _NO-DELTA _NO-REMOVED))
   table)
 
 

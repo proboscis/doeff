@@ -152,13 +152,19 @@ fn doeff_vm(m: &Bound<'_, PyModule>) -> PyResult<()> {
         untrack::untrack_frozen(values)
     }
 
-    /// Untrack the sealed `parts` of `owner` (dicts holding only untracked keys and
-    /// values, and immutable values), then `owner`, when nothing reachable through
-    /// them is tracked; answer whether all are untracked (see `untrack::untrack_sealed`
-    /// for the promise the caller makes). `owner` may be None.
+    /// Untrack each sealed part (dicts holding only untracked keys and values, and
+    /// immutable values) and answer whether all are untracked (see
+    /// `untrack::untrack_sealed_parts` for the promise the caller makes).
     #[pyfn(m)]
-    fn gc_untrack_sealed(owner: &Bound<'_, PyAny>, parts: &Bound<'_, PyAny>) -> PyResult<bool> {
-        untrack::untrack_sealed(owner, parts)
+    fn gc_untrack_sealed_parts(parts: &Bound<'_, PyAny>) -> PyResult<bool> {
+        untrack::untrack_sealed_parts(parts)
+    }
+
+    /// Untrack `owner` itself (see `untrack::untrack_owner` for the promise the
+    /// caller makes).
+    #[pyfn(m)]
+    fn gc_untrack_owner(owner: &Bound<'_, PyAny>) {
+        untrack::untrack_owner(owner)
     }
 
     Ok(())
