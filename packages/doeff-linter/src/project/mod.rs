@@ -1605,6 +1605,35 @@ fn classify_layer_file(rel: &str, layers: &LayerSettings) -> Option<(ModuleSite,
     best.map(|(_, site)| (site, language))
 }
 
+/// The layer settings of the declaration `arch` alone (its layers and roles, with the root its `:role` tags are inferred under) — the same reading the
+/// layer rules get from config.rs when the declaration is the only source of the layers, for a reader that has the declaration and not the settings.
+pub fn declared_layers(arch: &architecture::Architecture) -> Result<LayerSettings, Vec<String>> {
+    let (layer_section, role_section) = (arch.layers_section(), arch.roles_section());
+    let sections = settings::ProjectSections {
+        layers: Some(&layer_section),
+        tags: None,
+        roles: Some(&role_section),
+        environment_names: None,
+        raw_side_effects: None,
+        laws: &[],
+        registry: None,
+        services: None,
+        definitions: None,
+        program_sleep: None,
+        bare_calls: None,
+        test_sleep: None,
+    };
+    let mut settings = ProjectSettings::validate(&sections)?.layers.ok_or_else(|| vec!["the declaration has no layers".to_string()])?;
+    settings.infer_root = Some(layers::normalize_dir(&arch.root));
+    Ok(settings)
+}
+
+/// The layer the module `rel` with the text `source` is placed in — by its declared location, else by its `:role` tag under the root (the placement the
+/// layer rules judge with); None when it is in no layer.
+pub fn layer_of_module<'l>(rel: &str, source: &str, layers: &'l LayerSettings) -> Option<&'l layers::LayerSpec> {
+    classify_layer_file(rel, layers).or_else(|| infer_layer_site(rel, source, layers)).map(|(site, _)| &layers.layers[site.layer.0])
+}
+
 /// Infers the layer of a module outside the declared locations (under architecture.hy's root) from the :role tag. If one layer allows the role, that layer;
 /// if two or more, the layer with the same name in a path segment (a layer-first dir), if any. None if it cannot be inferred (it is not in the population of the layer rules).
 fn infer_layer_site(rel: &str, source: &str, layers: &LayerSettings) -> Option<(ModuleSite, Language)> {

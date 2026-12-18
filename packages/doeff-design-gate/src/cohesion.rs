@@ -22,6 +22,8 @@
 //! - `--include-base-rules <watched>` (with `--base`) adds `base_rules`: the types the base's shapes ledger holds in the dirs of the changed paths with
 //!   the fields the base's approvals let each grow, and the watched file `<watched>` at the base (src/cohesion/base_rules.rs). Without it the outcome is what
 //!   it was;
+//! - a changed module the base's declaration places in a `:types-only` layer has no `module-islands` finding: its k_mod* stays a fact of `after` and
+//!   `before` (src/cohesion/types_only.rs — v1.md 5.6 item 6, DOEFF221);
 //! - the outcome carries `measure_version` (`MEASURE_VERSION`), so a reader can refuse the facts of an older reading that lacks the fields above.
 //!
 //! The measures are facts: the exit code is 0 when they were written, 2 when the trees or the arguments cannot be read (a file one reader cannot parse is
@@ -43,6 +45,7 @@ use crate::moves::{moved_paths, Moved};
 mod base_rules;
 mod evidence;
 mod meso;
+mod types_only;
 
 const USAGE: &str =
     "usage: doeff-design-gate cohesion [--repo <dir>] (--files <path>… | --base <commit> [--index | --head <commit>] [--include-meso] [--include-evidence] [--include-base-rules <watched>] --paths <path>…)";
@@ -465,6 +468,7 @@ fn run(repo: PathBuf, mode: Mode) -> Result<ExitCode, String> {
             // The evidence names its module variable from the settings at the base and reads the tree after the change at a commit.
             let reading = Reading::of(evidence, &tree, &now)?;
             let mut modules: Vec<ChangedEntry> = changes.iter().map(|change| entry_of(change, &moved, &reading)).collect();
+            types_only::keep_types_only_islands_as_facts(&tree, &changes, &mut modules);
             let evidences: Vec<(&str, &Evidence)> = modules.iter().filter_map(|entry| entry.evidence.as_ref().map(|evidence| (entry.path.as_str(), evidence))).collect();
             let scope = reading.scope_of(&evidences)?.map(|(scope, stats)| {
                 eprintln!("doeff-design-gate cohesion scope: {}", stats.line());
