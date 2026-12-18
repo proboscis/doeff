@@ -515,7 +515,7 @@ def _reader_symbol(cls: type, text: str, *positional: bool, **named: bool) -> "O
 
 
 def _checked_symbol(cls: type, text: str, *positional: bool, **named: bool) -> "Object":
-    """A ``Symbol`` of a text Hy has found legal is made directly, and any other text goes to Hy's own ``__new__`` (module docstring)."""
+    """A ``Symbol`` for a text checked by Hy's own ``__new__`` the first time and made directly after (module docstring)."""
     symbol_type = _hy[0].symbol_type
     if cls is symbol_type and text in _legal_symbol_texts:
         return str.__new__(cls, text)  # pyright: ignore[reportArgumentType, reportReturnType] -- what Hy's __new__ builds (Object has no __new__)
