@@ -23,6 +23,9 @@
 //!
 //! `doeff-design-gate cohesion …` writes the EntityCohesionIR measures (k_fn, LCOM4 + TCC, k_mod / k_mod*, carrier branches, ResponsibilitySpec) of files or of
 //! the changed paths as one JSON object (src/cohesion.rs) — facts only, read from the source alone.
+//!
+//! `doeff-design-gate inventory --repo <dir> --rev <rev> --paths <path>…` writes the types, tables, and views that already stand in the tree of a commit as one JSON line
+//! (src/inventory.rs) — the material of the SRP design review; it reads the commit's tree only.
 #![forbid(unsafe_code)]
 
 mod base_tables;
@@ -31,6 +34,7 @@ mod cohesion;
 mod declaration;
 mod facts;
 mod git;
+mod inventory;
 mod judge;
 mod moves;
 mod timings;
@@ -305,6 +309,7 @@ fn judge_at(base: &git::BaseTree, args: Args, report: &Report, clock: &Clock) ->
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Subcommand {
     Cohesion,
+    Inventory,
     Gate,
 }
 
@@ -313,6 +318,7 @@ impl Subcommand {
     fn of(first: Option<&str>) -> Subcommand {
         match first {
             Some("cohesion") => Subcommand::Cohesion,
+            Some("inventory") => Subcommand::Inventory,
             Some(_) | None => Subcommand::Gate,
         }
     }
@@ -321,6 +327,7 @@ impl Subcommand {
     fn name(self) -> &'static str {
         match self {
             Subcommand::Cohesion => "cohesion",
+            Subcommand::Inventory => "inventory",
             Subcommand::Gate => "gate",
         }
     }
@@ -337,6 +344,7 @@ fn main() -> ExitCode {
 fn dispatch(subcommand: Subcommand, given: impl Iterator<Item = String>) -> ExitCode {
     match subcommand {
         Subcommand::Cohesion => cohesion::main(given.skip(1)),
+        Subcommand::Inventory => inventory::main(given.skip(1)),
         Subcommand::Gate => judge_paths(given),
     }
 }

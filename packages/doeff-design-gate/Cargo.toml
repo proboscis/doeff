@@ -21,6 +21,11 @@ serde_json = "1.0"
 regex = "1.10"
 # The needles of every moved module found in a line by one pass over it (the same crate `regex` finds literals with).
 aho-corasick = "1.1"
+# The Rust items of a file (`inventory`): the parser the linter reads Rust with, and its spans' lines (already in Cargo.lock via doeff-linter).
+syn = { version = "2", default-features = false, features = ["full", "parsing"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+# The SQL tokenizer `inventory` reads the views of RisingWave with (comments, strings, and dollar-quotes are tokens, not text to strip).
+sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 # One OpenTelemetry span around a whole call (src/call_span.rs): the API and the SDK. The exporter is the gate's own (stderr, one JSON line), since opentelemetry-stdout writes
 # readable text to stdout, which would mix with the answer of the call.
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
