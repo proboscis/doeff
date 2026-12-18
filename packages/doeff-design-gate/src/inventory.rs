@@ -12,6 +12,7 @@
 mod crates;
 mod items;
 mod limit;
+mod manifest_dirs;
 mod tables;
 mod views;
 mod wire;
@@ -20,7 +21,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::git::{BaseTree, CommitTree, FileRead};
-use crates::ManifestDirs;
+use manifest_dirs::ManifestDirs;
 use limit::{Collected, LIMIT};
 use wire::{Crate, Extracted, Outcome};
 
@@ -75,7 +76,7 @@ fn is_test_path(inside: &str) -> bool {
     inside.split('/').any(|part| part == "tests" || part == "__tests__") || name.starts_with("test_") || name == "tests.rs" || name.ends_with("_test.rs") || name.ends_with("_tests.rs")
 }
 
-/// How much Rust source a call has read: the bytes so far, and the files it did not read once the budget was reached.
+/// How much Rust source a call has read so far, against the budget it may read.
 struct SourceReading {
     budget: usize,
     bytes: usize,
@@ -83,6 +84,7 @@ struct SourceReading {
 }
 
 impl SourceReading {
+    /// A reading that has read nothing yet, with `budget` bytes it may read.
     fn new(budget: usize) -> SourceReading {
         SourceReading { budget, bytes: 0, unread: 0 }
     }

@@ -8,10 +8,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::manifest_dirs::ManifestDirs;
 use super::wire::Role;
-
-/// The file name of a manifest.
-const MANIFEST_NAME: &str = "Cargo.toml";
 
 /// One dependency a crate can reach inside the tree: a `workspace = true` one (its key) or a `path = …` one (the path it writes).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,23 +56,6 @@ impl Manifest {
             dependencies: dependencies_of(document.get("dependencies")),
             shared: shared_of(document.get("workspace").and_then(|workspace| workspace.get("dependencies"))),
         })
-    }
-}
-
-/// The dirs of a tree that hold a `Cargo.toml`, taken from the list of its files (no file is read).
-#[derive(Debug)]
-pub(super) struct ManifestDirs(BTreeSet<String>);
-
-impl ManifestDirs {
-    /// The dirs of the `Cargo.toml` files among `files` (the root is `""`).
-    pub(super) fn of(files: &[String]) -> ManifestDirs {
-        let named = files.iter().filter_map(|rel| rel.strip_suffix(MANIFEST_NAME)).filter(|head| head.is_empty() || head.ends_with('/'));
-        ManifestDirs(named.map(|head| head.trim_end_matches('/').to_string()).collect())
-    }
-
-    /// Whether the tree has no `Cargo.toml` at all.
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 }
 
@@ -125,10 +106,9 @@ fn stepped<'a>(mut parts: Vec<&'a str>, part: &'a str) -> Option<Vec<&'a str>> {
 impl Manifests {
     /// Reads the manifests of `dirs` that the tree has and that are not read yet (a text that is not TOML adds nothing).
     fn load<'a>(&mut self, dirs: impl IntoIterator<Item = &'a str>, listed: &ManifestDirs, read: &impl Fn(&str) -> Result<String, String>) -> Result<(), String> {
-        let wanted: BTreeSet<&str> = dirs.into_iter().filter(|dir| listed.0.contains(*dir) && !self.0.contains_key(*dir)).collect();
+        let wanted: BTreeSet<&str> = dirs.into_iter().filter(|dir| listed.contains(dir) && !self.0.contains_key(*dir)).collect();
         for dir in wanted {
-            let rel = if dir.is_empty() { MANIFEST_NAME.to_string() } else { format!("{}/{}", dir, MANIFEST_NAME) };
-            if let Some(manifest) = Manifest::parse(&read(&rel)?) {
+            if let Some(manifest) = Manifest::parse(&read(&ManifestDirs::path_in(dir))?) {
                 self.0.insert(dir.to_string(), manifest);
             }
         }
