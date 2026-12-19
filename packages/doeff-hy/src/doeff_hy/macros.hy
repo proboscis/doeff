@@ -865,6 +865,9 @@ defk {name}: :post type annotation cannot be an empty string.
 ;; The instance fields that hold a model's positions (`Object.replace` fills each one a node lacks).
 (setv _POSITION-NAMES (frozenset hy.models.Object.properties))
 
+;; The sequence types whose children _route-returns rewrites (other sequences — FString, FComponent — are kept as they are).
+(setv _ROUTED-CONTAINERS #(hy.models.Expression hy.models.List hy.models.Set hy.models.Dict hy.models.Tuple))
+
 (defn _position-source [form around]
   "The object whose positions fill what a node of `form`'s level lacks: `form`'s own positions and, for each one `form` lacks, `around`'s (the same source
    one level up, None at the top). Each enclosing level used to copy its whole subtree with `.replace form` (recursive), so a node without a position took
@@ -894,18 +897,24 @@ defk {name}: :post type annotation cannot be an empty string.
    `around` is the position source of the enclosing level (`_position-source`). A container is rebuilt once with `.replace :recursive False` — its children
    already carry their positions — so the body is walked once, not once per enclosing level; the positions are the ones the per-level
    recursive `.replace` gave."
+  ;; A leaf (most nodes of a body) is answered without another call when nothing is filled: at the top, or with all its positions.
+  (unless (isinstance form hy.models.Sequence)
+    (return (if (or (is around None)
+                    (and (isinstance form hy.models.Object) (.issubset _POSITION-NAMES (getattr form "__dict__" {}))))
+                form
+                (_filled form around))))
+  (setv head (when (and (isinstance form hy.models.Expression) form (isinstance (get form 0) hy.models.Symbol))
+               (str (get form 0))))
   (cond
-    (and (isinstance form hy.models.Expression) (> (len form) 0)
-         (isinstance (get form 0) hy.models.Symbol) (= (str (get form 0)) "return"))
+    (= head "return")
       (let [here (_position-source form around)]
         (.replace `(do ~(_exit-binding (if (> (len form) 1) (_route-returns (get form 1) exit-forms here) 'None) form)
                        ~@exit-forms
                        (return _contract_result))
                   here))
-    (and (isinstance form hy.models.Expression) (> (len form) 0)
-         (isinstance (get form 0) hy.models.Symbol) (in (str (get form 0)) _NESTED-EXIT-HEADS))
+    (in head _NESTED-EXIT-HEADS)
       (_filled form around)
-    (isinstance form (tuple [hy.models.Expression hy.models.List hy.models.Set hy.models.Dict hy.models.Tuple]))
+    (isinstance form _ROUTED-CONTAINERS)
       (let [here (_position-source form around)]
         (.replace ((type form) (lfor f form (_route-returns f exit-forms here))) here :recursive False))
     True (_filled form around)))
