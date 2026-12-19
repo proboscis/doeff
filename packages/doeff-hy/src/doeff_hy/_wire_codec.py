@@ -51,6 +51,10 @@ from doeff_hy._json_value import OpaqueJson as _OpaqueJson
 from doeff_hy._record_runtime import RECORD_PARAMS as _RECORD_PARAMS
 from doeff_hy._wire_malformed import Malformed as _Malformed
 from doeff_hy._wire_malformed import MalformedField as _MalformedField
+from doeff_hy_bytecode_guard._records import (
+    CODEC_ATTRIBUTE as _CODEC_ATTRIBUTE_NAME,
+    ROW_CODEC_ATTRIBUTE as _ROW_CODEC_ATTRIBUTE_NAME,
+)
 
 _T = TypeVar("_T")
 
@@ -1750,9 +1754,9 @@ _SCALARS: Final[dict[object, _Node]] = {
 _LOCK: Final = threading.RLock()
 #: defwire types being built (to find cycles -- rejects an indirect cycle A -> B -> A and a type that references itself). Touched only inside the lock.
 _BUILDING: Final[set[type]] = set()
-_CODEC_ATTRIBUTE: Final = "__doeff_codec__"
+_CODEC_ATTRIBUTE: Final = _CODEC_ATTRIBUTE_NAME
 #: Row decoder remembered on a table-row type (plain defrecord) (row_codec_of -- kept under a different name from the defwire decoder).
-_ROW_CODEC_ATTRIBUTE: Final = "__doeff_row_codec__"
+_ROW_CODEC_ATTRIBUTE: Final = _ROW_CODEC_ATTRIBUTE_NAME
 
 
 def _is_wire_type(annotation: object) -> bool:

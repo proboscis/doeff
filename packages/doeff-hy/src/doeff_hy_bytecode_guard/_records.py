@@ -83,6 +83,12 @@ RELEASED_BIND_PREFIX = GENERATED_NAME_PREFIX + "gensym_bound_"
 #: uses a stale expansion (when the key changes it is not silent: compile fails with a KeyError from the wrapped entry).
 LOCAL_MACRO_TABLE = "macros"
 
+#: Runtime codec cache attribute names attached lazily by doeff_hy._wire_codec on defwire types (codec_of) and table-row
+#: defrecord types (row_codec_of). Shared here so doeff_hy._wire_codec and _macro_use._CLASS_SKIP stay aligned without
+#: importing doeff_hy from doeff_hy_bytecode_guard.
+CODEC_ATTRIBUTE = "__doeff_codec__"
+ROW_CODEC_ATTRIBUTE = "__doeff_row_codec__"
+
 #: The header of a PEP 552 .pyc (4 bytes of magic, 4 bytes of flags, 8 bytes of mtime and size or source hash).
 PYC_HEADER_BYTES = 16
 FLAG_HASH_BASED = 0b01
