@@ -416,7 +416,8 @@ def _copy(hy_models: _Hy, node: "Sequence", other: "Object") -> "Sequence":
         [_child(hy_models, child, other) for child in node],
         **{name: getattr(node, name) for name in extra_names},
     )
-    return certified_trees.settle_copy(hy_models, new, node, other)
+    certified_trees.fill_missing(hy_models, new, node)
+    return certified_trees.fill_missing(hy_models, new, other)
 
 
 def _extra_names(kind: type) -> tuple[str, ...]:

@@ -20,18 +20,8 @@
 ;;; Then, from the top, children of a positioned expression that lack a position (synthesized leaves = the function name of `_guard-statement-value`,
 ;;; for example) get the parent's position. Models that already have a position (user expressions made by the reader)
 ;;; are left untouched.
-;;;
-;;; A subtree whose models all have a position is not walked (`_all-positioned?`): the table of
-;;; doeff_hy_bytecode_guard._certified_trees holds the subtrees already found so in this module's expansion
-;;; (the macro arguments and the copies of earlier expansions). Positions are only added, so such a subtree
-;;; has nothing to set, and both walks leave it as it is. Without the table's entry (or without the
-;;; tree-rebuild workaround in place) the subtree is walked as before.
 
 (import hy.models [Object Sequence])
-(import doeff-hy-bytecode-guard._certified-trees :as _certified)
-
-(defn #^ bool _all-positioned? [#^ Object model]
-  (_certified.all-positioned model))
 
 (defn #^ bool _positioned? [#^ Object model]
   (hasattr model "_start_line"))
@@ -46,14 +36,13 @@
   "Give the parent's position to children of a positioned expression that lack one (synthesized leaves, and synthesis containing no user expression).
    So that the function name in `(_guard-statement-value form ...)` and the `k` in `(yield (Resume k v))` carry
    the position of the user expression that wraps them, not the position of the macro call."
-  (when (not (_all-positioned? tree))
-    (for [child tree]
-      ;; A bare Python value that a macro splices in with `~(str name)` is not yet a model (Hy
-      ;; makes it one later), so it cannot take attributes. Attach only to models.
-      (when (and (isinstance child Object) (not (_positioned? child)))
-        (_copy-position child tree))
-      (when (isinstance child Sequence)
-        (_inherit-down child)))))
+  (for [child tree]
+    ;; A bare Python value that a macro splices in with `~(str name)` is not yet a model (Hy
+    ;; makes it one later), so it cannot take attributes. Attach only to models.
+    (when (and (isinstance child Object) (not (_positioned? child)))
+      (_copy-position child tree))
+    (when (isinstance child Sequence)
+      (_inherit-down child))))
 
 (defn #^ Object locate-synthesized [#^ Object tree]
   "Attach positions to a macro output and return it (rewritten in place).
@@ -76,7 +65,7 @@
 
    Synthesis can also sit inside a positioned user expression (children of an expression rebuilt by `_expand-bangs`),
    so always descend into children regardless of position, and attach a position to the node itself only when it has none."
-  (when (and (isinstance tree Sequence) (not (_all-positioned? tree)))
+  (when (isinstance tree Sequence)
     (for [child tree]
       (_locate-up child))
     (when (not (_positioned? tree))

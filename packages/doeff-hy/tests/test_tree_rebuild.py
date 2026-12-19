@@ -1066,63 +1066,6 @@ def test_only_models_does_not_walk_a_subtree_it_answered_again(monkeypatch: pyte
     assert not certified_trees._table  # pyright: ignore[reportPrivateUsage]
 
 
-def test_the_one_walk_copy_is_in_the_table_and_answers_without_a_walk(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The copy replace_hy_obj makes of a built expansion is in the table with its positions: the next macro's argument check and
-    _positions.hy's walks stop at it."""
-    from doeff_hy_bytecode_guard import _certified_trees as certified_trees
-    hy_models = tree_rebuild._hy[0]  # pyright: ignore[reportPrivateUsage]
-    certified_trees.clear()
-    copy = hy.macros.replace_hy_obj(_chain(15), _call())
-    assert certified_trees.all_positioned(copy)
-    counting = _CountingFields(hy_models.copied_fields)
-    monkeypatch.setattr(hy_models, "copied_fields", counting)
-    assert hy.macros.as_model(copy) is copy
-    assert len(counting.mut_asked) == 1
-    certified_trees.clear()
-
-
-def test_positions_does_not_walk_a_subtree_whose_models_all_have_a_position(monkeypatch: pytest.MonkeyPatch) -> None:
-    """locate-synthesized calls _locate-up and _inherit-down once on a positioned subtree in the table and on none of its nodes, and the
-    positions it leaves are those of the full walk (the same output built again with an empty table)."""
-    from doeff_hy import _positions as positions
-    from doeff_hy_bytecode_guard import _certified_trees as certified_trees
-    certified_trees.clear()
-
-    def output() -> models.Expression:
-        expression, symbol = models.Expression, models.Symbol
-        inner = expression([symbol("h"), _positioned(symbol("x"), 3)])
-        argument = expression([_positioned(symbol("f"), 2), _positioned(expression([symbol("g"), _positioned(inner, 3)]), 3),
-                               _positioned(models.List([models.Integer(1), models.Integer(2)]), 4)])
-        for node in _nodes(argument):
-            _positioned(node, 2) if "_start_line" not in vars(node) else None  # a read argument: every model has a position
-        return models.Expression([models.Symbol("do"), models.Expression([models.Symbol("print"), argument]), argument])
-
-    walked = output()
-    full = _read_shape(positions.locate_synthesized(walked))
-    tabled = output()
-    argument = tabled[2]
-    assert tree_rebuild._only_models(tree_rebuild._hy[0], argument)  # pyright: ignore[reportPrivateUsage]
-    assert certified_trees.all_positioned(argument)
-    inside = {id(node) for node in _nodes(argument)} - {id(argument)}
-    visited: list[int] = []
-    for name in ("_locate_up", "_inherit_down"):
-        walk = getattr(positions, name)
-
-        def counting(tree: object, walk: Callable[[object], object] = walk) -> object:
-            visited.extend([id(tree)])
-            return walk(tree)
-
-        monkeypatch.setattr(positions, name, counting)
-    assert _read_shape(positions.locate_synthesized(tabled)) == full
-    assert not inside.intersection(visited)
-    assert id(argument) in visited
-    certified_trees.clear()
-
-
-def _nodes(tree: object) -> list[object]:
-    return [tree, *(node for child in tree for node in _nodes(child))] if isinstance(tree, models.Sequence) else [tree]
-
-
 def test_the_table_is_empty_after_each_module_and_filled_during_its_expansion() -> None:
     """The table holds subtrees while a module expands (a macro sees entries) and is empty when the module's compile returns."""
     from doeff_hy_bytecode_guard import _atom_copy as atom_copy
@@ -1232,7 +1175,7 @@ def test_the_fixed_modules_compile_to_the_same_code_and_positions_in_every_fallb
 
 def test_the_shadow_check_finds_no_answer_of_the_table_that_differs_from_the_full_walk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """With DOEFF_HY_CERTIFIED_TREES_CHECK the table answers are compared with the full walk: the fixed modules hit the table of
-    _only_models, _positions.hy asks it, and no answer differs."""
+    _only_models, and no answer differs."""
     import json
 
     counts = tmp_path / "counts.jsonl"
@@ -1255,8 +1198,6 @@ def test_the_shadow_check_finds_no_answer_of_the_table_that_differs_from_the_ful
     total = {key: sum(row.get(key, 0) for row in rows) for key in {key for row in rows for key in row} - {"pid", "entries"}}
     print(f"shadow check counts: {total}")
     assert total.get("only_models.mismatch", 0) == 0
-    assert total.get("positions.mismatch", 0) == 0
     assert total.get("atom_copy.fallback", 0) == 0
     assert total.get("only_models.hit", 0) > 0
-    assert total.get("positions.hit", 0) + total.get("positions.miss", 0) > 0
     assert total.get("atom_copy.direct", 0) > 0
