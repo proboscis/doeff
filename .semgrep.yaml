@@ -1425,7 +1425,7 @@ rules:
           - pattern: $MODULE.$NAME
       - metavariable-regex:
           metavariable: $NAME
-          regex: ^_?(vm_live_counts|vm_work_counts|vm_scan_counts|vm_handler_step_counts|set_handler_step_counts|invariant_checks_enabled|set_invariant_checks|set_scheduler_step_budget_armed|set_scheduler_trace_installed)$
+          regex: ^_?(vm_live_counts|vm_work_counts|vm_scan_counts|vm_handler_step_counts|set_handler_step_counts|handler_step_counts_enabled|invariant_checks_enabled|set_invariant_checks|set_scheduler_step_budget_armed|set_scheduler_trace_installed)$
     paths:
       exclude:
         - /packages/doeff-core-effects/doeff_core_effects/_handlers.py

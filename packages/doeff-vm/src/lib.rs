@@ -58,6 +58,13 @@ fn set_handler_step_counts(on: bool) {
     doeff_vm_core::handler_steps::set_handler_step_counts(on);
 }
 
+/// True when the per-handler step counts are on in this process.
+#[pyfunction]
+#[pyo3(name = "_handler_step_counts_enabled")]
+fn handler_step_counts_enabled() -> bool {
+    doeff_vm_core::handler_steps::handler_step_counts_enabled()
+}
+
 /// Return the cumulative steps by handler as `[(handler, steps), ...]`.
 ///
 /// Only the steps taken while the counts were on are in it, and it never decreases.
@@ -132,6 +139,7 @@ fn doeff_vm(m: &Bound<'_, PyModule>) -> PyResult<()> {
     bind_internal(m, pyo3::wrap_pyfunction!(vm_scan_counts, m)?)?;
     bind_internal(m, pyo3::wrap_pyfunction!(set_handler_step_counts, m)?)?;
     bind_internal(m, pyo3::wrap_pyfunction!(vm_handler_step_counts, m)?)?;
+    bind_internal(m, pyo3::wrap_pyfunction!(handler_step_counts_enabled, m)?)?;
     bind_internal(m, pyo3::wrap_pyfunction!(invariant_checks_enabled, m)?)?;
     bind_internal(m, pyo3::wrap_pyfunction!(set_invariant_checks, m)?)?;
 

@@ -161,6 +161,9 @@ pub enum EvalReturnContinuation {
     /// lifetime to the dispatch that created it.
     ExpandReturn {
         handler_k_handle: Option<pyo3::Py<crate::continuation::PyK>>,
+        /// The handler of the dispatch, while the per-handler step counts are on — moved onto
+        /// the `Frame::Program` with the handle (see `crate::handler_steps`).
+        handler_label: Option<crate::handler_steps::HandlerDispatchLabel>,
     },
 }
 
@@ -206,6 +209,10 @@ pub enum Frame {
         /// This is a Python handle (Py<PyK>), NOT a continuation. The chain
         /// lives inside the PyK — move-only by construction (SPEC-VM-021).
         handler_k_handle: Option<pyo3::Py<crate::continuation::PyK>>,
+        /// The handler this frame is the body of, set at dispatch only while the per-handler
+        /// step counts are on: the steps above this frame count for that handler
+        /// (`VM::handler_step_label`). None for ordinary program frames.
+        handler_label: Option<crate::handler_steps::HandlerDispatchLabel>,
     },
     LexicalScope {
         bindings: HashMap<HashedPyKey, Value>,
@@ -229,6 +236,7 @@ impl Frame {
             stream,
             metadata,
             handler_k_handle: None,
+            handler_label: None,
         }
     }
 
@@ -236,11 +244,13 @@ impl Frame {
         stream: IRStreamRef,
         metadata: Option<CallMetadata>,
         handler_k_handle: Option<pyo3::Py<crate::continuation::PyK>>,
+        handler_label: Option<crate::handler_steps::HandlerDispatchLabel>,
     ) -> Self {
         Frame::Program {
             stream,
             metadata,
             handler_k_handle,
+            handler_label,
         }
     }
 

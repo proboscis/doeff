@@ -23,6 +23,10 @@ def _set_handler_step_counts(on: bool) -> None:
     doeff_core_effects._world_phases.count_steps_by_handler, which the step-budget plugin's --doeff-handler-steps flag turns on."""
     ...
 
+def _handler_step_counts_enabled() -> bool:
+    """Whether the per-handler step counts are on in this process (the world marks read the breakdown only then)."""
+    ...
+
 def _vm_handler_step_counts() -> list[tuple[str, int]]:
     """Accumulated steps by the handler whose body ran them (only steps taken while the counts were on; "(program)" = in no handler's body) -
     never decreases. The difference between two reads is the breakdown of the steps in between."""

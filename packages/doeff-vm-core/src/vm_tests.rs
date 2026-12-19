@@ -1367,6 +1367,7 @@ mod tests {
                     cont.as_ref(),
                     crate::frame::EvalReturnContinuation::ExpandReturn {
                         handler_k_handle: Some(_),
+                        ..
                     }
                 ),
                 _ => true,

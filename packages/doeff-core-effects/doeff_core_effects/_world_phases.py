@@ -22,7 +22,9 @@ WorldPhase = Literal["begun", "up", "stopping", "ended"]
 
 @dataclass(frozen=True)
 class PhaseMark:
-    """One world event and the doeff-vm step total of the process when it happened."""
+    """One world event with the process's doeff-vm step total and its steps by handler when it happened.
+
+    The steps by handler are read only while the VM counts them (``count_steps_by_handler``); empty otherwise."""
 
     phase: WorldPhase
     steps: int
@@ -35,9 +37,6 @@ class PhaseMark:
 # means a mark records nothing.
 _open_log: tuple[PhaseMark, ...] | None = None
 
-# Whether marks also read the steps by handler (switched with the VM's counts by count_steps_by_handler).
-_by_handler = False
-
 
 def _read_vm_steps() -> int:
     """The doeff-vm steps taken so far by the whole process (a running total)."""
@@ -48,15 +47,14 @@ def _read_vm_steps() -> int:
 
 
 def count_steps_by_handler(on: bool) -> None:
-    """Switch the per-handler step counting of the VM and of the world marks on or off.
+    """Switch the VM's per-handler step counts on or off.
 
-    While on, the VM counts every step by the handler whose body runs it, and each mark reads that breakdown.
+    While on, the VM counts every step by the handler whose body runs it, and each mark reads that breakdown (the marks read
+    the VM's switch itself, so there is one switch).
     """
     from doeff._vm import native
 
-    global _by_handler  # noqa: PLW0603 - one switch per process, like the VM's counts it switches
     native._set_handler_step_counts(on)
-    _by_handler = on
 
 
 def read_handler_steps() -> tuple[tuple[str, int], ...]:
@@ -81,9 +79,13 @@ def close_phase_log() -> tuple[PhaseMark, ...]:
 
 
 def mark_world_phase(phase: WorldPhase) -> None:
-    """Record that a world reached ``phase``, with the step total now (nothing when no log is open)."""
+    """Record that a world reached ``phase``, with the step total and the steps by handler now (nothing when no log is open).
+
+    The steps by handler are read only while the VM counts them (empty otherwise)."""
+    from doeff._vm import native
+
     global _open_log  # noqa: PLW0603 - one log per process, written by every world of the call
     if _open_log is not None:
         steps = _read_vm_steps()
-        handler_steps = read_handler_steps() if _by_handler else ()
+        handler_steps = read_handler_steps() if native._handler_step_counts_enabled() else ()
         _open_log = (*_open_log, PhaseMark(phase, steps, handler_steps))

@@ -267,6 +267,7 @@ impl VM {
             Frame::EvalReturn(cont) => {
                 if let EvalReturnContinuation::ExpandReturn {
                     handler_k_handle: Some(handle),
+                    ..
                 } = cont.as_ref()
                 {
                     self.scan_k_handle(
@@ -426,6 +427,7 @@ impl VM {
                         Frame::EvalReturn(cont) => match cont.as_ref() {
                             EvalReturnContinuation::ExpandReturn {
                                 handler_k_handle: Some(handle),
+                                ..
                             } => Some(handle),
                             _ => None,
                         },
@@ -576,6 +578,7 @@ mod tests {
             vm.segments.get_mut(root).unwrap().push_frame(Frame::EvalReturn(
                 Box::new(EvalReturnContinuation::ExpandReturn {
                     handler_k_handle: Some(py_k),
+                    handler_label: None,
                 }),
             ));
         });
@@ -610,6 +613,7 @@ mod tests {
             vm.segments.get_mut(root).unwrap().push_frame(Frame::EvalReturn(
                 Box::new(EvalReturnContinuation::ExpandReturn {
                     handler_k_handle: Some(py_k),
+                    handler_label: None,
                 }),
             ));
         });

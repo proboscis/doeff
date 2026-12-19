@@ -598,24 +598,18 @@ impl OwnedControlContinuation {
 #[pyclass(name = "K")]
 pub struct PyK {
     continuation: Option<OwnedControlContinuation>,
-    /// The handler this K was handed to, set at dispatch only while the per-handler step counts
-    /// are on (`handler_steps::set_handler_step_counts`): the handler-body frame holding this K
-    /// names the handler its steps are counted by. Kept after the continuation is taken.
-    pub(crate) dispatch_label: Option<crate::handler_steps::HandlerDispatchLabel>,
 }
 
 impl PyK {
     pub fn from_continuation(k: Continuation) -> Self {
         Self {
             continuation: Some(OwnedControlContinuation::Started(k)),
-            dispatch_label: None,
         }
     }
 
     pub fn from_pending(pending: PendingContinuation) -> Self {
         Self {
             continuation: Some(OwnedControlContinuation::Pending(pending)),
-            dispatch_label: None,
         }
     }
 

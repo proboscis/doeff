@@ -213,6 +213,7 @@ impl VM {
                 if let Some(Frame::EvalReturn(eval_return)) = popped {
                     if let EvalReturnContinuation::ExpandReturn {
                         handler_k_handle: Some(handle),
+                        ..
                     } = *eval_return
                     {
                         return self.recover_from_k_handle(handle, error, error_context);
@@ -233,7 +234,7 @@ impl VM {
 
             DoCtrl::Eval { expr } => continue_eval(*expr, error_context),
 
-            DoCtrl::Expand { expr } => self.eval_expand(*expr, None, error_context),
+            DoCtrl::Expand { expr } => self.eval_expand(*expr, None, None, error_context),
 
             DoCtrl::Apply { f, args } => self.eval_apply(*f, args, error_context),
 
@@ -429,18 +430,22 @@ impl VM {
         &mut self,
         expr: DoCtrl,
         handler_k_handle: Option<pyo3::Py<crate::continuation::PyK>>,
+        handler_label: Option<crate::handler_steps::HandlerDispatchLabel>,
         error_context: Option<Vec<Value>>,
     ) -> StepResult {
         match expr {
             DoCtrl::Pure { value } => {
-                self.push_stream_value(value, handler_k_handle, error_context)
+                self.push_stream_value(value, handler_k_handle, handler_label, error_context)
             }
             other => {
                 // Push ExpandReturn frame so we intercept the result
                 if let Some(seg_id) = self.current_segment {
                     if let Some(seg) = self.segments.get_mut(seg_id) {
                         seg.push_frame(Frame::EvalReturn(Box::new(
-                            EvalReturnContinuation::ExpandReturn { handler_k_handle },
+                            EvalReturnContinuation::ExpandReturn {
+                                handler_k_handle,
+                                handler_label,
+                            },
                         )));
                     }
                 }
@@ -458,13 +463,19 @@ impl VM {
         &mut self,
         value: Value,
         k_handle: Option<pyo3::Py<crate::continuation::PyK>>,
+        handler_label: Option<crate::handler_steps::HandlerDispatchLabel>,
         error_context: Option<Vec<Value>>,
     ) -> StepResult {
         match value {
             Value::Stream(stream) => {
                 if let Some(seg_id) = self.current_segment {
                     if let Some(seg) = self.segments.get_mut(seg_id) {
-                        seg.push_frame(Frame::program_with_k_handle(stream, None, k_handle));
+                        seg.push_frame(Frame::program_with_k_handle(
+                            stream,
+                            None,
+                            k_handle,
+                            handler_label,
+                        ));
                         return continue_send(Value::Unit, error_context);
                     }
                 }
@@ -589,9 +600,11 @@ impl VM {
             // dispatch that created it (#492).
             let label = crate::handler_steps::dispatch_label(result.handled_marker, &handler_callable);
             let (k_value, handle) = pyo3::Python::attach(|py| {
-                let mut labelled = crate::continuation::PyK::from_continuation(k);
-                labelled.dispatch_label = label;
-                let py_k = pyo3::Py::new(py, labelled).expect("failed to allocate PyK");
+                let py_k = pyo3::Py::new(
+                    py,
+                    crate::continuation::PyK::from_continuation(k),
+                )
+                .expect("failed to allocate PyK");
                 let handle = py_k.clone_ref(py);
                 (
                     Value::Opaque(crate::py_shared::PyShared::new(py_k.into_any())),
@@ -609,7 +622,7 @@ impl VM {
                     // Thread the handle through eval_expand so it lands on the
                     // ExpandReturn frame (or the Program frame for Pure) and
                     // is consumed on both the value and the raise path.
-                    self.eval_expand(*expr, Some(handle), error_context)
+                    self.eval_expand(*expr, Some(handle), label, error_context)
                 }
                 Ok(doctrl) => {
                     // Non-Expand result bypasses push_stream_value: drop the
@@ -852,9 +865,11 @@ impl VM {
             // Generator handler path — see eval_perform for rationale.
             let label = crate::handler_steps::dispatch_label(handled_marker, &handler_callable);
             let (k_value, handle) = pyo3::Python::attach(|py| {
-                let mut labelled = crate::continuation::PyK::from_continuation(k);
-                labelled.dispatch_label = label;
-                let py_k = pyo3::Py::new(py, labelled).expect("failed to allocate PyK");
+                let py_k = pyo3::Py::new(
+                    py,
+                    crate::continuation::PyK::from_continuation(k),
+                )
+                .expect("failed to allocate PyK");
                 let handle = py_k.clone_ref(py);
                 (
                     Value::Opaque(crate::py_shared::PyShared::new(py_k.into_any())),
@@ -867,7 +882,7 @@ impl VM {
 
             match outcome {
                 Ok(DoCtrl::Expand { expr }) => {
-                    self.eval_expand(*expr, Some(handle), error_context)
+                    self.eval_expand(*expr, Some(handle), label, error_context)
                 }
                 Ok(doctrl) => {
                     drop(handle);
@@ -1025,9 +1040,10 @@ impl VM {
                 }
             }
             EvalReturnContinuation::TailResumeReturn => continue_send(value, error_context),
-            EvalReturnContinuation::ExpandReturn { handler_k_handle } => {
-                self.push_stream_value(value, handler_k_handle, error_context)
-            }
+            EvalReturnContinuation::ExpandReturn {
+                handler_k_handle,
+                handler_label,
+            } => self.push_stream_value(value, handler_k_handle, handler_label, error_context),
             _ => {
                 // Other EvalReturn variants — TODO
                 continue_send(value, error_context)

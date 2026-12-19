@@ -30,6 +30,11 @@ pub fn set_handler_step_counts(on: bool) {
     HANDLER_STEPS_ON.store(on, Ordering::Relaxed);
 }
 
+/// Whether the per-handler step counts are on.
+pub fn handler_step_counts_enabled() -> bool {
+    HANDLER_STEPS_ON.load(Ordering::Relaxed)
+}
+
 /// The cumulative steps by handler, in no particular order.
 ///
 /// Only the steps taken while the counts were on are in it; it never decreases.
@@ -76,12 +81,12 @@ pub(crate) fn count_step(label_of: impl FnOnce() -> Option<Arc<str>>) {
 /// The marker of its prompt boundary tells its body from the continuation it resumed; the name
 /// is the count's label.
 #[derive(Debug, Clone)]
-pub(crate) struct HandlerDispatchLabel {
+pub struct HandlerDispatchLabel {
     pub(crate) marker: Marker,
     pub(crate) name: Arc<str>,
 }
 
-/// The label a generator handler's K carries while the per-handler step counts are on.
+/// The label a generator handler's body frame carries while the per-handler step counts are on.
 ///
 /// `None` while the counts are off: the dispatch then reads no name, so a run without the counts
 /// does the same work as before.
