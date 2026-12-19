@@ -306,10 +306,12 @@ class PhaseMarkRead(Protocol):
 
 
 class HandlerPhaseMarkRead(PhaseMarkRead, Protocol):
-    """Shape of one mark while the steps are also counted by handler (``PhaseMark.handler_steps`` — the running total by handler, read with ``steps``)."""
+    """Shape of one mark read with the steps by handler (``doeff_core_effects._world_phases.PhaseMark`` with its ``handler_steps``)."""
 
     @property
-    def handler_steps(self) -> tuple[tuple[str, int], ...]: ...
+    def handler_steps(self) -> tuple[tuple[str, int], ...]:
+        """The process's running total of steps by handler, read at the same time as ``steps``."""
+        ...
 
 
 # Steps by handler, most first ("(program)" = in no handler's body).
@@ -327,12 +329,20 @@ class HandlerStepCounting:
     read: Callable[[], HandlerStepsRead]
     close: Callable[[], tuple[HandlerPhaseMarkRead, ...]]
 
+    def tracking(self, log: "WorldPhaseLog") -> "HandlerWorldTracking":
+        """A call reads the world marks with the steps by handler."""
+        return HandlerWorldTracking(log, self)
+
 
 @dataclass(frozen=True)
 class NoHandlerStepCounting:
     """A run with --doeff-handler-steps that cannot count steps by handler, with the reason (printed as the summary's one line)."""
 
     reason: str
+
+    def tracking(self, log: "WorldPhaseLog") -> "PlainWorldTracking":
+        """A call reads the world marks with the step total only."""
+        return PlainWorldTracking(log)
 
 
 HandlerStepSource = HandlerStepCounting | NoHandlerStepCounting
@@ -346,12 +356,20 @@ class WorldPhaseLog:
     open: Callable[[], None]
     close: Callable[[], tuple[PhaseMarkRead, ...]]
 
+    def tracking(self, counting: HandlerStepSource) -> "CallWorldTracking":
+        """How a call reads the world marks: with the steps by handler when ``counting`` counts them, else with the step total."""
+        return counting.tracking(self)
+
 
 @dataclass(frozen=True)
 class NoWorldPhaseLog:
     """No phase-mark hook (with a reason — cannot import, or a version older than the hook). Steps are judged by all of the call (as before)."""
 
     reason: str
+
+    def tracking(self, counting: HandlerStepSource) -> "NoWorldTracking":  # noqa: ARG002 - same shape as WorldPhaseLog.tracking
+        """A call reads no world marks."""
+        return NoWorldTracking()
 
 
 PhaseLogSource = WorldPhaseLog | NoWorldPhaseLog
@@ -450,7 +468,9 @@ def segment_after(mark: WorldMark, segment: Segment) -> Segment:
 
 
 def mark_segments(marks: Sequence[WorldMark] | Sequence[HandlerWorldMark]) -> tuple[Segment, ...]:
-    """The span of each stretch between marks: i = 0 is from call start to the first mark; the last is from the last mark to call end."""
+    """The span of each stretch between marks, from call start to call end.
+
+    Entry 0 is from call start to the first mark, and the last entry is from the last mark to call end."""
     return tuple(itertools.accumulate(marks, lambda segment, mark: segment_after(mark, segment), initial="outside"))
 
 
@@ -520,8 +540,9 @@ class PlainWorldTracking:
 
     def open(self) -> "PlainWorldTracking":
         """Open the phase log for the call."""
-        self.log.open()
-        return self
+        log = self.log
+        log.open()
+        return PlainWorldTracking(log)
 
     def close(self) -> "ClosedPlainWorld":
         """Close the phase log and keep its marks."""
@@ -547,10 +568,10 @@ class HandlerWorldTracking:
     counting: HandlerStepCounting
 
     def open(self) -> "OpenHandlerWorld":
-        """Read the steps by handler at call start and open the phase log for the call."""
-        at_start = dict(self.counting.read())
-        self.log.open()
-        return OpenHandlerWorld(self.counting, at_start)
+        """Open the phase log for the call with the steps by handler at call start."""
+        log = self.log
+        log.open()
+        return OpenHandlerWorld(self.counting, dict(self.counting.read()), log)
 
 
 @dataclass(frozen=True)
@@ -559,9 +580,10 @@ class OpenHandlerWorld:
 
     counting: HandlerStepCounting
     at_start: Mapping[str, int]
+    log: WorldPhaseLog
 
     def close(self) -> "ClosedHandlerWorld":
-        """Close the phase log and read the steps by handler at call end."""
+        """The closed phase log's marks with the steps by handler at call end."""
         marks = tuple(
             HandlerWorldMark(mark.phase, mark.steps, dict(mark.handler_steps)) for mark in self.counting.close()
         )
@@ -570,7 +592,7 @@ class OpenHandlerWorld:
 
 @dataclass(frozen=True)
 class ClosedHandlerWorld:
-    """The marks of a call with the steps by handler at call start, at each mark, and at call end."""
+    """The marks of a call with the steps by handler read at call start, at each mark, and at call end."""
 
     marks: tuple[HandlerWorldMark, ...]
     at_start: Mapping[str, int]
@@ -582,17 +604,6 @@ class ClosedHandlerWorld:
 
 
 CallWorldTracking = NoWorldTracking | PlainWorldTracking | HandlerWorldTracking
-
-
-def call_world_tracking(phase_log: PhaseLogSource, counting: HandlerStepSource | None) -> CallWorldTracking:
-    """How a call reads its world marks: not at all, with the step total, or also with the steps by handler (once, at the boundary)."""
-    match phase_log, counting:
-        case NoWorldPhaseLog(), _:
-            return NoWorldTracking()
-        case WorldPhaseLog() as log, HandlerStepCounting() as handler_counting:
-            return HandlerWorldTracking(log, handler_counting)
-        case WorldPhaseLog() as log, _:
-            return PlainWorldTracking(log)
 
 
 def vm_build_line(build: VmBuild) -> str:
@@ -1548,9 +1559,10 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
-    """Remove the installed conversion counter, return the frame for Python call counting, and stop the VM's steps by handler.
+    """Undo for the session what ``pytest_configure`` installed.
 
-    The steps by handler are stopped only in a run with --doeff-handler-steps that counted them."""
+    It removes the conversion counter, returns the frame for Python call counting, and stops the VM's steps by handler in a run with
+    --doeff-handler-steps that counted them."""
     counter = config.stash.get(_COUNTER_KEY, None)
     if counter is not None:
         counter.uninstall()
@@ -1664,7 +1676,9 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, None, None]:
         else None
     )
     phase_log = budgets.phase_log if isinstance(source, WorkReader) else NoWorldPhaseLog("steps are not measured")
-    tracking = call_world_tracking(phase_log, item.config.stash.get(_HANDLER_STEPS_KEY, None))
+    tracking = phase_log.tracking(
+        item.config.stash.get(_HANDLER_STEPS_KEY, NoHandlerStepCounting(f"{HANDLER_STEPS_OPTION} is not given"))
+    )
     work_before = source.tally() if isinstance(source, WorkReader) else None
     compile_before = counter.tally()
     imports_before = counter.import_tally()

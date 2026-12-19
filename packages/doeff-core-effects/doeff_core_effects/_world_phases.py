@@ -15,6 +15,7 @@ plugin can say which handlers took a world's running steps. Turned off (the defa
 """
 
 from dataclasses import dataclass
+from types import ModuleType
 from typing import Literal
 
 WorldPhase = Literal["begun", "up", "stopping", "ended"]
@@ -38,11 +39,16 @@ class PhaseMark:
 _open_log: tuple[PhaseMark, ...] | None = None
 
 
-def _read_vm_steps() -> int:
-    """The doeff-vm steps taken so far by the whole process (a running total)."""
+def _vm() -> ModuleType:
+    """The doeff-vm extension whose counts and switches the marks read (imported on first use, not at module import)."""
     from doeff._vm import native
 
-    steps, _handler_calls = native._vm_work_counts()
+    return native
+
+
+def _read_vm_steps() -> int:
+    """The doeff-vm steps taken so far by the whole process (a running total)."""
+    steps, _handler_calls = _vm()._vm_work_counts()
     return steps
 
 
@@ -52,16 +58,12 @@ def count_steps_by_handler(on: bool) -> None:
     While on, the VM counts every step by the handler whose body runs it, and each mark reads that breakdown (the marks read
     the VM's switch itself, so there is one switch).
     """
-    from doeff._vm import native
-
-    native._set_handler_step_counts(on)
+    _vm()._set_handler_step_counts(on)
 
 
 def read_handler_steps() -> tuple[tuple[str, int], ...]:
     """The process's running total of steps by the handler whose body ran them (only steps taken while the counts were on)."""
-    from doeff._vm import native
-
-    return tuple(native._vm_handler_step_counts())
+    return tuple(_vm()._vm_handler_step_counts())
 
 
 def open_phase_log() -> None:
@@ -82,10 +84,8 @@ def mark_world_phase(phase: WorldPhase) -> None:
     """Record that a world reached ``phase``, with the step total and the steps by handler now (nothing when no log is open).
 
     The steps by handler are read only while the VM counts them (empty otherwise)."""
-    from doeff._vm import native
-
     global _open_log  # noqa: PLW0603 - one log per process, written by every world of the call
     if _open_log is not None:
         steps = _read_vm_steps()
-        handler_steps = read_handler_steps() if native._handler_step_counts_enabled() else ()
+        handler_steps = read_handler_steps() if _vm()._handler_step_counts_enabled() else ()
         _open_log = (*_open_log, PhaseMark(phase, steps, handler_steps))
