@@ -237,10 +237,24 @@ def _binding_in(parsed: "PythonModule | HyModule | None", name: str) -> Binding 
     match parsed:
         case None:
             return None
-        case PythonModule(body=body):
-            return _python_binding(body, name)
+        case PythonModule():
+            return _python_binding(_python_facts_of(parsed), name)
         case HyModule(forms=forms):
             return _hy_binding(forms, name)
+
+
+#: In-process memo of the per-module index (id of the parse result -> (parse result, index)); keyed by the same parse result object as :data:`_PARSED`.
+_FACTS: dict[int, tuple["PythonModule", "PythonFacts"]] = {}
+
+
+def _python_facts_of(parsed: "PythonModule") -> "PythonFacts":
+    """The index of a parsed Python module (built once per parse result)."""
+    remembered = _FACTS.get(id(parsed))
+    if remembered is not None and remembered[0] is parsed:
+        return remembered[1]
+    facts = _python_facts(parsed.body)
+    _FACTS[id(parsed)] = (parsed, facts)
+    return facts
 
 
 def _parsed(source: SourceFile, path: str) -> PythonModule | HyModule | None:
@@ -516,49 +530,128 @@ def _names_of(values: tuple[object, ...]) -> tuple[str, ...] | None:
 
 
 @dataclass(frozen=True)
-class StatementFacts:
-    """What one top-level statement says about one global (statements to include, names of definitions that may mutate in their body, imports that bind, whether it binds)."""
+class PythonFacts:
+    """Index of a module's top-level statements by global name, built by one walk per statement (answers every name at once instead of re-walking the body per name).
 
-    statement: Statement | None
-    mutator: str | None
-    imports: tuple[ImportedName, ...]
-    binds: bool
+    touched = indices (body order) of statements included for the name; mutators = names of definitions that may mutate the name in their body (body order);
+    imports = imports binding the name (body order, walk order); bound = names a statement binds (excluding imports). ``statements`` memoizes :func:`_python_statement` per index.
+    """
+
+    body: tuple[ast.stmt, ...]
+    touched: dict[str, tuple[int, ...]]
+    mutators: dict[str, tuple[str, ...]]
+    imports: dict[str, tuple[ImportedName, ...]]
+    bound: frozenset[str]
+    statements: dict[int, Statement]
 
 
-def _python_binding(body: tuple[ast.stmt, ...], name: str) -> Binding:
-    """Read the binding and mutation of global ``name`` from Python top-level statements."""
-    facts = tuple(_python_statement_facts(statement, name) for statement in body)
+def _python_binding(facts: PythonFacts, name: str) -> Binding:
+    """Read the binding and mutation of global ``name`` from the index of Python top-level statements."""
     return Binding(
-        statements=tuple(fact.statement for fact in facts if fact.statement is not None),
-        mutators=tuple(fact.mutator for fact in facts if fact.mutator is not None),
-        imports=tuple(imported for fact in facts for imported in fact.imports),
-        bound=any(fact.binds for fact in facts),
+        statements=tuple(_indexed_statement(facts, index) for index in facts.touched.get(name, ())),
+        mutators=facts.mutators.get(name, ()),
+        imports=facts.imports.get(name, ()),
+        bound=name in facts.bound,
         unresolved=False,
     )
 
 
-def _python_statement_facts(statement: ast.stmt, name: str) -> StatementFacts:
-    """Read one top-level statement: a definition is split into the parts evaluated at import time and the body; other statements are taken whole."""
-    match statement:
-        case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef():
-            named = statement.name == name
-            touched = named or any(_names(node, name) for node in _import_time_nodes(statement))
-            mutates = any(_mutates(node, name) for node in _call_time_nodes(statement))
-            return StatementFacts(
-                _python_statement(statement) if touched else None,
-                statement.name if mutates else None,
-                (),
-                named,
-            )
+def _indexed_statement(facts: PythonFacts, index: int) -> Statement:
+    """Canonical form of the statement at ``index`` (computed once per index)."""
+    remembered = facts.statements.get(index)
+    if remembered is None:
+        remembered = _python_statement(facts.body[index])
+        facts.statements[index] = remembered
+    return remembered
+
+
+def _python_facts(body: tuple[ast.stmt, ...]) -> PythonFacts:
+    """Build the index: a definition is split into the parts evaluated at import time and the body; other statements are taken whole."""
+    touched: dict[str, list[int]] = {}
+    mutators: dict[str, list[str]] = {}
+    imports: dict[str, list[ImportedName]] = {}
+    bound: set[str] = set()
+    for index, statement in enumerate(body):
+        match statement:
+            case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef():
+                names = {statement.name}
+                for node in _import_time_nodes(statement):
+                    names.update(_named(node))
+                for mutated in sorted(_mutated(_call_time_nodes(statement))):
+                    mutators.setdefault(mutated, []).append(statement.name)
+                bound.add(statement.name)
+            case _:
+                names = {named for node in ast.walk(statement) for named in _named(node)}
+                for node in _outside_functions(statement):
+                    for alias_name, imported in _imported_all(node):
+                        imports.setdefault(alias_name, []).append(imported)
+                    match node:
+                        case ast.Name(id=found, ctx=ast.Store() | ast.Del()):
+                            bound.add(found)
+                        case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef():
+                            bound.add(node.name)
+        for named in names:
+            touched.setdefault(named, []).append(index)
+    return PythonFacts(
+        body,
+        {key: tuple(value) for key, value in touched.items()},
+        {key: tuple(value) for key, value in mutators.items()},
+        {key: tuple(value) for key, value in imports.items()},
+        frozenset(bound),
+        {},
+    )
+
+
+def _named(node: ast.AST) -> tuple[str, ...]:
+    """Names the clause itself (not looking inside) touches (the names for which :func:`_names` is true)."""
+    match node:
+        case ast.Name(id=found):
+            return (found,)
+        case ast.Global(names=names) | ast.Nonlocal(names=names):
+            return tuple(names)
+        case ast.alias():
+            return (node.asname if node.asname is not None else node.name.partition(".")[0],)
         case _:
-            found = _imports_binding(statement, name)
-            touched = bool(found) or _mentions(statement, name)
-            return StatementFacts(
-                _python_statement(statement) if touched else None,
-                None,
-                found,
-                _binds(statement, name),
+            return ()
+
+
+def _imported_all(node: ast.AST) -> tuple[tuple[str, ImportedName], ...]:
+    """Every alias one import statement binds, with the bound name (``import a.b`` binds a, ``import a.b as n`` binds a.b)."""
+    match node:
+        case ast.Import(names=aliases) | ast.ImportFrom(names=aliases):
+            return tuple((_named(alias)[0], _imported_one(node, alias)) for alias in aliases)
+        case _:
+            return ()
+
+
+def _imported_one(node: ast.Import | ast.ImportFrom, alias: ast.alias) -> ImportedName:
+    """The import one alias of an import statement binds."""
+    match node:
+        case ast.ImportFrom(module=module, level=level):
+            return ImportedName(module or "", level, alias.name)
+        case _:
+            return ImportedName(
+                alias.name if alias.asname is not None else alias.name.partition(".")[0], 0, ""
             )
+
+
+def _mutated(roots: list[ast.AST]) -> set[str]:
+    """Names the body may mutate (the names for which :func:`_mutates` is true on some root); the parent table is built once per root (:func:`_stays` does not depend on the name)."""
+    found: set[str] = set()
+    for root in roots:
+        parents: dict[int, ast.AST] = {}
+        for parent in ast.walk(root):
+            for child in ast.iter_child_nodes(parent):
+                parents[id(child)] = parent
+        for inner in ast.walk(root):
+            match inner:
+                case ast.Global(names=names) | ast.Nonlocal(names=names):
+                    found.update(names)
+                case ast.Name(id=named) if named not in found and not (
+                    isinstance(inner.ctx, ast.Load) and _stays(inner, parents)
+                ):
+                    found.add(named)
+    return found
 
 
 def _python_statement(statement: ast.stmt) -> Statement:
@@ -568,74 +661,6 @@ def _python_statement(statement: ast.stmt) -> Statement:
         {node.attr for node in ast.walk(statement) if isinstance(node, ast.Attribute)}
     )
     return Statement(ast.dump(statement), tuple(loads), tuple(attributes))
-
-
-def _mentions(node: ast.AST, name: str) -> bool:
-    """Whether the clause (and its insides) touches the name (name read/write, ``global``, import binding)."""
-    return any(_names(inner, name) for inner in ast.walk(node))
-
-
-def _names(node: ast.AST, name: str) -> bool:
-    """Whether the clause itself (not looking inside) touches the name."""
-    match node:
-        case ast.Name(id=found):
-            return found == name
-        case ast.Global(names=names) | ast.Nonlocal(names=names):
-            return name in names
-        case ast.alias():
-            return _alias_binds(node, name)
-        case _:
-            return False
-
-
-def _alias_binds(alias: ast.alias, name: str) -> bool:
-    """Whether one import alias binds the name."""
-    bound = alias.asname if alias.asname is not None else alias.name.partition(".")[0]
-    return bound == name
-
-
-def _binds(statement: ast.stmt, name: str) -> bool:
-    """Whether the statement binds the name (name writes in assignment, for, with, del), outside inner function definitions."""
-    return any(
-        isinstance(node, ast.Name)
-        and node.id == name
-        and isinstance(node.ctx, (ast.Store, ast.Del))
-        for node in _outside_functions(statement)
-    ) or any(
-        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-        and node.name == name
-        for node in _outside_functions(statement)
-    )
-
-
-def _imports_binding(statement: ast.stmt, name: str) -> tuple[ImportedName, ...]:
-    """Imports inside the statement (outside inner function definitions) that bind the name."""
-    return tuple(
-        imported
-        for node in _outside_functions(statement)
-        for imported in _imported_names(node, name)
-    )
-
-
-def _imported_names(node: ast.AST, name: str) -> tuple[ImportedName, ...]:
-    """The alias that one import statement binds (``import a.b`` binds a, ``import a.b as n`` binds a.b)."""
-    match node:
-        case ast.Import(names=aliases):
-            return tuple(
-                ImportedName(
-                    alias.name if alias.asname is not None else alias.name.partition(".")[0], 0, ""
-                )
-                for alias in aliases
-                if _alias_binds(alias, name)
-            )
-        case ast.ImportFrom(module=module, level=level, names=aliases):
-            return tuple(
-                ImportedName(module or "", level, alias.name)
-                for alias in aliases
-                if _alias_binds(alias, name)
-            )
-        case _:
-            return ()
 
 
 def _outside_functions(node: ast.AST, top: bool = True) -> Iterator[ast.AST]:
@@ -704,26 +729,6 @@ def _call_time_nodes(
             ]
         case _:
             return list(definition.body)
-
-
-def _mutates(node: ast.AST, name: str) -> bool:
-    """Whether the clause (a body run at call time) may mutate the name: a ``global`` declaration, or a use of the name whose value destination does not end where the reference does not escape
-    (:func:`_stays`). Mutation through an alias (top-level ``ALIAS = name``) is covered because the statement binding the alias is included as touching the name, and
-    the walker follows the alias that statement binds with the same rules."""
-    parents: dict[int, ast.AST] = {}
-    for parent in ast.walk(node):
-        for child in ast.iter_child_nodes(parent):
-            parents[id(child)] = parent
-    for inner in ast.walk(node):
-        match inner:
-            case ast.Global(names=names) | ast.Nonlocal(names=names) if name in names:
-                return True
-            case ast.Name(id=found) if found == name and not (
-                isinstance(inner.ctx, ast.Load) and _stays(inner, parents)
-            ):
-                # A name write (assignment, del) may be a local name without global, but is counted as a mutation to stay on the safe side.
-                return True
-    return False
 
 
 def _stays(value: ast.expr, parents: dict[int, ast.AST]) -> bool:
