@@ -114,11 +114,13 @@ from doeff_hy_bytecode_guard import _loader_hooks as loader_hooks
 from doeff_hy_bytecode_guard._import_scope import IMPORT_SCOPE, ImportScope, current_scope
 from doeff_hy_bytecode_guard._records import (
     ANON_VAR_NAME,
+    CODEC_ATTRIBUTE,
     ENVIRONMENT_READ,
     GENERATED_NAME_PREFIX,
     LOCAL_MACRO_TABLE,
     MACRO_TABLE,
     READER_TABLE,
+    ROW_CODEC_ATTRIBUTE,
     MacroRecord,
     UsedFile,
     UsedMacro,
@@ -1190,6 +1192,9 @@ _CLASS_SKIP = frozenset(
         "_value_repr_",
         "__classdictcell__",
         "_field_defaults",
+        # Runtime codec caches attached lazily by doeff_hy._wire_codec (codec_of / row_codec_of).
+        CODEC_ATTRIBUTE,
+        ROW_CODEC_ATTRIBUTE,
     }
 )
 
