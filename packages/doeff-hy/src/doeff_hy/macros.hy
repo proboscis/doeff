@@ -898,7 +898,7 @@ defk {name}: :post type annotation cannot be an empty string.
    already carry their positions — so the body is walked once, not once per enclosing level; the positions are the ones the per-level
    recursive `.replace` gave."
   ;; A leaf (most nodes of a body) is answered without another call when nothing is filled: at the top, or with all its positions.
-  (unless (isinstance form hy.models.Sequence)
+  (when (not (isinstance form hy.models.Sequence))
     (return (if (or (is around None)
                     (and (isinstance form hy.models.Object) (.issubset _POSITION-NAMES (getattr form "__dict__" {}))))
                 form
