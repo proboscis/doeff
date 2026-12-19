@@ -592,7 +592,7 @@ class OpenHandlerWorld:
 
 @dataclass(frozen=True)
 class ClosedHandlerWorld:
-    """The marks of a call with the steps by handler read at call start, at each mark, and at call end."""
+    """The marks of a call with the steps by handler read at its bounds and at each mark."""
 
     marks: tuple[HandlerWorldMark, ...]
     at_start: Mapping[str, int]
