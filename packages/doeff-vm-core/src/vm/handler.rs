@@ -125,3 +125,46 @@ impl VM {
         None
     }
 }
+
+impl VM {
+    /// The handler whose body the next step runs in, for the per-handler step counts (`None` =
+    /// in no handler's body). Walks from the current fiber up the parent chain and, in each
+    /// fiber, the frames from the top: the first handler-body frame (a program frame holding the
+    /// K labelled at dispatch) names the handler — the steps of the programs a handler body
+    /// calls count for that handler. A handler-body frame reached after crossing that same
+    /// handler's prompt boundary is below a continuation the handler resumed: the step runs in
+    /// the resumed program, not in the handler, so it counts for no handler.
+    pub(crate) fn handler_step_label(&self) -> Option<Arc<str>> {
+        let mut crossed: Vec<Marker> = Vec::new();
+        let mut cursor = self.current_segment;
+        pyo3::Python::attach(|py| {
+            while let Some(seg_id) = cursor {
+                let seg = self.segments.get(seg_id)?;
+                for frame in seg.frames.iter().rev() {
+                    let crate::frame::Frame::Program {
+                        handler_k_handle: Some(handle),
+                        ..
+                    } = frame
+                    else {
+                        continue;
+                    };
+                    let Ok(k) = handle.bind(py).try_borrow() else {
+                        continue;
+                    };
+                    let Some(label) = k.dispatch_label() else {
+                        continue;
+                    };
+                    if crossed.contains(&label.marker) {
+                        return None;
+                    }
+                    return Some(Arc::clone(&label.name));
+                }
+                if let Some(marker) = seg.handled_marker() {
+                    crossed.push(marker);
+                }
+                cursor = seg.parent;
+            }
+            None
+        })
+    }
+}

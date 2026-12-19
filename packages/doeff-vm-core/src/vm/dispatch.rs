@@ -93,6 +93,10 @@ impl VM {
         // the handler boundary. This way continue_k links boundary.parent = caller,
         // restoring the correct chain topology.
         let boundary_parent = self.segments.get(handler_fiber_id).and_then(|s| s.parent);
+        let handled_marker = self
+            .segments
+            .get(handler_fiber_id)
+            .and_then(|s| s.handled_marker());
         let chain = self
             .segments
             .detach_chain(current, handler_fiber_id)
@@ -112,6 +116,7 @@ impl VM {
             continuation,
             handler_fiber_id,
             handler_callable,
+            handled_marker,
             accepted,
         })
     }
@@ -319,6 +324,9 @@ pub struct PerformResult {
     pub continuation: Continuation,
     pub handler_fiber_id: FiberId,
     pub handler_callable: CallableRef,
+    /// The marker of the handler's prompt boundary (read before the boundary is detached into
+    /// the continuation) — labels the handler's body for the per-handler step counts.
+    pub handled_marker: Option<crate::ids::Marker>,
     /// The handler is known to take the effect (found by `find_accepting_handler`).
     pub accepted: bool,
 }

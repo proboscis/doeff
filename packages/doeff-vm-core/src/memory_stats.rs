@@ -108,3 +108,60 @@ pub(crate) fn record_chain_fiber_probes(probes: u64) {
         CHAIN_FIBER_PROBES.fetch_add(probes, Ordering::Relaxed);
     }
 }
+
+// -- Steps by the handler that runs them ----------------------------------
+// The step total above says how much the VM worked, not where. When a test's steps grow, the
+// question is which handler grew them. While turned on (`set_handler_step_counts(true)` — the
+// step-budget plugin turns it on for a run that asks for the breakdown), every step also adds 1 to
+// the count of the handler whose body the step runs in (the innermost handler-body frame above the
+// current point, see `VM::handler_step_label`), or to `PROGRAM_LABEL` when the step runs in a
+// program that is in no handler's body. Turned off (the default), a step reads one Relaxed flag
+// and nothing else, and the step total is the same either way: counting adds no step.
+
+/// The label of the steps that run in no handler's body (a program, a task's body, a resumed
+/// continuation).
+pub const PROGRAM_LABEL: &str = "(program)";
+
+static HANDLER_STEPS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HANDLER_STEPS: std::sync::Mutex<Option<std::collections::HashMap<std::sync::Arc<str>, u64>>> =
+    std::sync::Mutex::new(None);
+
+/// Turn the per-handler step counts on or off for the process (the counts so far are kept —
+/// a reader takes the difference of two reads, like `work_counts`).
+pub fn set_handler_step_counts(on: bool) {
+    HANDLER_STEPS_ON.store(on, Ordering::Relaxed);
+}
+
+/// True while every step is also counted by its handler.
+pub fn handler_step_counts_on() -> bool {
+    HANDLER_STEPS_ON.load(Ordering::Relaxed)
+}
+
+/// The steps counted by handler so far (cumulative, never decreasing; only the steps taken while
+/// the counts were on), in no particular order.
+pub fn handler_step_counts() -> Vec<(String, u64)> {
+    let table = HANDLER_STEPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    table
+        .as_ref()
+        .map(|counts| {
+            counts
+                .iter()
+                .map(|(label, steps)| (label.to_string(), *steps))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// One step ran in the body of the handler `label` (`None` = in no handler's body).
+pub(crate) fn record_handler_step(label: Option<&std::sync::Arc<str>>) {
+    let mut table = HANDLER_STEPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let counts = table.get_or_insert_with(std::collections::HashMap::new);
+    let key: &str = label.map_or(PROGRAM_LABEL, |label| label.as_ref());
+    match counts.get_mut(key) {
+        Some(steps) => *steps += 1,
+        None => {
+            let owned: std::sync::Arc<str> = label.cloned().unwrap_or_else(|| PROGRAM_LABEL.into());
+            counts.insert(owned, 1);
+        }
+    }
+}

@@ -24,6 +24,9 @@ impl VM {
     pub fn step(&mut self, signal: Signal) -> StepResult {
         self.steps = self.steps.wrapping_add(1);
         crate::memory_stats::record_step();
+        if crate::memory_stats::handler_step_counts_on() {
+            crate::memory_stats::record_handler_step(self.handler_step_label().as_ref());
+        }
         let Signal {
             action,
             error_context,
@@ -586,10 +589,11 @@ impl VM {
             // (OCaml 5 semantics). The handle is a dispatch-local: every
             // arm below consumes or drops it, so it cannot outlive the
             // dispatch that created it (#492).
+            let label = dispatch_label(result.handled_marker, &handler_callable);
             let (k_value, handle) = pyo3::Python::attach(|py| {
                 let py_k = pyo3::Py::new(
                     py,
-                    crate::continuation::PyK::from_continuation(k),
+                    crate::continuation::PyK::from_dispatch(k, label),
                 )
                 .expect("failed to allocate PyK");
                 let handle = py_k.clone_ref(py);
@@ -823,6 +827,10 @@ impl VM {
 
         // Extend k: include fibers from current up to (and including) the outer boundary.
         let boundary_parent = self.segments.get(handler_fiber_id).and_then(|s| s.parent);
+        let handled_marker = self
+            .segments
+            .get(handler_fiber_id)
+            .and_then(|s| s.handled_marker());
         let mut k = k;
         let chain = match self.segments.detach_chain(current, handler_fiber_id) {
             Ok(chain) => chain,
@@ -846,10 +854,11 @@ impl VM {
 
         if handler_callable.is_generator_handler() {
             // Generator handler path — see eval_perform for rationale.
+            let label = dispatch_label(handled_marker, &handler_callable);
             let (k_value, handle) = pyo3::Python::attach(|py| {
                 let py_k = pyo3::Py::new(
                     py,
-                    crate::continuation::PyK::from_continuation(k),
+                    crate::continuation::PyK::from_dispatch(k, label),
                 )
                 .expect("failed to allocate PyK");
                 let handle = py_k.clone_ref(py);
@@ -1057,4 +1066,24 @@ fn external_result(
 
 fn error_result(error: VMError, context: Option<Vec<Value>>) -> StepResult {
     StepResult::Error { error, context }
+}
+
+/// The label a generator handler's K carries while the per-handler step counts are on: the
+/// handler's prompt marker and its name (`None` while the counts are off — the dispatch then reads
+/// no name, so a run without the counts does the same work as before).
+fn dispatch_label(
+    handled_marker: Option<crate::ids::Marker>,
+    handler: &crate::value::CallableRef,
+) -> Option<crate::continuation::HandlerDispatchLabel> {
+    if !crate::memory_stats::handler_step_counts_on() {
+        return None;
+    }
+    let marker = handled_marker?;
+    let name = handler
+        .name()
+        .unwrap_or_else(|| format!("{handler:?}"));
+    Some(crate::continuation::HandlerDispatchLabel {
+        marker,
+        name: name.into(),
+    })
 }

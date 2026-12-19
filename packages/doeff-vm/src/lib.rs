@@ -49,6 +49,23 @@ fn vm_work_counts() -> (u64, u64) {
     (c.steps, c.handler_calls)
 }
 
+/// Turn on or off counting every step also by the handler whose body runs it (the counts so
+/// far are kept). Off by default; the step total is the same either way.
+#[pyfunction]
+#[pyo3(name = "_set_handler_step_counts")]
+fn set_handler_step_counts(on: bool) {
+    doeff_vm_core::memory_stats::set_handler_step_counts(on);
+}
+
+/// Return the steps counted by handler so far — `[(handler, steps), ...]`, cumulative, never
+/// decreasing; only the steps taken while the counts were on. `"(program)"` holds the steps
+/// that ran in no handler's body. A reader takes the difference of two reads.
+#[pyfunction]
+#[pyo3(name = "_vm_handler_step_counts")]
+fn vm_handler_step_counts() -> Vec<(String, u64)> {
+    doeff_vm_core::memory_stats::handler_step_counts()
+}
+
 /// Return the entries every scan walked so far, by what it walked — the
 /// Rust scheduler's structures (`ready`, `waiters`, `semaphore_waiters`,
 /// and the amortized `sweep`) and the fibers looked
@@ -110,6 +127,8 @@ fn doeff_vm(m: &Bound<'_, PyModule>) -> PyResult<()> {
     bind_internal(m, pyo3::wrap_pyfunction!(vm_live_counts, m)?)?;
     bind_internal(m, pyo3::wrap_pyfunction!(vm_work_counts, m)?)?;
     bind_internal(m, pyo3::wrap_pyfunction!(vm_scan_counts, m)?)?;
+    bind_internal(m, pyo3::wrap_pyfunction!(set_handler_step_counts, m)?)?;
+    bind_internal(m, pyo3::wrap_pyfunction!(vm_handler_step_counts, m)?)?;
     bind_internal(m, pyo3::wrap_pyfunction!(invariant_checks_enabled, m)?)?;
     bind_internal(m, pyo3::wrap_pyfunction!(set_invariant_checks, m)?)?;
 

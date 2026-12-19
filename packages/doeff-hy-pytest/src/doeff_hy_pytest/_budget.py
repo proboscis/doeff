@@ -36,6 +36,10 @@ Settings to put in the consumer repo's ``[tool.pytest.ini_options]``:
   and the re-measurement of declarations in one change (so the consumer's judgment does not change even if doeff lands first), and so that rolling back is
   one setting line (rollback = set it back to ``call`` and re-measure declarations).
 
+- Steps by handler: only in runs with the command-line flag ``--doeff-handler-steps``, the VM also counts every step by the handler
+  whose body runs it (``doeff_core_effects._world_phases.count_steps_by_handler``), each world mark reads that breakdown with the
+  step total, and the world's running steps of each test get their breakdown (``WorldSteps.running_by_handler`` — it adds up to the
+  running steps). The final summary prints the top handlers per test. Counting adds no step, so the verdict is the same.
 - Python call counts (``doeff_hy_pytest._python_calls``): only in runs with the command-line flag ``--doeff-python-calls``,
   count ``sys.monitoring`` CALL events during the call of tests that declare steps, and print one line at the end (no judgment). A run without the flag takes no slot.
 
@@ -300,13 +304,27 @@ class PhaseMarkRead(Protocol):
     def steps(self) -> int: ...
 
 
+HandlerStepsRead = tuple[tuple[str, int], ...]
+
+
+@dataclass(frozen=True)
+class HandlerStepCounting:
+    """Hook for the VM's steps by handler (``count_steps_by_handler`` / ``read_handler_steps`` in ``doeff_core_effects._world_phases``):
+    switch on or off, and read the running total by handler."""
+
+    switch: Callable[[bool], None]
+    read: Callable[[], HandlerStepsRead]
+
+
 @dataclass(frozen=True)
 class WorldPhaseLog:
     """Hook for the simulated world's phase marks (``open_phase_log`` / ``close_phase_log`` in ``doeff_core_effects._world_phases``).
-    While open, doeff-cluster's ``sim-main`` records marks for begin, start-up, start of stopping, and end together with the step count at that time."""
+    While open, doeff-cluster's ``sim-main`` records marks for begin, start-up, start of stopping, and end together with the step count at that time.
+    by_handler = the steps-by-handler hook (None for a version older than it)."""
 
     open: Callable[[], None]
     close: Callable[[], tuple[PhaseMarkRead, ...]]
+    by_handler: HandlerStepCounting | None = None
 
 
 @dataclass(frozen=True)
@@ -325,7 +343,10 @@ def read_phase_log() -> PhaseLogSource:
         from doeff_core_effects import _world_phases as world_phases
     except ImportError as exc:
         return NoWorldPhaseLog(f"cannot import doeff_core_effects._world_phases: {exc}")
-    return WorldPhaseLog(world_phases.open_phase_log, world_phases.close_phase_log)
+    switch = getattr(world_phases, "count_steps_by_handler", None)
+    read = getattr(world_phases, "read_handler_steps", None)
+    by_handler = HandlerStepCounting(switch, read) if switch is not None and read is not None else None
+    return WorldPhaseLog(world_phases.open_phase_log, world_phases.close_phase_log, by_handler)
 
 
 @dataclass(frozen=True)
@@ -340,14 +361,19 @@ class WorldSteps:
     stopping: int
     worlds: int
     up: int
+    # The running steps by the handler whose body ran them, most first ("(program)" = in no handler's body) — they add up to running.
+    # Only in a run with --doeff-handler-steps; empty otherwise.
+    running_by_handler: HandlerStepsRead = ()
 
 
 @dataclass(frozen=True)
 class WorldMark:
-    """One world mark (phase name — begun, up, stopping, ended) and the process's cumulative step count at that time."""
+    """One world mark (phase name — begun, up, stopping, ended) and the process's cumulative step count at that time
+    (with --doeff-handler-steps, also the cumulative steps by handler read at the same time; empty otherwise)."""
 
     phase: str
     steps: int
+    handler_steps: Mapping[str, int] = types.MappingProxyType({})
 
 
 Segment = Literal["outside", "starting", "running", "stopping"]
@@ -368,15 +394,40 @@ def segment_after(mark: WorldMark, segment: Segment) -> Segment:
             return segment
 
 
-def world_steps(marks: Sequence[WorldMark], started_at: int, ended_at: int) -> WorldSteps | None:
+def running_by_handler(
+    segments: Sequence[Segment], bounds: Sequence[Mapping[str, int]]
+) -> HandlerStepsRead:
+    """The running spans' steps by handler: the sum over the running spans of the growth of each handler's running total, most first (equal ones by name)."""
+    grown: dict[str, int] = {}
+    for segment, (start, end) in zip(segments, itertools.pairwise(bounds), strict=True):
+        if segment == "running":
+            for handler, steps in end.items():
+                grown[handler] = grown.get(handler, 0) + steps - start.get(handler, 0)
+    return tuple(sorted(((h, n) for h, n in grown.items() if n), key=lambda pair: (-pair[1], pair[0])))
+
+
+def world_steps(
+    marks: Sequence[WorldMark],
+    started_at: int,
+    ended_at: int,
+    handler_bounds: tuple[Mapping[str, int], Mapping[str, int]] | None = None,
+) -> WorldSteps | None:
     """Split the steps from call start started_at to call end ended_at into spans by world marks (in order of occurrence). A test where no world
-    began (a test that does not run a simulated world) gives None — judged by all of the call."""
+    began (a test that does not run a simulated world) gives None — judged by all of the call. handler_bounds = the steps by handler at call
+    start and call end (a run with --doeff-handler-steps) — the running spans' steps are then also split by handler."""
     if not any(mark.phase == "begun" for mark in marks):
         return None
     # segments[i] = the i-th span (i = 0 is from call start to the first mark; the last is from the last mark to call end).
     segments = tuple(itertools.accumulate(marks, lambda segment, mark: segment_after(mark, segment), initial="outside"))
     bounds = (started_at, *(mark.steps for mark in marks), ended_at)
     spans = tuple(zip(segments, (end - start for start, end in itertools.pairwise(bounds)), strict=True))
+    by_handler = (
+        running_by_handler(
+            segments, (handler_bounds[0], *(mark.handler_steps for mark in marks), handler_bounds[1])
+        )
+        if handler_bounds is not None
+        else ()
+    )
     return WorldSteps(
         outside=sum(steps for segment, steps in spans if segment == "outside"),
         starting=sum(steps for segment, steps in spans if segment == "starting"),
@@ -384,6 +435,7 @@ def world_steps(marks: Sequence[WorldMark], started_at: int, ended_at: int) -> W
         stopping=sum(steps for segment, steps in spans if segment == "stopping"),
         worlds=sum(1 for mark in marks if mark.phase == "begun"),
         up=sum(1 for mark, segment in zip(marks, segments, strict=False) if mark.phase == "up" and segment == "starting"),
+        running_by_handler=by_handler,
     )
 
 
@@ -1129,6 +1181,12 @@ _VERDICTS_KEY = pytest.StashKey[list[Verdict]]()
 _CALL_MEASURED_KEY = pytest.StashKey[CallMeasured]()
 # Counts of a run with the --doeff-python-calls marker (no entry is kept for a run without the marker).
 _PYTHON_CALLS_KEY = pytest.StashKey[CallCounting]()
+# Steps by handler in a run with the --doeff-handler-steps flag: the hook while counting, or the reason it cannot count (no entry without the flag).
+_HANDLER_STEPS_KEY = pytest.StashKey[HandlerStepCounting | str]()
+HANDLER_STEPS_OPTION = "--doeff-handler-steps"
+HANDLER_STEPS_DEST = "doeff_handler_steps"
+# Number of handlers named per test in the final summary (the rest are summed into one "others" entry).
+HANDLER_STEPS_NAMED = 10
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -1139,6 +1197,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         action="store_true",
         default=False,
         help="Count Python calls (sys.monitoring CALL events) during the call phase of tests that declare steps, and print one line at the end (once a day only)",
+    )
+    parser.addoption(
+        HANDLER_STEPS_OPTION,
+        dest=HANDLER_STEPS_DEST,
+        action="store_true",
+        default=False,
+        help="Also count doeff-vm steps by the handler whose body runs them, and print each world test's running steps by handler at the end",
     )
     parser.addini(
         MARKER_CALL_BUDGET_INI,
@@ -1314,6 +1379,20 @@ def pytest_configure(config: pytest.Config) -> None:
             if isinstance(work_source, WorkReader)
             else NotCounted(f"steps cannot be measured ({work_source.reason})")
         )
+    if config.getoption(HANDLER_STEPS_DEST):
+        config.stash[_HANDLER_STEPS_KEY] = _start_handler_steps(config.stash[_BUDGETS_KEY])
+
+
+def _start_handler_steps(budgets: Budgets) -> HandlerStepCounting | str:
+    """Turn the VM's steps by handler on for the session (the hook), or the reason it cannot count — only a run that splits a world's steps by its marks can."""
+    match budgets.phase_log:
+        case NoWorldPhaseLog(reason=reason):
+            return f"world steps are not split ({reason})"
+        case WorldPhaseLog(by_handler=None):
+            return "doeff_core_effects._world_phases has no count_steps_by_handler (version older than the steps-by-handler hook)"
+        case WorldPhaseLog(by_handler=HandlerStepCounting() as counting):
+            counting.switch(True)
+            return counting
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
@@ -1324,6 +1403,9 @@ def pytest_unconfigure(config: pytest.Config) -> None:
     python_calls = config.stash.get(_PYTHON_CALLS_KEY, None)
     if isinstance(python_calls, CallCounter):
         python_calls.release()
+    handler_steps = config.stash.get(_HANDLER_STEPS_KEY, None)
+    if isinstance(handler_steps, HandlerStepCounting):
+        handler_steps.switch(False)
 
 
 def _relative_key(path: Path, root: Path) -> str:
@@ -1426,6 +1508,9 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, None, None]:
         else None
     )
     phase_log = budgets.phase_log if isinstance(source, WorkReader) else NoWorldPhaseLog("steps are not measured")
+    counting = item.config.stash.get(_HANDLER_STEPS_KEY, None)
+    by_handler = counting if isinstance(counting, HandlerStepCounting) and isinstance(phase_log, WorldPhaseLog) else None
+    handlers_before = dict(by_handler.read()) if by_handler is not None else None
     work_before = source.tally() if isinstance(source, WorkReader) else None
     compile_before = counter.tally()
     imports_before = counter.import_tally()
@@ -1461,13 +1546,17 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, None, None]:
         if isinstance(guard, SchedulerStepGuard) and runaway_steps is not None:
             guard.disarm()
         marks = (
-            tuple(WorldMark(mark.phase, mark.steps) for mark in phase_log.close())
+            tuple(
+                WorldMark(mark.phase, mark.steps, dict(getattr(mark, "handler_steps", ())))
+                for mark in phase_log.close()
+            )
             if isinstance(phase_log, WorldPhaseLog)
             else ()
         )
         cpu_seconds = time.process_time() - cpu_started
         wall_seconds = time.perf_counter() - wall_started
         work_after = source.tally() if isinstance(source, WorkReader) else None
+        handlers_after = dict(by_handler.read()) if by_handler is not None else None
         work = work_after.since(work_before) if work_after is not None and work_before is not None else None
         item.stash[_CALL_MEASURED_KEY] = CallMeasured(
             cpu_seconds=cpu_seconds,
@@ -1477,7 +1566,14 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, None, None]:
             work=work,
             gc=counter.gc_tally().since(gc_before),
             world=(
-                world_steps(marks, work_before.steps, work_after.steps)
+                world_steps(
+                    marks,
+                    work_before.steps,
+                    work_after.steps,
+                    (handlers_before, handlers_after)
+                    if handlers_before is not None and handlers_after is not None
+                    else None,
+                )
                 if work_after is not None and work_before is not None
                 else None
             ),
@@ -1740,6 +1836,7 @@ def pytest_terminal_summary(
     as material for deciding the step limit (#2852, #2853). If any test's steps could be measured, also print the one line of per-test CPU seconds / steps ratio
     (step_cost_line: report only, not part of the verdict, #2854). A run with the --doeff-python-calls marker also prints one line for Python calls."""
     python_calls_summary(terminalreporter, config)
+    handler_steps_summary(terminalreporter, config)
     verdicts = config.stash.get(_VERDICTS_KEY, None)
     if not verdicts:
         return
@@ -1816,3 +1913,37 @@ def python_calls_summary(terminalreporter: pytest.TerminalReporter, config: pyte
             if config.get_verbosity() >= 1:
                 for test in sorted(tests, key=lambda test: test.calls, reverse=True):
                     terminalreporter.line(called_test_line(test))
+
+
+def handler_steps_line(key: str, world: WorldSteps) -> str:
+    """One test's running steps by handler: the first HANDLER_STEPS_NAMED handlers with their steps, the rest summed, and the total
+    (which equals the world's running steps — every step is counted by exactly one handler)."""
+    named = world.running_by_handler[:HANDLER_STEPS_NAMED]
+    rest = world.running_by_handler[HANDLER_STEPS_NAMED:]
+    total = sum(steps for _handler, steps in world.running_by_handler)
+    parts = [f"{handler} {steps}" for handler, steps in named]
+    if rest:
+        parts.append(f"{len(rest)} other handlers {sum(steps for _handler, steps in rest)}")
+    return f"  {key}: world run {world.running} = by handler total {total} — " + "; ".join(parts)
+
+
+def handler_steps_summary(terminalreporter: pytest.TerminalReporter, config: pytest.Config) -> None:
+    """At the end of a run with the --doeff-handler-steps flag, print each judged world test's running steps by handler (most first), or one line giving the
+    reason nothing was counted (a run without the flag prints nothing)."""
+    counting = config.stash.get(_HANDLER_STEPS_KEY, None)
+    if counting is None:
+        return
+    terminalreporter.section("doeff test steps by handler")
+    if isinstance(counting, str):
+        terminalreporter.line(f"steps by handler: not counted — {counting}")
+        return
+    worlds = [
+        (v.measurement.key, v.measurement.world)
+        for v in config.stash.get(_VERDICTS_KEY, [])
+        if v.measurement.world is not None and v.measurement.world.running_by_handler
+    ]
+    terminalreporter.line(
+        f"steps by handler: {len(worlds)} world tests (only the world's running steps; \"(program)\" = in no handler's body)"
+    )
+    for key, world in sorted(worlds, key=lambda pair: pair[1].running, reverse=True):
+        terminalreporter.line(handler_steps_line(key, world))

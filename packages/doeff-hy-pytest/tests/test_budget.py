@@ -43,6 +43,7 @@ from doeff_hy_pytest._budget import (
     call_budget_for,
     declare_step_budget,
     declared_steps_of,
+    handler_steps_line,
     judge,
     judge_call,
     judge_declared,
@@ -1224,6 +1225,44 @@ def test_world_steps_splits_the_call_by_the_world_marks() -> None:
         outside=100 + 50 + 100, starting=500 + 350, running=100, stopping=300 + 100, worlds=2, up=1
     )
     assert world_steps((), 0, 1600) is None
+
+
+def test_world_steps_splits_the_running_steps_by_handler_and_they_add_up() -> None:
+    """With the steps by handler read at call start, at each mark and at call end, the running spans' growth per handler is summed over the worlds,
+    most first, and adds up to the running steps; start-up, shutdown and outside steps are left out. Without the reads the breakdown is empty."""
+    marks = (
+        WorldMark("begun", 100, {"(program)": 100}),
+        WorldMark("up", 600, {"(program)": 300, "fold": 300}),
+        WorldMark("stopping", 700, {"(program)": 330, "fold": 370}),
+        WorldMark("ended", 1000, {"(program)": 630, "fold": 370}),
+        WorldMark("begun", 1050, {"(program)": 680, "fold": 370}),
+        WorldMark("up", 1100, {"(program)": 700, "fold": 400}),
+        WorldMark("stopping", 1400, {"(program)": 750, "fold": 500, "events": 150}),
+        WorldMark("ended", 1500, {"(program)": 850, "fold": 500, "events": 150}),
+    )
+    split = world_steps(marks, 0, 1600, ({}, {"(program)": 950, "fold": 500, "events": 150}))
+
+    assert split is not None
+    assert split.running == 100 + 300
+    assert split.running_by_handler == (("fold", 70 + 100), ("events", 150), ("(program)", 30 + 50))
+    assert sum(steps for _handler, steps in split.running_by_handler) == split.running
+    unsplit = world_steps(marks, 0, 1600)
+    assert unsplit is not None
+    assert unsplit.running_by_handler == ()
+
+
+def test_the_steps_by_handler_line_names_ten_and_sums_the_rest() -> None:
+    """One summary line per world test: world run, the total by handler, the first 10 handlers by steps, and the rest summed into one entry."""
+    by_handler = tuple((f"h{index:02}", 100 - index) for index in range(12))
+    world = WorldSteps(
+        outside=0, starting=0, running=sum(steps for _h, steps in by_handler), stopping=0, worlds=1, up=1, running_by_handler=by_handler
+    )
+
+    line = handler_steps_line("t.hy::test_x", world)
+
+    assert line.startswith(f"  t.hy::test_x: world run {world.running} = by handler total {world.running} — h00 100; h01 99;")
+    assert "h09 91; 2 other handlers 179" in line
+    assert "h10" not in line
 
 
 WORLD_RUNS = """\

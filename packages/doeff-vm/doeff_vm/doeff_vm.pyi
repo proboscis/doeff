@@ -18,6 +18,16 @@ def _vm_work_counts() -> tuple[int, int]:
     (effect ReadVmWorkCounts)。"""
     ...
 
+def _set_handler_step_counts(on: bool) -> None:
+    """Count every step also by the handler whose body runs it, or stop (off by default; counting adds no step) - the only caller is
+    doeff_core_effects._world_phases.count_steps_by_handler, which the step-budget plugin's --doeff-handler-steps flag turns on."""
+    ...
+
+def _vm_handler_step_counts() -> list[tuple[str, int]]:
+    """Accumulated steps by the handler whose body ran them (only steps taken while the counts were on; "(program)" = in no handler's body) -
+    never decreases. The difference between two reads is the breakdown of the steps in between."""
+    ...
+
 def _vm_scan_counts() -> dict[str, int]:
     """Table accumulating, per kind of thing seen, the number of entries the Rust scheduler scan visited - never decreases (effect ReadVmScanCounts)."""
     ...

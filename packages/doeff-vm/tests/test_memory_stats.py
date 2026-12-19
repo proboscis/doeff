@@ -199,3 +199,99 @@ def test_the_extension_stub_declares_only_functions_the_extension_has() -> None:
     assert [name for name in declared if name.startswith("_") and name in ext.__all__] == []
     steps, calls = ext._vm_work_counts()
     assert (type(steps), type(calls)) == (int, int)
+
+
+# -- Steps by handler --------------------------------------------------
+# While turned on, every step is also counted by the handler whose body runs it ("(program)" = in no handler's body). The counts are read here from the extension
+# directly (the reads are Python calls between runs, so no step falls between the step total and the breakdown).
+
+
+@dataclass(frozen=True)
+class Breakdown:
+    """Steps (a running total, or the growth over a run) and the same steps by handler."""
+
+    steps: int
+    by_handler: dict[str, int]
+
+    def since(self, earlier: "Breakdown") -> "Breakdown":
+        grown = {label: steps - earlier.by_handler.get(label, 0) for label, steps in self.by_handler.items()}
+        return Breakdown(self.steps - earlier.steps, {label: steps for label, steps in grown.items() if steps})
+
+
+def _read_breakdown() -> Breakdown:
+    from doeff_vm import doeff_vm as ext
+
+    steps, _calls = ext._vm_work_counts()
+    return Breakdown(steps, dict(ext._vm_handler_step_counts()))
+
+
+def _breakdown_of(program_factory) -> Breakdown:
+    """Steps of one run and their breakdown by handler, with the counts on for the run."""
+    from doeff_vm import doeff_vm as ext
+
+    ext._set_handler_step_counts(True)
+    try:
+        before = _read_breakdown()
+        run(program_factory())
+        after = _read_breakdown()
+    finally:
+        ext._set_handler_step_counts(False)
+    return after.since(before)
+
+
+def _steps_of(program_factory) -> int:
+    before = _read_breakdown()
+    run(program_factory())
+    return _read_breakdown().steps - before.steps
+
+
+def test_the_breakdown_by_handler_adds_up_to_the_steps_and_names_the_handler() -> None:
+    """Every step of a run is counted once by handler: the breakdown adds up to the step total, the handler's body has steps under its name, and the program has its own."""
+    measured = _breakdown_of(_handled_scenario)
+    breakdown = measured.by_handler
+
+    assert sum(breakdown.values()) == measured.steps, breakdown
+    assert breakdown.get("(program)", 0) > 0, breakdown
+    handler_labels = [label for label in breakdown if label.endswith("_synthetic_query_handler.<locals>.handler")]
+    assert len(handler_labels) == 1, breakdown
+    assert breakdown[handler_labels[0]] > 0, breakdown
+
+
+def test_counting_by_handler_adds_no_step() -> None:
+    """The same program takes the same steps with the counts off, on, and off again (the breakdown is read, not stepped)."""
+    off = _steps_of(_handled_scenario)
+    on = _breakdown_of(_handled_scenario).steps
+
+    assert (off, on, _steps_of(_handled_scenario)) == (off, off, off)
+
+
+def test_a_resumed_continuation_counts_for_the_program_and_extra_handler_work_for_the_handler() -> None:
+    """A handler that does 20 more instructions before resuming grows its own count by them; the program it resumed keeps the same count
+    (the continuation runs above the handler's body frame, but it is the program's work)."""
+
+    def scenario_with(extra: int):
+        @do
+        def busy_handler(effect, k):
+            if isinstance(effect, SyntheticQuery):
+                for index in range(extra):
+                    yield doeff_vm.Pure(index)
+                return (yield doeff_vm.Resume(k, effect.key))
+            yield doeff_vm.Pass(effect, k)
+
+        @do
+        def scenario():
+            values = ()
+            for index in range(5):
+                values = (*values, (yield SyntheticQuery(key=str(index))))
+            return list(values)
+
+        return lambda: doeff_vm.WithHandler(busy_handler, scenario())
+
+    light = _breakdown_of(scenario_with(0)).by_handler
+    heavy = _breakdown_of(scenario_with(20)).by_handler
+
+    def handler_steps(breakdown: dict[str, int]) -> int:
+        return sum(steps for label, steps in breakdown.items() if label.endswith("busy_handler"))
+
+    assert heavy["(program)"] == light["(program)"], (light, heavy)
+    assert handler_steps(heavy) - handler_steps(light) >= 5 * 20, (light, heavy)
