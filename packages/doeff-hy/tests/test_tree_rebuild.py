@@ -1089,8 +1089,12 @@ def test_positions_does_not_walk_a_subtree_whose_models_all_have_a_position(monk
     certified_trees.clear()
 
     def output() -> models.Expression:
-        argument = hy.read("(f (g (h x)) [1 2])")
-        vars(argument).pop("reader", None)  # the field parse_one_form leaves on the form it returns (a macro argument is an inner form)
+        expression, symbol = models.Expression, models.Symbol
+        inner = expression([symbol("h"), _positioned(symbol("x"), 3)])
+        argument = expression([_positioned(symbol("f"), 2), _positioned(expression([symbol("g"), _positioned(inner, 3)]), 3),
+                               _positioned(models.List([models.Integer(1), models.Integer(2)]), 4)])
+        for node in _nodes(argument):
+            _positioned(node, 2) if "_start_line" not in vars(node) else None  # a read argument: every model has a position
         return models.Expression([models.Symbol("do"), models.Expression([models.Symbol("print"), argument]), argument])
 
     walked = output()
