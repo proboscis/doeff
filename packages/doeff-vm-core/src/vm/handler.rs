@@ -151,7 +151,7 @@ impl VM {
                     let Ok(k) = handle.bind(py).try_borrow() else {
                         continue;
                     };
-                    let Some(label) = k.dispatch_label() else {
+                    let Some(label) = k.dispatch_label.as_ref() else {
                         continue;
                     };
                     if crossed.contains(&label.marker) {

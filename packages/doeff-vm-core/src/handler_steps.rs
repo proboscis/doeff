@@ -87,7 +87,7 @@ pub(crate) fn dispatch_label(
     handled_marker: Option<Marker>,
     handler: &CallableRef,
 ) -> Option<HandlerDispatchLabel> {
-    if !handler_step_counts_on() {
+    if !HANDLER_STEPS_ON.load(Ordering::Relaxed) {
         return None;
     }
     let marker = handled_marker?;

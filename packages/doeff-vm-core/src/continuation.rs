@@ -599,9 +599,9 @@ impl OwnedControlContinuation {
 pub struct PyK {
     continuation: Option<OwnedControlContinuation>,
     /// The handler this K was handed to, set at dispatch only while the per-handler step counts
-    /// are on (`memory_stats::set_handler_step_counts`): the handler-body frame holding this K
+    /// are on (`handler_steps::set_handler_step_counts`): the handler-body frame holding this K
     /// names the handler its steps are counted by. Kept after the continuation is taken.
-    dispatch_label: Option<crate::handler_steps::HandlerDispatchLabel>,
+    pub(crate) dispatch_label: Option<crate::handler_steps::HandlerDispatchLabel>,
 }
 
 impl PyK {
@@ -612,27 +612,11 @@ impl PyK {
         }
     }
 
-    /// A K handed to a handler, labelled with that handler (`None` = not labelled).
-    pub(crate) fn from_dispatch(
-        k: Continuation,
-        label: Option<crate::handler_steps::HandlerDispatchLabel>,
-    ) -> Self {
-        Self {
-            continuation: Some(OwnedControlContinuation::Started(k)),
-            dispatch_label: label,
-        }
-    }
-
     pub fn from_pending(pending: PendingContinuation) -> Self {
         Self {
             continuation: Some(OwnedControlContinuation::Pending(pending)),
             dispatch_label: None,
         }
-    }
-
-    /// The handler this K was handed to, when labelled at dispatch.
-    pub(crate) fn dispatch_label(&self) -> Option<&crate::handler_steps::HandlerDispatchLabel> {
-        self.dispatch_label.as_ref()
     }
 
     /// Take the continuation out (one-shot at PyK level).

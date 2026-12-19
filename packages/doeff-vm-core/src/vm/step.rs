@@ -591,11 +591,9 @@ impl VM {
             // dispatch that created it (#492).
             let label = crate::handler_steps::dispatch_label(result.handled_marker, &handler_callable);
             let (k_value, handle) = pyo3::Python::attach(|py| {
-                let py_k = pyo3::Py::new(
-                    py,
-                    crate::continuation::PyK::from_dispatch(k, label),
-                )
-                .expect("failed to allocate PyK");
+                let mut labelled = crate::continuation::PyK::from_continuation(k);
+                labelled.dispatch_label = label;
+                let py_k = pyo3::Py::new(py, labelled).expect("failed to allocate PyK");
                 let handle = py_k.clone_ref(py);
                 (
                     Value::Opaque(crate::py_shared::PyShared::new(py_k.into_any())),
@@ -856,11 +854,9 @@ impl VM {
             // Generator handler path — see eval_perform for rationale.
             let label = crate::handler_steps::dispatch_label(handled_marker, &handler_callable);
             let (k_value, handle) = pyo3::Python::attach(|py| {
-                let py_k = pyo3::Py::new(
-                    py,
-                    crate::continuation::PyK::from_dispatch(k, label),
-                )
-                .expect("failed to allocate PyK");
+                let mut labelled = crate::continuation::PyK::from_continuation(k);
+                labelled.dispatch_label = label;
+                let py_k = pyo3::Py::new(py, labelled).expect("failed to allocate PyK");
                 let handle = py_k.clone_ref(py);
                 (
                     Value::Opaque(crate::py_shared::PyShared::new(py_k.into_any())),
