@@ -158,7 +158,7 @@ class SimTimeRuntime:
         yield Wait(promise.future)
 
     @do
-    def _wait_within(self, future: "Future[object]", seconds: float, park: bool):
+    def _wait_within(self, future: "Task[object] | Future[object]", seconds: float, park: bool):
         """Answer ``future``'s value, or None once ``seconds`` of virtual time pass first.
 
         The deadline is a promise on this handler's time queue (like a Delay) raced against the
@@ -196,7 +196,7 @@ class SimTimeRuntime:
         return RaceOutcome(value=None if timed_out else first, timed_out=timed_out)
 
     @do
-    def _wait_ticks(self, future: "Future[object]", every: float, count: int, park: bool):
+    def _wait_ticks(self, future: "Task[object] | Future[object]", every: float, count: int, park: bool):
         """Answer ``future``'s value, or None once ``count`` ticks spaced ``every`` seconds pass first,
         with how many ticks passed.
 

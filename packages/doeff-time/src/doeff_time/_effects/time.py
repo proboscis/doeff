@@ -99,7 +99,7 @@ class ScheduleAtEffect(EffectBase):
 
 @dataclass(frozen=True)
 class WaitWithinEffect(EffectBase, Generic[_T]):
-    """Wait for a scheduler future for at most ``seconds``.
+    """Wait for a scheduler task or future for at most ``seconds``.
 
     Answers the future's value, or ``None`` when ``seconds`` pass first — so the
     future's producer must not complete it with ``None``. One effect replaces the
@@ -116,7 +116,7 @@ class WaitWithinEffect(EffectBase, Generic[_T]):
     deadline cannot pass before it completes.
     """
 
-    future: "Future[_T]"
+    future: "Task[_T] | Future[_T]"
     seconds: float
     park: bool = False
 
@@ -179,7 +179,7 @@ class TicksOutcome(Generic[_T]):
 
 @dataclass(frozen=True)
 class WaitTicksEffect(EffectBase[TicksOutcome[_T]], Generic[_T]):
-    """Wait for a scheduler future across a run of ``count`` ticks spaced ``every`` seconds, without waking
+    """Wait for a scheduler task or future across a run of ``count`` ticks spaced ``every`` seconds, without waking
     at each tick.
 
     The ticks are at ``every``, ``2 * every`` … ``count * every`` seconds from now. Answers
@@ -193,7 +193,7 @@ class WaitTicksEffect(EffectBase[TicksOutcome[_T]], Generic[_T]):
     tick k is taken off it — the waiting task is not woken at the ticks. ``park`` is WaitWithin's.
     """
 
-    future: "Future[_T]"
+    future: "Task[_T] | Future[_T]"
     every: float
     count: int
     park: bool = False
@@ -245,7 +245,7 @@ def set_time(time: datetime) -> SetTimeEffect:
     return SetTimeEffect(time=time)
 
 
-def wait_within(future: "Future[_T]", seconds: float, *, park: bool = False) -> "WaitWithinEffect[_T]":
+def wait_within(future: "Task[_T] | Future[_T]", seconds: float, *, park: bool = False) -> "WaitWithinEffect[_T]":
     return WaitWithinEffect(future=future, seconds=seconds, park=park)
 
 
@@ -277,7 +277,7 @@ def SpendCpu(seconds: float) -> EffectBase:  # noqa: N802
     return SpendCpuEffect(seconds=seconds)
 
 
-def WaitWithin(future: "Future[_T]", seconds: float, *, park: bool = False) -> EffectBase:  # noqa: N802
+def WaitWithin(future: "Task[_T] | Future[_T]", seconds: float, *, park: bool = False) -> EffectBase:  # noqa: N802
     return WaitWithinEffect(future=future, seconds=seconds, park=park)
 
 

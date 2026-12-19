@@ -502,3 +502,45 @@ def test_bare_effect_and_program_are_strict_clean(tmp_path: Path) -> None:
     report = _pyright(tmp_path, _BARE_SAMPLE)
     problems = [d for d in report["generalDiagnostics"] if d["severity"] in {"error", "warning"}]
     assert problems == [], problems
+
+
+_WAIT_WITHIN_TASK_SAMPLE = """\
+# pyright: strict
+from collections.abc import Generator
+from dataclasses import dataclass
+from typing import Any
+
+from doeff import EffectBase, do
+from doeff_core_effects._scheduler import Spawn
+from doeff_time import WaitWithin, WaitWithinEffect, wait_within
+
+
+@dataclass(frozen=True)
+class ReadClock(EffectBase[int]):
+    pass
+
+
+@do
+def elapsed(since: int) -> Generator[ReadClock, Any, int]:
+    now = yield from ReadClock()
+    return now - since
+
+
+@do
+def wait_on_task() -> Generator[Spawn[Any, Any] | WaitWithinEffect[int] | EffectBase, Any, tuple[Any, Any]]:
+    task = yield from Spawn(elapsed(1))
+    first = yield from WaitWithin(task, 1.0)
+    second = yield from wait_within(task, 1.0)
+    return first, second
+"""
+
+
+def test_wait_within_accepts_spawned_task(tmp_path: Path) -> None:
+    report = _pyright(tmp_path, _WAIT_WITHIN_TASK_SAMPLE)
+    argument_type_errors = [
+        d for d in report["generalDiagnostics"] if d.get("rule") == "reportArgumentType"
+    ]
+    assert argument_type_errors == [], argument_type_errors
+    problems = [d for d in report["generalDiagnostics"] if d["severity"] in {"error", "warning"}]
+    assert problems == [], problems
+
