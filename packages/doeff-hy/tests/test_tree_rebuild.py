@@ -1006,11 +1006,12 @@ def _nested_return_source(depth: int) -> str:
 
 
 #: Upper bounds of the regression. _route-returns alone builds one node per container and the return's exit (measured with
-#: Hy 1.3.1: depth + 8 -- depth 40 builds 48; the per-level rebuild builds about depth squared / 2, 902 at depth 40).
-_ROUTE_BUILT_OVER_DEPTH = 10
+#: Hy 1.3.1: depth + 8 with the one walk, depth + 12 with Hy's own replace -- depth 40 builds 48; the per-level rebuild builds 1068 at depth 40).
+_ROUTE_BUILT_OVER_DEPTH = 15
 _ROUTE_BUILT_AT_40 = 100
-#: A whole defk expansion and compile at depth 40 builds at most this many times what depth 10 builds (linear in the body).
-_DEFK_BUILT_RATIO_40_TO_10 = 5
+#: A whole defk expansion and compile at depth 40 builds at most this many times what depth 10 builds (measured: 859 / 559 with the one
+#: walk, 2559 / 834 with the per-level rebuild).
+_DEFK_BUILT_RATIO_40_TO_10 = 2
 
 
 def _route_built(monkeypatch: pytest.MonkeyPatch, route: Callable[[object, list[object]], object], depth: int) -> int:
