@@ -24,6 +24,8 @@ pub mod error;
 #[cfg(feature = "python_bridge")]
 pub mod frame;
 #[cfg(feature = "python_bridge")]
+pub mod handler_steps;
+#[cfg(feature = "python_bridge")]
 pub mod ids;
 #[cfg(feature = "python_bridge")]
 pub mod ir_stream;

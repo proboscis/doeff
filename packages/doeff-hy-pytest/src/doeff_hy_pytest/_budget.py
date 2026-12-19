@@ -309,8 +309,9 @@ HandlerStepsRead = tuple[tuple[str, int], ...]
 
 @dataclass(frozen=True)
 class HandlerStepCounting:
-    """Hook for the VM's steps by handler (``count_steps_by_handler`` / ``read_handler_steps`` in ``doeff_core_effects._world_phases``):
-    switch on or off, and read the running total by handler."""
+    """Hook for the VM's steps by handler (``count_steps_by_handler`` / ``read_handler_steps`` in ``doeff_core_effects._world_phases``).
+
+    ``switch`` turns the counting on or off; ``read`` gives the running total by handler."""
 
     switch: Callable[[bool], None]
     read: Callable[[], HandlerStepsRead]
@@ -1916,8 +1917,10 @@ def python_calls_summary(terminalreporter: pytest.TerminalReporter, config: pyte
 
 
 def handler_steps_line(key: str, world: WorldSteps) -> str:
-    """One test's running steps by handler: the first HANDLER_STEPS_NAMED handlers with their steps, the rest summed, and the total
-    (which equals the world's running steps — every step is counted by exactly one handler)."""
+    """The summary line of one test's running steps by handler.
+
+    It names the first HANDLER_STEPS_NAMED handlers with their steps, sums the rest into one entry, and gives the total (which
+    equals the world's running steps — every step is counted by exactly one handler)."""
     named = world.running_by_handler[:HANDLER_STEPS_NAMED]
     rest = world.running_by_handler[HANDLER_STEPS_NAMED:]
     total = sum(steps for _handler, steps in world.running_by_handler)

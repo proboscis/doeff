@@ -49,21 +49,24 @@ fn vm_work_counts() -> (u64, u64) {
     (c.steps, c.handler_calls)
 }
 
-/// Turn on or off counting every step also by the handler whose body runs it (the counts so
-/// far are kept). Off by default; the step total is the same either way.
+/// Switch the per-handler step counts of the process on or off.
+///
+/// Off by default. The counts so far are kept, and the step total is the same either way.
 #[pyfunction]
 #[pyo3(name = "_set_handler_step_counts")]
 fn set_handler_step_counts(on: bool) {
-    doeff_vm_core::memory_stats::set_handler_step_counts(on);
+    doeff_vm_core::handler_steps::set_handler_step_counts(on);
 }
 
-/// Return the steps counted by handler so far — `[(handler, steps), ...]`, cumulative, never
-/// decreasing; only the steps taken while the counts were on. `"(program)"` holds the steps
-/// that ran in no handler's body. A reader takes the difference of two reads.
+/// Return the cumulative steps by handler as `[(handler, steps), ...]`.
+///
+/// Only the steps taken while the counts were on are in it, and it never decreases.
+/// `"(program)"` holds the steps that ran in no handler's body. A reader takes the difference
+/// of two reads.
 #[pyfunction]
 #[pyo3(name = "_vm_handler_step_counts")]
 fn vm_handler_step_counts() -> Vec<(String, u64)> {
-    doeff_vm_core::memory_stats::handler_step_counts()
+    doeff_vm_core::handler_steps::handler_step_counts()
 }
 
 /// Return the entries every scan walked so far, by what it walked — the

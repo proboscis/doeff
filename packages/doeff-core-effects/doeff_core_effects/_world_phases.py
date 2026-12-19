@@ -48,7 +48,10 @@ def _read_vm_steps() -> int:
 
 
 def count_steps_by_handler(on: bool) -> None:
-    """Make the VM count every step also by the handler whose body runs it, and the marks read that breakdown (or stop both)."""
+    """Switch the per-handler step counting of the VM and of the world marks on or off.
+
+    While on, the VM counts every step by the handler whose body runs it, and each mark reads that breakdown.
+    """
     from doeff._vm import native
 
     global _by_handler  # noqa: PLW0603 - one switch per process, like the VM's counts it switches

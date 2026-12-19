@@ -601,15 +601,7 @@ pub struct PyK {
     /// The handler this K was handed to, set at dispatch only while the per-handler step counts
     /// are on (`memory_stats::set_handler_step_counts`): the handler-body frame holding this K
     /// names the handler its steps are counted by. Kept after the continuation is taken.
-    dispatch_label: Option<HandlerDispatchLabel>,
-}
-
-/// The handler a generator handler's body runs for: the marker of its prompt boundary (to tell
-/// its body from the continuation it resumed) and its name.
-#[derive(Debug, Clone)]
-pub struct HandlerDispatchLabel {
-    pub marker: crate::ids::Marker,
-    pub name: Arc<str>,
+    dispatch_label: Option<crate::handler_steps::HandlerDispatchLabel>,
 }
 
 impl PyK {
@@ -621,7 +613,10 @@ impl PyK {
     }
 
     /// A K handed to a handler, labelled with that handler (`None` = not labelled).
-    pub fn from_dispatch(k: Continuation, label: Option<HandlerDispatchLabel>) -> Self {
+    pub(crate) fn from_dispatch(
+        k: Continuation,
+        label: Option<crate::handler_steps::HandlerDispatchLabel>,
+    ) -> Self {
         Self {
             continuation: Some(OwnedControlContinuation::Started(k)),
             dispatch_label: label,
@@ -636,7 +631,7 @@ impl PyK {
     }
 
     /// The handler this K was handed to, when labelled at dispatch.
-    pub fn dispatch_label(&self) -> Option<&HandlerDispatchLabel> {
+    pub(crate) fn dispatch_label(&self) -> Option<&crate::handler_steps::HandlerDispatchLabel> {
         self.dispatch_label.as_ref()
     }
 
