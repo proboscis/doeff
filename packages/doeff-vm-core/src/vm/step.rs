@@ -24,9 +24,7 @@ impl VM {
     pub fn step(&mut self, signal: Signal) -> StepResult {
         self.steps = self.steps.wrapping_add(1);
         crate::memory_stats::record_step();
-        if crate::handler_steps::handler_step_counts_on() {
-            crate::handler_steps::record_handler_step(self.handler_step_label().as_ref());
-        }
+        crate::handler_steps::count_step(|| self.handler_step_label());
         let Signal {
             action,
             error_context,

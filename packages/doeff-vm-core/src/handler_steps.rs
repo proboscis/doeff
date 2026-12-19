@@ -30,11 +30,6 @@ pub fn set_handler_step_counts(on: bool) {
     HANDLER_STEPS_ON.store(on, Ordering::Relaxed);
 }
 
-/// Whether the per-handler step counts are on.
-pub fn handler_step_counts_on() -> bool {
-    HANDLER_STEPS_ON.load(Ordering::Relaxed)
-}
-
 /// The cumulative steps by handler, in no particular order.
 ///
 /// Only the steps taken while the counts were on are in it; it never decreases.
@@ -53,18 +48,25 @@ pub fn handler_step_counts() -> Vec<(String, u64)> {
         .unwrap_or_default()
 }
 
-/// Count one step for the handler `label` (`None` = in no handler's body).
-pub(crate) fn record_handler_step(label: Option<&Arc<str>>) {
+/// Count one step for the handler `label_of` names, while the counts are on.
+///
+/// `label_of` gives the handler whose body the step runs in (`None` = in no handler's body); it is
+/// called only while the counts are on, so a step with the counts off reads the flag and nothing
+/// else.
+pub(crate) fn count_step(label_of: impl FnOnce() -> Option<Arc<str>>) {
+    if !HANDLER_STEPS_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let label = label_of();
     let mut table = HANDLER_STEPS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let counts = table.get_or_insert_with(HashMap::new);
-    let key: &str = label.map_or(PROGRAM_LABEL, |label| label.as_ref());
+    let key: &str = label.as_deref().unwrap_or(PROGRAM_LABEL);
     match counts.get_mut(key) {
         Some(steps) => *steps += 1,
         None => {
-            let owned: Arc<str> = label.cloned().unwrap_or_else(|| PROGRAM_LABEL.into());
-            counts.insert(owned, 1);
+            counts.insert(label.unwrap_or_else(|| PROGRAM_LABEL.into()), 1);
         }
     }
 }
