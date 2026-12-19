@@ -49,6 +49,9 @@ dependencies = [
 # Only doeff_hy._wire_parity, a tool that compares the in-house decoder with the pydantic decoder, imports pydantic -- a project that has a comparison test
 # puts doeff-hy[parity] in its test dependency group (validate_by_alias is from 2.11).
 parity = ["pydantic>=2.11"]
+# The Rust Hy reader (packages/doeff-hy-reader): when it is installed, the bytecode guard reads Hy source with it instead of hy.reader's character loop and falls back to hy.reader
+# for any file it cannot read the same way. Not on PyPI (built through rust-wheels.yml), so it is an extra a consumer opts into, not a dependency.
+reader = ["doeff-hy-reader>=0.1,<0.2"]
 
 [project.urls]
 Homepage = "https://github.com/proboscis/doeff/tree/main/packages/doeff-hy"
@@ -96,3 +99,4 @@ doeff-vm = { workspace = true }
 doeff = { workspace = true }
 doeff-core-effects = { workspace = true }
 doeff-hy-pytest = { workspace = true }
+doeff-hy-reader = { workspace = true }

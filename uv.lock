@@ -24,6 +24,7 @@ members = [
     "doeff-google-secret-manager",
     "doeff-hy",
     "doeff-hy-pytest",
+    "doeff-hy-reader",
     "doeff-image",
     "doeff-indexer",
     "doeff-jev",
@@ -632,6 +633,7 @@ dev = [
     { name = "doeff-gemini" },
     { name = "doeff-git" },
     { name = "doeff-hy", extra = ["parity"] },
+    { name = "doeff-hy-reader" },
     { name = "doeff-indexer" },
     { name = "doeff-jev" },
     { name = "doeff-job" },
@@ -688,6 +690,7 @@ dev = [
     { name = "doeff-git", editable = "packages/doeff-git" },
     { name = "doeff-hy", editable = "packages/doeff-hy" },
     { name = "doeff-hy", extras = ["parity"], editable = "packages/doeff-hy" },
+    { name = "doeff-hy-reader", editable = "packages/doeff-hy-reader" },
     { name = "doeff-indexer", editable = "packages/doeff-indexer" },
     { name = "doeff-jev", editable = "packages/doeff-jev" },
     { name = "doeff-job", editable = "packages/doeff-job" },
@@ -1005,21 +1008,30 @@ dependencies = [
 parity = [
     { name = "pydantic" },
 ]
+reader = [
+    { name = "doeff-hy-reader" },
+]
 
 [package.metadata]
 requires-dist = [
     { name = "doeff", editable = "." },
     { name = "doeff-core-effects", editable = "packages/doeff-core-effects" },
     { name = "doeff-hy-pytest", editable = "packages/doeff-hy-pytest" },
+    { name = "doeff-hy-reader", marker = "extra == 'reader'", editable = "packages/doeff-hy-reader" },
     { name = "hy", specifier = ">=1.3.0,<=1.3.1" },
     { name = "pydantic", marker = "extra == 'parity'", specifier = ">=2.11" },
 ]
-provides-extras = ["parity"]
+provides-extras = ["parity", "reader"]
 
 [[package]]
 name = "doeff-hy-pytest"
 version = "0.8.0"
 source = { editable = "packages/doeff-hy-pytest" }
+
+[[package]]
+name = "doeff-hy-reader"
+version = "0.1.0"
+source = { editable = "packages/doeff-hy-reader" }
 
 [[package]]
 name = "doeff-image"

@@ -1,0 +1,28 @@
+[package]
+name = "doeff-hy-reader"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Native module doeff-hy calls to read Hy source with the Rust Hy reader (a PyO3 extension): a flat, pre-order list of rows the Python side builds hy.models from"
+license = "MIT"
+repository = "https://github.com/proboscis/doeff"
+
+[lib]
+name = "doeff_hy_reader"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# The Python module (`import doeff_hy_reader`). The reading itself (`read_rows`) needs no Python: test it with `--no-default-features`.
+default = ["python"]
+python = ["dep:pyo3"]
+
+[dependencies]
+pyo3 = { version = "0.29", optional = true }
+# The Rust Hy reader (`Reader::read_all`): the library only, as doeff-job and doeff-linter take it — doeff-indexer's own Python face is not part of this module.
+doeff-indexer = { path = "../doeff-indexer", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"

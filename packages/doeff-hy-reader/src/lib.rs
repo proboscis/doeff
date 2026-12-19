@@ -1,0 +1,457 @@
+//! The native module doeff-hy calls to read Hy source (`import doeff_hy_reader`).
+//!
+//! It exists so the Python side builds `hy.models` from a tree read by doeff-indexer's Rust Hy reader (`Reader::read_all`) instead of reading every character with
+//! `hy.reader` (a Python loop per character). This crate holds the one thing that is Rust's: the reading and the rows. The model building (`as_identifier`, the `hy.models`
+//! types, the `Lazy` wrapper) stays in Python, where Hy's own rules live, so they have one definition.
+//!
+//! [`read_rows`] returns a flat pre-order list of [`Row`]s. A row is one form Hy would produce, with its 1-based, inclusive position (Hy's own: `line` counts `\n`,
+//! `column` counts code points from the line start, the end is the last character of the form) and the number of the forms directly below it. `#_` forms are not rows.
+//!
+//! The Rust reader is not Hy's reader: where the two could read the same text differently, [`read_rows`] gives up (reason `issues`, or `tagged` for a reader macro) and the
+//! caller reads the file with `hy.reader`. Every such place is named in `Walker::unsure`'s callers. The rule is: a source is either read as Hy reads it or not read here.
+
+use doeff_indexer::hy_index::reader::{Delim, Form, Node, Prefix, Reader, StrKind};
+
+/// The kind of one row (the first item of a row's tuple on the Python side).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// `( … )` — `hy.models.Expression`.
+    Expr,
+    /// `[ … ]` — `hy.models.List`.
+    List,
+    /// `{ … }` — `hy.models.Dict`.
+    Dict,
+    /// `#( … )` — `hy.models.Tuple`.
+    Tuple,
+    /// `#{ … }` — `hy.models.Set`.
+    Set,
+    /// A symbol or a number: the source text, which `hy.reader.hy_reader.as_identifier` turns into a model.
+    Identifier,
+    /// A keyword: the source text with the leading `:`.
+    Keyword,
+    /// A string of any kind: the source text with its prefix, quotes and escapes unprocessed.
+    String,
+    /// `'`, `` ` ``, `~`, `~@`, `#*`, `#**` and the one form after it: `text` is the mark.
+    Prefix,
+    /// `#^ annotation target`: two children, in source order.
+    Annotate,
+}
+
+impl Kind {
+    /// The names the Python side sees, indexed by `Kind as usize`.
+    pub const NAMES: [&'static str; 10] =
+        ["expr", "list", "dict", "tuple", "set", "identifier", "keyword", "string", "prefix", "annotate"];
+
+    /// The name of this kind (`"expr"`, `"list"`, …).
+    pub fn name(self) -> &'static str {
+        Self::NAMES[self as usize]
+    }
+}
+
+/// One form: `(kind, start_line, start_column, end_line, end_column, text, child_count)` on the Python side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row<'a> {
+    pub kind: Kind,
+    pub start_line: usize,
+    pub start_column: usize,
+    pub end_line: usize,
+    pub end_column: usize,
+    /// The source text for `Identifier`, `Keyword` and `String`; the mark for `Prefix`; empty for the others.
+    pub text: &'a str,
+    /// The number of rows directly below this one (they follow it in the list, each with its own subtree).
+    pub child_count: usize,
+}
+
+/// Why the source was not read: the caller reads it with `hy.reader` instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The Rust reader found a broken spot, or a spot where it could read differently from Hy.
+    Issues,
+    /// A reader macro (`#tag form`) is in the source: it needs the reader of the module being read.
+    Tagged,
+}
+
+impl Refusal {
+    /// The `reason` string the Python side sees.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Refusal::Issues => "issues",
+            Refusal::Tagged => "tagged",
+        }
+    }
+}
+
+/// Reads `source` as Hy's `read_many(source, skip_shebang=True)` would, as rows; or says why it did not.
+pub fn read_rows(source: &str) -> Result<Vec<Row<'_>>, Refusal> {
+    read_inner(source).map_err(|(refusal, _)| refusal)
+}
+
+/// Where and why `source` is not read: `(reason, line, column, what)`, or `None` when it is read. For finding out why a file falls back to `hy.reader`; the reading
+/// itself does not need it.
+pub fn explain_refusal(source: &str) -> Option<(&'static str, usize, usize, &'static str)> {
+    let (refusal, doubt) = read_inner(source).err()?;
+    let (what, at) = doubt.unwrap_or(("", 0));
+    let (line, column) = Lines::new(source).at(at.min(source.len()));
+    Some((refusal.reason(), line, column, what))
+}
+
+type Doubt = Option<(&'static str, usize)>;
+
+fn read_inner(source: &str) -> Result<Vec<Row<'_>>, (Refusal, Doubt)> {
+    // Hy's reader counts `\v` as a space (`isnormalizedspace`), the Rust reader does not: rather than tell the two apart, do not read a source that has one.
+    if let Some(at) = source.as_bytes().iter().position(|byte| *byte == 0x0b) {
+        return Err((Refusal::Issues, Some(("a vertical tab (Hy counts it as a space)", at))));
+    }
+    let mut reader = Reader::new(source, 0, source.len());
+    let forms = reader.read_all();
+    if !reader.issues.is_empty() {
+        return Err((Refusal::Issues, Some(("the Rust reader found a broken spot (an unclosed or stray bracket, an unterminated string)", 0))));
+    }
+    let mut walker = Walker { src: source, lines: Lines::new(source), rows: Vec::new(), refusal: None, at: 0, mode: Mode::Emit };
+    walker.items(&forms);
+    match walker.refusal {
+        Some(reason) => Err(reason),
+        None => Ok(walker.rows),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Emit,
+    CheckDiscard,
+}
+
+/// Byte offset → Hy's (line, column).
+struct Lines<'a> {
+    src: &'a str,
+    ascii: bool,
+    /// The byte offset where each line starts (line 1 starts at 0).
+    starts: Vec<usize>,
+}
+
+impl<'a> Lines<'a> {
+    fn new(src: &'a str) -> Self {
+        let mut starts = vec![0];
+        starts.extend(src.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(at, _)| at + 1));
+        Lines { src, ascii: src.is_ascii(), starts }
+    }
+
+    /// The position of the character that starts at byte `offset` (1-based line and column, as Hy's `getc` counts: the column of a character is the number of characters
+    /// from the start of its line up to and including it).
+    fn at(&self, offset: usize) -> (usize, usize) {
+        let line = self.starts.partition_point(|start| *start <= offset);
+        let line_start = self.starts[line - 1];
+        let column = if self.ascii { offset - line_start } else { self.src[line_start..offset].chars().count() } + 1;
+        (line, column)
+    }
+
+    /// The position of the last character of `[start, end)`.
+    fn last(&self, end: usize) -> (usize, usize) {
+        let offset = self.src[..end].char_indices().next_back().map_or(0, |(at, _)| at);
+        self.at(offset)
+    }
+}
+
+/// Whether Hy's `read_ident` stops at `byte`: whitespace or one of `NON_IDENT` (`()[]{};"'` + backquote + `~`).
+fn ends_ident(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || matches!(byte, b'(' | b')' | b'[' | b']' | b'{' | b'}' | b';' | b'"' | b'\'' | b'`' | b'~')
+}
+
+struct Walker<'a> {
+    src: &'a str,
+    lines: Lines<'a>,
+    rows: Vec<Row<'a>>,
+    refusal: Option<(Refusal, Doubt)>,
+    at: usize,
+    /// Discarded models never reach Python, so check those more strictly.
+    mode: Mode,
+}
+
+impl<'a> Walker<'a> {
+    /// Records that Hy might read this place differently (the first such place is kept, for [`explain_refusal`]).
+    fn unsure(&mut self, why: &'static str) {
+        if !matches!(self.refusal, Some((Refusal::Issues, _))) {
+            self.refusal = Some((Refusal::Issues, Some((why, self.at))));
+        }
+    }
+
+    /// The rows of `forms` (the items of a sequence or the top level): a `#_` form is checked and left out.
+    fn items(&mut self, forms: &[Form]) -> usize {
+        let mut count = 0;
+        for form in forms {
+            if matches!(form.node, Node::Discarded) {
+                self.discarded(form);
+            } else if self.row(form) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// One required child (the form after a mark, an annotation or its target): missing, or a `#_` form, is a spot where Hy reads on to the next form, which the tree does not show.
+    fn child(&mut self, form: Option<&Form>) -> bool {
+        match form {
+            Some(form) if !matches!(form.node, Node::Discarded) => self.row(form),
+            None | Some(_) => {
+                self.unsure("a mark or an annotation has no form to take, or a #_ form");
+                false
+            }
+        }
+    }
+
+    /// Checks a `#_` form: Hy needs `_` to end the tag (`#_x` is the undefined reader macro `#_x`), a form to follow (not another `#_`, which Hy reads through), and the
+    /// form itself to be one Hy reads without error (it is read here with the strict checks, and its rows are dropped).
+    fn discarded(&mut self, form: &Form) {
+        self.at = form.span.start;
+        let bytes = self.src.as_bytes();
+        let after = form.span.start + 2;
+        if after < form.span.end && !ends_ident(bytes[after]) {
+            return self.unsure("the tag of a #_ is longer than #_");
+        }
+        let inner = Reader::new(self.src, after, form.span.end).read_form();
+        let Some(inner) = inner else { return self.unsure("a #_ with no form after it") };
+        if matches!(inner.node, Node::Discarded) {
+            return self.unsure("a #_ followed by a #_");
+        }
+        let outer = std::mem::replace(&mut self.mode, Mode::CheckDiscard);
+        let mark = self.rows.len();
+        self.row(&inner);
+        self.rows.truncate(mark);
+        self.mode = outer;
+    }
+
+    fn prefix_mark(&mut self, prefix: &Prefix, start: usize) -> &'static str {
+        let mark = match prefix {
+            Prefix::Quote => "'",
+            Prefix::Quasiquote => "`",
+            Prefix::Unquote => "~",
+            Prefix::UnquoteSplice => "~@",
+            Prefix::Unpack => "#*",
+            Prefix::UnpackMapping => "#**",
+        };
+        // Hy reads `#*` and `#**` as the whole identifier after the `#`: `#*x` is the undefined reader macro `#*x`, the Rust reader reads it as `#*` and `x`.
+        if matches!(prefix, Prefix::Unpack | Prefix::UnpackMapping) {
+            if let Some(next) = self.src.as_bytes().get(start + mark.len()) {
+                if !ends_ident(*next) {
+                    self.unsure("an unpack tag longer than #* or #**");
+                }
+            }
+        }
+        mark
+    }
+
+    /// Pushes the rows of `form` (itself first, then what is below it) and says whether it was a row.
+    fn row(&mut self, form: &Form) -> bool {
+        self.at = form.span.start;
+        let src = self.src;
+        let text = &src[form.span.start..form.span.end];
+        let (start_line, start_column) = self.lines.at(form.span.start);
+        let (end_line, end_column) = self.lines.last(form.span.end);
+        let mut row = Row { kind: Kind::Identifier, start_line, start_column, end_line, end_column, text: "", child_count: 0 };
+        match &form.node {
+            Node::Seq { delim, items } => {
+                row.kind = match delim {
+                    Delim::Paren => Kind::Expr,
+                    Delim::Bracket => Kind::List,
+                    Delim::Brace => Kind::Dict,
+                    Delim::Tuple => Kind::Tuple,
+                    Delim::Set => Kind::Set,
+                };
+                let at = self.rows.len();
+                self.rows.push(row);
+                let count = self.items(items);
+                self.rows[at].child_count = count;
+            }
+            Node::Symbol | Node::Number => {
+                // Hy ends an identifier at `'`, backquote and `~` too, and reads an identifier followed by `"` as a string with that prefix (an error unless it is one).
+                // The Rust reader's own prefixes (`f`, `r`, `b`) are read as strings, so an identifier still followed by `"` is none of them.
+                // A bare `:` is Hy's empty keyword (`(: x T)` is a keyword head); it ends where the Rust reader ends it, and a string right after it is a separate form.
+                if text == ":" {
+                    row.kind = Kind::Keyword;
+                } else {
+                    if text.contains(['\'', '`', '~']) {
+                        self.unsure("a quote, backquote or ~ inside an identifier (Hy ends the identifier there)");
+                    }
+                    if src.as_bytes().get(form.span.end) == Some(&b'"') {
+                        self.unsure("an identifier right before a string quote that is not a prefix Hy takes");
+                    }
+                    if self.mode == Mode::CheckDiscard && dotted(text) {
+                        self.unsure("a dotted identifier inside a #_ form");
+                    }
+                }
+                row.text = text;
+                self.rows.push(row);
+            }
+            Node::Keyword => {
+                // Hy refuses a keyword with a dot (an attribute of a keyword), and ends it at `'`, backquote and `~`.
+                if text.contains(['.', '\'', '`', '~']) {
+                    self.unsure("a keyword Hy refuses");
+                }
+                row.kind = Kind::Keyword;
+                row.text = text;
+                self.rows.push(row);
+            }
+            Node::Str { kind, body } => {
+                self.check_string(form, *kind, body.start, body.end);
+                row.kind = Kind::String;
+                row.text = text;
+                self.rows.push(row);
+            }
+            Node::Prefixed { prefix, inner } => {
+                let mark = self.prefix_mark(prefix, form.span.start);
+                row.kind = Kind::Prefix;
+                row.text = mark;
+                let at = self.rows.len();
+                self.rows.push(row);
+                let count = usize::from(self.child(inner.as_deref()));
+                self.rows[at].child_count = count;
+            }
+            Node::Annotated { annotation, target } => {
+                if let Some(next) = src.as_bytes().get(form.span.start + 2) {
+                    if !ends_ident(*next) {
+                        self.unsure("an annotation tag longer than #^");
+                    }
+                }
+                row.kind = Kind::Annotate;
+                let at = self.rows.len();
+                self.rows.push(row);
+                let count = usize::from(self.child(annotation.as_deref())) + usize::from(self.child(target.as_deref()));
+                self.rows[at].child_count = count;
+            }
+            Node::Tagged { .. } => {
+                self.refusal.get_or_insert((Refusal::Tagged, None));
+                return false;
+            }
+            Node::Discarded => {
+                self.unsure("a #_ form where Hy reads through it");
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Where the Rust reader reads a string where Hy might not: the prefix must be one Hy takes (the Rust reader matches without case), an f-string's replacement fields hold
+    /// a Hy form that Hy reads with its own reader (a comment or a backslash in one, or an escaped brace, could end the string at another place), and inside a `#_` form a
+    /// string Hy would refuse (a bad escape, bytes that are not ASCII) is not read at all.
+    fn check_string(&mut self, form: &Form, kind: StrKind, body_start: usize, body_end: usize) {
+        let src = self.src;
+        let quote_at = body_start.saturating_sub(1);
+        let prefix = &src[form.span.start..quote_at.max(form.span.start)];
+        match kind {
+            StrKind::Plain if !prefix.is_empty() => self.unsure("a string prefix Hy does not take"),
+            StrKind::Format if !matches!(prefix, "f" | "fr" | "rf") => self.unsure("a string prefix Hy does not take"),
+            StrKind::Raw if prefix != "r" => self.unsure("a string prefix Hy does not take"),
+            StrKind::Bytes if !matches!(prefix, "b" | "br" | "rb") => self.unsure("a string prefix Hy does not take"),
+            StrKind::Plain | StrKind::Format | StrKind::Raw | StrKind::Bytes | StrKind::Bracket | StrKind::FormatBracket => {}
+        }
+        let body = &src[body_start..body_end];
+        let format = match kind {
+            StrKind::Format => true,
+            StrKind::FormatBracket => true,
+            StrKind::Plain | StrKind::Raw | StrKind::Bytes | StrKind::Bracket => false,
+        };
+        if format {
+            if kind == StrKind::Format && escaped_brace(body) {
+                self.unsure("an f-string with an escaped brace");
+            }
+            if Reader::format_fields(src, body_start, body_end).into_iter().any(|(from, to)| src[from..to].contains([';', '\\'])) {
+                self.unsure("an f-string field with a ; or a backslash");
+            }
+        }
+        if self.mode == Mode::CheckDiscard && (format || kind == StrKind::Bytes || (kind != StrKind::Raw && kind != StrKind::Bracket && body.contains('\\'))) {
+            self.unsure("a string Hy would refuse inside a #_ form");
+        }
+    }
+}
+
+/// Whether `text` is an identifier whose dots Hy checks (`a.b`, `1.5`, `a..b`): all dots, or no dot, is a plain symbol.
+fn dotted(text: &str) -> bool {
+    text.contains('.') && !text.chars().all(|c| c == '.')
+}
+
+/// Whether a (non-raw) f-string body has a backslash right before a brace — Hy's reader opens a replacement field there, the Rust one steps over the brace.
+fn escaped_brace(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'\\' {
+            if matches!(bytes.get(at + 1), Some(b'{' | b'}')) {
+                return true;
+            }
+            at += 2;
+        } else {
+            at += 1;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "python")]
+mod python {
+    use super::{read_rows, Kind};
+    use pyo3::prelude::*;
+    use pyo3::types::{PyList, PyString};
+
+    /// Reads Hy source: `(reason, rows)`.
+    ///
+    /// `reason` is `""` when the source was read, and `"issues"` or `"tagged"` when it was not (`rows` is then empty and the caller reads the source with `hy.reader`).
+    /// A row is `(kind, start_line, start_column, end_line, end_column, text, child_count)`, in pre-order (a form comes before the forms below it, which follow it in
+    /// source order). Positions are Hy's: 1-based, the end included. `kind` is one of `expr`, `list`, `dict`, `tuple`, `set`, `identifier`, `keyword`, `string`, `prefix`,
+    /// `annotate`. `text` is the source text of an identifier, keyword or string, the mark of a prefix, and `""` for the others. A `#_` form is not a row.
+    #[pyfunction]
+    pub(super) fn read_forms<'py>(py: Python<'py>, source: &str) -> PyResult<(&'static str, Bound<'py, PyList>)> {
+        // The reading needs no Python object: let other threads run meanwhile (the module is free-threaded, but a GIL build gains too).
+        let result = py.detach(|| read_rows(source));
+        match result {
+            Err(refusal) => Ok((refusal.reason(), PyList::empty(py))),
+            Ok(rows) => {
+                let kinds: Vec<Bound<'py, PyString>> = Kind::NAMES.iter().map(|name| PyString::intern(py, name)).collect();
+                let mut tuples = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    let items = (
+                        &kinds[row.kind as usize],
+                        row.start_line,
+                        row.start_column,
+                        row.end_line,
+                        row.end_column,
+                        row.text,
+                        row.child_count,
+                    );
+                    tuples.push(items.into_pyobject(py)?);
+                }
+                Ok(("", PyList::new(py, tuples)?))
+            }
+        }
+    }
+}
+
+/// The version of this crate, from Cargo.toml (the same string the wheel carries).
+pub fn crate_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+// gil_used = false: `read_forms` holds no state between calls, so a free-threaded interpreter keeps running without the GIL after this import.
+#[cfg(feature = "python")]
+#[pyo3::pymodule(gil_used = false)]
+fn doeff_hy_reader(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
+    use pyo3::types::PyModuleMethods;
+    m.add_function(pyo3::wrap_pyfunction!(python::read_forms, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(py_explain_refusal, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(version, m)?)?;
+    Ok(())
+}
+
+/// Why `read_forms` does not read `source`: `None` when it does, else `(reason, line, column, what)`. A tool for finding out why a file falls back to `hy.reader`.
+#[cfg(feature = "python")]
+#[pyo3::pyfunction]
+#[pyo3(name = "explain_refusal")]
+fn py_explain_refusal(source: &str) -> Option<(&'static str, usize, usize, &'static str)> {
+    crate::explain_refusal(source)
+}
+
+/// The version string of the native module.
+#[cfg(feature = "python")]
+#[pyo3::pyfunction]
+fn version() -> &'static str {
+    crate_version()
+}

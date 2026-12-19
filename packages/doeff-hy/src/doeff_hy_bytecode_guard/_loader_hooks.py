@@ -27,6 +27,8 @@ from doeff_hy_bytecode_guard import _import_gc as import_gc
 
 # The one-walk rebuild of the tree after macro expansion, put in place once Hy is loaded (a light module that reads only sys -- fine to load at startup).
 from doeff_hy_bytecode_guard import _tree_rebuild as tree_rebuild
+from doeff_hy_bytecode_guard import _rust_read as rust_read
+from doeff_hy_bytecode_guard._rust_read import reader_counts as reader_counts
 
 TYPE_CHECKING = False  # do not load typing at startup (2 ms) -- type checkers read the branch on this name as true
 
@@ -98,6 +100,7 @@ def install() -> None:
     If Hy's models are already loaded, it also replaces ``hy.models.Sequence.replace`` with the one-walk rebuild (:mod:`doeff_hy_bytecode_guard._tree_rebuild` -- with an unverified Hy it leaves Hy's own and emits a ``HyTreeRebuildWarning``)."""
     _remember_dataclass_code()
     tree_rebuild.install_if_hy_loaded()
+    rust_read.install_if_hy_loaded()
     if _installation["installed"]:
         return
     loader = importlib.machinery.SourceFileLoader
@@ -434,6 +437,7 @@ def _checking_get_code(previous: GetCode):
             return previous(self, fullname)
         _remember_dataclass_code()  # after a Hy import, dataclasses is already loaded
         tree_rebuild.install_if_hy_loaded()  # likewise Hy's models -- in place before this module's first expansion
+        rust_read.install_if_hy_loaded()
         # A module the import system places runs, so its code is the normal expansion even when a macro of the type-checking expansion
         # imports it while it expands (_expansion.import_expansion) -- the target file of doeff-hy-check is compiled by hy_compile, not here.
         expansion = import_expansion()

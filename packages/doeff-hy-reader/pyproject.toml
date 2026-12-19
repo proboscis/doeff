@@ -1,0 +1,43 @@
+[build-system]
+requires = ["maturin>=1.9.3,<2"]
+# Wraps maturin and puts cargo's target in a temporary dir outside the working tree (tools/doeff_cargo_backend.py — ADR-DOE-BUILD-001).
+build-backend = "doeff_cargo_backend"
+backend-path = ["."]
+
+[project]
+name = "doeff-hy-reader"
+version = "0.1.0"
+description = "Native module doeff-hy calls to read Hy source with the Rust Hy reader (a PyO3 extension)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [
+    {name = "Proboscis", email = "3684241+proboscis@users.noreply.github.com"}
+]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Operating System :: POSIX",
+]
+
+[tool.maturin]
+# A pure extension module with no Python source: the wheel holds only doeff_hy_reader.<abi>.so.
+features = ["pyo3/extension-module"]
+module-name = "doeff_hy_reader"
+include = [{ path = "doeff_cargo_backend.py", format = "sdist" }]
+
+# Every input of the extension, so a change to any .rs rebuilds it. This set is also the key of the wheel's storage location (tools/doeff_cargo_backend.py).
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "Cargo.lock" },
+    { file = "src/**/*.rs" },
+    { file = "doeff_hy_reader.pyi" },
+    { file = "py.typed" },
+    # The Rust Hy reader of doeff-indexer is compiled into this module (the wheel store key must change with it).
+    { file = "../doeff-indexer/Cargo.toml" },
+    { file = "../doeff-indexer/Cargo.lock" },
+    { file = "../doeff-indexer/src/**/*.rs" },
+    { file = "../doeff-indexer/data/**/*.json" },
+]

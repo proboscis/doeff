@@ -87,6 +87,7 @@ exclude = ["packages/doeff-agentd", "packages/doeff-design-gate", "packages/doef
 [tool.uv.sources]
 doeff-indexer = { workspace = true }
 doeff-job = { workspace = true }
+doeff-hy-reader = { workspace = true }
 doeff-linter = { workspace = true }
 doeff-core-effects = { workspace = true }
 doeff-flow = { workspace = true }
@@ -954,6 +955,9 @@ dev = [
     # The job declaration (JobSpec and its fingerprint) is read by the doeff-cluster Hy code. dotfiles builds the doeff venv with `uv sync --frozen` (default
     # groups only) and runs agora-controllers on it, so a workspace member left out of this group is missing there (ModuleNotFoundError: doeff_job, 2026-12-12).
     "doeff-job",
+    # The Rust Hy reader doeff-hy reads Hy source with when it is installed (the optional extra doeff-hy[reader]); listed so the dev environment and the daily run build it and
+    # turn the Rust path on (without it the tests of packages/doeff-hy-reader cannot import the module and doeff-hy reads every file with hy.reader).
+    "doeff-hy-reader",
     # The check that public API types work under mypy as well as pyright (tests/test_handler_installer_typing.py — users
     # check with either tool).
     "mypy>=2.4.0",

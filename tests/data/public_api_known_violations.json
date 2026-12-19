@@ -38,6 +38,11 @@
    "scope": "in scope",
    "names": {}
   },
+  "doeff-cargo-backend": {
+   "scope": "out of scope",
+   "basis": "The PEP 517 build backend for Rust wheels (ADR-DOE-BUILD-001) is a packaging tool and has no runtime effect or handler API.",
+   "names": {}
+  },
   "doeff-complexity": {
    "scope": "out of scope",
    "basis": "A Rust binary crate that the merge queue builds and runs as the Hy complexity gate (also wired into doeff-linter); it has no Python package, is not published, and shows users nothing.",
@@ -90,6 +95,11 @@
   },
   "doeff-hy-pytest": {
    "scope": "in scope",
+   "names": {}
+  },
+  "doeff-hy-reader": {
+   "scope": "out of scope",
+   "basis": "An internal PyO3 cdylib extension that doeff-hy imports to read Hy source with the Rust Hy reader; it is not published on PyPI and exposes no user-facing effects or handlers.",
    "names": {}
   },
   "doeff-image": {

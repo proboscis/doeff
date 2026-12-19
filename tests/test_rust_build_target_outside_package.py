@@ -355,6 +355,7 @@ def test_every_maturin_package_builds_through_the_backend() -> None:
 
     assert sorted(backends) == [
         "doeff-effect-analyzer",
+        "doeff-hy-reader",
         "doeff-indexer",
         "doeff-job",
         "doeff-linter",
@@ -366,6 +367,7 @@ def test_every_maturin_package_builds_through_the_backend() -> None:
         for name, system in backends.items()
     } == {
         "doeff-effect-analyzer": ("doeff_cargo_backend", ["."]),
+        "doeff-hy-reader": ("doeff_cargo_backend", ["."]),
         "doeff-indexer": ("doeff_indexer_build_backend", ["."]),
         "doeff-job": ("doeff_cargo_backend", ["."]),
         "doeff-linter": ("doeff_cargo_backend", ["."]),
@@ -466,6 +468,7 @@ def test_every_maturin_package_sdist_carries_the_backend_at_its_root(tmp_path: P
     assert missing == {name: [] for name in missing}
     assert sorted(missing) == [
         "doeff-effect-analyzer",
+        "doeff-hy-reader",
         "doeff-indexer",
         "doeff-job",
         "doeff-linter",
