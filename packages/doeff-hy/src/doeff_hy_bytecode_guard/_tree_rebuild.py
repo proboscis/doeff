@@ -52,18 +52,27 @@ reader is passed), and for a legal symbol it answers a new plain ``Symbol`` of t
 process (:data:`_legal_symbol_texts`) builds that new ``Symbol`` directly; any other text, ``from_parser`` aside, and a subclass go to Hy's
 own ``__new__``, so their answers and errors are unchanged.
 
+And it replaces ``hy.compiler.HyASTCompiler.compile_atom`` (:func:`doeff_hy_bytecode_guard._atom_copy.compile_atom`): the atom is copied by the
+two steps ``copy.copy`` takes for the walked and leaf types, without its generic lookup; other types keep ``copy.copy``.
+
+The walk of :func:`_only_models`, the positions the copy fills (``fill_missing`` -- ``Object.replace`` read from the node's dict) and the table of
+subtrees already answered in this module's expansion are in :mod:`doeff_hy_bytecode_guard._certified_trees`.
+
 It is only installed when the running Hy is the version this was checked against (:data:`VERIFIED_HY_VERSION` -- the
 version of doeff's uv.lock and doeff-hy's upper bound on Hy; packages/doeff-hy/tests/test_tree_rebuild.py checks the three agree).
 With another Hy it leaves Hy's code in place and says why once with a :class:`HyTreeRebuildWarning`.
 
 The entry points are those of the bytecode guard (the startup .pth, ``import doeff_hy``, the pool children of the preparation
 tool and every first read of Hy source -- :mod:`doeff_hy_bytecode_guard._loader_hooks`), so it is in place before the first
-expansion whichever of them loads Hy. This module is loaded at startup, so it imports only ``sys``; Hy and warnings are read
+expansion whichever of them loads Hy. This module is loaded at startup, so it imports only ``sys`` (and the two modules above, which import only ``os``); Hy and warnings are read
 when Hy is already loaded.
 """
 
 import sys
 from collections import namedtuple
+
+from doeff_hy_bytecode_guard import _atom_copy as atom_copy
+from doeff_hy_bytecode_guard import _certified_trees as certified_trees
 
 TYPE_CHECKING = False  # do not load typing at startup -- type checkers read the branch on this name as true
 
@@ -290,6 +299,7 @@ _CopySkip = _ModuleSkip | _ClassSkip
 def _skip_copies() -> _InstallState:
     """Put the copy skips in place of Hy's ``hy.macros.as_model``, ``hy.macros.replace_hy_obj``, ``HyReader.fill_pos`` and ``Symbol.__new__`` (their modules
     imported here, not left to the order hy/__init__ loads them in) -- answering the install state that leaves."""
+    import hy.compiler  # noqa: F401 -- loads the module the compile_atom skip is bound in
     import hy.macros
     import hy.reader.hy_reader  # noqa: F401 -- loads the module the reader skip is bound in
 
@@ -327,6 +337,8 @@ def uninstall() -> None:
         return
     _restore_replace()
     _restore_copy_skips()
+    certified_trees.clear()
+    atom_copy.reset()
     _state[0] = _SETTLED
 
 
@@ -405,9 +417,7 @@ def _copy(hy_models: _Hy, node: "Sequence", other: "Object") -> "Sequence":
         [_child(hy_models, child, other) for child in node],
         **{name: getattr(node, name) for name in extra_names},
     )
-    hy_models.object_replace(new, node)
-    hy_models.object_replace(new, other)
-    return new
+    return certified_trees.settle_copy(hy_models, new, node, other)
 
 
 def _extra_names(kind: type) -> tuple[str, ...]:
@@ -423,7 +433,7 @@ def _child(hy_models: _Hy, child: object, other: "Object") -> object:
     """What Hy's ``replace_hy_obj(child, other)`` answers for a child of a sequence being copied."""
     kind = type(child)
     if kind in hy_models.leaves and isinstance(child, hy_models.object_type):
-        return hy_models.object_replace(child, other)
+        return certified_trees.fill_missing(hy_models, child, other)
     if kind in hy_models.walked and isinstance(child, hy_models.sequence_type):
         # as_model would copy this node, marking it while it converts (so a raw list inside that contains it is reported the same way).
         if id(child) in hy_models.seen:
@@ -440,19 +450,10 @@ def _only_models(hy_models: _Hy, node: object) -> bool:
     """Whether ``as_model(node)`` would answer a tree equal to node itself (module docstring) -- walked once, building nothing.
 
     A tree of walked sequences and leaves cannot contain itself: a sequence is a tuple, built from children that exist before it, so a
-    cycle needs a mutable raw value (a list) on it, and a raw value sends the whole tree to Hy's ``as_model``, which reports the cycle."""
-    kind = type(node)
-    if kind in hy_models.leaves:
-        return True
-    fields = hy_models.copied_fields.get(kind)
-    if fields is None or not fields.issuperset(vars(node)):
-        return False
-    if id(node) in hy_models.seen:
-        return False  # an as_model in progress is converting it (it is inside a raw value being converted) -- Hy's as_model reports it
-    for child in node:  # pyright: ignore[reportGeneralTypeIssues] -- a walked type or FComponent is a Sequence (a tuple)
-        if not _only_models(hy_models, child):
-            return False
-    return True
+    cycle needs a mutable raw value (a list) on it, and a raw value sends the whole tree to Hy's ``as_model``, which reports the cycle. A node
+    marked by an ``as_model`` in progress answers False (Hy's ``as_model`` reports it). Subtrees answered before in this module's expansion
+    are not walked again (:mod:`doeff_hy_bytecode_guard._certified_trees`)."""
+    return certified_trees.only_models(hy_models, node)
 
 
 def macro_argument(x: object) -> "Object":
@@ -564,4 +565,5 @@ _COPY_SKIPS: "tuple[_CopySkip, ...]" = (
     _ModuleSkip("hy.macros", "replace_hy_obj", expansion_result),
     _ClassSkip("hy.reader.hy_reader", "HyReader", "fill_pos", form_positions),
     _ClassSkip("hy.models", "Symbol", "__new__", staticmethod(symbol_from_text)),
+    _ClassSkip("hy.compiler", "HyASTCompiler", "compile_atom", atom_copy.compile_atom),
 )

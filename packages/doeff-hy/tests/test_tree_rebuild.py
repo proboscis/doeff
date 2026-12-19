@@ -77,12 +77,14 @@ def _with_one_walk_only(build: Callable[[], _T]) -> _T:
     assert _hys_own_fill_pos()
     assert _hys_own_symbol_new()
     fill_pos, symbol_new = vars(HyReader)["fill_pos"], vars(models.Symbol)["__new__"]
+    compile_atom = vars(hy.compiler.HyASTCompiler)["compile_atom"]
     try:
         assert tree_rebuild.install()
         hy.macros.as_model = models.as_model
         hy.macros.replace_hy_obj = models.replace_hy_obj
         HyReader.fill_pos = fill_pos
         models.Symbol.__new__ = symbol_new
+        hy.compiler.HyASTCompiler.compile_atom = compile_atom
         assert tree_rebuild.installed()
         assert not tree_rebuild.copies_skipped()
         return build()
@@ -381,6 +383,7 @@ def test_uninstall_puts_hys_own_replace_back() -> None:
     assert (hy.macros.as_model, hy.macros.replace_hy_obj) == (models.as_model, models.replace_hy_obj)
     assert _hys_own_fill_pos()
     assert _hys_own_symbol_new()
+    assert vars(hy.compiler.HyASTCompiler)["compile_atom"].__module__ == "hy.compiler"
     assert not tree_rebuild.copies_skipped()
     tree_rebuild.install_if_hy_loaded()  # the automatic entry does not undo an uninstall
     assert not tree_rebuild.installed()
@@ -961,3 +964,285 @@ def test_a_defk_expansion_grows_linearly_with_the_depth_of_its_body(monkeypatch:
     built = _Built(_defk_built(monkeypatch, 10), _defk_built(monkeypatch, 40))
     print(f"defk expressions built: depth10={built.at_10} depth40={built.at_40}")
     assert built.at_40 - built.at_10 <= _DEFK_BUILT_PER_LEVEL * 30, built
+
+
+# ---------------------------------------------------------------------------
+# A subtree is answered once per module (_certified_trees), positions are filled from the dict, and compile_atom copies without copy.copy
+
+
+from doeff_hy import _positions as positions  # noqa: E402 -- the macro helper whose walks read the table
+from doeff_hy_bytecode_guard import _atom_copy as atom_copy  # noqa: E402
+from doeff_hy_bytecode_guard import _certified_trees as certified_trees  # noqa: E402
+
+
+def _replace_calls(monkeypatch: pytest.MonkeyPatch, run: Callable[[], object]) -> int:
+    """Calls of hy.models' Object.replace while run() runs -- through the class and through the function the one walk read at install."""
+    calls = [0]
+    replace = vars(models.Object)["replace"]
+
+    def counting(self: models.Object, other: object, recursive: bool = False) -> models.Object:
+        calls[0] += 1
+        return replace(self, other, recursive)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(models.Object, "replace", counting)
+        patch.setattr(tree_rebuild._hy[0], "object_replace", counting)  # pyright: ignore[reportPrivateUsage]
+        run()
+    return calls[0]
+
+
+def _expansion_replace_calls(monkeypatch: pytest.MonkeyPatch) -> int:
+    total = 0
+    for index, source in enumerate(_EXPANSION_SOURCES):
+        forms = hy.read_many(source, filename=f"<replace_{index}>")
+        module = types.ModuleType(f"replace_{index}")
+        total += _replace_calls(monkeypatch, lambda: hy.compiler.hy_compile(forms, module))  # noqa: B023 -- called at once
+    return total
+
+
+#: Upper bounds on the Object.replace calls and the Expressions built while compiling _EXPANSION_SOURCES (Hy 1.3.1). Measured: Object.replace
+#: 0 with the table and fill_missing, 2318 on main before (each leaf of each copy went through Object.replace); Expressions as
+#: _EXPANSION_BUILT_LIMIT (the atom copy builds as copy.copy does).
+_EXPANSION_REPLACE_LIMIT = 50
+
+
+def test_the_fixed_modules_expand_with_at_most_the_fixed_number_of_replace_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The regression bound of the fill: compiling the fixed modules calls Object.replace at most _EXPANSION_REPLACE_LIMIT times (main before
+    called it for each leaf of each copy) and builds at most _EXPANSION_BUILT_LIMIT expressions."""
+    calls = _expansion_replace_calls(monkeypatch)
+    built = _expansion_built(monkeypatch)
+    print(f"Object.replace calls={calls} expressions built={built}")
+    assert calls <= _EXPANSION_REPLACE_LIMIT, calls
+    assert built <= _EXPANSION_BUILT_LIMIT, built
+
+
+def test_fill_missing_answers_what_object_replace_answers() -> None:
+    """fill_missing fills only missing positions, keeps the node, and raises Hy's error for a non-model other."""
+    hy_models = tree_rebuild._hy[0]  # pyright: ignore[reportPrivateUsage]
+    for own in ({}, {"_start_line": 7}, {name: 3 for name in POSITIONS}):
+        for theirs in ({}, {"_end_column": 9}, {name: 5 for name in POSITIONS}):
+            mine, hys = models.Symbol("s"), models.Symbol("s")
+            other = models.Symbol("o")
+            vars(mine).update(own)
+            vars(hys).update(own)
+            vars(other).update(theirs)
+            assert certified_trees.fill_missing(hy_models, mine, other) is mine
+            assert vars(mine) == vars(models.Object.replace(hys, other)), (own, theirs)
+    with pytest.raises(TypeError) as raised:
+        certified_trees.fill_missing(hy_models, models.Symbol("s"), "not a model")
+    with pytest.raises(TypeError) as hys_error:
+        models.Object.replace(models.Symbol("s"), "not a model")  # pyright: ignore[reportArgumentType]
+    assert str(raised.value) == str(hys_error.value)
+
+
+class _CountingFields(dict):  # pyright: ignore[reportMissingTypeArgument] -- copied_fields' own shape
+    """copied_fields counting the nodes the walk asks about (one get per sequence node it visits)."""
+
+    def __init__(self, fields: dict[type, frozenset[str]]) -> None:
+        super().__init__(fields)
+        self.mut_asked: list[object] = []
+
+    def get(self, kind: type, default: object = None) -> object:  # pyright: ignore[reportIncompatibleMethodOverride]
+        self.mut_asked = [*self.mut_asked, kind]
+        return super().get(kind, default)
+
+
+def test_only_models_does_not_walk_a_subtree_it_answered_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A subtree _only_models answered for is in the table: an enclosing tree asks about the subtree's own node only (no descent), and the
+    answer is the full walk's."""
+    hy_models = tree_rebuild._hy[0]  # pyright: ignore[reportPrivateUsage]
+    certified_trees.clear()
+    inner = _chain(20)
+    counting = _CountingFields(hy_models.copied_fields)
+    monkeypatch.setattr(hy_models, "copied_fields", counting)
+    assert tree_rebuild._only_models(hy_models, inner)  # pyright: ignore[reportPrivateUsage]
+    assert len(counting.mut_asked) == 20
+    outer = models.Expression([models.Symbol("g"), models.Expression([inner, models.Integer(1)])])
+    counting.mut_asked = []
+    assert tree_rebuild._only_models(hy_models, outer)  # pyright: ignore[reportPrivateUsage]
+    assert len(counting.mut_asked) == 3  # outer, its middle node and inner's own node -- no node below inner
+    assert certified_trees.full_walk(hy_models, outer)
+    certified_trees.clear()
+    assert not certified_trees._table  # pyright: ignore[reportPrivateUsage]
+
+
+def test_the_one_walk_copy_is_in_the_table_and_answers_without_a_walk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The copy replace_hy_obj makes of a built expansion is in the table with its positions: the next macro's argument check and
+    _positions.hy's walks stop at it."""
+    hy_models = tree_rebuild._hy[0]  # pyright: ignore[reportPrivateUsage]
+    certified_trees.clear()
+    copy = hy.macros.replace_hy_obj(_chain(15), _call())
+    assert certified_trees.all_positioned(copy)
+    counting = _CountingFields(hy_models.copied_fields)
+    monkeypatch.setattr(hy_models, "copied_fields", counting)
+    assert hy.macros.as_model(copy) is copy
+    assert len(counting.mut_asked) == 1
+    certified_trees.clear()
+
+
+def test_positions_does_not_walk_a_subtree_whose_models_all_have_a_position(monkeypatch: pytest.MonkeyPatch) -> None:
+    """locate-synthesized calls _locate-up and _inherit-down once on a positioned subtree in the table and on none of its nodes, and the
+    positions it leaves are those of the full walk (the same output built again with an empty table)."""
+    certified_trees.clear()
+
+    def output() -> models.Expression:
+        argument = hy.read("(f (g (h x)) [1 2])")
+        return models.Expression([models.Symbol("do"), models.Expression([models.Symbol("print"), argument]), argument])
+
+    walked = output()
+    full = _read_shape(positions.locate_synthesized(walked))
+    tabled = output()
+    argument = tabled[2]
+    assert tree_rebuild._only_models(tree_rebuild._hy[0], argument)  # pyright: ignore[reportPrivateUsage]
+    assert certified_trees.all_positioned(argument)
+    inside = {id(node) for node in _nodes(argument)} - {id(argument)}
+    visited: list[int] = []
+    for name in ("_locate_up", "_inherit_down"):
+        walk = getattr(positions, name)
+
+        def counting(tree: object, walk: Callable[[object], object] = walk) -> object:
+            visited.extend([id(tree)])
+            return walk(tree)
+
+        monkeypatch.setattr(positions, name, counting)
+    assert _read_shape(positions.locate_synthesized(tabled)) == full
+    assert not inside.intersection(visited)
+    assert id(argument) in visited
+    certified_trees.clear()
+
+
+def _nodes(tree: object) -> list[object]:
+    return [tree, *(node for child in tree for node in _nodes(child))] if isinstance(tree, models.Sequence) else [tree]
+
+
+def test_the_table_is_empty_after_each_module_and_filled_during_its_expansion() -> None:
+    """The table holds subtrees while a module expands (a macro sees entries) and is empty when the module's compile returns."""
+    source = (
+        "(defmacro entries [x] (import doeff_hy_bytecode_guard._certified_trees :as c) (len c._table))\n"
+        "(defmacro twice [x] `(+ ~x ~x))\n"
+        "(setv seen (entries (twice (twice (f (g 1))))))\n"
+    )
+    module = types.ModuleType("table_probe")
+    certified_trees.clear()
+    code = compile(hy.compiler.hy_compile(hy.read_many(source, filename="<table_probe>"), module), "<table_probe>", "exec")
+    assert not certified_trees._table  # pyright: ignore[reportPrivateUsage]
+    namespace: dict[str, object] = {}
+    exec(code, namespace)  # noqa: S102 -- the probe module compiled above
+    assert isinstance(namespace["seen"], int)
+    assert namespace["seen"] > 0  # the arguments checked before the macro ran
+    assert atom_copy._depth == [0]  # pyright: ignore[reportPrivateUsage]
+
+
+def _atoms() -> dict[str, object]:
+    """One atom of each of the 13 walked and leaf types, with positions and the extra fields."""
+    atoms = {
+        "Expression": models.Expression([models.Symbol("f"), models.Integer(1)]),
+        "List": models.List([models.Symbol("a")]),
+        "Set": models.Set([models.Integer(2)]),
+        "Tuple": models.Tuple([models.Float(1.5)]),
+        "Dict": models.Dict([models.Keyword("k"), models.String("v")]),
+        "FString": hy.read('f"a{b}c"'),
+        "Symbol": models.Symbol("s"),
+        "Keyword": models.Keyword("k"),
+        "String": models.String("t", brackets="x"),
+        "Bytes": models.Bytes(b"b"),
+        "Integer": models.Integer(3),
+        "Float": models.Float(2.5),
+        "Complex": models.Complex(1 + 2j),
+    }
+    for line, atom in enumerate(atoms.values(), 1):
+        _positioned(atom, line)  # pyright: ignore[reportArgumentType]
+    return atoms
+
+
+def test_the_atom_copy_is_what_copy_copy_answers_for_each_of_the_13_types() -> None:
+    """For each walked and leaf type the copy compile_atom makes is copy.copy's: same type, value, fields and the same children objects --
+    a new object, never through copy.copy."""
+    import copy
+
+    atoms = _atoms()
+    assert {type(atom) for atom in atoms.values()} == tree_rebuild._hy[0].walked | tree_rebuild._hy[0].leaves  # pyright: ignore[reportPrivateUsage]
+    hy.compiler.hy_compile(hy.read_many("(setv x 1)"), types.ModuleType("atom_probe"))  # the first compile checks the types
+    for name, atom in atoms.items():
+        way = atom_copy._ways[type(atom)]  # pyright: ignore[reportPrivateUsage]
+        assert way in (atom_copy._direct_copy, atom_copy._direct_copy_no_args), name  # pyright: ignore[reportPrivateUsage]
+        mine, theirs = way(atom), copy.copy(atom)
+        assert mine is not atom
+        assert type(mine) is type(theirs) is type(atom), name
+        assert vars(mine) == vars(theirs) == vars(atom), name
+        if isinstance(atom, tuple):
+            assert all(a is b for a, b in zip(mine, theirs, strict=True)), name  # pyright: ignore[reportArgumentType]
+        else:
+            assert mine == theirs or (name == "Keyword" and mine.name == theirs.name), name  # pyright: ignore[reportAttributeAccessIssue]
+
+
+def test_a_model_type_that_fails_the_check_keeps_copy_copy_and_says_why(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A walked or leaf type copy.copy would not copy by the default reduce (here Keyword with a __copy__) keeps copy.copy, named once by a
+    HyTreeRebuildWarning; the others stay direct."""
+    import copy
+
+    monkeypatch.setattr(models.Keyword, "__copy__", lambda self: models.Keyword(self.name), raising=False)
+    atom_copy.reset()
+    with pytest.warns(tree_rebuild.HyTreeRebuildWarning, match=r"Keyword: it has __copy__"):
+        hy.compiler.hy_compile(hy.read_many("(setv x :k)"), types.ModuleType("atom_check"))
+    assert atom_copy._ways[models.Keyword] is copy.copy  # pyright: ignore[reportPrivateUsage]
+    assert atom_copy._ways[models.Symbol] is atom_copy._direct_copy  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.undo()
+    atom_copy.reset()
+
+
+def test_the_fixed_modules_compile_with_every_way_direct_and_no_warning() -> None:
+    """Compiling the fixed modules with the guard in place warns nothing, keeps the whole workaround in place and copies the 13 types directly."""
+    import warnings
+
+    atom_copy.reset()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", tree_rebuild.HyTreeRebuildWarning)
+        for index, source in enumerate(_EXPANSION_SOURCES):
+            _compiled(source, f"ways_{index}")
+    assert tree_rebuild.installed()
+    assert tree_rebuild.copies_skipped()
+    kinds = tree_rebuild._hy[0].walked | tree_rebuild._hy[0].leaves  # pyright: ignore[reportPrivateUsage]
+    direct = (atom_copy._direct_copy, atom_copy._direct_copy_no_args)  # pyright: ignore[reportPrivateUsage]
+    assert all(atom_copy._ways[kind] in direct for kind in kinds)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_the_fixed_modules_compile_to_the_same_code_and_positions_in_every_fallback() -> None:
+    """The code (bytes, constants, line table, positions) is the same with the whole workaround, with the one walk only (main before the
+    skips) and with Hy's own code (uninstall) -- the table, the fill and the atom copy change no answer."""
+    for index, source in enumerate((*_EXPANSION_SOURCES, _DOEFF_SOURCE)):
+        name = f"fallback_{index}"
+        whole = _code_picture(_compiled(source, name))
+        assert whole == _code_picture(_with_one_walk_only(lambda: _compiled(source, name)))  # noqa: B023
+        assert whole == _code_picture(_without_one_walk(lambda: _compiled(source, name)))  # noqa: B023
+
+
+def test_the_shadow_check_finds_no_answer_of_the_table_that_differs_from_the_full_walk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With DOEFF_HY_CERTIFIED_TREES_CHECK the table answers are compared with the full walk: the fixed modules hit the table, and none differs."""
+    import json
+
+    counts = tmp_path / "counts.jsonl"
+    sources = tmp_path / "sources.json"
+    sources.write_text(json.dumps(list(_EXPANSION_SOURCES)), encoding="utf-8")
+    monkeypatch.setenv("DOEFF_HY_CERTIFIED_TREES_CHECK", str(counts))
+    probe = (
+        "import json, sys, types, hy, hy.compiler\n"
+        "import doeff_hy_bytecode_guard\n"
+        "doeff_hy_bytecode_guard.install()\n"
+        "for i, s in enumerate(json.load(open(sys.argv[1]))):\n"
+        "    hy.compiler.hy_compile(hy.read_many(s, filename=f'<s{i}>'), types.ModuleType(f's{i}'))\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-B", "-W", "error::doeff_hy_bytecode_guard._tree_rebuild.HyTreeRebuildWarning", "-c", probe, str(sources)],
+        capture_output=True, text=True, timeout=300, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    rows = [json.loads(line) for line in counts.read_text(encoding="utf-8").splitlines()]
+    total = {key: sum(row.get(key, 0) for row in rows) for key in {key for row in rows for key in row} - {"pid", "entries"}}
+    print(f"shadow check counts: {total}")
+    assert total.get("only_models.mismatch", 0) == 0
+    assert total.get("positions.mismatch", 0) == 0
+    assert total.get("atom_copy.fallback", 0) == 0
+    assert total.get("only_models.hit", 0) > 0
+    assert total.get("positions.hit", 0) > 0
+    assert total.get("atom_copy.direct", 0) > 0
