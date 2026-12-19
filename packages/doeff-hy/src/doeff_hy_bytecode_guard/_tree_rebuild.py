@@ -392,8 +392,7 @@ def one_walk_replace(self: "Sequence", other: "Object", recursive: bool = True) 
 
 def _fill_positions(node: "Sequence", other: "Object") -> "Sequence":
     """``recursive=False``: only fill node's missing positions from other (in place) and answer node."""
-    _hy[0].object_replace(node, other)
-    return node
+    return certified_trees.fill_missing(_hy[0], node, other)
 
 
 def _walk(node: "Sequence", other: "Object") -> "Sequence":
@@ -510,7 +509,7 @@ def _settle_read_form(hy_models: _Hy, node: "Sequence", form: "Object") -> None:
     does this in place too) and inner sequence nodes lose the ``reader`` field (the copy does not carry it)."""
     for child in node:
         if type(child) in hy_models.leaves:
-            hy_models.object_replace(child, form)
+            certified_trees.fill_missing(hy_models, child, form)
         else:
             vars(child).pop(_READER_FIELD, None)
             _settle_read_form(hy_models, child, form)  # pyright: ignore[reportArgumentType] -- _read_form answered True: a sequence

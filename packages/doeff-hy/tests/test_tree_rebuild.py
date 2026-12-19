@@ -997,10 +997,11 @@ def _expansion_replace_calls(monkeypatch: pytest.MonkeyPatch) -> int:
     return total
 
 
-#: Upper bounds on the Object.replace calls and the Expressions built while compiling _EXPANSION_SOURCES (Hy 1.3.1). Measured: Object.replace
-#: 0 with the table and fill_missing, 2318 on main before (each leaf of each copy went through Object.replace); Expressions as
-#: _EXPANSION_BUILT_LIMIT (the atom copy builds as copy.copy does).
-_EXPANSION_REPLACE_LIMIT = 50
+#: Upper bounds on the Object.replace calls and the Expressions built while compiling _EXPANSION_SOURCES (Hy 1.3.1). Object.replace:
+#: main before this bound called it 3324 times (849 + 754 + 66 from the one-walk copy, 486 + 168 from the reader's settle, 352 from
+#: replace(recursive=False)); with fill_missing in those places the rest is Hy's own (as_model, fill_pos, compiler) and doeff-hy's macros.
+#: Expressions as _EXPANSION_BUILT_LIMIT (the atom copy builds as copy.copy does).
+_EXPANSION_REPLACE_LIMIT = 900
 
 
 def test_the_fixed_modules_expand_with_at_most_the_fixed_number_of_replace_calls(monkeypatch: pytest.MonkeyPatch) -> None:
