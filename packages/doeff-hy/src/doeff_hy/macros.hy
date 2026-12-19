@@ -862,22 +862,29 @@ defk {name}: :post type annotation cannot be an empty string.
   #{"fn" "fn/a" "fnk" "defn" "defn/a" "defk" "deff" "defp" "defpp" "defclass" "defmacro" "defhandler" "deftest"
     "quote" "quasiquote"})
 
+;; The instance fields that hold a model's positions (`Object.replace` fills each one a node lacks).
+(setv _POSITION-NAMES (frozenset hy.models.Object.properties))
+
 (defn _position-source [form around]
   "The object whose positions fill what a node of `form`'s level lacks: `form`'s own positions and, for each one `form` lacks, `around`'s (the same source
    one level up, None at the top). Each enclosing level used to copy its whole subtree with `.replace form` (recursive), so a node without a position took
    each missing one from the nearest enclosing form that had it — this object answers that once instead of once per level."
+  (when (or (is around None) (not (isinstance form hy.models.Object)))
+    (return form))
+  (setv own (getattr form "__dict__" {}))
   (cond
-    (or (is around None) (not (isinstance form hy.models.Object))) form
-    (all (gfor name hy.models.Object.properties (hasattr form name))) form
-    (not (any (gfor name hy.models.Object.properties (hasattr form name)))) around
+    (.issubset _POSITION-NAMES own) form
+    (.isdisjoint _POSITION-NAMES own) around
     True (.replace (.replace (hy.models.Object) form) around)))
 
 (defn _filled [form around]
   "A subtree `_route-returns` keeps as it is, with the positions it lacks taken from `around` (what the enclosing levels' recursive `.replace` used to give it).
-   A raw Python value becomes a model as `replace_hy_obj` makes it. At the top (`around` None) the form is answered unchanged."
+   A raw Python value becomes a model as `replace_hy_obj` makes it. At the top (`around` None) the form is answered unchanged, and so is a leaf that has
+   all its positions (`Object.replace` would fill none)."
   (cond
     (is around None) form
-    (isinstance form hy.models.Object) (.replace form around)
+    (isinstance form hy.models.Sequence) (.replace form around)
+    (isinstance form hy.models.Object) (if (.issubset _POSITION-NAMES (getattr form "__dict__" {})) form (.replace form around))
     True (hy.models.replace_hy_obj form around)))
 
 (defn _route-returns [form exit-forms [around None]]
