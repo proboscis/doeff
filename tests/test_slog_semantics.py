@@ -130,3 +130,72 @@ class TestExplicitSilence:
         captured = capsys.readouterr()
         assert captured.err == ""
         assert captured.out == ""
+
+
+class _WriteCalls:
+    """A stand-in for sys.stderr that keeps every write() call apart (one entry per call)."""
+
+    def __init__(self):
+        self.calls: list[str] = []
+
+    def write(self, text: str) -> int:
+        self.calls.append(text)
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+
+class TestSlogLineIsOneWrite:
+    def test_each_slog_line_reaches_stderr_in_one_write(self, monkeypatch):
+        """R2: one slog line is one write() of the text and its newline together.
+
+        A process whose threads share stderr (a job host that runs side programs on threads) reads its
+        log back line by line. When the text and the newline are two writes, another thread's line can land
+        between them: the two lines become one line followed by an empty line, and a reader that pulls
+        key=value fields from the line reads the first line's fields for the second line's event.
+        """
+        import sys
+
+        sink = _WriteCalls()
+        monkeypatch.setattr(sys, "stderr", sink)
+
+        @do
+        def body():
+            yield slog("first", job_id="a")
+            yield slog("second", job_id="b")
+
+        doeff_run(slog_handler(body()))
+        assert sink.calls == ["    INFO first job_id=a\n", "    INFO second job_id=b\n"]
+
+    def test_threads_do_not_join_lines(self, monkeypatch):
+        """R2: lines written from many threads at once stay whole (no line carries two messages)."""
+        import sys
+        import threading
+
+        class _SlowWrites(_WriteCalls):
+            def write(self, text: str) -> int:
+                for char in text:  # a stream that lets other threads in between characters
+                    self.calls.append(char)
+                    time.sleep(0)
+                return len(text)
+
+        import time
+
+        sink = _SlowWrites()
+        monkeypatch.setattr(sys, "stderr", sink)
+
+        @do
+        def body(name):
+            for at in range(20):
+                yield slog("line", thread=name, at=at)
+
+        threads = [threading.Thread(target=lambda name=name: doeff_run(slog_handler(body(name)))) for name in "abcd"]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        lines = "".join(sink.calls).split("\n")
+        assert lines[-1] == ""
+        assert len(lines[:-1]) == 80
+        assert all(line.count("INFO") == 1 and line.startswith("    INFO line thread=") for line in lines[:-1])

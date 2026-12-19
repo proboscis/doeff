@@ -220,6 +220,12 @@ def _format_slog_line(effect):
     return " ".join(parts)
 
 
+# One slog line = one write() of the text and its newline, under this lock. print() writes the text and the
+# newline as two calls, so a line from another thread could land between them and two lines became one (seen in a
+# job host whose threads share stderr: about 1,250 joined lines a day, each followed by an empty line).
+_slog_write_lock = _threading.Lock()
+
+
 @do
 def _slog_handler(effect: Slog, k):
     """Structured log sink: displays each SlogEffect on stderr and consumes it.
@@ -236,7 +242,10 @@ def _slog_handler(effect: Slog, k):
     import sys
 
     if isinstance(effect, Slog):
-        print(_format_slog_line(effect), file=sys.stderr)
+        line = _format_slog_line(effect) + "\n"
+        with _slog_write_lock:
+            sys.stderr.write(line)
+            sys.stderr.flush()
         return (yield Transfer(k, None))
     yield Pass(effect, k)
 
