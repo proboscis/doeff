@@ -46,7 +46,7 @@
   "Give the parent's position to children of a positioned expression that lack one (synthesized leaves, and synthesis containing no user expression).
    So that the function name in `(_guard-statement-value form ...)` and the `k` in `(yield (Resume k v))` carry
    the position of the user expression that wraps them, not the position of the macro call."
-  (unless (_all-positioned? tree)
+  (when (not (_all-positioned? tree))
     (for [child tree]
       ;; A bare Python value that a macro splices in with `~(str name)` is not yet a model (Hy
       ;; makes it one later), so it cannot take attributes. Attach only to models.
