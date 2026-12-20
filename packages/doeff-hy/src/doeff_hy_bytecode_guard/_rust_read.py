@@ -71,7 +71,7 @@ class _Binding:
     """The importer binding of this process, whose hooks count their fallbacks in one tally."""
 
     tally: _Tally
-    mut_state: _BindingState = _Unbound()
+    mut_state: _BindingState
 
     def awaits_hy(self) -> bool:
         """Answer whether nothing has bound the importer nor disabled it yet, so a loaded Hy is still to be bound."""
@@ -108,7 +108,7 @@ class _Binding:
         self.mut_state = _Disabled()
 
 
-_guard = _Binding(_Tally())
+_guard = _Binding(_Tally(), _Unbound())
 
 
 @_locked
