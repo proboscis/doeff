@@ -319,15 +319,6 @@ impl<'a> Origins<'a> {
         found
     }
 
-    /// The same as `origin_from`, with the file of the defining module (the file the canonical name's definition is read from).
-    pub(crate) fn origin_file(&mut self, name: &str, written_in: Option<&str>) -> Option<(String, PathBuf)> {
-        let canonical = self.origin_from(name, written_in)?;
-        let module = canonical.rsplit_once('.')?.0.to_string();
-        let from = written_in.map(|rel| self.project_root.join(rel));
-        let file = self.module_file(&module, from.as_deref())?;
-        Some((canonical, file))
-    }
-
     /// The module's file — looked up in the order of the project's Hy module (index name), the starting dirs above the file where the name was written, and the starting dirs of the project and path dependencies.
     fn module_file(&self, module: &str, from: Option<&Path>) -> Option<PathBuf> {
         if let Some(rel) = self.project_modules.get(module) {

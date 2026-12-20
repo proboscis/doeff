@@ -34,7 +34,7 @@ pub mod notice;
 pub mod notice_findings;
 pub mod rule;
 pub mod bare_calls;
-pub mod external_defks;
+pub mod path_dependencies;
 pub mod defn_to_defk;
 pub mod semantic;
 pub mod smells;
@@ -713,9 +713,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                     let failure = crate::timing::timed("failure-types", || failure_types_for(root, enabled, &definitions.tags));
                     let mut defks = crate::timing::timed("defk-names", || defk_names_for(root, enabled));
                     if enabled.contains(&ProjectRule::DefkCalledBare) {
-                        let external = crate::timing::timed("external-defks", || external_defks::over(root, &external_import_roots(settings), facts_cache::Reach::Whole, &hy_rel_files(root)));
-                        defks.extend(external.names);
-                        report.notes.extend(external.notes);
+                        report.notes.extend(path_dependencies::missing_notes(root));
                     }
                     let program_params = crate::timing::timed("program-params", || program_params_for(root, enabled, &defks));
                     let program_fields = crate::timing::timed("program-fields", || program_fields_for(root, enabled));
@@ -938,9 +936,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                     }
                     let mut defks = crate::timing::timed("defk-names", || bare_calls::defk_names_over(root, enabled, facts_cache::Reach::Named, &named_files));
                     if enabled.contains(&ProjectRule::DefkCalledBare) {
-                        let external = crate::timing::timed("external-defks", || external_defks::of_source(root, &external_import_roots(settings), &file.rel, source));
-                        defks.extend(external.names);
-                        report.notes.extend(external.notes);
+                        report.notes.extend(path_dependencies::missing_notes(root));
                     }
                     let program_fields = crate::timing::timed("program-fields", || {
                         let files: Vec<(String, PathBuf)> = named_files.iter().chain(&named_py_files).cloned().collect();
@@ -5598,11 +5594,6 @@ fn is_judged_file(rel: &str, source: &str, settings: &ProjectSettings) -> bool {
 /// makes the top-level defk names into names including the module. Unreadable files are skipped.
 fn defk_names_for(root: &Path, enabled: &BTreeSet<ProjectRule>) -> bare_calls::DefkNames {
     bare_calls::defk_names_over(root, enabled, facts_cache::Reach::Whole, &hy_rel_files(root))
-}
-
-/// The extra starting dirs for finding a package outside the repo — from the architecture declaration (the commit hook's `--import-root` is among them).
-fn external_import_roots(settings: &ProjectSettings) -> Vec<PathBuf> {
-    settings.architecture.as_ref().map(|architecture| architecture.import_roots.clone()).unwrap_or_default()
 }
 
 /// The repo's Hy files (path from the root and absolute path — in walk order).
