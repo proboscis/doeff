@@ -347,6 +347,7 @@ struct ShipState {
     queued_bytes: usize,
     end_at: Option<Instant>,
     finished: bool,
+    in_flight: usize,
 }
 
 /// The shipper of one job's lines.
@@ -380,6 +381,7 @@ impl Shipping {
                         queued_bytes: 0,
                         end_at: None,
                         finished: false,
+                        in_flight: 0,
                     }),
                     Condvar::new(),
                 )),
@@ -430,8 +432,9 @@ impl Shipping {
         }
     }
 
-    /// After the reader drained the pipe: lets the shipping thread send what is left within the end limit, and waits no longer than that.
-    pub fn end(&self) {
+    /// After the reader drained the pipe: lets the shipping thread send what is left within the end limit, waits no longer than that, and
+    /// answers whether the limit cut it (ShipEnd).
+    pub fn end(&self) -> ShipEnd {
         if let Shipping::On(shipper) = self {
             let (lock, ready) = &*shipper.shared;
             let limit = Instant::now() + shipper.limits.end;
@@ -441,10 +444,32 @@ impl Shipping {
             while !state.finished {
                 let now = Instant::now();
                 if now >= limit {
-                    break;
+                    // The collector is slow or down: the end does not wait past its limit.
+                    return ShipEnd::Cut { limit: shipper.limits.end, unsent: state.queue.len() + state.in_flight };
                 }
                 state = ready.wait_timeout(state, limit - now).unwrap_or_else(|p| p.into_inner()).0;
             }
+        }
+        ShipEnd::Finished
+    }
+}
+
+/// How shipping ended: everything was sent or given up within the end limit, or the limit cut it with lines still queued or in flight.
+#[derive(Debug, PartialEq)]
+pub enum ShipEnd {
+    Finished,
+    Cut { limit: Duration, unsent: usize },
+}
+
+impl ShipEnd {
+    /// The one line a cut shipping writes to the log (the limit and the lines left unsent -- the file still has every line); none when finished.
+    pub fn cut_line(&self) -> Option<String> {
+        match self {
+            ShipEnd::Finished => None,
+            ShipEnd::Cut { limit, unsent } => Some(format!(
+                "line_stamp: shipping cut at the end limit of {} ms -- {unsent} lines left unsent (the file has every line)",
+                limit.as_millis()
+            )),
         }
     }
 }
@@ -501,13 +526,16 @@ fn shipped(mut poster: Poster, resource: &[(String, String)], limits: ShipLimits
             }
             let batch: Vec<QueuedLine> = state.queue.drain(..size).collect();
             state.queued_bytes -= bytes;
+            state.in_flight = batch.len();
             (batch, left, state.end_at.is_some(), state.dropped)
         };
         let body = logs_body(resource, &batch, dropped, limits.line_bytes);
-        if poster.posted(&body, timeout) {
+        let posted = poster.posted(&body, timeout);
+        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        state.in_flight = 0;
+        if posted {
             continue;
         }
-        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
         state.dropped += batch.len() as u64;
         if ending {
             break;
@@ -588,7 +616,7 @@ mod tests {
     #[test]
     fn the_queue_drops_and_counts_what_does_not_fit() {
         let mut state =
-            ShipState { open: None, queue: VecDeque::new(), seen: 0, dropped: 0, queued_bytes: 0, end_at: None, finished: false };
+            ShipState { open: None, queue: VecDeque::new(), seen: 0, dropped: 0, queued_bytes: 0, end_at: None, finished: false, in_flight: 0 };
         let limits = ShipLimits { queue_lines: 2, ..SHIP_LIMITS };
         let line = |n: u8| OpenLine { at_ns: 0, head: vec![n], cut: false };
         queued(&mut state, vec![line(1), line(2), line(3)], &limits);

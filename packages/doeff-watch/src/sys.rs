@@ -90,6 +90,34 @@ pub fn read(fd: RawFd, buffer: &mut [u8]) -> usize {
     }
 }
 
+/// What one read of a non-blocking fd found.
+#[derive(Debug, PartialEq)]
+pub enum ReadOutcome {
+    Data(usize),
+    EndOfFile,
+    WouldBlock,
+    Failed,
+}
+
+/// Reads what is there from a non-blocking fd, telling end of file (every writer closed) apart from would-block (a writer still holds it).
+pub fn read_nonblocking(fd: RawFd, buffer: &mut [u8]) -> ReadOutcome {
+    loop {
+        // SAFETY: read into the buffer we own, at most its length.
+        let n = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+        if n > 0 {
+            return ReadOutcome::Data(n as usize);
+        }
+        if n == 0 {
+            return ReadOutcome::EndOfFile;
+        }
+        match io::Error::last_os_error().kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => return ReadOutcome::WouldBlock,
+            _ => return ReadOutcome::Failed,
+        }
+    }
+}
+
 /// Writes all of data (answers whether it could).
 pub fn write_all(fd: RawFd, mut data: &[u8]) -> bool {
     while !data.is_empty() {
