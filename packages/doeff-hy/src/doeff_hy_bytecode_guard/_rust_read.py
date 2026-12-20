@@ -141,6 +141,50 @@ class _Unavailable:
         return ("missing" if _verified_hy() else "version"), None
 
 
+def _accepts(plain: object, reader: object) -> bool:
+    """Answer whether ``reader`` reads exactly like the ``plain`` reader, so the Rust rows are what it would have read."""
+    return not (
+        type(reader) is not type(plain)
+        or reader.bracketed_templates  # type: ignore[attr-defined]
+        or reader.reader_table != plain.reader_table  # type: ignore[attr-defined]
+        or reader.ends_ident != plain.ends_ident  # type: ignore[attr-defined]
+        or reader.reader_macros != plain.reader_macros  # type: ignore[attr-defined]
+    )
+
+
+def _unsupported(plain: object, stream, reader, skip_shebang: bool) -> str:
+    """Answer the reason this call cannot be read by Rust, or an empty string when it can."""
+    if not _verified_hy():
+        return "version"
+    if type(stream) is not str:
+        return "stream"
+    if reader is not None and not _accepts(plain, reader):
+        return "reader"
+    if not skip_shebang and stream.startswith("#!"):
+        return "issues"
+    return ""
+
+
+def _read_lazy(extension: ModuleType, stream: str, filename: str, reader):
+    """Read ``stream`` with the Rust ``extension`` and answer ``(reason, Lazy)``, where a non-empty reason means Rust refused the source."""
+    from hy.models import Lazy
+    from hy.reader import HyReader
+
+    from doeff_hy_bytecode_guard._rust_models import build_forms
+
+    # Preserve the original source on Lazy and the line numbers after a shebang.
+    source = "\n" + stream.partition("\n")[2] if stream.startswith("#!") else stream
+    reason, rows = extension.read_forms(source)
+    if reason:
+        return reason, None
+    active = HyReader() if reader is None else reader
+    result = Lazy(iter(build_forms(rows, stream, filename, active)))
+    result.source = stream
+    result.filename = filename
+    result.reader = active
+    return "", result
+
+
 @dataclasses.dataclass(frozen=True)
 class _Native:
     """The Rust extension with the plain Hy reader its callers' readers are compared to."""
@@ -150,56 +194,14 @@ class _Native:
 
     def attempt(self, stream, filename: str, reader, skip_shebang: bool):
         """Answer ``(reason, result)``: the Lazy of the Rust read with an empty reason, or no result and the reason the original must read."""
-        reason = self._unsupported(stream, reader, skip_shebang)
+        reason = _unsupported(self.plain, stream, reader, skip_shebang)
         if reason:
             return reason, None
         try:
-            return self._build(stream, filename, reader)
+            return _read_lazy(self.extension, stream, filename, reader)
         except Exception as error:
             # Let Hy diagnose invalid input lazily at its original source location.
             return "model_" + type(error).__name__, None
-
-    def _accepts(self, reader: object) -> bool:
-        """Answer whether ``reader`` reads exactly like the plain reader, so the Rust rows are what it would have read."""
-        plain = self.plain
-        return not (
-            type(reader) is not type(plain)
-            or reader.bracketed_templates  # type: ignore[attr-defined]
-            or reader.reader_table != plain.reader_table  # type: ignore[attr-defined]
-            or reader.ends_ident != plain.ends_ident  # type: ignore[attr-defined]
-            or reader.reader_macros != plain.reader_macros  # type: ignore[attr-defined]
-        )
-
-    def _unsupported(self, stream, reader, skip_shebang: bool) -> str:
-        """Answer the reason this call cannot be read by Rust, or an empty string when it can."""
-        if not _verified_hy():
-            return "version"
-        if type(stream) is not str:
-            return "stream"
-        if reader is not None and not self._accepts(reader):
-            return "reader"
-        if not skip_shebang and stream.startswith("#!"):
-            return "issues"
-        return ""
-
-    def _build(self, stream: str, filename: str, reader):
-        """Read ``stream`` with the Rust extension and answer ``(reason, Lazy)``, where a non-empty reason means Rust refused the source."""
-        from hy.models import Lazy
-        from hy.reader import HyReader
-
-        from doeff_hy_bytecode_guard._rust_models import build_forms
-
-        # Preserve the original source on Lazy and the line numbers after a shebang.
-        source = "\n" + stream.partition("\n")[2] if stream.startswith("#!") else stream
-        reason, rows = self.extension.read_forms(source)
-        if reason:
-            return reason, None
-        active = HyReader() if reader is None else reader
-        result = Lazy(iter(build_forms(rows, stream, filename, active)))
-        result.source = stream
-        result.filename = filename
-        result.reader = active
-        return "", result
 
 
 def _native_reading() -> "_Native | _Unavailable":
