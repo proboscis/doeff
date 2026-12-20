@@ -271,6 +271,7 @@ pub struct DependencyDefks<'a> {
 }
 
 impl<'a> DependencyDefks<'a> {
+    /// An empty lookup that resolves call heads with `origins` (no outside file read yet).
     pub fn new(origins: crate::origins::Origins<'a>) -> Self {
         DependencyDefks { origins: std::sync::Mutex::new(origins), files: std::sync::Mutex::new(BTreeMap::new()) }
     }
@@ -283,11 +284,8 @@ impl<'a> DependencyDefks<'a> {
             if defks.contains(&qualified) || added.contains(&qualified) || !qualified.contains('.') {
                 continue;
             }
-            if let Some(params) = self.outside_defk(&qualified, rel) {
-                if let Some(params) = params {
-                    added.params.insert(qualified.clone(), params);
-                }
-                added.names.insert(qualified);
+            if let Some(found) = self.outside_defk(&qualified, rel) {
+                added.extend(found);
             }
         }
         if added.is_empty() {
@@ -298,13 +296,11 @@ impl<'a> DependencyDefks<'a> {
         std::borrow::Cow::Owned(all)
     }
 
-    /// Some(the defk's `:pre` types, if named) when `qualified` resolves to a defk defined outside the project; None otherwise.
-    fn outside_defk(&self, qualified: &str, rel: &str) -> Option<Option<ValueParams>> {
+    /// The one-name set holding `qualified` (with the `:pre` types of the defk it names) when it resolves to a defk in a Hy file outside the project, else None.
+    fn outside_defk(&self, qualified: &str, rel: &str) -> Option<DefkNames> {
         let (canonical, file) = {
             let mut origins = self.origins.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let canonical = origins.origin_from(qualified, Some(rel))?;
-            let file = origins.defining_file(&canonical).filter(|f| f.extension().is_some_and(|e| e == "hy") && !origins.inside_project(f))?;
-            (canonical, file)
+            origins.outside_definition(qualified, Some(rel)).filter(|(_, f)| f.extension().is_some_and(|e| e == "hy"))?
         };
         let names = {
             let mut files = self.files.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -314,7 +310,10 @@ impl<'a> DependencyDefks<'a> {
                 std::sync::Arc::new(if source.contains("(defk") { defk_names_in(&source, &module) } else { DefkNames::default() })
             }))
         };
-        names.contains(&canonical).then(|| names.params_of(&canonical).cloned())
+        names.contains(&canonical).then(|| DefkNames {
+            names: BTreeSet::from([qualified.to_string()]),
+            params: names.params_of(&canonical).cloned().map(|params| BTreeMap::from([(qualified.to_string(), params)])).unwrap_or_default(),
+        })
     }
 }
 
