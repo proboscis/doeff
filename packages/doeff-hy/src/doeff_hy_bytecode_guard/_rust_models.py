@@ -165,8 +165,8 @@ def _top_forms(pending: Iterator[Row], atoms: "_Atoms") -> list[Object]:
 
 
 def _build(row: Row, pending: Iterator[Row], atoms: "_Atoms", top: bool) -> Object:
-    """Answer the model of ``row`` and its subtree, consuming from ``pending`` exactly the rows below it (the next sibling stays at the head), and
-    raising ``ValueError`` for a leaf row with children or a negative child count (and what :func:`_leaf` and :func:`_finish` raise)."""
+    """Answer the model of ``row`` with its subtree built from the rows below it, which it consumes from ``pending`` (the next sibling stays at the
+    head), raising ``ValueError`` for a leaf row with children or a negative child count (or what :func:`_leaf` or :func:`_finish` raise)."""
     kind, sl, sc, el, ec, text, count = row
     if kind not in _COMPOSITE_KINDS:
         if count:
@@ -261,7 +261,7 @@ def _leaf_model(recipe: _LeafRecipe, fields: dict[str, object], reader: HyReader
 def _dotted_model(
     parts: tuple[str, ...], fields: dict[str, object], top: bool, reader: HyReader
 ) -> Expression:
-    """The new expression of the symbols ``parts`` with the positions ``fields`` on it and on each part, and ``reader`` only when ``top``."""
+    """The new expression of the symbols ``parts`` carrying the positions ``fields`` (as each part does) with ``reader`` only when ``top``."""
     node = Expression([_synthetic_symbol(part, fields) for part in parts])
     node.__dict__ = fields
     if top:

@@ -224,45 +224,6 @@ impl<'a> Lines<'a> {
     }
 }
 
-/// Whether Hy's `read_ident` stops at `byte`: whitespace or one of `NON_IDENT` (`()[]{};"'` + backquote + `~`).
-fn ends_ident(byte: u8) -> bool {
-    byte.is_ascii_whitespace() || matches!(byte, b'(' | b')' | b'[' | b']' | b'{' | b'}' | b';' | b'"' | b'\'' | b'`' | b'~')
-}
-
-/// Whether `text` is an identifier whose dots Hy checks (`a.b`, `1.5`, `a..b`), where all dots or no dot is a plain symbol.
-fn dotted(text: &str) -> bool {
-    text.contains('.') && !text.chars().all(|c| c == '.')
-}
-
-/// Whether a (non-raw) f-string body has a backslash right before a brace, where Hy's reader opens a replacement field and the Rust one steps over the brace.
-fn escaped_brace(body: &str) -> bool {
-    let bytes = body.as_bytes();
-    let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at] == b'\\' {
-            if matches!(bytes.get(at + 1), Some(b'{' | b'}')) {
-                return true;
-            }
-            at += 2;
-        } else {
-            at += 1;
-        }
-    }
-    false
-}
-
-/// The mark text of `prefix` (the `text` of its row).
-fn prefix_mark(prefix: &Prefix) -> &'static str {
-    match prefix {
-        Prefix::Quote => "'",
-        Prefix::Quasiquote => "`",
-        Prefix::Unquote => "~",
-        Prefix::UnquoteSplice => "~@",
-        Prefix::Unpack => "#*",
-        Prefix::UnpackMapping => "#**",
-    }
-}
-
 /// Walks the tree of the Rust reader and pushes the rows of the forms Hy would read, noting each place Hy might read differently.
 ///
 /// A `#_` form is checked by a walker of its own in [`Mode::CheckDiscard`], whose rows are dropped with it; only its refusal comes back.
@@ -274,6 +235,45 @@ struct Walker<'src, 'w> {
 }
 
 impl<'src, 'w> Walker<'src, 'w> {
+    /// Whether Hy's `read_ident` stops at `byte`: whitespace or one of `NON_IDENT` (`()[]{};"'` + backquote + `~`).
+    fn ends_ident(byte: u8) -> bool {
+        byte.is_ascii_whitespace() || matches!(byte, b'(' | b')' | b'[' | b']' | b'{' | b'}' | b';' | b'"' | b'\'' | b'`' | b'~')
+    }
+
+    /// Whether `text` is an identifier whose dots Hy checks (`a.b`, `1.5`, `a..b`), where all dots or no dot is a plain symbol.
+    fn dotted(text: &str) -> bool {
+        text.contains('.') && !text.chars().all(|c| c == '.')
+    }
+
+    /// Whether a (non-raw) f-string body has a backslash right before a brace, where Hy's reader opens a replacement field and the Rust one steps over the brace.
+    fn escaped_brace(body: &str) -> bool {
+        let bytes = body.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] == b'\\' {
+                if matches!(bytes.get(at + 1), Some(b'{' | b'}')) {
+                    return true;
+                }
+                at += 2;
+            } else {
+                at += 1;
+            }
+        }
+        false
+    }
+
+    /// The mark text of `prefix` (the `text` of its row).
+    fn prefix_mark(prefix: &Prefix) -> &'static str {
+        match prefix {
+            Prefix::Quote => "'",
+            Prefix::Quasiquote => "`",
+            Prefix::Unquote => "~",
+            Prefix::UnquoteSplice => "~@",
+            Prefix::Unpack => "#*",
+            Prefix::UnpackMapping => "#**",
+        }
+    }
+
     /// A walker with no rows and no refusal yet.
     fn new(lines: &'w Lines<'src>, mode: Mode) -> Self {
         Walker { lines, rows: Vec::new(), refusal: None, mode }
@@ -307,29 +307,31 @@ impl<'src, 'w> Walker<'src, 'w> {
         count
     }
 
-    /// Pushes the rows of the one form a mark or an annotation takes (`None` when it has none) and answers whether it was a row, recording a missing or `#_` form as a
-    /// place Hy reads on to the next form, which the tree does not show (`parent` is the byte offset of the mark or the annotation).
-    fn child(&mut self, form: Option<&Form>, parent: usize) -> bool {
-        match form {
-            Some(form) if matches!(form.node, Node::Discarded) => {
-                self.unsure(form.span.start, "a mark or an annotation takes a #_ form");
-                false
-            }
-            Some(form) => self.row(form),
-            None => {
-                self.unsure(parent, "a mark or an annotation has no form to take");
-                false
-            }
+    /// Pushes the rows of the one form a mark or an annotation takes and answers whether it was a row, recording a `#_` form there as a place Hy reads on to the
+    /// next form, which the tree does not show.
+    fn child(&mut self, form: &Form) -> bool {
+        if matches!(form.node, Node::Discarded) {
+            self.unsure(form.span.start, "a mark or an annotation takes a #_ form");
+            return false;
         }
+        self.row(form)
     }
 
-    /// Records the refusal of a `#_` form checked against what Hy needs (its rows are never kept): `_` must end the tag (`#_x` is the undefined reader macro `#_x`), a form
-    /// must follow (not another `#_`, which Hy reads through), and the form must be one Hy reads without error, so it is walked with the strict checks.
+    /// Answers that no row was pushed for the mark or the annotation at byte `parent` that has no form to take, recording the place.
+    fn missing_child(&mut self, parent: usize) -> bool {
+        self.unsure(parent, "a mark or an annotation has no form to take");
+        false
+    }
+
+    /// Records the refusal a `#_` form earns against what Hy needs of it, keeping none of its rows.
+    ///
+    /// Hy needs `_` to end the tag (`#_x` is the undefined reader macro `#_x`) and a form to follow (not another `#_`, which Hy reads through). The form itself must be
+    /// one Hy reads without error, so a walker of its own walks it with the strict checks.
     fn discarded(&mut self, form: &Form) {
         let at = form.span.start;
         let src = self.src();
         let after = at + 2;
-        if after < form.span.end && !ends_ident(src.as_bytes()[after]) {
+        if after < form.span.end && !Self::ends_ident(src.as_bytes()[after]) {
             return self.unsure(at, "the tag of a #_ is longer than #_");
         }
         let Some(inner) = Reader::new(src, after, form.span.end).read_form() else { return self.unsure(at, "a #_ with no form after it") };
@@ -350,8 +352,8 @@ impl<'src, 'w> Walker<'src, 'w> {
             Prefix::Unpack | Prefix::UnpackMapping => true,
             Prefix::Quote | Prefix::Quasiquote | Prefix::Unquote | Prefix::UnquoteSplice => false,
         };
-        if let (true, Some(next)) = (unpack, self.src().as_bytes().get(start + prefix_mark(prefix).len())) {
-            if !ends_ident(*next) {
+        if let (true, Some(next)) = (unpack, self.src().as_bytes().get(start + Self::prefix_mark(prefix).len())) {
+            if !Self::ends_ident(*next) {
                 self.unsure(start, "an unpack tag longer than #* or #**");
             }
         }
@@ -391,7 +393,7 @@ impl<'src, 'w> Walker<'src, 'w> {
                     if src.as_bytes().get(form.span.end) == Some(&b'"') {
                         self.unsure(start, "an identifier right before a string quote that is not a prefix Hy takes");
                     }
-                    if self.mode == Mode::CheckDiscard && dotted(text) {
+                    if self.mode == Mode::CheckDiscard && Self::dotted(text) {
                         self.unsure(start, "a dotted identifier inside a #_ form");
                     }
                 }
@@ -416,22 +418,23 @@ impl<'src, 'w> Walker<'src, 'w> {
             Node::Prefixed { prefix, inner } => {
                 self.check_unpack_tag(prefix, start);
                 row.kind = Kind::Prefix;
-                row.text = prefix_mark(prefix);
+                row.text = Self::prefix_mark(prefix);
                 let at = self.rows.len();
                 self.rows.push(row);
-                let count = usize::from(self.child(inner.as_deref(), start));
+                let count = usize::from(match inner.as_deref() { Some(form) => self.child(form), None => self.missing_child(start) });
                 self.rows[at].child_count = count;
             }
             Node::Annotated { annotation, target } => {
                 if let Some(next) = src.as_bytes().get(start + 2) {
-                    if !ends_ident(*next) {
+                    if !Self::ends_ident(*next) {
                         self.unsure(start, "an annotation tag longer than #^");
                     }
                 }
                 row.kind = Kind::Annotate;
                 let at = self.rows.len();
                 self.rows.push(row);
-                let count = usize::from(self.child(annotation.as_deref(), start)) + usize::from(self.child(target.as_deref(), start));
+                let count = usize::from(match annotation.as_deref() { Some(form) => self.child(form), None => self.missing_child(start) })
+                    + usize::from(match target.as_deref() { Some(form) => self.child(form), None => self.missing_child(start) });
                 self.rows[at].child_count = count;
             }
             Node::Tagged { .. } => {
@@ -470,7 +473,7 @@ impl<'src, 'w> Walker<'src, 'w> {
             StrKind::Plain | StrKind::Raw | StrKind::Bytes | StrKind::Bracket => false,
         };
         if format {
-            if kind == StrKind::Format && escaped_brace(body) {
+            if kind == StrKind::Format && Self::escaped_brace(body) {
                 self.unsure(start, "an f-string with an escaped brace");
             }
             if Reader::format_fields(src, body_start, body_end).into_iter().any(|(from, to)| src[from..to].contains([';', '\\'])) {

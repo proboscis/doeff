@@ -180,6 +180,26 @@ _ReadAttempt = _Parsed | _Fallback
 
 
 @dataclasses.dataclass(frozen=True)
+class _ReadCall:
+    """The arguments of one ``hy.importer.read_many`` call, which the original answers with the same arguments when the Rust read does not."""
+
+    stream: object
+    filename: str
+    reader: object
+    skip_shebang: bool
+
+    def keeps_shebang(self) -> bool:
+        """Answer whether the stream starts with a ``#!`` line Hy is not told to skip (Hy then reads it as a form, which the Rust rows do not)."""
+        return not self.skip_shebang and str(self.stream).startswith("#!")
+
+    def answered_by(self, original: Callable) -> object:
+        """Answer what ``original`` answers for these arguments."""
+        return original(
+            self.stream, filename=self.filename, reader=self.reader, skip_shebang=self.skip_shebang
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class _Readable:
     """A call the Rust read may answer: ``source`` is the ``str`` stream it reads."""
 
@@ -190,8 +210,8 @@ class _Readable:
 class _Unavailable:
     """The reading of a process that has no Rust extension to use."""
 
-    def attempt(self, stream, filename: str, reader, skip_shebang: bool) -> _ReadAttempt:
-        """Answer the fallback with its reason: ``version`` for an unverified Hy, else ``missing``."""
+    def attempt(self, call: _ReadCall) -> _ReadAttempt:
+        """Answer the fallback of ``call`` with its reason: ``version`` for an unverified Hy, else ``missing``."""
         return _Fallback("missing" if _verified_hy() else "version")
 
 
@@ -206,21 +226,21 @@ def _accepts(plain: object, reader: object) -> bool:
     )
 
 
-def _screen(plain: object, stream, reader, skip_shebang: bool) -> "_Readable | _Fallback":
-    """Answer the readable ``str`` source of this call, or the fallback with the reason Rust cannot read it (``version``, ``stream``, ``reader`` or ``issues``)."""
+def _screen(plain: object, call: _ReadCall) -> "_Readable | _Fallback":
+    """Answer the readable ``str`` source of ``call``, or the fallback with the reason Rust cannot read it (``version``, ``stream``, ``reader`` or ``issues``)."""
     if not _verified_hy():
         return _Fallback("version")
-    if type(stream) is not str:
+    if type(call.stream) is not str:
         return _Fallback("stream")
-    if reader is not None and not _accepts(plain, reader):
+    if call.reader is not None and not _accepts(plain, call.reader):
         return _Fallback("reader")
-    if not skip_shebang and stream.startswith("#!"):
+    if call.keeps_shebang():
         return _Fallback("issues")
-    return _Readable(stream)
+    return _Readable(call.stream)
 
 
 def _read_lazy(extension: ModuleType, stream: str, filename: str, reader) -> _ReadAttempt:
-    """Answer the ``Lazy`` of the models the Rust ``extension`` read from ``stream`` (with Hy's ``source``, ``filename`` and ``reader`` on it), or the fallback with the reason Rust refused the source; what the model building raises propagates."""
+    """Answer the ``Lazy`` of the models the Rust ``extension`` read from ``stream`` (with Hy's ``source``, ``filename`` and ``reader`` on it), or the fallback with the reason Rust refused the source (what the model building raises propagates)."""
     from hy.models import Lazy
     from hy.reader import HyReader
 
@@ -246,14 +266,15 @@ class _Native:
     extension: ModuleType
     plain: object
 
-    def attempt(self, stream, filename: str, reader, skip_shebang: bool) -> _ReadAttempt:
-        """Answer the Rust read of this call, or the fallback with the reason the original must read (``model_<exception>`` when building the models raised)."""
-        match _screen(self.plain, stream, reader, skip_shebang):
+    def attempt(self, call: _ReadCall) -> _ReadAttempt:
+        """Answer the Rust read of ``call``, or the fallback with the reason the original must read (``model_<exception>`` when building the models raised)."""
+        screened = _screen(self.plain, call)
+        match screened:
             case _Fallback() as fallback:
                 return fallback
             case _Readable(source):
                 try:
-                    return _read_lazy(self.extension, source, filename, reader)
+                    return _read_lazy(self.extension, source, call.filename, call.reader)
                 except Exception as error:
                     # Let Hy diagnose invalid input lazily at its original source location.
                     return _Fallback("model_" + type(error).__name__)
@@ -287,14 +308,14 @@ class _Importer:
 
     def __call__(self, stream, filename="<string>", reader=None, skip_shebang=False):
         """Answer like ``hy.importer.read_many``, from the Rust read when it answered, else from the original after counting the fallback's reason in the tally."""
-        match self.reading.attempt(stream, filename, reader, skip_shebang):
+        call = _ReadCall(stream, filename, reader, skip_shebang)
+        attempt = self.reading.attempt(call)
+        match attempt:
             case _Parsed(lazy):
                 return lazy
             case _Fallback(reason):
                 self.tally.count(reason)
-                return self.original(
-                    stream, filename=filename, reader=reader, skip_shebang=skip_shebang
-                )
+                return call.answered_by(self.original)
 
 
 def reader_counts() -> Counter[str]:
