@@ -14,6 +14,7 @@
 //! With --adopt the job is not started: it is the given child pid, and the stamped output pipe and the notice pipe are the inherited fds
 //! named by --writer-fds and --relay-fd (the forked child of the warm child execs this form — flags.rs).
 
+mod cut;
 mod feed;
 mod fetch;
 mod flags;

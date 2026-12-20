@@ -9,6 +9,8 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::cut::ShipEnd;
+
 const JOB_LOG_OTLP_VAR: &str = "DOEFF_JOB_LOG_OTLP";
 const JOB_LOG_ATTRIBUTES_VAR: &str = "DOEFF_JOB_LOG_ATTRIBUTES";
 const WORKER_NAME_VAR: &str = "DOEFF_WORKER_NAME";
@@ -451,26 +453,6 @@ impl Shipping {
             }
         }
         ShipEnd::Finished
-    }
-}
-
-/// How shipping ended: everything was sent or given up within the end limit, or the limit cut it with lines still queued or in flight.
-#[derive(Debug, PartialEq)]
-pub enum ShipEnd {
-    Finished,
-    Cut { limit: Duration, unsent: usize },
-}
-
-impl ShipEnd {
-    /// The one line a cut shipping writes to the log (the limit and the lines left unsent -- the file still has every line); none when finished.
-    pub fn cut_line(&self) -> Option<String> {
-        match self {
-            ShipEnd::Finished => None,
-            ShipEnd::Cut { limit, unsent } => Some(format!(
-                "line_stamp: shipping cut at the end limit of {} ms -- {unsent} lines left unsent (the file has every line)",
-                limit.as_millis()
-            )),
-        }
     }
 }
 

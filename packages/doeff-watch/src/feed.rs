@@ -7,6 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::cut::DrainEnd;
 use crate::ship::Shipping;
 use crate::stamp::{now_ns, stamp_of, stamped};
 use crate::sys;
@@ -14,7 +15,7 @@ use crate::sys;
 /// Bytes read at once from the pipe.
 const CHUNK_BYTES: usize = 1 << 16;
 /// How long the end keeps reading what is left in the pipe (descendants that could not be adopted may keep writing).
-const DRAIN_LIMIT: Duration = Duration::from_secs(1);
+pub const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 /// Bytes waiting to be written to the file; a chunk beyond it is dropped and counted (a stuck disk does not stop the job's writes).
 const FEED_QUEUE_BYTES: usize = 8 << 20;
 
@@ -147,29 +148,8 @@ fn drained(target: RawFd, shared: &(Mutex<FeedState>, Condvar)) {
 }
 
 /// The reading thread: reads the pipe, stamps line heads, hands the bytes to the file thread and the lines to the shipper (neither waits).
-/// How the reading of the pipe ended: closed (every write end closed), or left open after the end signal -- a descendant still held a write end
-/// when the pipe ran empty or the drain limit passed (the reader does not wait for it).
-#[derive(Debug, PartialEq)]
-pub enum DrainEnd {
-    Closed,
-    LeftOpen { after_end_bytes: usize },
-}
-
-impl DrainEnd {
-    /// The one line a drain left open writes to the log (the bytes read after the end signal and the drain limit); none when the pipe closed.
-    pub fn cut_line(&self) -> Option<String> {
-        match self {
-            DrainEnd::Closed => None,
-            DrainEnd::LeftOpen { after_end_bytes } => Some(format!(
-                "line_stamp: output read stopped with the pipe still open -- a descendant holds it ({after_end_bytes} bytes read after the end, drain limit {} ms)",
-                DRAIN_LIMIT.as_millis()
-            )),
-        }
-    }
-}
-
-/// After the end signal it reads what is left within the drain limit, closes an unterminated last line, and waits for the file to be written.
-/// Answers how the reading ended (DrainEnd).
+/// Answers how the reading ended (DrainEnd) after it read what was left within the drain limit past the end signal, closed an unterminated
+/// last line, then waited for the file to be written.
 fn pumped(source: RawFd, target: RawFd, stop_read: RawFd, shipping: Arc<Shipping>) -> DrainEnd {
     let feed = FileFeed::started(target);
     let mut line_start = true;
