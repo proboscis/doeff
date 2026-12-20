@@ -31,8 +31,10 @@
 ;;;   - The end of the process also does not leave a round trip behind: the round-trip thread is a daemon, so when the process ends it
 ;;;     vanishes in the middle of a round trip, and the server wrote an answer to a connection the OS had closed the socket of and crashed (10-24 08:23 JST -- the SELECT of the record
 ;;;     service that ended when a worker Pod was replaced). Running round trips are put on the ledger (ROUND-TRIPS) and settled at the end of the process (Python's atexit at exit, the default
-;;;     SIGTERM) (settle-round-trips): wait for EXIT-SETTLE-SECONDS for round trips to end by themselves, fire KILL QUERY at the remaining round trips, and
-;;;     wait EXIT-KILL-GRACE-SECONDS for the round-trip threads to finish reading the cancellation answers on the original connections. A round trip after settling has begun is
+;;;     SIGTERM) (settle-round-trips): reads are withdrawn at once (the ended Program will not receive their answers, so waiting for them only lengthened the end of every
+;;;     process -- a read left running added EXIT-SETTLE-SECONDS to the tail from the end of the Program to the end of the process), inserts and DDL (keep-going) get
+;;;     EXIT-SETTLE-SECONDS to end by themselves, KILL QUERY is fired at the remaining round trips, and settling
+;;;     waits EXIT-KILL-GRACE-SECONDS for the round-trip threads to finish reading the cancellation answers on the original connections. A round trip after settling has begun is
 ;;;     not started (SqlUnreachable). The total seconds are kept short enough to fit within the grace from the stop signal to KILL (it does not wait for the round trip's deadline).
 ;;;     A process with a SIGTERM receiver installed (os-signal-stop-handler etc.) settles in atexit after the receiver has ended the Program.
 (require doeff-hy.macros [defhandler defk deff <- val var])
@@ -46,6 +48,7 @@
 (import re)
 (import selectors)
 (import signal)
+(import sys)
 (import threading)
 (import time)
 (import types)
@@ -169,7 +172,8 @@
 
 
 (defclass RoundTrips []
-  "Ledger of running HTTP round trips (header comment -- to settle at the end of the process). running = query_id -> #(request, end marker), closing = the marker that the end
+  "Ledger of running HTTP round trips (header comment -- to settle at the end of the process). running = query_id -> #(request, end marker, withdrawal -- the read's
+   Withdrawal, or None for a round trip no caller can withdraw: inserts and DDL), closing = the marker that the end
    settling has begun (round trips after that are not put on the ledger = not started). Touched under a lock between the round-trip thread and the end procedure. It is a resource keeper, so it is not
    a value type."
 
@@ -180,14 +184,15 @@
           self.running {}
           self.closing False))
 
-  (deff enter [self request]  ; cannot be a defk: the ledger's entry point touched by both the round-trip thread and the finishing procedure (a resource outside the VM)
-    {:pre [(: self RoundTrips) (: request ClickHouseRequest)] :post [(: % (| threading.Event None))]}
-    "To put a round trip on the ledger before starting it, and to receive the marker raised at the end of the round trip (None after settling has begun and nothing is put -- the caller does not start the round trip)."
+  (deff enter [self request [withdrawal None]]  ; cannot be a defk: the ledger's entry point touched by both the round-trip thread and the finishing procedure (a resource outside the VM)
+    {:pre [(: self RoundTrips) (: request ClickHouseRequest) (: withdrawal (| Withdrawal None))] :post [(: % (| threading.Event None))]}
+    "To put a round trip on the ledger before starting it, and to receive the marker raised at the end of the round trip (None after settling has begun and nothing is put -- the caller does not start the round trip).
+     withdrawal = the read's Withdrawal (the settling withdraws it at once -- header comment), None for a round trip that ends by itself (inserts, DDL)."
     (with [_ self.lock]
       (if self.closing
           None
           (do (setv done (threading.Event))
-              (setv (get self.running request.query-id) #(request done))
+              (setv (get self.running request.query-id) #(request done withdrawal))
               done))))
 
   (deff leave [self request done]  ; cannot be a defk: the ledger's entry point touched by both the round-trip thread and the finishing procedure (a resource outside the VM)
@@ -200,7 +205,7 @@
 
   (deff close [self]  ; cannot be a defk: the ledger's entry point touched by both the round-trip thread and the finishing procedure (a resource outside the VM)
     {:pre [(: self RoundTrips)] :post [(: % tuple)]}
-    "At the start of settling, to refuse later round trips and answer the running round trips (pairs of request and end marker)."
+    "At the start of settling, to refuse later round trips and answer the running round trips (triples of request, end marker and withdrawal)."
     (with [_ self.lock]
       (setv self.closing True)
       (tuple (.values self.running)))))
@@ -536,7 +541,7 @@
    cancellation sets (header comment -- a read withdrawn before connecting is not sent, and one withdrawn before the POST went out is stopped with clickhouse-abandon right after it)."
   (when (.dropped withdrawal)
     (return (SqlUnreachable :reason (.format "The caller withdrew the read, so the round trip is not started (query_id {})" request.query-id))))
-  (val done (.enter ROUND-TRIPS request))
+  (val done (.enter ROUND-TRIPS request (if (is withdrawal NEVER-WITHDRAWN) None withdrawal)))
   (when (is done None)
     (return (SqlUnreachable :reason (.format "The process is ending, so the round trip is not started (query_id {})" request.query-id))))
   (try
@@ -582,23 +587,60 @@
   (.submit CLICKHOUSE-THREADS (fn [] (run-detached (clickhouse-exit-kill request grace)))))
 
 
+(defk clickhouse-exit-withdraw [request withdrawal grace]
+  {:pre [(: request ClickHouseRequest) (: withdrawal Withdrawal) (: grace float)] :post [(: % (| ClickHouseResponse SqlUnreachable None))]
+   :tags {:context "sql" :role "foundation"}}
+  "In settling at the end of the process (header comment), to withdraw a read the ended Program left running: the same handshake as a cancelled waiter (withdraw-round-trip
+   -- a read whose POST has not gone out stops its query itself right after sending it), with the KILL QUERY round trip bounded by the exit grace."
+  (when (not (.withdraw withdrawal))
+    (return None))
+  (<- answer (clickhouse-exit-kill request grace))
+  answer)
+
+
+(deff submit-exit-withdraw [request withdrawal grace]  ; cannot be a defk: a part of the entry point called from outside the VM at process end (atexit, signal receiver)
+  {:pre [(: request ClickHouseRequest) (: withdrawal Withdrawal) (: grace float)] :post [(: % Future)]
+   :tags {:context "sql" :role "foundation"}}
+  "In settling at the end of the process, to withdraw one read on a thread of CLICKHOUSE-THREADS, in parallel with the other withdrawals and KILLs."
+  (.submit CLICKHOUSE-THREADS (fn [] (run-detached (clickhouse-exit-withdraw request withdrawal grace)))))
+
+
+(deff settled-in-time [pairs deadline]  ; cannot be a defk: a part of the entry point called from outside the VM at process end (atexit, signal receiver)
+  {:pre [(: pairs tuple) (: deadline float)] :post [(: % tuple)]
+   :tags {:context "sql" :role "foundation"}}
+  "To wait until the monotonic deadline for the end markers of pairs #(request done), and answer the pairs that still have not ended."
+  (for [#(_ done) pairs]
+    (.wait done (max 0.0 (- deadline (time.monotonic)))))
+  (tuple (gfor #(request done) pairs :if (not (.is-set done)) #(request done))))
+
+
 (deff settle-round-trips [settle-seconds grace]  ; cannot be a defk: the entry point called from outside the VM at process end (atexit, signal receiver)
   {:pre [(: settle-seconds float) (: grace float)] :post [(: % tuple)]
    :tags {:context "sql" :role "foundation"}}
-  "To settle running round trips before the process ends (header comment): refuse later round trips, wait settle-seconds for round trips to end by themselves, fire
-   KILL QUERY at the remaining ones (up to grace seconds each -- in parallel on separate threads), and wait until grace seconds after the KILL for the round-trip threads to finish reading the cancellation answers.
-   Answer = the requests of round trips that still could not be settled (the process ends leaving them behind). The total is at most settle-seconds + 2 x grace seconds."
+  "To settle running round trips before the process ends (header comment): refuse later round trips, withdraw the running reads at once (nobody is left to receive
+   their answers, so they are not waited for -- the KILL QUERY is fired at the start), wait settle-seconds for inserts and DDL to end by themselves (keep-going), fire
+   KILL QUERY at the ones remaining (up to grace seconds each -- in parallel on separate threads), and wait until 2 x grace seconds after each KILL for the round-trip
+   threads to finish reading the cancellation answers. When there was anything to settle, writes one line to stderr with the counts and the seconds taken.
+   Answer = the requests of round trips that still could not be settled (the process ends leaving them behind). The total is at most settle-seconds + 2 x grace seconds
+   (only when an insert or DDL is running; reads alone take at most 2 x grace seconds)."
   (setv started (time.monotonic))
   (setv running (.close ROUND-TRIPS))
-  (for [#(_ done) running]
-    (.wait done (max 0.0 (- (+ started settle-seconds) (time.monotonic)))))
-  (setv stuck (tuple (gfor #(request done) running :if (not (.is-set done)) #(request done))))
+  (setv reads (tuple (gfor #(request done withdrawal) running :if (is-not withdrawal None) #(request done withdrawal))))
+  (setv writes (tuple (gfor #(request done withdrawal) running :if (is withdrawal None) #(request done))))
+  (for [#(request done withdrawal) reads]
+    (when (not (.is-set done))
+      (submit-exit-withdraw request withdrawal grace)))
+  (setv stuck (settled-in-time writes (+ started settle-seconds)))
   (setv asked (time.monotonic))
   (for [#(request _) stuck]
     (submit-exit-kill request grace))
-  (for [#(_ done) stuck]
-    (.wait done (max 0.0 (- (+ asked grace grace) (time.monotonic)))))
-  (tuple (gfor #(request done) stuck :if (not (.is-set done)) request)))
+  (setv left (+ (settled-in-time (tuple (gfor #(request done _) reads #(request done))) (+ started grace grace))
+                (settled-in-time stuck (+ asked grace grace))))
+  (when running
+    (print (.format "doeff clickhouse: settled at exit: reads withdrawn {}, inserts/DDL running {} (KILLed after {} s: {}), left unsettled {}, took {:.0f} ms"
+                    (len reads) (len writes) settle-seconds (len stuck) (len left) (* 1000 (- (time.monotonic) started)))
+           :file sys.stderr :flush True))
+  (tuple (gfor #(request _) left request)))
 
 
 (deff settle-at-exit []  ; cannot be a defk: a plain callback called by Python's exit (atexit)
