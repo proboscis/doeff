@@ -44,13 +44,6 @@ pub enum EntityKind {
     Module,
 }
 
-impl EntityKind {
-    /// Whether the entity has a body measured for cohesion and effects (a function or a main guard).
-    pub fn has_body(self) -> bool {
-        matches!(self, EntityKind::Function | EntityKind::MainGuard)
-    }
-}
-
 /// How far a definition is seen (`pub(in path)` names an ancestor; Python and Hy have only Private and Pub).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
