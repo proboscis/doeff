@@ -318,6 +318,17 @@ impl<'a> Origins<'a> {
         found
     }
 
+    /// The file that defines a canonical name (`origin`'s answer — `<module>.<name>`): the module's file, looked up the same way as while resolving.
+    pub fn defining_file(&self, canonical: &str) -> Option<PathBuf> {
+        let (module, _) = canonical.rsplit_once('.')?;
+        self.module_file(module, None)
+    }
+
+    /// Whether a path lies under the project root (both sides canonical — a file of a path dependency or of `.venv` lies outside).
+    pub fn inside_project(&self, path: &Path) -> bool {
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf()).starts_with(&self.project_root)
+    }
+
     /// The module's file — looked up in the order of the project's Hy module (index name), the starting dirs above the file where the name was written, and the starting dirs of the project and path dependencies.
     fn module_file(&self, module: &str, from: Option<&Path>) -> Option<PathBuf> {
         if let Some(rel) = self.project_modules.get(module) {

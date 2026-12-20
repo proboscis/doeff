@@ -713,6 +713,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                     let defks = crate::timing::timed("defk-names", || defk_names_for(root, enabled));
                     let program_params = crate::timing::timed("program-params", || program_params_for(root, enabled, &defks));
                     let program_fields = crate::timing::timed("program-fields", || program_fields_for(root, enabled));
+                    let dependency_defks = dependency_defks(root, settings, hy);
                     // The range walked (under the root plus the settings' include — also test dirs outside the root).
                     let files: Vec<SourceFile> = crate::timing::timed("walk-definition-files", || hy_files::walked(root, &settings.include)
                         .into_iter()
@@ -740,7 +741,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                                     // A repo with no defk matches neither bare calls nor argument calls (the set is empty — a single-file run has a set of only the named modules,
                                     // so even if empty, other modules may have defks. Only a whole run is excluded here).
                                     if !defks.is_empty() {
-                                        found.extend(judge_bare_calls(root, file, &source, definitions, enabled, &defks, &program_params, &program_fields));
+                                        found.extend(judge_bare_calls(root, file, &source, definitions, enabled, &defks, &dependency_defks, &program_params, &program_fields));
                                     }
                                     if enabled.contains(&ProjectRule::EffectsDisagreeWithInference) && !only_bare_calls {
                                         found.extend(judge_effect_mismatches(file, &source, definitions, effect_world.as_ref()));
@@ -934,7 +935,8 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                         let files: Vec<(String, PathBuf)> = named_files.iter().chain(&named_py_files).cloned().collect();
                         program_fields_over(root, enabled, facts_cache::Reach::Named, &files)
                     });
-                    found.extend(crate::timing::timed("single.bare-calls", || judge_bare_calls(root, &file, source, definitions, enabled, &defks, &program_params, &program_fields)));
+                    let dependency_defks = dependency_defks(root, settings, &indexes);
+                    found.extend(crate::timing::timed("single.bare-calls", || judge_bare_calls(root, &file, source, definitions, enabled, &defks, &dependency_defks, &program_params, &program_fields)));
                     if enabled.contains(&ProjectRule::EffectsDisagreeWithInference) && !only_bare_calls {
                         found.extend(crate::timing::timed("single.effect-mismatches", || judge_effect_mismatches(&file, source, definitions, effect_world.as_ref())));
                     }
@@ -5883,6 +5885,7 @@ fn judge_bare_calls(
     definitions: &settings::DefinitionSettings,
     enabled: &BTreeSet<ProjectRule>,
     defks: &bare_calls::DefkNames,
+    dependency_defks: &bare_calls::DependencyDefks<'_>,
     program_params: &dyn param_calls::ProgramParamsLookup,
     program_fields: &bare_calls::ProgramFields,
 ) -> Vec<Draft> {
@@ -5894,6 +5897,9 @@ fn judge_bare_calls(
     let module = affected_tests::module_name(root, &file.rel);
     let facts = read_facts(Language::Hy, source, &module, &definitions.tags);
     let scope = smells::Scope { module: &module, bindings: &facts.bindings };
+    // The repo's defks plus those of path dependencies and `.venv` that this file's calls name (doeff_hy's `dump-json` …).
+    let defks = dependency_defks.over(source, scope, &file.rel, defks);
+    let defks: &bare_calls::DefkNames = &defks;
     // Bare calls placed in a record field whose declared type names Program or EffectBase are not counted.
     let mut drafts: Vec<Draft> = bare_calls::bare_calls_with(source, scope, defks, program_fields)
         .into_iter()
@@ -5925,6 +5931,12 @@ fn judge_bare_calls(
         explain: Explain::ParamCalledBare { call },
     }));
     drafts
+}
+
+/// The resolver of outside defks for DOEFF126 — the same `origins::Origins` (and `architecture.import_roots`, the commit hook's `--import-root`) the effect rules use.
+fn dependency_defks<'a>(root: &Path, settings: &ProjectSettings, hy: &'a HashMap<String, HyFileIndex>) -> bare_calls::DependencyDefks<'a> {
+    let roots = settings.architecture.as_ref().map(|architecture| architecture.import_roots.clone()).unwrap_or_default();
+    bare_calls::DependencyDefks::new(crate::origins::Origins::new(root, hy).with_roots(roots))
 }
 
 /// Material for the second form of DOEFF126 — among all calls in the repo, those that pass a defk or fnk as an argument (only when the rule is enabled).

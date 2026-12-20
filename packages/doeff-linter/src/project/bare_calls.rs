@@ -260,6 +260,82 @@ pub fn defk_names_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: fact
     all
 }
 
+/// Defks defined outside the project — in the Hy files of a path dependency or of `.venv` (doeff_hy's `dump-json`, `parse` …) — that a file's calls name.
+/// `defk_names_over` reads only the repo's files, so a bare call of such a defk went unseen: agora-controllers f49e758fd8a1 returned `(dump-json …)` bare from a defk whose
+/// `:post` is str, and every turn on three turn hosts failed to start (2026-12-20). The spelling of a call head is resolved to its defining name by `origins::Origins` alone
+/// (re-exports, `_LAZY_EXPORTS`, star imports, the commit hook's `--import-root`); only the defining file of a name that resolves outside the project is read, once per run.
+pub struct DependencyDefks<'a> {
+    origins: std::sync::Mutex<crate::origins::Origins<'a>>,
+    /// Defining file outside the project -> its top-level defks (named by the defining module).
+    files: std::sync::Mutex<BTreeMap<PathBuf, std::sync::Arc<DefkNames>>>,
+}
+
+impl<'a> DependencyDefks<'a> {
+    pub fn new(origins: crate::origins::Origins<'a>) -> Self {
+        DependencyDefks { origins: std::sync::Mutex::new(origins), files: std::sync::Mutex::new(BTreeMap::new()) }
+    }
+
+    /// `defks` plus the outside defks named by the call heads of `source` (written in the file `rel`), under the spelling's module-qualified name — the name `bare_calls_with`
+    /// compares. Borrowed unchanged when the file names none.
+    pub fn over<'d>(&self, source: &str, scope: Scope<'_>, rel: &str, defks: &'d DefkNames) -> std::borrow::Cow<'d, DefkNames> {
+        let mut added = DefkNames::default();
+        for qualified in call_heads(source).iter().map(|head| scope.qualify(head)) {
+            if defks.contains(&qualified) || added.contains(&qualified) || !qualified.contains('.') {
+                continue;
+            }
+            if let Some(params) = self.outside_defk(&qualified, rel) {
+                if let Some(params) = params {
+                    added.params.insert(qualified.clone(), params);
+                }
+                added.names.insert(qualified);
+            }
+        }
+        if added.is_empty() {
+            return std::borrow::Cow::Borrowed(defks);
+        }
+        let mut all = defks.clone();
+        all.extend(added);
+        std::borrow::Cow::Owned(all)
+    }
+
+    /// Some(the defk's `:pre` types, if named) when `qualified` resolves to a defk defined outside the project; None otherwise.
+    fn outside_defk(&self, qualified: &str, rel: &str) -> Option<Option<ValueParams>> {
+        let (canonical, file) = {
+            let mut origins = self.origins.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let canonical = origins.origin_from(qualified, Some(rel))?;
+            let file = origins.defining_file(&canonical).filter(|f| f.extension().is_some_and(|e| e == "hy") && !origins.inside_project(f))?;
+            (canonical, file)
+        };
+        let names = {
+            let mut files = self.files.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let module = canonical.rsplit_once('.').map(|(module, _)| module.to_string()).unwrap_or_default();
+            std::sync::Arc::clone(files.entry(file.clone()).or_insert_with(|| {
+                let source = std::fs::read_to_string(&file).unwrap_or_default();
+                std::sync::Arc::new(if source.contains("(defk") { defk_names_in(&source, &module) } else { DefkNames::default() })
+            }))
+        };
+        names.contains(&canonical).then(|| names.params_of(&canonical).cloned())
+    }
+}
+
+/// The spellings of every call head in one source (symbols only — keywords and literals are not heads).
+fn call_heads(source: &str) -> BTreeSet<String> {
+    let mut reader = Reader::new(source, 0, source.len());
+    let forms = reader.read_all();
+    let hy = Hy { src: source };
+    let mut heads = BTreeSet::new();
+    let mut pending: Vec<&Form> = forms.iter().collect();
+    while let Some(form) = pending.pop() {
+        if let Some(head) = live(form).and_then(|items| items.first().and_then(|h| hy.head_text(h))) {
+            if !head.starts_with(':') && !head.starts_with('.') {
+                heads.insert(head.to_string());
+            }
+        }
+        pending.extend(children(form));
+    }
+    heads
+}
+
 /// Among the fields of a record type, those whose declared type names Program or EffectBase (type name including the module -> field names, both mangled).
 /// Such a field is a declaration that carries a Program, so a bare defk call placed in that field of a type-building call is not a place that uses the answer (
 /// doeff-records' RecordsServing has :prepare as (| Program EffectBase), and serve-records runs it as a prepared task).
