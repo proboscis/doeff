@@ -64,15 +64,16 @@ pub(super) fn tree_entries(body: &[u8]) -> Result<Vec<TreeEntry>, String> {
 fn read_chunk<T>(repo: &Path, commit: &str, at: &str, chunk: &[&str], make: &impl Fn(FileRead) -> T) -> Vec<T> {
     let mut cat: Option<CatFile> = None;
     let mut ask = |name: &str| -> Result<Object, String> {
-        let mut started = match cat.take() {
-            Some(started) => started,
-            None => CatFile::start(repo)?,
-        };
-        let object = started.object(name);
-        if object.is_ok() {
-            cat = Some(started);
+        match cat.take().map_or_else(|| CatFile::start(repo), Ok) {
+            Ok(mut started) => {
+                let object = started.object(name);
+                if object.is_ok() {
+                    cat = Some(started);
+                }
+                object
+            }
+            Err(reason) => Err(reason),
         }
-        object
     };
     // The modes are read per worker: a tree read through another worker's batch would serialize the workers again.
     let mut listings = Listings::new();
