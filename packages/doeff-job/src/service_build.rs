@@ -24,7 +24,7 @@ pub const REPLICAS_VALUES: [i64; 2] = [0, 1];
 pub const UPDATE_FORMS: [&str; 2] = ["recreate", "handoff"];
 
 /// The fields a readiness can hold.
-pub const READINESS_KEYS: [&str; 4] = ["windowSeconds", "handoffTimeoutSeconds", "retiredSeconds", "retiredLimit"];
+pub const READINESS_KEYS: [&str; 5] = ["windowSeconds", "handoffTimeoutSeconds", "retiredSeconds", "retiredLimit", "livenessSeconds"];
 
 const IDLE_BUDGET_KEYS: [&str; 4] = ["cpuCores", "pssMB", "fromCpuCores", "fromPssMB"];
 
@@ -263,7 +263,7 @@ pub fn readiness_refusal(readiness: &Bound<'_, PyAny>, update: &Bound<'_, PyAny>
         return Ok(Some(format!("readiness の知らない欄: {}(書ける欄 = {})", list_str(py, &unknown)?, list_str(py, &writable)?)));
     }
     let handoff = update.eq("handoff")?;
-    for (field, kind) in [("handoffTimeoutSeconds", 'n'), ("retiredSeconds", 'n'), ("retiredLimit", 'i')] {
+    for (field, kind) in [("handoffTimeoutSeconds", 'n'), ("retiredSeconds", 'n'), ("retiredLimit", 'i'), ("livenessSeconds", 'n')] {
         if !held.contains(field)? {
             continue;
         }

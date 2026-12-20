@@ -1246,7 +1246,7 @@ null,
 "recreate"
 ],
 "result": {
-"ok": "readiness の知らない欄: ['bogus'](書ける欄 = ['windowSeconds', 'handoffTimeoutSeconds', 'retiredSeconds', 'retiredLimit'])",
+"ok": "readiness の知らない欄: ['bogus'](書ける欄 = ['windowSeconds', 'handoffTimeoutSeconds', 'retiredSeconds', 'retiredLimit', 'livenessSeconds'])",
 "type": "str"
 }
 },
@@ -1261,7 +1261,7 @@ null,
 "handoff"
 ],
 "result": {
-"ok": "readiness の知らない欄: ['a', 'b'](書ける欄 = ['windowSeconds', 'handoffTimeoutSeconds', 'retiredSeconds', 'retiredLimit'])",
+"ok": "readiness の知らない欄: ['a', 'b'](書ける欄 = ['windowSeconds', 'handoffTimeoutSeconds', 'retiredSeconds', 'retiredLimit', 'livenessSeconds'])",
 "type": "str"
 }
 },
@@ -1472,7 +1472,7 @@ null,
 "recreate"
 ],
 "result": {
-"ok": "readiness の知らない欄: ['3'](書ける欄 = ['windowSeconds', 'handoffTimeoutSeconds', 'retiredSeconds', 'retiredLimit'])",
+"ok": "readiness の知らない欄: ['3'](書ける欄 = ['windowSeconds', 'handoffTimeoutSeconds', 'retiredSeconds', 'retiredLimit', 'livenessSeconds'])",
 "type": "str"
 }
 },
