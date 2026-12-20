@@ -291,16 +291,6 @@ impl<'a> Origins<'a> {
         }
     }
 
-    /// Adds a starting dir (for the checks, and for other locations the caller knows).
-    pub(crate) fn with_roots(mut self, extra: impl IntoIterator<Item = PathBuf>) -> Self {
-        for dir in extra {
-            if !self.roots.contains(&dir) {
-                self.roots.push(dir);
-            }
-        }
-        self
-    }
-
     /// The canonical name of the definition of the full name `name` (the defining module + name). None when the module's file is not found, or the name's definition is not found and no traceable re-export exists.
     #[cfg(test)]
     fn origin(&mut self, name: &str) -> Option<String> {
@@ -397,6 +387,17 @@ impl<'a> Origins<'a> {
     }
 }
 
+/// Adds starting dirs after the derived ones (for the checks, for other locations the caller knows); a dir already there is not added twice.
+impl Extend<PathBuf> for Origins<'_> {
+    fn extend<I: IntoIterator<Item = PathBuf>>(&mut self, extra: I) {
+        for dir in extra {
+            if !self.roots.contains(&dir) {
+                self.roots.push(dir);
+            }
+        }
+    }
+}
+
 /// Converts a relative import (level steps) to an absolute module, from the module that wrote it (for a package's `__init__`, the package itself).
 fn absolute(module: &str, package: bool, hop: &Hop) -> Option<String> {
     if hop.level == 0 {
@@ -440,7 +441,7 @@ fn uv_source_dirs(root: &Path) -> Vec<PathBuf> {
     path_dependencies(root).into_iter().map(|dependency| dependency.dir).collect()
 }
 
-/// A path dependency of `[tool.uv.sources]`: the package's key there, the `path` as written, and the dir it names (the path read from the project root).
+/// A path dependency read from `[tool.uv.sources]` (the package key, the `path` as written, the dir that path names from the project root).
 pub(crate) struct PathDependency {
     pub(crate) package: String,
     pub(crate) path: String,
@@ -449,8 +450,8 @@ pub(crate) struct PathDependency {
 
 /// Returns the entries of `[tool.uv.sources]` in root's `pyproject.toml` that have a `path`, in the table's order, or none when the file or the table is absent or unreadable.
 ///
-/// It is the one reader of that table: the resolver's starting dirs (`uv_source_dirs`) take the dirs, and DOEFF126's note for a dependency missing beside the checkout
-/// (`project::path_dependencies`) takes the entries whose dir does not exist, so the two cannot read the table differently.
+/// It is the one reader of that table. The resolver's starting dirs (`uv_source_dirs`) take the dirs; DOEFF126's note for a dependency missing beside the checkout
+/// (`project::path_dependencies`) takes the entries whose dir does not exist. So the two cannot read the table differently.
 pub(crate) fn path_dependencies(root: &Path) -> Vec<PathDependency> {
     let Ok(text) = std::fs::read_to_string(root.join("pyproject.toml")) else { return Vec::new() };
     let Ok(value) = text.parse::<toml::Table>() else { return Vec::new() };
