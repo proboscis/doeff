@@ -28,6 +28,7 @@ mod sweep;
 mod sys;
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use feed::{OutputLines, WriterEnds};
 use ship::{job_log_plan, Shipping, SHIP_LIMITS};
@@ -46,12 +47,24 @@ extern "C" {
     fn tzset();
 }
 
+/// The head of the exit-path stage lines (the same words as shim.py's EXIT_STAGE_LINE — the tests of both watchers read this shape): after it
+/// come the stage, wall-ms (the epoch milliseconds of the wall clock, to set beside the job log's stamps and the worker's stop timing) and ms
+/// (milliseconds since the job was reaped or its deadline passed). Stages: job-ended / deadline-passed, swept (the clean-up of descendants
+/// ended), drained (the output lines were read to the end and shipped within the end limit).
+const EXIT_STAGE_LINE: &str = "shim: exit stage";
+
+/// Writes one exit-path stage line to stderr, so the tail from the job's end to the watcher's end can be read stage by stage.
+fn exit_stage(stage: &str, since: Instant) {
+    eprintln!("{EXIT_STAGE_LINE} stage={stage} wall-ms={} ms={}", stamp::now_ns() / 1_000_000, since.elapsed().as_millis());
+}
+
 fn named_environ() -> HashMap<String, String> {
     JOB_LOG_ENV_NAMES.iter().filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?))).collect()
 }
 
-/// Watches the job until the clean-up and answers its exit code (the output lines are ended by the caller in every case).
-fn watched(invocation: &flags::Invocation, lines: &mut OutputLines) -> Result<i32, String> {
+/// Watches the job until the clean-up and answers its exit code (the output lines are ended by the caller in every case). ended = set to the
+/// moment the job was reaped or its deadline passed (the origin of the exit-path stage lines).
+fn watched(invocation: &flags::Invocation, lines: &mut OutputLines, ended: &mut Option<Instant>) -> Result<i32, String> {
     let flags = &invocation.flags;
     let adopting = match reap::become_subreaper() {
         Ok(()) => true,
@@ -84,7 +97,12 @@ fn watched(invocation: &flags::Invocation, lines: &mut OutputLines) -> Result<i3
         owner::listen(path, &loss).map_err(|e| format!("shim: 持ち主の socket を開けない {path}: {e}"))?;
     }
     let code = reap::awaited(job, wake, leads_group)?;
-    reap::settled(job, code, adopting, leads_group)
+    let since = Instant::now();
+    *ended = Some(since);
+    exit_stage(if code.is_some() { "job-ended" } else { "deadline-passed" }, since);
+    let settled = reap::settled(job, code, adopting, leads_group);
+    exit_stage("swept", since);
+    settled
 }
 
 /// With `--fetch`: places the binary (fetch.rs) and makes it the job's program, its path first and the words after `--` as its arguments.
@@ -130,11 +148,15 @@ fn main() {
         },
         (None, false) => OutputLines::Raw,
     };
-    let outcome = watched(&invocation, &mut lines);
+    let mut ended = None;
+    let outcome = watched(&invocation, &mut lines, &mut ended);
     if let Err(message) = &outcome {
         eprintln!("{message}");
     }
     lines.end();
+    if let Some(since) = ended {
+        exit_stage("drained", since);
+    }
     if let Some(path) = &invocation.flags.owner_socket {
         let _ = std::fs::remove_file(path);
     }
