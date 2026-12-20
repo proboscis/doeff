@@ -52,7 +52,7 @@ fn parse(given: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(Args { repo, rev: rev.ok_or_else(|| format!("--rev is required ({})", USAGE))?, paths })
 }
 
-/// A file of the tree as text (Err with the reason if git cannot give it).
+/// A file of the tree as text (an empty text for a link — a symlink or a submodule holds no source; Err with the reason if git cannot give it).
 fn text_of(tree: &CommitTree<'_>, rel: &str) -> Result<String, String> {
     match tree.read(rel) {
         FileRead::Present(text) => Ok(text),

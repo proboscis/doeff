@@ -15,7 +15,7 @@ pub(crate) struct BaseApprovalsRead {
     pub(crate) pattern: Option<regex::Regex>,
 }
 
-/// The text of `rel` at the base (None = the base has no such file; Err = the file cannot be read).
+/// The text of `rel` at the base (None = the base has no such file, or a link — a symlink or a submodule — holds the path; Err = the file cannot be read).
 pub(crate) fn base_text(base: &BaseTree, rel: &str) -> Result<Option<String>, String> {
     match base.read(rel) {
         FileRead::Absent => Ok(None),

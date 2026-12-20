@@ -113,7 +113,7 @@ impl<'a> CommitTree<'a> {
         }
     }
 
-    /// A file of the commit: absent if it has no such path, unreadable if git fails or the bytes are not UTF-8.
+    /// A file of the commit: absent if it has no such path, a link if it is a symlink or a submodule, unreadable if git fails or the bytes are not UTF-8.
     pub(crate) fn read(&self, rel: &str) -> FileRead {
         match self.at {
             At::Base => self.base.read(rel),

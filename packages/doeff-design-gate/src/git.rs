@@ -81,13 +81,12 @@ pub(crate) enum ReadSource {
 pub(crate) struct ChangedTree<'a> {
     base: &'a BaseTree,
     at: ChangedAt,
-    /// The links of the index (`--index` — one `git ls-files -s`, read on the first read of a path).
-    index_links: OnceCell<Result<HashMap<String, LinkKind>, String>>,
 }
 
 enum ChangedAt {
     Worktree,
-    Index,
+    /// The index, with its links (one `git ls-files -s`, read on the first read of a path).
+    Index(OnceCell<Result<HashMap<String, LinkKind>, String>>),
     Commit(CommitId),
 }
 
@@ -334,11 +333,11 @@ impl<'a> ChangedTree<'a> {
             ReadSource::Worktree => ChangedAt::Worktree,
             ReadSource::Index => {
                 index_is_there(&base.repo)?;
-                ChangedAt::Index
+                ChangedAt::Index(OnceCell::new())
             }
             ReadSource::Commit(reference) => ChangedAt::Commit(base.reader.resolve(&base.repo, &reference)?),
         };
-        Ok(ChangedTree { base, at, index_links: OnceCell::new() })
+        Ok(ChangedTree { base, at })
     }
 
     /// A file of the tree after the change (absent if the change removed it — from the index or the commit, never from the work tree; a link if it is a
@@ -347,7 +346,7 @@ impl<'a> ChangedTree<'a> {
         let (repo, reader) = (&self.base.repo, &self.base.reader);
         match &self.at {
             ChangedAt::Worktree => read_worktree(repo, rel),
-            ChangedAt::Index => match self.index_links.get_or_init(|| index_links(repo)) {
+            ChangedAt::Index(links) => match links.get_or_init(|| index_links(repo)) {
                 Ok(links) => match links.get(rel) {
                     Some(kind) => FileRead::Link(*kind),
                     // `:<path>` is the path's entry of stage 0 in the index — the entry a commit takes (an unmerged path has none, and cannot be committed).
@@ -363,7 +362,7 @@ impl<'a> ChangedTree<'a> {
     pub(crate) fn as_commit(&self) -> Option<CommitTree<'_>> {
         match &self.at {
             ChangedAt::Commit(commit) => Some(CommitTree::head(self.base, commit)),
-            ChangedAt::Worktree | ChangedAt::Index => None,
+            ChangedAt::Worktree | ChangedAt::Index(_) => None,
         }
     }
 
@@ -371,7 +370,7 @@ impl<'a> ChangedTree<'a> {
     pub(crate) fn has(&self, rel: &str) -> bool {
         match &self.at {
             ChangedAt::Worktree => std::fs::symlink_metadata(self.base.repo.join(rel)).is_ok(),
-            ChangedAt::Index | ChangedAt::Commit(_) => !matches!(self.read(rel), FileRead::Absent),
+            ChangedAt::Index(_) | ChangedAt::Commit(_) => !matches!(self.read(rel), FileRead::Absent),
         }
     }
 }

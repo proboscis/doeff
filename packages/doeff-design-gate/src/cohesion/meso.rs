@@ -44,7 +44,7 @@ pub(super) fn new_findings(tree: &BaseTree, changes: &[Change]) -> Result<BTreeM
         for change in changed.values() {
             let read = |text: Option<&str>| text.and_then(|text| entity_cohesion::read(&change.rel, text).ok());
             before.extend(read(change.was.as_deref()));
-            after.extend(read(change.now.as_deref()));
+            after.extend(read(change.now.text()));
         }
         let tables = declaration_tables(&after);
         for (rel, finding) in compare(&measure_meso(&before), &measure_meso(&after), &changed, &tables) {

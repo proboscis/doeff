@@ -61,13 +61,38 @@ struct Finding {
     detail: String,
 }
 
-/// One changed path of `--base` as read at the base and after the change (None = the tree has no such file, or a git link holds the path: a link has
-/// no text), with the link that holds it after the change (`link`).
+/// One changed path of `--base` as read at the base (None = the base has no such file, or a git link holds the path: a link has no text) and after the change.
 struct Change {
     rel: String,
     was: Option<String>,
-    now: Option<String>,
-    link: Option<LinkKind>,
+    now: After,
+}
+
+/// What a changed path is after the change: a file's text, a git link (a symlink or a submodule — no text of its own), or gone.
+enum After {
+    Present(String),
+    Linked(LinkKind),
+    Gone,
+}
+
+impl After {
+    /// What the read `read` of the tree after the change gives (Err with the reason when the file cannot be read).
+    fn of(read: FileRead) -> Result<After, String> {
+        match read {
+            FileRead::Present(text) => Ok(After::Present(text)),
+            FileRead::Link(kind) => Ok(After::Linked(kind)),
+            FileRead::Absent => Ok(After::Gone),
+            FileRead::Unreadable(reason) => Err(reason),
+        }
+    }
+
+    /// The text after the change (None for a link and for a removed path).
+    fn text(&self) -> Option<&str> {
+        match self {
+            After::Present(text) => Some(text),
+            After::Linked(_) | After::Gone => None,
+        }
+    }
 }
 
 /// One file of `--files`.
@@ -143,7 +168,8 @@ enum BaseState<'c> {
     Absent,
 }
 
-/// The measure of a changed path after the change: measured (with where its base came from), unparsable, or gone.
+/// The measure of a changed path after the change: measured (with where its base came from), unparsable, a git link left out of the measures (`Linked`), or
+/// gone.
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Measure {
@@ -286,10 +312,10 @@ fn unmeasured(rel: &str, measure: Measure) -> ChangedEntry {
 
 /// The entry of the changed path `change` given the moves `moved` of the comparison (a path the change removed is gone).
 fn entry_of(change: &Change, moved: &BTreeMap<String, Moved>, reading: &Reading) -> ChangedEntry {
-    match (change.link, change.now.as_deref()) {
-        (Some(link), _) => linked_entry(&change.rel, link),
-        (None, Some(now)) => changed_entry(&change.rel, base_state(change, moved), now, reading),
-        (None, None) => unmeasured(&change.rel, Measure::Gone {}),
+    match &change.now {
+        After::Present(now) => changed_entry(&change.rel, base_state(change, moved), now, reading),
+        After::Linked(link) => linked_entry(&change.rel, *link),
+        After::Gone => unmeasured(&change.rel, Measure::Gone {}),
     }
 }
 
@@ -482,12 +508,7 @@ fn run(repo: PathBuf, mode: Mode) -> Result<ExitCode, String> {
                 }
                 // A base that cannot be read counts as no base: every entity is then touched (more findings, never fewer).
                 let was = text_of(at_base).unwrap_or(None);
-                let after = now.read(rel);
-                let link = match after {
-                    FileRead::Link(kind) => Some(kind),
-                    FileRead::Present(_) | FileRead::Absent | FileRead::Unreadable(_) => None,
-                };
-                changes.push(Change { rel: rel.clone(), was, now: text_of(after)?, link });
+                changes.push(Change { rel: rel.clone(), was, now: After::of(now.read(rel))? });
             }
             let moved = now.as_commit().map(|head| moved_paths(&tree.as_commit(), &head, &absent)).unwrap_or_default();
             eprintln!("doeff-design-gate cohesion: {} moved of {} added", moved.len(), absent.len());

@@ -38,7 +38,7 @@ pub(super) fn keep_types_only_islands_as_facts(tree: &BaseTree, changes: &[Chang
         }
     };
     for (change, entry) in changes.iter().zip(modules.iter_mut()) {
-        let Some(now) = change.now.as_deref() else { continue };
+        let Some(now) = change.now.text() else { continue };
         if !layers.layer_of(&change.rel, now).is_some_and(|layer| layer.types_only) {
             continue;
         }
