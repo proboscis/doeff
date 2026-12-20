@@ -29,7 +29,7 @@ pub(crate) const MAX_REEXPORT_DEPTH: usize = 8;
 pub(crate) const PYTHON_FILES: &[ModuleFile] = &[ModuleFile::Module("py"), ModuleFile::Package("py")];
 
 /// The shapes of files that a Python and Hy module is looked up as (Hy first — the `.pyi` next to a Hy module is a copy of the types, not the definition).
-pub(crate) const SOURCE_FILES: &[ModuleFile] =
+const SOURCE_FILES: &[ModuleFile] =
     &[ModuleFile::Module("hy"), ModuleFile::Module("py"), ModuleFile::Package("py"), ModuleFile::Package("hy")];
 
 /// One file shape of a module (with an extension).
@@ -302,7 +302,8 @@ impl<'a> Origins<'a> {
     }
 
     /// The canonical name of the definition of the full name `name` (the defining module + name). None when the module's file is not found, or the name's definition is not found and no traceable re-export exists.
-    pub(crate) fn origin(&mut self, name: &str) -> Option<String> {
+    #[cfg(test)]
+    fn origin(&mut self, name: &str) -> Option<String> {
         self.origin_from(name, None)
     }
 
