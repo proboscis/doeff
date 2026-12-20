@@ -98,7 +98,9 @@ pub fn measure(ir: &ModuleIr) -> ModuleCohesion {
     let types: Vec<TypeCohesion> = ir.types.iter().map(types::type_cohesion).collect();
     let module = module::module_graph(ir);
     let mut responsibility = vec![responsibility::spec_of(EntityKind::Module, &ir.rel, 1, ir.doc.as_deref())];
-    for def in ir.defs.iter().filter(|d| matches!(d.kind, EntityKind::Function | EntityKind::Type)) {
+    // A Python main guard cannot hold a docstring; the function it calls carries the responsibility, so it is measured for cohesion but not for its spec.
+    let specced = |d: &&ir::Def| matches!(d.kind, EntityKind::Function | EntityKind::Type) && !is_python_main_guard(ir, d);
+    for def in ir.defs.iter().filter(specced) {
         responsibility.push(responsibility::spec_of(def.kind, &function::qualified(def), def.line, def.doc.as_deref()));
     }
     let problems = |p: SpecProblem| responsibility.iter().filter(|r| r.problem == Some(p)).count();
@@ -113,6 +115,11 @@ pub fn measure(ir: &ModuleIr) -> ModuleCohesion {
         vague_specs: problems(SpecProblem::Vague),
     };
     ModuleCohesion { path: ir.rel.clone(), language: ir.language, module, functions, types, responsibility, counts }
+}
+
+/// Whether `def` is the `if __name__ == "__main__":` block python.rs reads as an entity (its source is the `if` statement, where a real `def __main__` starts with `def`).
+fn is_python_main_guard(ir: &ModuleIr, def: &ir::Def) -> bool {
+    ir.language == Language::Python && def.name == "__main__" && def.owner.is_none() && def.text.trim_start().starts_with("if")
 }
 
 /// Reads and measures one source file.
