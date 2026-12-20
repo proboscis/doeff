@@ -352,6 +352,7 @@ struct LineQueue {
 }
 
 impl LineQueue {
+    /// An empty queue with nothing seen or dropped.
     fn new() -> LineQueue {
         LineQueue { open: None, queue: VecDeque::new(), seen: 0, dropped: 0, queued_bytes: 0 }
     }

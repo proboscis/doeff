@@ -228,9 +228,8 @@ impl OutputLines {
         }
     }
 
-    /// Ends the output by pointing fd 1 and 2 back at the file (later output of the watcher goes there directly), letting the reader drain the
-    /// pipe, sending the last lines within the shipping limit (the file first — slow shipping never cuts the file short), writing one OutputCut
-    /// line to stderr (the job's log file) for each drain or shipping the limits stopped short, then closing the writer's fds.
+    /// Ends the output within the drain and shipping limits, writing one OutputCut line to stderr (the job's log file, which fd 1 and 2 point at
+    /// again) for each of the two that a limit stopped short.
     pub fn end(mut self) {
         self.begin();
         if let OutputLines::Stamped { ends, shipping, thread } = self {
