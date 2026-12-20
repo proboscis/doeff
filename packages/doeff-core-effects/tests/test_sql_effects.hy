@@ -1143,11 +1143,22 @@
 
 (defrecord ExitWatch
   "One observation of ending a child process with SIGTERM (seen = the events the fake server saw, in the order seen; signalled = the moment SIGTERM was sent; code = the child's
-   exit code; stderr = the child's stderr)."
+   exit code; stderr = the child's stderr; ended = the moment the parent saw the child end -- the same system-wide monotonic clock as the child's program-ended line)."
   (#^ tuple seen)
   (#^ float signalled)
   (#^ int code)
-  (#^ str stderr))
+  (#^ str stderr)
+  (#^ float ended))
+
+
+(defk program-tail-seconds [watch]
+  {:pre [(: watch ExitWatch)] :post [(: % float)]
+   :tags {:context "sql" :role "program"}}
+  "The tail from the end of the child's Program (its program-ended line) to the moment the parent saw the child end (the stage the worker's stop timing counts
+   between the end of the Program and reaped)."
+  (val marks (lfor line (.splitlines watch.stderr) :if (.startswith line "program-ended ") (float (get (.split line) 1))))
+  (assert marks watch)
+  (- watch.ended (get marks 0)))
 
 
 (defk terminate-mid-round-trip [mode shape]
@@ -1168,10 +1179,11 @@
     (.send-signal child signal.SIGTERM)
     (val signalled (time.monotonic))
     (val stderr (get (.communicate child :timeout EXIT-CHILD-LIMIT-SECONDS) 1))
+    (val ended (time.monotonic))
     ;; Wait for the events the server writes after the child ends (the close after the answer).
     (time.sleep 0.3)
     (ExitWatch :seen (+ #(first) (tuple (lfor _ (range (.qsize server.seen)) (.get-nowait server.seen))))
-               :signalled signalled :code child.returncode :stderr stderr)
+               :signalled signalled :code child.returncode :stderr stderr :ended ended)
     (finally
       (when (is (.poll child) None) (.kill child) (.wait child))
       (.set server.killed)
@@ -1182,11 +1194,12 @@
 (deftest test-clickhouse-reads-the-answer-before-a-stopped-service-ends
   ;; Failure case (10-24 08:23 JST): when the stop signal ended the service's Program and Python exited, the daemon round-trip
   ;; thread vanished without being waited for, and the server crashed writing the answer to a connection the OS had closed. The drain at the end finishes only after reading the answer.
+  ;; The read nobody will receive is withdrawn with KILL QUERY first (the slow server answers on the KILL), and the connection still closes only after the answer.
   (<- watch (terminate-mid-round-trip "slow" "stop"))
   (assert (= watch.code 0) watch)
-  (assert (= (lfor s watch.seen s.kind) ["query" "answered" "closed"]) watch)
-  (val answered (get watch.seen 1))
-  (assert (. (get watch.seen 2) answered-before-close) watch)
+  (assert (= (lfor s watch.seen s.kind) ["query" "kill" "answered" "closed"]) watch)
+  (val answered (get watch.seen 2))
+  (assert (. (get watch.seen 3) answered-before-close) watch)
   ;; The answer was written after the SIGTERM (at the time of the signal the round trip was still running -- the drain made the process wait for its end).
   (assert (> answered.at watch.signalled) watch))
 
@@ -1200,17 +1213,46 @@
 
 
 (deftest test-clickhouse-kills-a-stuck-query-before-a-stopped-service-ends
-  ;; A round trip that does not finish within the drain seconds (EXIT-SETTLE-SECONDS) fires KILL QUERY before closing the connection, and leaves after reading the cancellation answer
-  ;; (it does not wait for the 60-second deadline -- it ends within the grace from the stop signal to the KILL).
+  ;; A read left running fires KILL QUERY at once (it does not wait EXIT-SETTLE-SECONDS -- nobody will receive its answer) before closing the connection, and leaves after
+  ;; reading the cancellation answer (it does not wait for the 60-second deadline -- it ends within the grace from the stop signal to the KILL).
   (<- watch (terminate-mid-round-trip "stuck" "stop"))
   (assert (= watch.code 0) watch)
   (assert (= (lfor s watch.seen s.kind) ["query" "kill" "answered" "closed"]) watch)
   (val kill (get watch.seen 1))
   (val closed (get watch.seen 3))
   (assert closed.answered-before-close watch)
-  ;; The KILL is fired after waiting the drain seconds, and the child ends within the grace (8.5 seconds of the shim).
-  (assert (>= (- kill.at watch.signalled) (- EXIT-SETTLE-SECONDS 0.5)) watch)
-  (assert (< (- closed.at watch.signalled) (+ EXIT-SETTLE-SECONDS EXIT-KILL-GRACE-SECONDS EXIT-KILL-GRACE-SECONDS 1.0)) watch))
+  ;; The KILL is fired without the drain seconds, and the child ends well within the grace (8.5 seconds of the shim).
+  (assert (< (- kill.at watch.signalled) EXIT-SETTLE-SECONDS) watch)
+  (assert (< (- closed.at watch.signalled) (+ EXIT-KILL-GRACE-SECONDS EXIT-KILL-GRACE-SECONDS 1.0)) watch)
+  ;; The settling names what it did in one stderr line (the counts and the milliseconds).
+  (assert (in "doeff clickhouse: settled at exit: reads withdrawn 1, inserts/DDL running 0" watch.stderr) watch))
+
+
+;; The bound on the tail from the end of the Program to the end of the process when a discarded read is still running: the
+;; doeff-cluster worker's stop grace is about 10 seconds, and before the fix the drain waited EXIT-SETTLE-SECONDS (2 seconds) for a read nobody would receive before it fired the KILL.
+(val PROGRAM-TAIL-LIMIT-SECONDS 1.0)
+
+
+(deftest test-clickhouse-process-ends-within-a-second-when-the-program-leaves-a-read-running
+  ;; Failure case (2026-12-18): a doeff-cluster service stopped by its own replacement took 3.4 to 6.8 seconds from the end of its Program to being reaped, and 12 of
+  ;; its 13 stops over 5 seconds exceeded 5 seconds by that tail alone. A read the ended Program left running has no one to receive its answer, so the drain fires its KILL at once
+  ;; instead of waiting EXIT-SETTLE-SECONDS for it to end by itself. Putting the wait for reads back makes the tail at least 2 seconds and this test fails.
+  (<- watch (terminate-mid-round-trip "stuck" "stop"))
+  (assert (= watch.code 0) watch)
+  (assert (= (lfor s watch.seen s.kind) ["query" "kill" "answered" "closed"]) watch)
+  (assert (. (get watch.seen 3) answered-before-close) watch)
+  (<- tail (program-tail-seconds watch))
+  (assert (<= tail PROGRAM-TAIL-LIMIT-SECONDS) #(tail watch)))
+
+
+(deftest test-clickhouse-insert-left-running-ends-by-itself-before-the-process-ends
+  ;; keep-going (header comment): an insert the ended Program left running is not stopped by the drain -- it waits up to EXIT-SETTLE-SECONDS for the insert to end by
+  ;; itself (the slow server answers after 1 second), and fires no KILL.
+  (<- watch (terminate-mid-round-trip "slow" "insert"))
+  (assert (= watch.code 0) watch)
+  (assert (= (lfor s watch.seen s.kind) ["query" "answered" "closed"]) watch)
+  (assert (. (get watch.seen 2) answered-before-close) watch)
+  (assert (in "inserts/DDL running 1 (KILLed after 2.0 s: 0), left unsettled 0" watch.stderr) watch))
 
 
 (deftest test-clickhouse-round-trips-refuse-to-start-once-settling-began
@@ -1219,7 +1261,7 @@
   (<- request (clickhouse-query-request (ClickHouseDatabase :name "cold" :url "http://127.0.0.1:9" :database "default" :user "default"
                                                             :password "") "SELECT 1" #()))
   (val done (.enter trips request))
-  (assert (= (.close trips) #(#(request done))))
+  (assert (= (.close trips) #(#(request done None))))
   (assert (is (.enter trips request) None))
   (.leave trips request done)
   (assert (.is-set done)))
