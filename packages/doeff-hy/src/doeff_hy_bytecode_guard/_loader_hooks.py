@@ -93,7 +93,7 @@ def installed() -> bool:
 
 
 def install() -> None:
-    """Put the bytecode guard's import hooks in place in this process, the one-walk tree rebuild over an already loaded Hy included (only once however many times it is called).
+    """Put the bytecode guard's import hooks in place in this process -- the ``SourceFileLoader`` wraps, the module-body scope, the dataclass code memo, and over an already loaded Hy the one-walk tree rebuild and the Rust read of ``hy.importer.read_many`` (:mod:`doeff_hy_bytecode_guard._rust_read`) -- only once however many times it is called.
     It wraps the two entry points of ``SourceFileLoader`` so Hy modules whose macros changed are recompiled.
     It also wraps the module-body execution entry and sets up a memory (:mod:`doeff_hy_bytecode_guard._import_scope`) so that during the outermost execution the check reads file state only once.
     If dataclasses is already loaded, it also memoizes the compile of per-type function sources (:mod:`doeff_hy_bytecode_guard._dataclass_code`).

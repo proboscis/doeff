@@ -11,7 +11,7 @@ fn shapes(source: &str) -> Vec<Shape<'_>> {
     read_rows(source)
         .unwrap_or_else(|refusal| panic!("{source:?} was refused: {refusal:?}"))
         .into_iter()
-        .map(|row| (row.kind, (row.start_line, row.start_column), (row.end_line, row.end_column), row.text, row.child_count))
+        .map(|row| (row.kind, (row.span.start.line, row.span.start.column), (row.span.end.line, row.span.end.column), row.text, row.child_count))
         .collect()
 }
 

@@ -91,28 +91,44 @@ _NEW_INTEGER = int.__new__
 _NEW_FLOAT = float.__new__
 _NEW_COMPLEX = complex.__new__
 
-#: The recipe of a new model for an identifier text: how to make it (``new(cls, value)``) and from what. A dotted name has no ``cls``: its value is
-#: the texts of the symbols of its expression.
-_Recipe = tuple[Callable[..., Object], "type[Object] | None", object]
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _LeafRecipe:
+    """A symbol or a number: the model is ``new(kind, value)``."""
+
+    new: Callable[..., Object]
+    kind: "type[Object]"
+    value: object
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _DottedRecipe:
+    """A dotted name ``a.b``: the model is the expression of the symbols ``parts``."""
+
+    parts: tuple[str, ...]
+
+
+#: The immutable recipe of a new model for an identifier text (the model itself is mutable and never shared).
+_IdentifierRecipe = _LeafRecipe | _DottedRecipe
 
 
 @functools.lru_cache(maxsize=_IDENTIFIER_CACHE_LIMIT)
-def _identifier_answer(text: str) -> _Recipe:
-    """What ``as_identifier(text)`` answers, as the immutable recipe of a new model (the model itself is mutable and never shared). The reader
-    is not passed, as Hy's own ``Symbol(text)`` does: a text the reader cannot have produced is refused with ``ValueError``."""
+def _identifier_answer(text: str) -> _IdentifierRecipe:
+    """Answer the recipe of what ``as_identifier(text)`` answers, raising ``ValueError`` for an answer with no recipe (and what ``as_identifier``
+    raises for a text the reader cannot have produced -- the reader is not passed, as Hy's own ``Symbol(text)`` does)."""
     model = as_identifier(text)
     kind = type(model)
     match model:
         case Symbol():
-            return _NEW_SYMBOL, kind, text
+            return _LeafRecipe(_NEW_SYMBOL, kind, text)
         case Integer():
-            return _NEW_INTEGER, kind, int(model)
+            return _LeafRecipe(_NEW_INTEGER, kind, int(model))
         case Float():
-            return _NEW_FLOAT, kind, float(model)
+            return _LeafRecipe(_NEW_FLOAT, kind, float(model))
         case Complex():
-            return _NEW_COMPLEX, kind, complex(model)
+            return _LeafRecipe(_NEW_COMPLEX, kind, complex(model))
         case Expression() if all(type(part) is Symbol for part in model):
-            return _NEW_SYMBOL, None, tuple(str(part) for part in model)
+            return _DottedRecipe(tuple(str(part) for part in model))
     raise ValueError(
         f"Hy's as_identifier answered {model!r} for {text!r}, which has no recipe here"
     )
@@ -132,11 +148,11 @@ def clear_identifier_cache() -> None:
 def build_forms(
     rows: AbstractSequence[Row], source: str, filename: str, reader: HyReader
 ) -> list[Object]:
-    """The top-level models of ``rows`` (``doeff_hy_reader.read_forms(source)``), the ones ``hy.read_many(source, filename, reader=reader)`` gives.
+    """Answer the top-level models of ``rows`` (``doeff_hy_reader.read_forms(source)``), the ones ``hy.read_many(source, filename, reader=reader)``
+    gives, raising ``ValueError`` (or what Hy raises) for what cannot be built exactly -- the caller falls back to reading the file with ``hy.reader``.
 
     Each leaf (and each top-level form) carries ``reader`` itself. ``source`` is what the rows were read from -- it is only read to check an
-    atom read again (the text of its row must be what stands at its positions). Raises ``ValueError`` (or what Hy raises) for what cannot be
-    built exactly -- the caller falls back to reading the file with ``hy.reader``."""
+    atom read again (the text of its row must be what stands at its positions)."""
     return _top_forms(iter(rows), _Atoms(_SourceText(source), filename, reader))
 
 
@@ -149,7 +165,8 @@ def _top_forms(pending: Iterator[Row], atoms: "_Atoms") -> list[Object]:
 
 
 def _build(row: Row, pending: Iterator[Row], atoms: "_Atoms", top: bool) -> Object:
-    """Consume just this subtree, leaving the next sibling at the iterator head."""
+    """Answer the model of ``row`` and its subtree, consuming from ``pending`` exactly the rows below it (the next sibling stays at the head), and
+    raising ``ValueError`` for a leaf row with children or a negative child count (and what :func:`_leaf` and :func:`_finish` raise)."""
     kind, sl, sc, el, ec, text, count = row
     if kind not in _COMPOSITE_KINDS:
         if count:
@@ -162,7 +179,10 @@ def _build(row: Row, pending: Iterator[Row], atoms: "_Atoms", top: bool) -> Obje
 
 
 def _finish(row: Row, children: list[Object], top: bool, reader: HyReader) -> HySequence:
-    """Only the outer sequence retains its reader after Hy copies the inner forms."""
+    """Answer the sequence model of the composite ``row`` over its built ``children`` with the row's positions and, when ``top``, ``reader``, raising
+    ``ValueError`` for a prefix or an annotation whose mark or children have no reading.
+
+    Only the outer sequence carries ``reader``: Hy copies the inner forms and the copy does not carry it."""
     kind, start_line, start_column, end_line, end_column, text, _ = row
     position = {
         "_start_line": start_line,
@@ -221,19 +241,32 @@ def _leaf(
 
 
 def _identifier(text: str, fields: dict[str, object], top: bool, reader: HyReader) -> Object:
-    """The model of an identifier text: a symbol, a number, or the expression of a dotted name."""
-    new, kind, value = _identifier_answer(text)
-    if kind is None:
-        assert isinstance(value, tuple)
-        node = Expression([_synthetic_symbol(str(part), fields) for part in value])  # pyright: ignore[reportUnknownVariableType]
-        node.__dict__ = fields
-        if top:
-            node.reader = reader
-        return node
-    leaf = new(kind, value)
+    """The model of an identifier text at ``fields``: a symbol, a number, or the expression of a dotted name (``ValueError`` as
+    :func:`_identifier_answer` raises it)."""
+    match _identifier_answer(text):
+        case _LeafRecipe() as recipe:
+            return _leaf_model(recipe, fields, reader)
+        case _DottedRecipe(parts):
+            return _dotted_model(parts, fields, top, reader)
+
+
+def _leaf_model(recipe: _LeafRecipe, fields: dict[str, object], reader: HyReader) -> Object:
+    """The new symbol or number of ``recipe`` with the positions ``fields`` and ``reader`` (a leaf the reader returned carries it)."""
+    leaf = recipe.new(recipe.kind, recipe.value)
     leaf.__dict__ = fields
     leaf.reader = reader
     return leaf
+
+
+def _dotted_model(
+    parts: tuple[str, ...], fields: dict[str, object], top: bool, reader: HyReader
+) -> Expression:
+    """The new expression of the symbols ``parts`` with the positions ``fields`` on it and on each part, and ``reader`` only when ``top``."""
+    node = Expression([_synthetic_symbol(part, fields) for part in parts])
+    node.__dict__ = fields
+    if top:
+        node.reader = reader
+    return node
 
 
 def _keyword(text: str, fields: dict[str, object], reader: HyReader) -> Keyword:
@@ -350,7 +383,8 @@ class _Atoms:
         return HyReader(bracketed_templates=self.reader.bracketed_templates)
 
     def read(self, text: str, place: tuple[int, int, int, int]) -> Object:
-        """Answer the model ``HyReader`` makes of the atom ``text`` standing at ``place`` in the source."""
+        """Answer the model ``HyReader`` makes of the atom ``text`` standing at ``place`` in the source, moved to ``place``, raising ``ValueError``
+        when ``text`` is not what stands there or the model does not land on ``place`` (and what Hy raises for the atom)."""
         self.text.check(text, place)
         atom_reader = self.atom_reader
         atom_reader._set_source(StringIO(text), self.filename)
@@ -374,9 +408,8 @@ def _move_to_place(
     atom_reader: HyReader,
     reader: HyReader,
 ) -> None:
-    """Shift every position of a model read alone (its first line is the atom's first line) to ``place``.
-
-    What carries ``atom_reader`` gets the read's ``reader`` instead."""
+    """Shift every position of a model read alone (its first line is the atom's first line) to ``place`` and give ``reader`` to what carries
+    ``atom_reader``, in place."""
     start_line, start_column, _, _ = place
     line_shift = start_line - 1
     column_shift = start_column - 1

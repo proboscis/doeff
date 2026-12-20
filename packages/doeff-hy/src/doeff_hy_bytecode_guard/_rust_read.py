@@ -45,34 +45,67 @@ class _Tally:
         self.counts[reason] += 1
 
 
+@dataclasses.dataclass(frozen=True)
+class _Unbound:
+    """Hy's importer has not been bound yet: the first install, or the retry once Hy is loaded, binds it."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _Bound:
+    """``hook`` was put in place of ``hy.importer.read_many`` (and holds the original it captured)."""
+
+    hook: "_Importer"
+
+
+@dataclasses.dataclass(frozen=True)
+class _Disabled:
+    """Uninstalled on purpose: only an explicit install binds again, never the automatic retry."""
+
+
+#: The state of the one binding this guard owns, ``hy.importer.read_many``.
+_BindingState = _Unbound | _Bound | _Disabled
+
+
 @dataclasses.dataclass
 class _Binding:
     """The importer binding of this process, whose hooks count their fallbacks in one tally."""
 
     tally: _Tally
-    # A missing key means Hy has not loaded yet. None means explicitly disabled.
-    hooks: "dict[str, _Importer | None]" = dataclasses.field(default_factory=dict)
+    mut_state: _BindingState = _Unbound()
+
+    def awaits_hy(self) -> bool:
+        """Answer whether nothing has bound the importer nor disabled it yet, so a loaded Hy is still to be bound."""
+        match self.mut_state:
+            case _Unbound():
+                return True
+            case _Bound() | _Disabled():
+                return False
 
     def owns(self) -> bool:
         """Answer whether this guard's hook is the binding ``hy.importer`` has now."""
-        module = sys.modules.get("hy.importer")
-        current = self.hooks.get(_BINDING_NAME)
-        return current is not None and module is not None and vars(module).get(_BINDING_NAME) is current
+        match self.mut_state:
+            case _Bound(hook):
+                module = sys.modules.get("hy.importer")
+                return module is not None and vars(module).get(_BINDING_NAME) is hook
+            case _Unbound() | _Disabled():
+                return False
 
     def bind(self, importer: ModuleType) -> None:
-        """Replace ``importer.read_many`` with a hook that captures it."""
+        """Replace ``importer.read_many`` with a hook that captures it, leaving the state bound to that hook."""
         hook = _Importer.over(importer.read_many, self.tally)
-        self.hooks[_BINDING_NAME] = hook
+        self.mut_state = _Bound(hook)
         importer.read_many = hook
 
     def release(self) -> None:
-        """Put back the captured binding when this guard owns it, after which it is not installed again automatically."""
-        hook = self.hooks.get(_BINDING_NAME)
-        if hook is not None and self.owns():
-            import hy.importer
+        """Put back the captured binding when this guard owns it and leave the state disabled, so it is not installed again automatically."""
+        match self.mut_state:
+            case _Bound(hook) if self.owns():
+                import hy.importer
 
-            hy.importer.read_many = hook.original
-        self.hooks[_BINDING_NAME] = None
+                hy.importer.read_many = hook.original
+            case _Bound() | _Unbound() | _Disabled():
+                pass
+        self.mut_state = _Disabled()
 
 
 _guard = _Binding(_Tally())
@@ -98,7 +131,7 @@ def installed() -> bool:
 
 def install_if_hy_loaded() -> None:
     """Retry after partial imports, without loading Hy at interpreter startup."""
-    if _guard.hooks:
+    if not _guard.awaits_hy():
         return
     importer = sys.modules.get("hy.importer")
     if importer is not None and "read_many" in vars(importer):
@@ -129,12 +162,37 @@ def _verified_hy() -> bool:
 
 
 @dataclasses.dataclass(frozen=True)
+class _Parsed:
+    """The Rust read answered: ``lazy`` is what ``hy.importer.read_many`` answers."""
+
+    lazy: object
+
+
+@dataclasses.dataclass(frozen=True)
+class _Fallback:
+    """The original ``hy.importer.read_many`` must answer, for ``reason`` (the key the tally counts)."""
+
+    reason: str
+
+
+#: What one attempt of the Rust read answers: the result, or the reason the original reads instead.
+_ReadAttempt = _Parsed | _Fallback
+
+
+@dataclasses.dataclass(frozen=True)
+class _Readable:
+    """A call the Rust read may answer: ``source`` is the ``str`` stream it reads."""
+
+    source: str
+
+
+@dataclasses.dataclass(frozen=True)
 class _Unavailable:
     """The reading of a process that has no Rust extension to use."""
 
-    def attempt(self, stream, filename: str, reader, skip_shebang: bool):
-        """Answer no result and the reason the original must read: ``version`` for an unverified Hy, else ``missing``."""
-        return ("missing" if _verified_hy() else "version"), None
+    def attempt(self, stream, filename: str, reader, skip_shebang: bool) -> _ReadAttempt:
+        """Answer the fallback with its reason: ``version`` for an unverified Hy, else ``missing``."""
+        return _Fallback("missing" if _verified_hy() else "version")
 
 
 def _accepts(plain: object, reader: object) -> bool:
@@ -148,21 +206,21 @@ def _accepts(plain: object, reader: object) -> bool:
     )
 
 
-def _unsupported(plain: object, stream, reader, skip_shebang: bool) -> str:
-    """Answer the reason this call cannot be read by Rust, or an empty string when it can."""
+def _screen(plain: object, stream, reader, skip_shebang: bool) -> "_Readable | _Fallback":
+    """Answer the readable ``str`` source of this call, or the fallback with the reason Rust cannot read it (``version``, ``stream``, ``reader`` or ``issues``)."""
     if not _verified_hy():
-        return "version"
+        return _Fallback("version")
     if type(stream) is not str:
-        return "stream"
+        return _Fallback("stream")
     if reader is not None and not _accepts(plain, reader):
-        return "reader"
+        return _Fallback("reader")
     if not skip_shebang and stream.startswith("#!"):
-        return "issues"
-    return ""
+        return _Fallback("issues")
+    return _Readable(stream)
 
 
-def _read_lazy(extension: ModuleType, stream: str, filename: str, reader):
-    """Read ``stream`` with the Rust ``extension`` and answer ``(reason, Lazy)``, where a non-empty reason means Rust refused the source."""
+def _read_lazy(extension: ModuleType, stream: str, filename: str, reader) -> _ReadAttempt:
+    """Answer the ``Lazy`` of the models the Rust ``extension`` read from ``stream`` (with Hy's ``source``, ``filename`` and ``reader`` on it), or the fallback with the reason Rust refused the source; what the model building raises propagates."""
     from hy.models import Lazy
     from hy.reader import HyReader
 
@@ -172,13 +230,13 @@ def _read_lazy(extension: ModuleType, stream: str, filename: str, reader):
     source = "\n" + stream.partition("\n")[2] if stream.startswith("#!") else stream
     reason, rows = extension.read_forms(source)
     if reason:
-        return reason, None
+        return _Fallback(reason)
     active = HyReader() if reader is None else reader
     result = Lazy(iter(build_forms(rows, stream, filename, active)))
     result.source = stream
     result.filename = filename
     result.reader = active
-    return "", result
+    return _Parsed(result)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -188,16 +246,17 @@ class _Native:
     extension: ModuleType
     plain: object
 
-    def attempt(self, stream, filename: str, reader, skip_shebang: bool):
-        """Answer ``(reason, result)``: the Lazy of the Rust read with an empty reason, or no result and the reason the original must read."""
-        reason = _unsupported(self.plain, stream, reader, skip_shebang)
-        if reason:
-            return reason, None
-        try:
-            return _read_lazy(self.extension, stream, filename, reader)
-        except Exception as error:
-            # Let Hy diagnose invalid input lazily at its original source location.
-            return "model_" + type(error).__name__, None
+    def attempt(self, stream, filename: str, reader, skip_shebang: bool) -> _ReadAttempt:
+        """Answer the Rust read of this call, or the fallback with the reason the original must read (``model_<exception>`` when building the models raised)."""
+        match _screen(self.plain, stream, reader, skip_shebang):
+            case _Fallback() as fallback:
+                return fallback
+            case _Readable(source):
+                try:
+                    return _read_lazy(self.extension, source, filename, reader)
+                except Exception as error:
+                    # Let Hy diagnose invalid input lazily at its original source location.
+                    return _Fallback("model_" + type(error).__name__)
 
 
 def _native_reading() -> "_Native | _Unavailable":
@@ -227,12 +286,15 @@ class _Importer:
         return cls(original, _native_reading(), tally)
 
     def __call__(self, stream, filename="<string>", reader=None, skip_shebang=False):
-        """Answer like ``hy.importer.read_many``, counting the reason whenever the original had to answer."""
-        reason, result = self.reading.attempt(stream, filename, reader, skip_shebang)
-        if result is not None:
-            return result
-        self.tally.count(reason)
-        return self.original(stream, filename=filename, reader=reader, skip_shebang=skip_shebang)
+        """Answer like ``hy.importer.read_many``, from the Rust read when it answered, else from the original after counting the fallback's reason in the tally."""
+        match self.reading.attempt(stream, filename, reader, skip_shebang):
+            case _Parsed(lazy):
+                return lazy
+            case _Fallback(reason):
+                self.tally.count(reason)
+                return self.original(
+                    stream, filename=filename, reader=reader, skip_shebang=skip_shebang
+                )
 
 
 def reader_counts() -> Counter[str]:
