@@ -1205,11 +1205,12 @@
 
 
 (deftest test-clickhouse-reads-the-answer-before-a-default-sigterm-ends-the-process
-  ;; A process that does not install a SIGTERM receiver (the default SIGTERM ends immediately without even running atexit) also ends with the same SIGTERM after finishing reading the round trip.
+  ;; A process that does not install a SIGTERM receiver (the default SIGTERM ends immediately without even running atexit) also ends with the same SIGTERM after finishing reading the round trip
+  ;; (the read is withdrawn with KILL QUERY at once, and the connection closes only after its answer).
   (<- watch (terminate-mid-round-trip "slow" "plain"))
   (assert (= watch.code (- signal.SIGTERM)) watch)
-  (assert (= (lfor s watch.seen s.kind) ["query" "answered" "closed"]) watch)
-  (assert (. (get watch.seen 2) answered-before-close) watch))
+  (assert (= (lfor s watch.seen s.kind) ["query" "kill" "answered" "closed"]) watch)
+  (assert (. (get watch.seen 3) answered-before-close) watch))
 
 
 (deftest test-clickhouse-kills-a-stuck-query-before-a-stopped-service-ends
