@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::cut::DrainEnd;
+use crate::cut::OutputCut;
 use crate::ship::Shipping;
 use crate::stamp::{now_ns, stamp_of, stamped};
 use crate::sys;
@@ -148,14 +148,14 @@ fn drained(target: RawFd, shared: &(Mutex<FeedState>, Condvar)) {
 }
 
 /// The reading thread: reads the pipe, stamps line heads, hands the bytes to the file thread and the lines to the shipper (neither waits).
-/// Answers how the reading ended (DrainEnd) after it read what was left within the drain limit past the end signal, closed an unterminated
+/// Answers the cut (None when every writer closed the pipe) after it read what was left within the drain limit past the end signal, closed an unterminated
 /// last line, then waited for the file to be written.
-fn pumped(source: RawFd, target: RawFd, stop_read: RawFd, shipping: Arc<Shipping>) -> DrainEnd {
+fn pumped(source: RawFd, target: RawFd, stop_read: RawFd, shipping: Arc<Shipping>) -> Option<OutputCut> {
     let feed = FileFeed::started(target);
     let mut line_start = true;
     let mut deadline: Option<Instant> = None;
     let mut after_end_bytes = 0usize;
-    let mut end = DrainEnd::Closed;
+    let mut end = None;
     let mut buffer = vec![0u8; CHUNK_BYTES];
     loop {
         match deadline {
@@ -169,7 +169,7 @@ fn pumped(source: RawFd, target: RawFd, stop_read: RawFd, shipping: Arc<Shipping
             }
             Some(at) if Instant::now() > at => {
                 // A descendant keeps writing: the drain stops here instead of following it.
-                end = DrainEnd::LeftOpen { after_end_bytes };
+                end = Some(OutputCut::DrainLeftOpen { after_end_bytes });
                 break;
             }
             Some(_) => {}
@@ -178,7 +178,7 @@ fn pumped(source: RawFd, target: RawFd, stop_read: RawFd, shipping: Arc<Shipping
             (_, sys::ReadOutcome::Data(read)) => read,
             // After the end signal an empty pipe a writer still holds is not waited for (a descendant that never closes it).
             (Some(_), sys::ReadOutcome::WouldBlock) => {
-                end = DrainEnd::LeftOpen { after_end_bytes };
+                end = Some(OutputCut::DrainLeftOpen { after_end_bytes });
                 break;
             }
             _ => break,
@@ -204,7 +204,7 @@ fn pumped(source: RawFd, target: RawFd, stop_read: RawFd, shipping: Arc<Shipping
 /// The job's output while it runs: either carried as is (fd 1 and 2 untouched) or stamped line by line.
 pub enum OutputLines {
     Raw,
-    Stamped { ends: WriterEnds, shipping: Arc<Shipping>, thread: Option<JoinHandle<DrainEnd>> },
+    Stamped { ends: WriterEnds, shipping: Arc<Shipping>, thread: Option<JoinHandle<Option<OutputCut>>> },
 }
 
 impl OutputLines {
@@ -237,13 +237,11 @@ impl OutputLines {
             let _ = sys::dup2(ends.target, 2);
             sys::write_all(ends.stop_write, b"\0");
             // A cut at either limit is told in one line on the log (fd 2 points at the file again), never a silent wait.
-            if let Some(Ok(drain)) = thread.map(JoinHandle::join) {
-                if let Some(line) = drain.cut_line() {
-                    eprintln!("{line}");
-                }
+            if let Some(Ok(Some(cut))) = thread.map(JoinHandle::join) {
+                eprintln!("{}", cut.line());
             }
-            if let Some(line) = shipping.end().cut_line() {
-                eprintln!("{line}");
+            if let Some(cut) = shipping.end() {
+                eprintln!("{}", cut.line());
             }
             for fd in [ends.source, ends.target, ends.stop_read, ends.stop_write] {
                 sys::close(fd);
@@ -276,8 +274,8 @@ mod tests {
         let started = Instant::now();
         let end = pumped(source, target, stop_read, Arc::new(Shipping::Off));
         assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
-        assert!(matches!(end, DrainEnd::LeftOpen { .. }), "{end:?}");
-        let line = end.cut_line().unwrap();
+        assert!(matches!(end, Some(OutputCut::DrainLeftOpen { .. })), "{end:?}");
+        let line = end.unwrap().line();
         assert!(line.starts_with("line_stamp: output read stopped with the pipe still open"), "{line}");
         sys::close(writer);
     }
@@ -288,7 +286,6 @@ mod tests {
         sys::write_all(writer, b"last\n");
         sys::close(writer);
         let end = pumped(source, target, stop_read, Arc::new(Shipping::Off));
-        assert_eq!(end, DrainEnd::Closed);
-        assert_eq!(end.cut_line(), None);
+        assert_eq!(end, None);
     }
 }

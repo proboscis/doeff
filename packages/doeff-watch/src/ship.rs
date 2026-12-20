@@ -9,7 +9,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::cut::ShipEnd;
+use crate::cut::OutputCut;
 
 const JOB_LOG_OTLP_VAR: &str = "DOEFF_JOB_LOG_OTLP";
 const JOB_LOG_ATTRIBUTES_VAR: &str = "DOEFF_JOB_LOG_ATTRIBUTES";
@@ -434,9 +434,9 @@ impl Shipping {
         }
     }
 
-    /// After the reader drained the pipe: lets the shipping thread send what is left within the end limit, waits no longer than that, and
-    /// answers whether the limit cut it (ShipEnd).
-    pub fn end(&self) -> ShipEnd {
+    /// Answers the cut when the end limit stopped shipping (None when it finished), after the reader drained the pipe and the shipping thread
+    /// was given at most that limit to send what is left.
+    pub fn end(&self) -> Option<OutputCut> {
         if let Shipping::On(shipper) = self {
             let (lock, ready) = &*shipper.shared;
             let limit = Instant::now() + shipper.limits.end;
@@ -447,12 +447,12 @@ impl Shipping {
                 let now = Instant::now();
                 if now >= limit {
                     // The collector is slow or down: the end does not wait past its limit.
-                    return ShipEnd::Cut { limit: shipper.limits.end, unsent: state.queue.len() + state.in_flight };
+                    return Some(OutputCut::ShippingCut { limit: shipper.limits.end, unsent: state.queue.len() + state.in_flight });
                 }
                 state = ready.wait_timeout(state, limit - now).unwrap_or_else(|p| p.into_inner()).0;
             }
         }
-        ShipEnd::Finished
+        None
     }
 }
 
