@@ -34,6 +34,7 @@ pub mod notice;
 pub mod notice_findings;
 pub mod rule;
 pub mod bare_calls;
+pub mod external_defks;
 pub mod defn_to_defk;
 pub mod semantic;
 pub mod smells;
@@ -710,7 +711,13 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
             if let Some(definitions) = &settings.definitions {
                 if wants_definitions(enabled) {
                     let failure = crate::timing::timed("failure-types", || failure_types_for(root, enabled, &definitions.tags));
-                    let defks = crate::timing::timed("defk-names", || defk_names_for(root, enabled));
+                    let mut defks = crate::timing::timed("defk-names", || defk_names_for(root, enabled));
+                    if enabled.contains(&ProjectRule::DefkCalledBare) {
+                        let candidates = crate::timing::timed("imported-names", || external_defks::imported_names_over(root, facts_cache::Reach::Whole, &hy_rel_files(root)));
+                        let external = crate::timing::timed("external-defks", || resolve_external_defks(root, settings, None, &candidates));
+                        defks.extend(external.names);
+                        report.notes.extend(external.notes);
+                    }
                     let program_params = crate::timing::timed("program-params", || program_params_for(root, enabled, &defks));
                     let program_fields = crate::timing::timed("program-fields", || program_fields_for(root, enabled));
                     let dependency_defks = dependency_defks(root, settings, hy);
@@ -930,7 +937,13 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                         found.extend(crate::timing::timed("single.smells", || judge_smells(&file, source, settings, definitions, enabled, &failure)));
                         found.extend(crate::timing::timed("single.stale-branches", || judge_stale_branches(&file, source, definitions, enabled, &failure)));
                     }
-                    let defks = crate::timing::timed("defk-names", || bare_calls::defk_names_over(root, enabled, facts_cache::Reach::Named, &named_files));
+                    let mut defks = crate::timing::timed("defk-names", || bare_calls::defk_names_over(root, enabled, facts_cache::Reach::Named, &named_files));
+                    if enabled.contains(&ProjectRule::DefkCalledBare) {
+                        let candidates = external_defks::imported_names_in(source, &affected_tests::module_name(root, &file.rel));
+                        let external = crate::timing::timed("external-defks", || resolve_external_defks(root, settings, Some(&file.rel), &candidates));
+                        defks.extend(external.names);
+                        report.notes.extend(external.notes);
+                    }
                     let program_fields = crate::timing::timed("program-fields", || {
                         let files: Vec<(String, PathBuf)> = named_files.iter().chain(&named_py_files).cloned().collect();
                         program_fields_over(root, enabled, facts_cache::Reach::Named, &files)
@@ -5587,6 +5600,12 @@ fn is_judged_file(rel: &str, source: &str, settings: &ProjectSettings) -> bool {
 /// makes the top-level defk names into names including the module. Unreadable files are skipped.
 fn defk_names_for(root: &Path, enabled: &BTreeSet<ProjectRule>) -> bare_calls::DefkNames {
     bare_calls::defk_names_over(root, enabled, facts_cache::Reach::Whole, &hy_rel_files(root))
+}
+
+/// The defks of the packages the candidates (names spelled through imports) reach outside the repo — the import roots come from the architecture declaration (the commit hook's `--import-root` is among them).
+fn resolve_external_defks(root: &Path, settings: &ProjectSettings, written_in: Option<&str>, candidates: &BTreeSet<String>) -> external_defks::ExternalDefks {
+    let import_roots: Vec<PathBuf> = settings.architecture.as_ref().map(|architecture| architecture.import_roots.clone()).unwrap_or_default();
+    external_defks::resolve(root, &import_roots, written_in, candidates)
 }
 
 /// The repo's Hy files (path from the root and absolute path — in walk order).
