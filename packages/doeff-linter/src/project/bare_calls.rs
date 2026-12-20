@@ -85,24 +85,6 @@ impl DefkNames {
         self.params.extend(other.params);
     }
 
-    /// The one defk `qualified` of this set (with its parameter types) — empty when it is not in the set.
-    pub fn only(&self, qualified: &str) -> DefkNames {
-        let names = self.names.get(qualified).cloned().into_iter().collect();
-        let params = self.params.get(qualified).map(|found| (qualified.to_string(), found.clone())).into_iter().collect();
-        DefkNames { names, params }
-    }
-
-    /// Adds the spelling `alias` of the defk `canonical` to this set, or nothing when `canonical` is not in it (a re-exporting package's `doeff_hy.dump_json` for `doeff_hy._wire.dump_json`).
-    pub fn alias(&mut self, canonical: &str, alias: &str) {
-        if canonical == alias || !self.names.contains(canonical) {
-            return;
-        }
-        self.names.insert(alias.to_string());
-        if let Some(found) = self.params.get(canonical).cloned() {
-            self.params.insert(alias.to_string(), found);
-        }
-    }
-
     /// The parameter list and types of a defk (name including the module).
     fn params_of(&self, qualified: &str) -> Option<&ValueParams> {
         self.params.get(qualified)

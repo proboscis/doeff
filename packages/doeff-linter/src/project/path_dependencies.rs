@@ -1,0 +1,66 @@
+//! DOEFF126's note for a path dependency that is not beside the checkout.
+//!
+//! The defks of a package the repo imports (`doeff_hy._wire.dump-json`) are found by `bare_calls::DependencyDefks`, which reads the package's files from the path dependencies of
+//! `[tool.uv.sources]` and from `.venv`. When such a dependency's directory is missing (a checkout without its sibling — a merge gate's worktree), that lookup finds nothing and the run
+//! would report 0 hits as if the package had no defks. This returns one note per missing path dependency, so the report says what the index did not see (not a silent 0).
+//!
+//! Only a dependency with a `path` is expected beside the checkout. A package taken from an index or a git URL is installed into `.venv`, which a checkout without one cannot see,
+//! and noting the dozens of those (agora-controllers has 27) would hold every run forever.
+
+use std::path::Path;
+
+/// One note per path dependency of `[tool.uv.sources]` whose directory does not exist (the path is read from the root of the repo).
+pub fn missing_notes(root: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(root.join("pyproject.toml")) else { return Vec::new() };
+    let Ok(value) = text.parse::<toml::Table>() else { return Vec::new() };
+    let Some(sources) = value.get("tool").and_then(|t| t.get("uv")).and_then(|u| u.get("sources")).and_then(|s| s.as_table()) else { return Vec::new() };
+    sources
+        .iter()
+        .filter_map(|(package, source)| Some((package, source.get("path")?.as_str()?)))
+        .filter(|(_, path)| !root.join(path).is_dir())
+        .map(|(package, path)| {
+            format!(
+                "DOEFF126: path dependency `{}` (`{package}` of [tool.uv.sources], path = \"{path}\") does not exist beside this checkout — its defks are not in the index, so a bare call of one of them is not found",
+                package.trim().to_lowercase().replace(['-', '.'], "_")
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, text) in files {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        dir
+    }
+
+    const SOURCES: &str = "[project]\nname = \"app\"\ndependencies = [\"missing-pkg\", \"from-index\", \"from-git\", \"present\"]\n[tool.uv.sources]\nmissing-pkg = { path = \"../missing-pkg\", editable = true }\nfrom-git = { git = \"https://example.com/x.git\", rev = \"abc\" }\npresent = { path = \"../present\" }\n";
+
+    #[test]
+    fn a_path_dependency_that_does_not_exist_is_a_note_and_one_that_does_is_not() {
+        let dir = tree(&[("app/pyproject.toml", SOURCES), ("present/pyproject.toml", "")]);
+        let notes = missing_notes(&dir.path().join("app"));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("`missing_pkg`") && notes[0].contains("../missing-pkg"), "{notes:?}");
+    }
+
+    #[test]
+    fn a_package_from_an_index_or_a_git_url_is_not_noted() {
+        let dir = tree(&[("app/pyproject.toml", SOURCES), ("present/pyproject.toml", ""), ("missing-pkg/pyproject.toml", "")]);
+        assert!(missing_notes(&dir.path().join("app")).is_empty());
+    }
+
+    #[test]
+    fn a_repo_with_no_pyproject_or_no_sources_has_nothing_to_note() {
+        let dir = tree(&[("app/pyproject.toml", "[project]\nname = \"app\"\n"), ("bare/x.txt", "")]);
+        assert!(missing_notes(&dir.path().join("app")).is_empty());
+        assert!(missing_notes(&dir.path().join("bare")).is_empty());
+    }
+}

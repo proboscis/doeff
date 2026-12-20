@@ -252,13 +252,6 @@ enum Facts {
 }
 
 /// Resolves a name of an effect and the like (full name `<module>.<name>`) to the canonical name of its definition. Resolved once per name and per file within one judgment.
-/// Where a name's definition lives (`Origins::locate`).
-pub(crate) enum Located {
-    Inside,
-    Outside { canonical: String, file: PathBuf },
-    Missing,
-}
-
 pub(crate) struct Origins<'a> {
     project_root: PathBuf,
     /// The starting dirs for looking up an absolute module (nearest first).
@@ -270,8 +263,6 @@ pub(crate) struct Origins<'a> {
     files: HashMap<PathBuf, Arc<Facts>>,
     /// (The dir of the file where the name was written, name) -> the resolved name.
     names: HashMap<(Option<PathBuf>, String), Option<String>>,
-    /// (The dir of the file where the module was named, module) -> the module's file.
-    module_files: HashMap<(Option<PathBuf>, String), Option<PathBuf>>,
 }
 
 impl<'a> Origins<'a> {
@@ -297,7 +288,6 @@ impl<'a> Origins<'a> {
             project_modules,
             files: HashMap::new(),
             names: HashMap::new(),
-            module_files: HashMap::new(),
         }
     }
 
@@ -329,41 +319,8 @@ impl<'a> Origins<'a> {
         found
     }
 
-    /// Where the definition of `name` lives relative to the project: in the repo (`Inside` — decided from the module's file alone, without reading it: a whole run asks about every imported name
-    /// of every file, and reading each repo module here cost 48 CPU seconds in agora-controllers), outside it (`Outside` — the canonical name and the file its definition is read from), or nowhere
-    /// that can be found (`Missing`).
-    pub(crate) fn locate(&mut self, name: &str, written_in: Option<&str>) -> Located {
-        let from = written_in.map(|rel| self.project_root.join(rel));
-        let Some((module, _)) = name.rsplit_once('.') else { return Located::Missing };
-        if self.module_file(module, from.as_deref()).is_some_and(|file| self.is_inside(&file)) {
-            return Located::Inside;
-        }
-        let Some(canonical) = self.origin_from(name, written_in) else { return Located::Missing };
-        let Some(file) = canonical.rsplit_once('.').and_then(|(defining, _)| self.module_file(defining, from.as_deref())) else { return Located::Missing };
-        if self.is_inside(&file) {
-            Located::Inside
-        } else {
-            Located::Outside { canonical, file }
-        }
-    }
-
-    fn is_inside(&self, file: &Path) -> bool {
-        file.canonicalize().unwrap_or_else(|_| file.to_path_buf()).starts_with(&self.project_root)
-    }
-
     /// The module's file — looked up in the order of the project's Hy module (index name), the starting dirs above the file where the name was written, and the starting dirs of the project and path dependencies.
-    /// Kept per (the dir of the file where the name was written, module): a lookup is a stat per starting dir and kind of file, and a whole run asks about every imported name of every file.
-    fn module_file(&mut self, module: &str, from: Option<&Path>) -> Option<PathBuf> {
-        let key = (from.and_then(|f| f.parent().map(Path::to_path_buf)), module.to_string());
-        if let Some(hit) = self.module_files.get(&key) {
-            return hit.clone();
-        }
-        let found = self.find_module_file(module, from);
-        self.module_files.insert(key, found.clone());
-        found
-    }
-
-    fn find_module_file(&self, module: &str, from: Option<&Path>) -> Option<PathBuf> {
+    fn module_file(&self, module: &str, from: Option<&Path>) -> Option<PathBuf> {
         if let Some(rel) = self.project_modules.get(module) {
             return Some(self.project_root.join(rel));
         }
