@@ -38,7 +38,14 @@ def top_level_definitions(statements: Iterable[ast.AST]) -> Iterator[ast.AST]:
         if isinstance(node, _ROOT_KINDS):
             yield node
             continue
-        stack.extend(reversed(list(ast.iter_child_nodes(node))))
+        children: list[ast.AST] = []
+        for name in node._fields:  # the fields in order, as ``ast.iter_child_nodes`` reads them, without its two nested generators
+            child = getattr(node, name, None)
+            if isinstance(child, ast.AST):
+                children.append(child)
+            elif isinstance(child, list):
+                children.extend(item for item in child if isinstance(item, ast.AST))
+        stack.extend(reversed(children))
 
 
 def definition_name(root: ast.AST) -> str:

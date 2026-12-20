@@ -55,8 +55,9 @@ import sys
 import time
 import zlib
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import NoReturn
+from typing import NamedTuple, NoReturn
 
 from doeff_hy_bytecode_guard import _code_store as code_store
 from doeff_hy_bytecode_guard._definition_split import (
@@ -419,13 +420,26 @@ def _read_previous_entry(entry: str) -> ImportTree | None:
     except _UNREADABLE as error:
         code_store.discard_entry(entry, f"unreadable import tree: {type(error).__name__}: {error}")
         return None
-    nodes = sum(1 for _ in ast.walk(tree)) - 1
+    nodes = _nodes(tree) - 1
     _READS.record_whole_entry(entry, nodes)
     return ImportTree(definitions=HeldDefinitions(tree), macros=macros)
 
 
 def _nodes(node: ast.AST) -> int:
-    return sum(1 for _ in ast.walk(node))
+    """The number of syntax nodes under ``node`` and itself — what ``sum(1 for _ in ast.walk(node))`` counts, in one loop over the node's own fields (``ast.walk`` yields
+    each node through two nested generators, ``iter_child_nodes`` and ``iter_fields``; this was most of what the import compile hook spent storing a tree)."""
+    count = 0
+    stack: list[ast.AST] = [node]
+    while stack:
+        current = stack.pop()
+        count += 1
+        for name in current._fields:
+            child = getattr(current, name, None)
+            if isinstance(child, ast.AST):
+                stack.append(child)
+            elif isinstance(child, list):
+                stack.extend(item for item in child if isinstance(item, ast.AST))
+    return count
 
 
 @dataclass(frozen=True)
@@ -434,6 +448,28 @@ class StoredForm:
 
     table: TreeTable
     data: bytes
+
+
+class PlacedRoot(NamedTuple):
+    """A root of a module body and where it lies: the number of its fragment, or ``-1 - j`` for the ``j``-th root found inside the prelude."""
+
+    root: ast.AST
+    place: int
+
+
+def _placed_roots(body: list[ast.stmt]) -> Iterator[PlacedRoot]:
+    """Each root of a module body (``top_level_definitions`` over it) with where it lies. The roots are cut from each statement once, in body order (``top_level_definitions`` takes the
+    statements one at a time, so this is the cut of the whole body, and the prelude's roots are the same ones in the same order — not walked a second time)."""
+    fragments = 0
+    in_prelude = 0
+    for statement in body:
+        if is_definition_statement(statement):
+            yield PlacedRoot(statement, fragments)
+            fragments += 1
+            continue
+        for root in top_level_definitions([statement]):
+            yield PlacedRoot(root, -1 - in_prelude)
+            in_prelude += 1
 
 
 def stored_form(tree: ast.Module) -> StoredForm:
@@ -449,10 +485,9 @@ def stored_form(tree: ast.Module) -> StoredForm:
         else:
             body.append(-1 - len(prelude))
             prelude.append(statement)
-    in_prelude = {id(root): at for at, root in enumerate(top_level_definitions(prelude))}
-    numbers = {id(statement): at for at, statement in enumerate(fragments)}
-    roots = tuple(top_level_definitions(tree.body))
-    places = tuple(numbers[id(root)] if id(root) in numbers else -1 - in_prelude[id(root)] for root in roots)
+    placed = tuple(_placed_roots(tree.body))
+    roots = tuple(found.root for found in placed)
+    places = tuple(found.place for found in placed)
     parts: list[bytes] = []
     spans: list[tuple[int, int, int]] = []
     at = 0
