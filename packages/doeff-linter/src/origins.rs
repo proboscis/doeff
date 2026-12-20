@@ -319,7 +319,7 @@ impl<'a> Origins<'a> {
     }
 
     /// The canonical name of `name` (as `origin_from`) and the file that defines it, when that file lies outside the project root (a path dependency's or `.venv`'s), else None.
-    pub fn outside_definition(&mut self, name: &str, written_in: Option<&str>) -> Option<(String, PathBuf)> {
+    pub(crate) fn outside_definition(&mut self, name: &str, written_in: Option<&str>) -> Option<(String, PathBuf)> {
         let canonical = self.origin_from(name, written_in)?;
         let (module, _) = canonical.rsplit_once('.')?;
         let file = self.module_file(module, None)?;
