@@ -608,7 +608,7 @@
 (deff settled-in-time [pairs deadline]  ; cannot be a defk: a part of the entry point called from outside the VM at process end (atexit, signal receiver)
   {:pre [(: pairs tuple) (: deadline float)] :post [(: % tuple)]
    :tags {:context "sql" :role "foundation"}}
-  "To wait until the monotonic deadline for the end markers of pairs #(request done), and answer the pairs that still have not ended."
+  "To answer the pairs #(request done) whose end marker is still unset at the monotonic deadline (blocking until that deadline at most)."
   (for [#(_ done) pairs]
     (.wait done (max 0.0 (- deadline (time.monotonic)))))
   (tuple (gfor #(request done) pairs :if (not (.is-set done)) #(request done))))
