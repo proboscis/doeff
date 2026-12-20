@@ -90,32 +90,20 @@ fn named_environ() -> HashMap<String, String> {
     JOB_LOG_ENV_NAMES.iter().filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?))).collect()
 }
 
-/// Watches the job until the clean-up, writing the job-ended or deadline-passed and the swept stage lines to stderr, and answers the
-/// WatchOutcome (the moment the job ended or its deadline passed, with the exit code; the output lines are ended by the caller in every case).
-fn watched(invocation: &flags::Invocation, lines: &mut OutputLines) -> WatchOutcome {
-    match watched_until_reaped(invocation, lines) {
-        Err(reason) => WatchOutcome::FailedBeforeExit(reason),
-        Ok(reaped) => {
-            let since = Instant::now();
-            if reaped.code.is_some() { ExitStage::JobEnded } else { ExitStage::DeadlinePassed }.write(since);
-            let settled = reap::settled(reaped.job, reaped.code, reaped.adopting, reaped.leads_group);
-            ExitStage::Swept.write(since);
-            WatchOutcome::Exited { since, settled }
+/// Takes the Ok value, or leaves `watched` with WatchOutcome::FailedBeforeExit carrying the reason.
+macro_rules! or_failed {
+    ($result:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(reason) => return WatchOutcome::FailedBeforeExit(reason),
         }
-    }
+    };
 }
 
-/// What the clean-up needs once the job ended or its stop deadline passed: the job's pid, its exit code (None when the deadline passed),
-/// whether descendants are adopted, and whether the watcher leads the process group.
-struct Reaped {
-    job: libc::pid_t,
-    code: Option<i32>,
-    adopting: bool,
-    leads_group: bool,
-}
-
-/// Starts (or adopts) the job and waits until it ends or its stop deadline passes, answering the Reaped state the clean-up starts from.
-fn watched_until_reaped(invocation: &flags::Invocation, lines: &mut OutputLines) -> Result<Reaped, String> {
+/// Watches the job through its clean-up and answers the WatchOutcome (FailedBeforeExit with the reason, or Exited with the moment the job ended
+/// or its deadline passed plus the clean-up's exit code), writing the job-ended or deadline-passed line then the swept line to stderr; the
+/// output lines are ended by the caller in every case.
+fn watched(invocation: &flags::Invocation, lines: &mut OutputLines) -> WatchOutcome {
     let flags = &invocation.flags;
     let adopting = match reap::become_subreaper() {
         Ok(()) => true,
@@ -125,14 +113,14 @@ fn watched_until_reaped(invocation: &flags::Invocation, lines: &mut OutputLines)
         }
     };
     let leads_group = sys::leads_group();
-    let wake = reap::signal_wakeups(invocation.grace).map_err(|e| format!("shim: 起こしの pipe を作れない: {e}"))?;
+    let wake = or_failed!(reap::signal_wakeups(invocation.grace).map_err(|e| format!("shim: 起こしの pipe を作れない: {e}")));
     let (job, relay) = match &invocation.job {
         flags::Job::Command(command) => {
             let relay = match &flags.notice_env {
                 None => None,
-                Some(name) => Some(job::NoticeRelay::open(name).map_err(|e| format!("shim: 知らせの pipe を作れない: {e}"))?),
+                Some(name) => Some(or_failed!(job::NoticeRelay::open(name).map_err(|e| format!("shim: 知らせの pipe を作れない: {e}")))),
             };
-            (job::spawn(command, relay.as_ref())?, relay)
+            (or_failed!(job::spawn(command, relay.as_ref())), relay)
         }
         // The caller forked the job with TERM blocked and exec'd this watcher with TERM still blocked: a stop that arrived in the exec window is
         // pending and is taken now as the stop deadline (the handler is in place), like warm_watch.py's Adopted.
@@ -145,10 +133,14 @@ fn watched_until_reaped(invocation: &flags::Invocation, lines: &mut OutputLines)
     let loss = owner::OwnerLoss::new(leads_group, relay, flags.orphan_seconds);
     owner::watch_stdin(&loss);
     if let Some(path) = &flags.owner_socket {
-        owner::listen(path, &loss).map_err(|e| format!("shim: 持ち主の socket を開けない {path}: {e}"))?;
+        or_failed!(owner::listen(path, &loss).map_err(|e| format!("shim: 持ち主の socket を開けない {path}: {e}")));
     }
-    let code = reap::awaited(job, wake, leads_group)?;
-    Ok(Reaped { job, code, adopting, leads_group })
+    let code = or_failed!(reap::awaited(job, wake, leads_group));
+    let since = Instant::now();
+    if code.is_some() { ExitStage::JobEnded } else { ExitStage::DeadlinePassed }.write(since);
+    let settled = reap::settled(job, code, adopting, leads_group);
+    ExitStage::Swept.write(since);
+    WatchOutcome::Exited { since, settled }
 }
 
 /// With `--fetch`: places the binary (fetch.rs) and makes it the job's program, its path first and the words after `--` as its arguments.
