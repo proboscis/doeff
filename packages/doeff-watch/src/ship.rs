@@ -341,15 +341,99 @@ impl Poster {
     }
 }
 
-struct ShipState {
+/// The lines waiting to be shipped and their counts: the unterminated open line, the bounded queue and its bytes, the lines seen so far and the
+/// lines dropped (overflow, failed posts, and what the end left behind). Every operation keeps queued_bytes equal to the bytes in the queue.
+struct LineQueue {
     open: Option<OpenLine>,
     queue: VecDeque<QueuedLine>,
     seen: u64,
     dropped: u64,
     queued_bytes: usize,
-    end_at: Option<Instant>,
-    finished: bool,
-    in_flight: usize,
+}
+
+impl LineQueue {
+    fn new() -> LineQueue {
+        LineQueue { open: None, queue: VecDeque::new(), seen: 0, dropped: 0, queued_bytes: 0 }
+    }
+
+    /// Queues the closed lines that fit within the limits and counts the rest as dropped.
+    fn queued(&mut self, lines: Vec<OpenLine>, limits: &ShipLimits) {
+        let total = lines.len() as u64;
+        let mut kept = 0u64;
+        for line in lines {
+            let fits = self.queue.len() < limits.queue_lines && self.queued_bytes + line.head.len() <= limits.queue_bytes;
+            if !fits {
+                break;
+            }
+            kept += 1;
+            self.queued_bytes += line.head.len();
+            let number = self.seen + kept;
+            self.queue.push_back(QueuedLine { number, line });
+        }
+        self.seen += total;
+        self.dropped += total - kept;
+    }
+
+    /// Whether a batch is due before the gathering interval ends (the queue reached the batch size).
+    fn batch_is_full(&self, limits: &ShipLimits) -> bool {
+        self.queue.len() >= limits.batch_lines || self.queued_bytes >= limits.batch_bytes
+    }
+
+    /// Takes the next batch off the queue (at most batch_lines lines and batch_bytes bytes, at least one line).
+    fn next_batch(&mut self, limits: &ShipLimits) -> Vec<QueuedLine> {
+        let mut size = 0usize;
+        let mut bytes = 0usize;
+        for item in self.queue.iter().take(limits.batch_lines) {
+            if size > 0 && bytes + item.line.head.len() > limits.batch_bytes {
+                break;
+            }
+            bytes += item.line.head.len();
+            size += 1;
+        }
+        self.queued_bytes -= bytes;
+        self.queue.drain(..size).collect()
+    }
+
+    /// Counts the queue left at the end as dropped and empties it.
+    fn dropped_at_end(&mut self) {
+        self.dropped += self.queue.len() as u64;
+        self.queue.clear();
+        self.queued_bytes = 0;
+    }
+}
+
+/// Where the shipping thread is: running with a batch of in_flight lines being posted (0 when none), ending by the deadline the end gave it,
+/// or finished (nothing queued or in flight any more).
+#[derive(Clone, Copy)]
+enum ShipPhase {
+    Running { in_flight: usize },
+    Ending { deadline: Instant, in_flight: usize },
+    Finished,
+}
+
+impl ShipPhase {
+    /// The deadline the end set, while ending.
+    fn deadline(self) -> Option<Instant> {
+        match self {
+            ShipPhase::Ending { deadline, .. } => Some(deadline),
+            ShipPhase::Running { .. } | ShipPhase::Finished => None,
+        }
+    }
+
+    /// The same phase with in_flight lines being posted.
+    fn posting(self, in_flight: usize) -> ShipPhase {
+        match self {
+            ShipPhase::Running { .. } => ShipPhase::Running { in_flight },
+            ShipPhase::Ending { deadline, .. } => ShipPhase::Ending { deadline, in_flight },
+            ShipPhase::Finished => ShipPhase::Finished,
+        }
+    }
+}
+
+/// The state the reading thread, the shipping thread and the end share under one lock.
+struct ShipState {
+    lines: LineQueue,
+    phase: ShipPhase,
 }
 
 /// The shipper of one job's lines.
@@ -375,16 +459,7 @@ impl Shipping {
                 resource,
                 limits,
                 shared: Arc::new((
-                    Mutex::new(ShipState {
-                        open: None,
-                        queue: VecDeque::new(),
-                        seen: 0,
-                        dropped: 0,
-                        queued_bytes: 0,
-                        end_at: None,
-                        finished: false,
-                        in_flight: 0,
-                    }),
+                    Mutex::new(ShipState { lines: LineQueue::new(), phase: ShipPhase::Running { in_flight: 0 } }),
                     Condvar::new(),
                 )),
             }),
@@ -401,9 +476,9 @@ impl Shipping {
         if let Shipping::On(shipper) = self {
             let (lock, ready) = &*shipper.shared;
             let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
-            let (closed, open) = cut_lines(chunk, state.open.take(), at_ns, shipper.limits.line_bytes);
-            state.open = open;
-            queued(&mut state, closed, &shipper.limits);
+            let (closed, open) = cut_lines(chunk, state.lines.open.take(), at_ns, shipper.limits.line_bytes);
+            state.lines.open = open;
+            state.lines.queued(closed, &shipper.limits);
             ready.notify_all();
         }
     }
@@ -413,8 +488,8 @@ impl Shipping {
         if let Shipping::On(shipper) = self {
             let (lock, ready) = &*shipper.shared;
             let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(last) = state.open.take() {
-                queued(&mut state, vec![last], &shipper.limits);
+            if let Some(last) = state.lines.open.take() {
+                state.lines.queued(vec![last], &shipper.limits);
             }
             ready.notify_all();
         }
@@ -441,13 +516,15 @@ impl Shipping {
             let (lock, ready) = &*shipper.shared;
             let limit = Instant::now() + shipper.limits.end;
             let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
-            state.end_at = Some(limit);
+            if let ShipPhase::Running { in_flight } = state.phase {
+                state.phase = ShipPhase::Ending { deadline: limit, in_flight };
+            }
             ready.notify_all();
-            while !state.finished {
+            while let ShipPhase::Running { in_flight } | ShipPhase::Ending { in_flight, .. } = state.phase {
                 let now = Instant::now();
                 if now >= limit {
                     // The collector is slow or down: the end does not wait past its limit.
-                    return Some(OutputCut::ShippingCut { limit: shipper.limits.end, unsent: state.queue.len() + state.in_flight });
+                    return Some(OutputCut::ShippingCut { limit: shipper.limits.end, unsent: state.lines.queue.len() + in_flight });
                 }
                 state = ready.wait_timeout(state, limit - now).unwrap_or_else(|p| p.into_inner()).0;
             }
@@ -456,74 +533,48 @@ impl Shipping {
     }
 }
 
-fn queued(state: &mut ShipState, lines: Vec<OpenLine>, limits: &ShipLimits) {
-    let total = lines.len() as u64;
-    let mut kept = 0u64;
-    for line in lines {
-        let fits = state.queue.len() < limits.queue_lines && state.queued_bytes + line.head.len() <= limits.queue_bytes;
-        if !fits {
-            break;
-        }
-        kept += 1;
-        state.queued_bytes += line.head.len();
-        let number = state.seen + kept;
-        state.queue.push_back(QueuedLine { number, line });
-    }
-    state.seen += total;
-    state.dropped += total - kept;
-}
-
 fn shipped(mut poster: Poster, resource: &[(String, String)], limits: ShipLimits, shared: &(Mutex<ShipState>, Condvar)) {
     let (lock, ready) = shared;
     loop {
         let (batch, timeout, ending, dropped) = {
             let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
-            while state.queue.is_empty() && state.end_at.is_none() {
+            while state.lines.queue.is_empty() && state.phase.deadline().is_none() {
                 state = ready.wait(state).unwrap_or_else(|p| p.into_inner());
             }
             let gather_until = Instant::now() + limits.interval;
-            while state.end_at.is_none() && state.queue.len() < limits.batch_lines && state.queued_bytes < limits.batch_bytes {
+            while state.phase.deadline().is_none() && !state.lines.batch_is_full(&limits) {
                 let now = Instant::now();
                 if now >= gather_until {
                     break;
                 }
                 state = ready.wait_timeout(state, gather_until - now).unwrap_or_else(|p| p.into_inner()).0;
             }
-            let left = match state.end_at {
+            let deadline = state.phase.deadline();
+            let left = match deadline {
                 None => Some(limits.post),
                 Some(at) => at.checked_duration_since(Instant::now()).map(|d| d.min(limits.post)),
             };
             let left = match left {
-                Some(left) if !left.is_zero() && !state.queue.is_empty() => left,
+                Some(left) if !left.is_zero() && !state.lines.queue.is_empty() => left,
                 _ => break,
             };
-            let mut size = 0usize;
-            let mut bytes = 0usize;
-            for item in state.queue.iter().take(limits.batch_lines) {
-                if size > 0 && bytes + item.line.head.len() > limits.batch_bytes {
-                    break;
-                }
-                bytes += item.line.head.len();
-                size += 1;
-            }
-            let batch: Vec<QueuedLine> = state.queue.drain(..size).collect();
-            state.queued_bytes -= bytes;
-            state.in_flight = batch.len();
-            (batch, left, state.end_at.is_some(), state.dropped)
+            let batch = state.lines.next_batch(&limits);
+            state.phase = state.phase.posting(batch.len());
+            (batch, left, deadline.is_some(), state.lines.dropped)
         };
         let body = logs_body(resource, &batch, dropped, limits.line_bytes);
         let posted = poster.posted(&body, timeout);
         let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
-        state.in_flight = 0;
+        state.phase = state.phase.posting(0);
         if posted {
             continue;
         }
-        state.dropped += batch.len() as u64;
+        state.lines.dropped += batch.len() as u64;
         if ending {
             break;
         }
         let pause_until = Instant::now() + limits.pause;
-        while state.end_at.is_none() {
+        while state.phase.deadline().is_none() {
             let now = Instant::now();
             if now >= pause_until {
                 break;
@@ -532,11 +583,8 @@ fn shipped(mut poster: Poster, resource: &[(String, String)], limits: ShipLimits
         }
     }
     let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
-    let left = state.queue.len() as u64;
-    state.queue.clear();
-    state.dropped += left;
-    state.queued_bytes = 0;
-    state.finished = true;
+    state.lines.dropped_at_end();
+    state.phase = ShipPhase::Finished;
     ready.notify_all();
 }
 
@@ -597,12 +645,11 @@ mod tests {
 
     #[test]
     fn the_queue_drops_and_counts_what_does_not_fit() {
-        let mut state =
-            ShipState { open: None, queue: VecDeque::new(), seen: 0, dropped: 0, queued_bytes: 0, end_at: None, finished: false, in_flight: 0 };
+        let mut lines = LineQueue::new();
         let limits = ShipLimits { queue_lines: 2, ..SHIP_LIMITS };
         let line = |n: u8| OpenLine { at_ns: 0, head: vec![n], cut: false };
-        queued(&mut state, vec![line(1), line(2), line(3)], &limits);
-        assert_eq!((state.seen, state.dropped, state.queue.len()), (3, 1, 2));
-        assert_eq!(state.queue.iter().map(|q| q.number).collect::<Vec<_>>(), vec![1, 2]);
+        lines.queued(vec![line(1), line(2), line(3)], &limits);
+        assert_eq!((lines.seen, lines.dropped, lines.queue.len()), (3, 1, 2));
+        assert_eq!(lines.queue.iter().map(|q| q.number).collect::<Vec<_>>(), vec![1, 2]);
     }
 }
