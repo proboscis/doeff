@@ -404,12 +404,13 @@ impl LineQueue {
 }
 
 /// Where the shipping thread is: running with a batch of in_flight lines being posted (0 when none), ending by the deadline the end gave it,
-/// or finished (nothing queued or in flight any more).
+/// finished with every line sent, or cut with unsent lines left behind (the deadline came or a post failed while ending).
 #[derive(Clone, Copy)]
 enum ShipPhase {
     Running { in_flight: usize },
     Ending { deadline: Instant, in_flight: usize },
     Finished,
+    Cut { unsent: usize },
 }
 
 impl ShipPhase {
@@ -417,7 +418,7 @@ impl ShipPhase {
     fn deadline(self) -> Option<Instant> {
         match self {
             ShipPhase::Ending { deadline, .. } => Some(deadline),
-            ShipPhase::Running { .. } | ShipPhase::Finished => None,
+            ShipPhase::Running { .. } | ShipPhase::Finished | ShipPhase::Cut { .. } => None,
         }
     }
 
@@ -426,8 +427,13 @@ impl ShipPhase {
         match self {
             ShipPhase::Running { .. } => ShipPhase::Running { in_flight },
             ShipPhase::Ending { deadline, .. } => ShipPhase::Ending { deadline, in_flight },
-            ShipPhase::Finished => ShipPhase::Finished,
+            ShipPhase::Finished | ShipPhase::Cut { .. } => self,
         }
+    }
+
+    /// The end state of the shipping thread for the lines it leaves unsent.
+    fn ended(unsent: usize) -> ShipPhase {
+        if unsent == 0 { ShipPhase::Finished } else { ShipPhase::Cut { unsent } }
     }
 }
 
@@ -521,13 +527,19 @@ impl Shipping {
                 state.phase = ShipPhase::Ending { deadline: limit, in_flight };
             }
             ready.notify_all();
-            while let ShipPhase::Running { in_flight } | ShipPhase::Ending { in_flight, .. } = state.phase {
+            loop {
                 let now = Instant::now();
-                if now >= limit {
+                match state.phase {
+                    ShipPhase::Finished => return None,
+                    ShipPhase::Cut { unsent } => return Some(OutputCut::ShippingCut { limit: shipper.limits.end, unsent }),
                     // The collector is slow or down: the end does not wait past its limit.
-                    return Some(OutputCut::ShippingCut { limit: shipper.limits.end, unsent: state.lines.queue.len() + in_flight });
+                    ShipPhase::Running { in_flight } | ShipPhase::Ending { in_flight, .. } if now >= limit => {
+                        return Some(OutputCut::ShippingCut { limit: shipper.limits.end, unsent: state.lines.queue.len() + in_flight });
+                    }
+                    ShipPhase::Running { .. } | ShipPhase::Ending { .. } => {
+                        state = ready.wait_timeout(state, limit - now).unwrap_or_else(|p| p.into_inner()).0;
+                    }
                 }
-                state = ready.wait_timeout(state, limit - now).unwrap_or_else(|p| p.into_inner()).0;
             }
         }
         None
@@ -536,8 +548,9 @@ impl Shipping {
 
 fn shipped(mut poster: Poster, resource: &[(String, String)], limits: ShipLimits, shared: &(Mutex<ShipState>, Condvar)) {
     let (lock, ready) = shared;
+    let mut failed_at_end = 0usize;
     loop {
-        let (batch, timeout, ending, dropped) = {
+        let (batch, timeout, dropped) = {
             let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
             while state.lines.queue.is_empty() && state.phase.deadline().is_none() {
                 state = ready.wait(state).unwrap_or_else(|p| p.into_inner());
@@ -561,7 +574,7 @@ fn shipped(mut poster: Poster, resource: &[(String, String)], limits: ShipLimits
             };
             let batch = state.lines.next_batch(&limits);
             state.phase = state.phase.posting(batch.len());
-            (batch, left, deadline.is_some(), state.lines.dropped)
+            (batch, left, state.lines.dropped)
         };
         let body = logs_body(resource, &batch, dropped, limits.line_bytes);
         let posted = poster.posted(&body, timeout);
@@ -571,7 +584,8 @@ fn shipped(mut poster: Poster, resource: &[(String, String)], limits: ShipLimits
             continue;
         }
         state.lines.dropped += batch.len() as u64;
-        if ending {
+        if let ShipPhase::Ending { .. } = state.phase {
+            failed_at_end = batch.len();
             break;
         }
         let pause_until = Instant::now() + limits.pause;
@@ -584,8 +598,9 @@ fn shipped(mut poster: Poster, resource: &[(String, String)], limits: ShipLimits
         }
     }
     let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let unsent = failed_at_end + state.lines.queue.len();
     state.lines.dropped_at_end();
-    state.phase = ShipPhase::Finished;
+    state.phase = ShipPhase::ended(unsent);
     ready.notify_all();
 }
 
