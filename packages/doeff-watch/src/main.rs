@@ -101,8 +101,8 @@ macro_rules! or_failed {
 }
 
 /// Watches the job through its clean-up and answers the WatchOutcome (FailedBeforeExit with the reason, or Exited with the moment the job ended
-/// or its deadline passed plus the clean-up's exit code), writing the job-ended or deadline-passed line then the swept line to stderr; the
-/// output lines are ended by the caller in every case.
+/// or its deadline passed plus the clean-up's exit code), writing the job-ended or deadline-passed line then the swept line to stderr.
+/// The output lines are ended by the caller in every case.
 fn watched(invocation: &flags::Invocation, lines: &mut OutputLines) -> WatchOutcome {
     let flags = &invocation.flags;
     let adopting = match reap::become_subreaper() {
