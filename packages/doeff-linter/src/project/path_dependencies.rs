@@ -9,16 +9,14 @@
 
 use std::path::Path;
 
-/// One note per path dependency of `[tool.uv.sources]` whose directory does not exist (the path is read from the root of the repo).
+use crate::origins::{path_dependencies, PathDependency};
+
+/// Returns one note per path dependency of `[tool.uv.sources]` (read by `origins::path_dependencies`, the reader the index's lookup uses) whose directory does not exist.
 pub fn missing_notes(root: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(root.join("pyproject.toml")) else { return Vec::new() };
-    let Ok(value) = text.parse::<toml::Table>() else { return Vec::new() };
-    let Some(sources) = value.get("tool").and_then(|t| t.get("uv")).and_then(|u| u.get("sources")).and_then(|s| s.as_table()) else { return Vec::new() };
-    sources
-        .iter()
-        .filter_map(|(package, source)| Some((package, source.get("path")?.as_str()?)))
-        .filter(|(_, path)| !root.join(path).is_dir())
-        .map(|(package, path)| {
+    path_dependencies(root)
+        .into_iter()
+        .filter(|dependency| !dependency.dir.is_dir())
+        .map(|PathDependency { package, path, .. }| {
             format!(
                 "DOEFF126: path dependency `{}` (`{package}` of [tool.uv.sources], path = \"{path}\") does not exist beside this checkout — its defks are not in the index, so a bare call of one of them is not found",
                 package.trim().to_lowercase().replace(['-', '.'], "_")
