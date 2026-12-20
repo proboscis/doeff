@@ -59,7 +59,7 @@ fn read_top_level(stmt: &Stmt, source: &str, lines: &Lines, ir: &mut ModuleIr) {
             let body = Some(body_of(&[], None, &s.body, lines));
             ir.defs.push(Def {
                 name: "__main__".to_string(),
-                kind: EntityKind::Function,
+                kind: EntityKind::MainGuard,
                 line,
                 private: false,
                 visibility: Visibility::Pub,

@@ -122,7 +122,7 @@ impl<'a> Context<'a> {
             }
         }
         let mut named: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-        for (i, def) in ir.defs.iter().enumerate().filter(|(_, d)| d.kind == EntityKind::Function) {
+        for (i, def) in ir.defs.iter().enumerate().filter(|(_, d)| d.kind.has_body()) {
             named.entry(def.name.as_str()).or_default().push(i);
         }
         let (mut helpers, mut caller_of) = (BTreeMap::new(), BTreeMap::new());
@@ -451,5 +451,5 @@ fn mode_params(def: &Def) -> Vec<ModeParam> {
 /// The function granularity of every function of the module (methods named `Type.method`).
 pub(super) fn functions(ctx: &Context<'_>) -> Vec<FunctionCohesion> {
     let mut measurer = Measurer { ctx, summaries: BTreeMap::new() };
-    ctx.ir.defs.iter().filter(|d| d.kind == EntityKind::Function && d.body.is_some()).map(|d| measurer.measure(d)).collect()
+    ctx.ir.defs.iter().filter(|d| d.kind.has_body() && d.body.is_some()).map(|d| measurer.measure(d)).collect()
 }
