@@ -40,11 +40,6 @@ class _Tally:
     counts: Counter[str] = dataclasses.field(default_factory=Counter)
 
     @_locked
-    def snapshot(self) -> dict[str, int]:
-        """Answer the fallback counts by reason, copied."""
-        return dict(self.counts)
-
-    @_locked
     def count(self, reason: str) -> None:
         """Add one fallback for ``reason``."""
         self.counts[reason] += 1
@@ -64,15 +59,12 @@ class _Binding:
         current = self.hooks.get(_BINDING_NAME)
         return current is not None and module is not None and vars(module).get(_BINDING_NAME) is current
 
-    @_locked
     def bind(self, importer: ModuleType) -> None:
-        """Replace ``importer.read_many`` with a hook that captures it unless this guard's hook is already there."""
-        if not self.owns():
-            hook = _Importer(importer.read_many, _native_reading(), self.tally)
-            self.hooks[_BINDING_NAME] = hook
-            importer.read_many = hook
+        """Replace ``importer.read_many`` with a hook that captures it."""
+        hook = _Importer.over(importer.read_many, self.tally)
+        self.hooks[_BINDING_NAME] = hook
+        importer.read_many = hook
 
-    @_locked
     def release(self) -> None:
         """Put back the captured binding when this guard owns it, after which it is not installed again automatically."""
         hook = self.hooks.get(_BINDING_NAME)
@@ -86,9 +78,10 @@ class _Binding:
 _guard = _Binding(_Tally())
 
 
+@_locked
 def fallback_counts() -> dict[str, int]:
     """Cumulative importer fallbacks in this process, by reason."""
-    return _guard.tally.snapshot()
+    return dict(_guard.tally.counts)
 
 
 def identifier_cache_info():
@@ -112,14 +105,17 @@ def install_if_hy_loaded() -> None:
         install()
 
 
+@_locked
 def install() -> bool:
     """Install once. Even when disabled, count files passed through to Hy."""
     import hy.importer
 
-    _guard.bind(hy.importer)
+    if not installed():
+        _guard.bind(hy.importer)
     return True
 
 
+@_locked
 def uninstall() -> None:
     """Restore the captured binding and suppress automatic reinstallation."""
     _guard.release()
@@ -224,6 +220,11 @@ class _Importer:
     original: Callable
     reading: "_Native | _Unavailable"
     tally: _Tally
+
+    @classmethod
+    def over(cls, original: Callable, tally: _Tally) -> "_Importer":
+        """Answer the hook that captures ``original``, reading with the Rust extension when this process can use it."""
+        return cls(original, _native_reading(), tally)
 
     def __call__(self, stream, filename="<string>", reader=None, skip_shebang=False):
         """Answer like ``hy.importer.read_many``, counting the reason whenever the original had to answer."""
