@@ -490,6 +490,9 @@ _COMPILE_EQUIV_SOURCES: dict[str, str] = {
 def test_compiled_code_digest_is_identical_with_rust_read(name: str) -> None:
     """Compiled bytecode objects (instructions, constants, line table, positions) have identical digests."""
     source = _COMPILE_EQUIV_SOURCES[name]
+    # The first compile of a source in a process differs from every later one whichever reader reads it (two hy.reader compiles differ too), so
+    # compile once before the two compared ones: both then start from the same process state and only the reader differs.
+    _compile_code_digest(source, f"rust_equiv_{name}")
     with _rust_read_installed() as rust_read:
         rust_digest = _compile_code_digest(source, f"rust_equiv_{name}")
         with _rust_read_uninstalled(rust_read):
