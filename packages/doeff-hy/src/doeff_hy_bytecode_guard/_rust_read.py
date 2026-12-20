@@ -74,7 +74,7 @@ class _Binding:
 
     @_locked
     def release(self) -> None:
-        """Put back the captured binding when this guard owns it, which also stops automatic reinstalling."""
+        """Put back the captured binding when this guard owns it, after which it is not installed again automatically."""
         hook = self.hooks.get(_BINDING_NAME)
         if hook is not None and self.owns():
             import hy.importer
@@ -125,6 +125,22 @@ def uninstall() -> None:
     _guard.release()
 
 
+def _verified_hy() -> bool:
+    """Answer whether the loaded Hy is the version whose reading the Rust rows were verified against."""
+    import hy
+
+    return hy.__version__ == _tree_rebuild.VERIFIED_HY_VERSION
+
+
+@dataclasses.dataclass(frozen=True)
+class _Unavailable:
+    """The reading of a process that has no Rust extension to use."""
+
+    def attempt(self, stream, filename: str, reader, skip_shebang: bool):
+        """Answer no result and the reason the original must read: ``version`` for an unverified Hy, else ``missing``."""
+        return ("missing" if _verified_hy() else "version"), None
+
+
 @dataclasses.dataclass(frozen=True)
 class _Native:
     """The Rust extension with the plain Hy reader its callers' readers are compared to."""
@@ -132,50 +148,7 @@ class _Native:
     extension: ModuleType
     plain: object
 
-    def accepts(self, reader: object) -> bool:
-        """Answer whether ``reader`` reads exactly like the plain reader, so the Rust rows are what it would have read."""
-        plain = self.plain
-        return not (
-            type(reader) is not type(plain)
-            or reader.bracketed_templates  # type: ignore[attr-defined]
-            or reader.reader_table != plain.reader_table  # type: ignore[attr-defined]
-            or reader.ends_ident != plain.ends_ident  # type: ignore[attr-defined]
-            or reader.reader_macros != plain.reader_macros  # type: ignore[attr-defined]
-        )
-
-
-def _native_reading() -> "_Native | None":
-    """Answer the Rust extension with the plain reader, or None when the Hy version is not the verified one or the optional wheel is missing or incompatible."""
-    import hy
-
-    if hy.__version__ != _tree_rebuild.VERIFIED_HY_VERSION:
-        return None
-    try:
-        import doeff_hy_reader
-    except ImportError:
-        return None
-    from hy.reader import HyReader
-
-    return _Native(doeff_hy_reader, HyReader())
-
-
-@dataclasses.dataclass(frozen=True)
-class _Importer:
-    """The replacement of ``hy.importer.read_many`` that answers from the Rust reader when it can answer exactly and from the original otherwise."""
-
-    original: Callable
-    native: "_Native | None"
-    tally: _Tally
-
-    def __call__(self, stream, filename="<string>", reader=None, skip_shebang=False):
-        """Answer like ``hy.importer.read_many``, counting the reason whenever the original had to answer."""
-        reason, result = self._attempt(stream, filename, reader, skip_shebang)
-        if result is not None:
-            return result
-        self.tally.count(reason)
-        return self.original(stream, filename=filename, reader=reader, skip_shebang=skip_shebang)
-
-    def _attempt(self, stream, filename: str, reader, skip_shebang: bool):
+    def attempt(self, stream, filename: str, reader, skip_shebang: bool):
         """Answer ``(reason, result)``: the Lazy of the Rust read with an empty reason, or no result and the reason the original must read."""
         reason = self._unsupported(stream, reader, skip_shebang)
         if reason:
@@ -186,17 +159,24 @@ class _Importer:
             # Let Hy diagnose invalid input lazily at its original source location.
             return "model_" + type(error).__name__, None
 
+    def _accepts(self, reader: object) -> bool:
+        """Answer whether ``reader`` reads exactly like the plain reader, so the Rust rows are what it would have read."""
+        plain = self.plain
+        return not (
+            type(reader) is not type(plain)
+            or reader.bracketed_templates  # type: ignore[attr-defined]
+            or reader.reader_table != plain.reader_table  # type: ignore[attr-defined]
+            or reader.ends_ident != plain.ends_ident  # type: ignore[attr-defined]
+            or reader.reader_macros != plain.reader_macros  # type: ignore[attr-defined]
+        )
+
     def _unsupported(self, stream, reader, skip_shebang: bool) -> str:
         """Answer the reason this call cannot be read by Rust, or an empty string when it can."""
-        import hy
-
-        if hy.__version__ != _tree_rebuild.VERIFIED_HY_VERSION:
+        if not _verified_hy():
             return "version"
-        if self.native is None:
-            return "missing"
         if type(stream) is not str:
             return "stream"
-        if reader is not None and not self.native.accepts(reader):
+        if reader is not None and not self._accepts(reader):
             return "reader"
         if not skip_shebang and stream.startswith("#!"):
             return "issues"
@@ -209,10 +189,9 @@ class _Importer:
 
         from doeff_hy_bytecode_guard._rust_models import build_forms
 
-        assert self.native is not None
         # Preserve the original source on Lazy and the line numbers after a shebang.
         source = "\n" + stream.partition("\n")[2] if stream.startswith("#!") else stream
-        reason, rows = self.native.extension.read_forms(source)
+        reason, rows = self.extension.read_forms(source)
         if reason:
             return reason, None
         active = HyReader() if reader is None else reader
@@ -221,6 +200,36 @@ class _Importer:
         result.filename = filename
         result.reader = active
         return "", result
+
+
+def _native_reading() -> "_Native | _Unavailable":
+    """Answer the Rust extension with the plain reader, or the unavailable reading when Hy is not the verified version or the optional wheel is missing or incompatible."""
+    if not _verified_hy():
+        return _Unavailable()
+    try:
+        import doeff_hy_reader
+    except ImportError:
+        return _Unavailable()
+    from hy.reader import HyReader
+
+    return _Native(doeff_hy_reader, HyReader())
+
+
+@dataclasses.dataclass(frozen=True)
+class _Importer:
+    """The replacement of ``hy.importer.read_many`` that answers from its reading when it can answer exactly and from the original otherwise."""
+
+    original: Callable
+    reading: "_Native | _Unavailable"
+    tally: _Tally
+
+    def __call__(self, stream, filename="<string>", reader=None, skip_shebang=False):
+        """Answer like ``hy.importer.read_many``, counting the reason whenever the original had to answer."""
+        reason, result = self.reading.attempt(stream, filename, reader, skip_shebang)
+        if result is not None:
+            return result
+        self.tally.count(reason)
+        return self.original(stream, filename=filename, reader=reader, skip_shebang=skip_shebang)
 
 
 def reader_counts() -> Counter[str]:
