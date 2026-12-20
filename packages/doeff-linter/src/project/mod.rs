@@ -5936,7 +5936,9 @@ fn judge_bare_calls(
 /// The resolver of outside defks for DOEFF126 — the same `origins::Origins` (and `architecture.import_roots`, the commit hook's `--import-root`) the effect rules use.
 fn dependency_defks<'a>(root: &Path, settings: &ProjectSettings, hy: &'a HashMap<String, HyFileIndex>) -> bare_calls::DependencyDefks<'a> {
     let roots = settings.architecture.as_ref().map(|architecture| architecture.import_roots.clone()).unwrap_or_default();
-    bare_calls::DependencyDefks::new(crate::origins::Origins::new(root, hy).with_roots(roots))
+    let mut outside = crate::origins::dependency_roots(root);
+    outside.extend(roots.iter().filter(|dir| !outside.contains(dir)).cloned().collect::<Vec<_>>());
+    bare_calls::DependencyDefks::new(crate::origins::Origins::new(root, hy).with_roots(roots), outside)
 }
 
 /// Material for the second form of DOEFF126 — among all calls in the repo, those that pass a defk or fnk as an argument (only when the rule is enabled).

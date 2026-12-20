@@ -266,14 +266,16 @@ pub fn defk_names_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: fact
 /// (re-exports, `_LAZY_EXPORTS`, star imports, the commit hook's `--import-root`); only the defining file of a name that resolves outside the project is read, once per run.
 pub struct DependencyDefks<'a> {
     origins: std::sync::Mutex<crate::origins::Origins<'a>>,
+    /// The import starting dirs outside the project (`origins::dependency_roots` and the commit hook's `--import-root`) — where a defining Hy file is looked up.
+    outside_roots: Vec<PathBuf>,
     /// Defining file outside the project -> its top-level defks (named by the defining module).
     files: std::sync::Mutex<BTreeMap<PathBuf, std::sync::Arc<DefkNames>>>,
 }
 
 impl<'a> DependencyDefks<'a> {
-    /// An empty lookup that resolves call heads with `origins` (no outside file read yet).
-    pub fn new(origins: crate::origins::Origins<'a>) -> Self {
-        DependencyDefks { origins: std::sync::Mutex::new(origins), files: std::sync::Mutex::new(BTreeMap::new()) }
+    /// An empty lookup that resolves call heads with `origins` and finds defining Hy files under `outside_roots` (no outside file read yet).
+    pub fn new(origins: crate::origins::Origins<'a>, outside_roots: Vec<PathBuf>) -> Self {
+        DependencyDefks { origins: std::sync::Mutex::new(origins), outside_roots, files: std::sync::Mutex::new(BTreeMap::new()) }
     }
 
     /// `defks` plus the outside defks named by the call heads of `source` (written in the file `rel`), under the spelling's module-qualified name — the name `bare_calls_with`
@@ -298,13 +300,13 @@ impl<'a> DependencyDefks<'a> {
 
     /// The one-name set holding `qualified` (with the `:pre` types of the defk it names) when it resolves to a defk in a Hy file outside the project, else None.
     fn outside_defk(&self, qualified: &str, rel: &str) -> Option<DefkNames> {
-        let (canonical, file) = {
-            let mut origins = self.origins.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            origins.outside_definition(qualified, Some(rel)).filter(|(_, f)| f.extension().is_some_and(|e| e == "hy"))?
-        };
+        let canonical = self.origins.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).origin_from(qualified, Some(rel))?;
+        let module = canonical.rsplit_once('.').map(|(module, _)| module.to_string())?;
+        let parts: Vec<String> = crate::origins::dotted_parts(&module).collect();
+        let hy_files = [crate::origins::ModuleFile::Module("hy"), crate::origins::ModuleFile::Package("hy")];
+        let file = self.outside_roots.iter().find_map(|root| crate::origins::lookup(root, &parts, &hy_files))?;
         let names = {
             let mut files = self.files.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let module = canonical.rsplit_once('.').map(|(module, _)| module.to_string()).unwrap_or_default();
             std::sync::Arc::clone(files.entry(file.clone()).or_insert_with(|| {
                 let source = std::fs::read_to_string(&file).unwrap_or_default();
                 std::sync::Arc::new(if source.contains("(defk") { defk_names_in(&source, &module) } else { DefkNames::default() })

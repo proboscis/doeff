@@ -318,15 +318,6 @@ impl<'a> Origins<'a> {
         found
     }
 
-    /// The canonical name of `name` (as `origin_from`) and the file that defines it, when that file lies outside the project root (a path dependency's or `.venv`'s), else None.
-    pub(crate) fn outside_definition(&mut self, name: &str, written_in: Option<&str>) -> Option<(String, PathBuf)> {
-        let canonical = self.origin_from(name, written_in)?;
-        let (module, _) = canonical.rsplit_once('.')?;
-        let file = self.module_file(module, None)?;
-        let inside = file.canonicalize().unwrap_or_else(|_| file.clone()).starts_with(&self.project_root);
-        (!inside).then_some((canonical, file))
-    }
-
     /// The module's file — looked up in the order of the project's Hy module (index name), the starting dirs above the file where the name was written, and the starting dirs of the project and path dependencies.
     fn module_file(&self, module: &str, from: Option<&Path>) -> Option<PathBuf> {
         if let Some(rel) = self.project_modules.get(module) {
