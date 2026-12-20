@@ -161,7 +161,7 @@ fn defined_of(def: &Def, head_name: &str, digest: String, above: Option<String>)
         (None, ..) => Spec::Absent,
     };
     let kind = match def.kind {
-        EntityKind::Function => DefKind::Function,
+        EntityKind::Function | EntityKind::MainGuard => DefKind::Function,
         EntityKind::Type => DefKind::Type,
         EntityKind::Value => DefKind::Value,
         EntityKind::Module => DefKind::Module,

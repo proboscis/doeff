@@ -241,7 +241,7 @@ struct ChangeOutcome {
 
 fn kind_name(kind: EntityKind) -> &'static str {
     match kind {
-        EntityKind::Function => "function",
+        EntityKind::Function | EntityKind::MainGuard => "function",
         EntityKind::Type => "type",
         EntityKind::Value => "value",
         EntityKind::Module => "module",
