@@ -53,18 +53,69 @@ extern "C" {
 /// ended), drained (the output lines were read to the end and shipped within the end limit).
 const EXIT_STAGE_LINE: &str = "shim: exit stage";
 
-/// Writes one exit-path stage line to stderr, so the tail from the job's end to the watcher's end can be read stage by stage.
-fn exit_stage(stage: &str, since: Instant) {
-    eprintln!("{EXIT_STAGE_LINE} stage={stage} wall-ms={} ms={}", stamp::now_ns() / 1_000_000, since.elapsed().as_millis());
+/// The closed stages of the exit path, in the order they are reached (JobEnded or DeadlinePassed first).
+#[derive(Clone, Copy)]
+enum ExitStage {
+    JobEnded,
+    DeadlinePassed,
+    Swept,
+    Drained,
+}
+
+impl ExitStage {
+    /// The one place a stage becomes its wire name (the words shim.py writes for the same stage).
+    fn wire_name(self) -> &'static str {
+        match self {
+            ExitStage::JobEnded => "job-ended",
+            ExitStage::DeadlinePassed => "deadline-passed",
+            ExitStage::Swept => "swept",
+            ExitStage::Drained => "drained",
+        }
+    }
+
+    /// Writes this stage's exit-path line to stderr, so the tail from the job's end to the watcher's end can be read stage by stage.
+    fn write(self, since: Instant) {
+        eprintln!("{EXIT_STAGE_LINE} stage={} wall-ms={} ms={}", self.wire_name(), stamp::now_ns() / 1_000_000, since.elapsed().as_millis());
+    }
+}
+
+/// How watching the job ended: it failed before the job was reaped (the reason), or the job was reaped or its deadline passed at `since`
+/// (the origin of the exit-path stage lines) and the clean-up answered `settled` (the exit code, or the clean-up's failure).
+enum WatchOutcome {
+    FailedBeforeExit(String),
+    Exited { since: Instant, settled: Result<i32, String> },
 }
 
 fn named_environ() -> HashMap<String, String> {
     JOB_LOG_ENV_NAMES.iter().filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?))).collect()
 }
 
-/// Watches the job until the clean-up and answers its exit code (the output lines are ended by the caller in every case). ended = set to the
-/// moment the job was reaped or its deadline passed (the origin of the exit-path stage lines).
-fn watched(invocation: &flags::Invocation, lines: &mut OutputLines, ended: &mut Option<Instant>) -> Result<i32, String> {
+/// Watches the job until the clean-up, writing the job-ended or deadline-passed and the swept stage lines to stderr, and answers the
+/// WatchOutcome (the moment the job ended or its deadline passed, with the exit code; the output lines are ended by the caller in every case).
+fn watched(invocation: &flags::Invocation, lines: &mut OutputLines) -> WatchOutcome {
+    match watched_until_reaped(invocation, lines) {
+        Err(reason) => WatchOutcome::FailedBeforeExit(reason),
+        Ok(reaped) => {
+            let since = Instant::now();
+            if reaped.code.is_some() { ExitStage::JobEnded } else { ExitStage::DeadlinePassed }.write(since);
+            let settled = reap::settled(reaped.job, reaped.code, reaped.adopting, reaped.leads_group);
+            ExitStage::Swept.write(since);
+            WatchOutcome::Exited { since, settled }
+        }
+    }
+}
+
+/// What the clean-up needs once the job ended or its stop deadline passed: the job's pid, its exit code (None when the deadline passed),
+/// whether descendants are adopted, and whether the watcher leads the process group.
+struct Reaped {
+    job: libc::pid_t,
+    code: Option<i32>,
+    adopting: bool,
+    leads_group: bool,
+}
+
+/// Starts (or adopts) the job and waits until it ends or its stop deadline passes, answering the Reaped state the clean-up starts from.
+fn watched_until_reaped(invocation: &flags::Invocation, lines: &mut OutputLines) -> Result<Reaped, String> {
     let flags = &invocation.flags;
     let adopting = match reap::become_subreaper() {
         Ok(()) => true,
@@ -97,12 +148,7 @@ fn watched(invocation: &flags::Invocation, lines: &mut OutputLines, ended: &mut 
         owner::listen(path, &loss).map_err(|e| format!("shim: 持ち主の socket を開けない {path}: {e}"))?;
     }
     let code = reap::awaited(job, wake, leads_group)?;
-    let since = Instant::now();
-    *ended = Some(since);
-    exit_stage(if code.is_some() { "job-ended" } else { "deadline-passed" }, since);
-    let settled = reap::settled(job, code, adopting, leads_group);
-    exit_stage("swept", since);
-    settled
+    Ok(Reaped { job, code, adopting, leads_group })
 }
 
 /// With `--fetch`: places the binary (fetch.rs) and makes it the job's program, its path first and the words after `--` as its arguments.
@@ -148,19 +194,27 @@ fn main() {
         },
         (None, false) => OutputLines::Raw,
     };
-    let mut ended = None;
-    let outcome = watched(&invocation, &mut lines, &mut ended);
-    if let Err(message) = &outcome {
-        eprintln!("{message}");
-    }
-    lines.end();
-    if let Some(since) = ended {
-        exit_stage("drained", since);
-    }
+    let outcome = watched(&invocation, &mut lines);
+    // The failure line goes out before the output lines end (with --stamp-lines it is stamped and shipped like the job's own lines).
+    let settled = match outcome {
+        WatchOutcome::FailedBeforeExit(message) => {
+            eprintln!("{message}");
+            lines.end();
+            Err(message)
+        }
+        WatchOutcome::Exited { since, settled } => {
+            if let Err(message) = &settled {
+                eprintln!("{message}");
+            }
+            lines.end();
+            ExitStage::Drained.write(since);
+            settled
+        }
+    };
     if let Some(path) = &invocation.flags.owner_socket {
         let _ = std::fs::remove_file(path);
     }
-    let status = match outcome {
+    let status = match settled {
         Ok(code) => {
             if let Some(path) = &invocation.flags.exit_path {
                 if let Err(error) = sys::replaced_file(path, &code.to_string()) {

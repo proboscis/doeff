@@ -45,7 +45,7 @@
 (import doeff_core_effects [pooled-postgres-sql-handler])
 (import doeff_core_effects [CreateExternalPromise Wait Spawn Gather Cancel TaskCancelledError])
 (import doeff_core_effects [clickhouse-http-sql-handler clickhouse-query-request clickhouse-answer clickhouse-schema-statements ClickHouseDatabase]
-        doeff_core_effects._clickhouse_http_sql [clickhouse-statement clickhouse-insert-request clickhouse-kill-request clickhouse-waits clickhouse-rows clickhouse-written-rows clickhouse-failure ClickHouseWaits ClickHouseRequest ClickHouseResponse ClickHouseParam WAIT-MARGIN-SECONDS KILL-GRACE-SECONDS USER-AGENT RoundTrips EXIT-SETTLE-SECONDS EXIT-KILL-GRACE-SECONDS ROUND-TRIPS Withdrawal cancellable-read])
+        doeff_core_effects._clickhouse_http_sql [clickhouse-statement clickhouse-insert-request clickhouse-kill-request clickhouse-waits clickhouse-rows clickhouse-written-rows clickhouse-failure ClickHouseWaits ClickHouseRequest ClickHouseResponse ClickHouseParam WAIT-MARGIN-SECONDS KILL-GRACE-SECONDS USER-AGENT RoundTrips EXIT-SETTLE-SECONDS EXIT-KILL-GRACE-SECONDS ROUND-TRIPS Withdrawal RunningRead cancellable-read])
 (import disposable_postgres [session-dsn session-postgres-skip-reason])
 (import pytest)
 
@@ -1256,14 +1256,29 @@
   (assert (in "inserts/DDL running 1 (KILLed after 2.0 s: 0), left unsettled 0" watch.stderr) watch))
 
 
+(deftest test-clickhouse-kills-a-stuck-insert-after-the-settle-seconds
+  ;; keep-going (header comment): an insert the ended Program left running is given EXIT-SETTLE-SECONDS to end by itself -- the KILL comes no earlier than that -- and an
+  ;; insert stuck past it is stopped with KILL QUERY, the connection closing only after the cancellation answer, all within settle + 2 x grace seconds of the signal.
+  (<- watch (terminate-mid-round-trip "stuck" "insert"))
+  (assert (= watch.code 0) watch)
+  (assert (= (lfor s watch.seen s.kind) ["query" "kill" "answered" "closed"]) watch)
+  (val kill (get watch.seen 1))
+  (val closed (get watch.seen 3))
+  (assert closed.answered-before-close watch)
+  (assert (>= (- kill.at watch.signalled) (- EXIT-SETTLE-SECONDS 0.5)) watch)
+  (assert (< (- closed.at watch.signalled) (+ EXIT-SETTLE-SECONDS EXIT-KILL-GRACE-SECONDS EXIT-KILL-GRACE-SECONDS 1.0)) watch)
+  (assert (in "inserts/DDL running 1 (KILLed after 2.0 s: 1), left unsettled 0" watch.stderr) watch))
+
+
 (deftest test-clickhouse-round-trips-refuse-to-start-once-settling-began
   ;; A round trip that starts after the drain began is not put on the ledger (the process ends leaving that round trip behind, so it does not even open a connection).
   (val trips (RoundTrips))
   (<- request (clickhouse-query-request (ClickHouseDatabase :name "cold" :url "http://127.0.0.1:9" :database "default" :user "default"
                                                             :password "") "SELECT 1" #()))
-  (val done (.enter trips request))
-  (assert (= (.close trips) #(#(request done None))))
-  (assert (is (.enter trips request) None))
+  (val withdrawal (Withdrawal))
+  (val done (.enter trips request withdrawal))
+  (assert (= (.close trips) #((RunningRead :request request :done done :withdrawal withdrawal))))
+  (assert (is (.enter trips request withdrawal) None))
   (.leave trips request done)
   (assert (.is-set done)))
 

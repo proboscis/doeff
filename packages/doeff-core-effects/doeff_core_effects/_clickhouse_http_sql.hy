@@ -172,8 +172,8 @@
 
 
 (defclass RoundTrips []
-  "Ledger of running HTTP round trips (header comment -- to settle at the end of the process). running = query_id -> #(request, end marker, withdrawal -- the read's
-   Withdrawal, or None for a round trip no caller can withdraw: inserts and DDL), closing = the marker that the end
+  "Ledger of running HTTP round trips (header comment -- to settle at the end of the process). running = query_id -> RunningRoundTrip (a RunningRead the settling
+   withdraws at once, or a RunningWrite -- inserts and DDL -- it lets end by itself), closing = the marker that the end
    settling has begun (round trips after that are not put on the ledger = not started). Touched under a lock between the round-trip thread and the end procedure. It is a resource keeper, so it is not
    a value type."
 
@@ -184,15 +184,15 @@
           self.running {}
           self.closing False))
 
-  (deff enter [self request [withdrawal None]]  ; cannot be a defk: the ledger's entry point touched by both the round-trip thread and the finishing procedure (a resource outside the VM)
-    {:pre [(: self RoundTrips) (: request ClickHouseRequest) (: withdrawal (| Withdrawal None))] :post [(: % (| threading.Event None))]}
+  (deff enter [self request withdrawal]  ; cannot be a defk: the ledger's entry point touched by both the round-trip thread and the finishing procedure (a resource outside the VM)
+    {:pre [(: self RoundTrips) (: request ClickHouseRequest) (: withdrawal Withdrawal)] :post [(: % (| threading.Event None))]}
     "To put a round trip on the ledger before starting it, and to receive the marker raised at the end of the round trip (None after settling has begun and nothing is put -- the caller does not start the round trip).
-     withdrawal = the read's Withdrawal (the settling withdraws it at once -- header comment), None for a round trip that ends by itself (inserts, DDL)."
+     withdrawal = the mark the caller cancels through (running-round-trip turns it into the ledger entry's kind)."
     (with [_ self.lock]
       (if self.closing
           None
           (do (setv done (threading.Event))
-              (setv (get self.running request.query-id) #(request done withdrawal))
+              (setv (get self.running request.query-id) (running-round-trip request done withdrawal))
               done))))
 
   (deff leave [self request done]  ; cannot be a defk: the ledger's entry point touched by both the round-trip thread and the finishing procedure (a resource outside the VM)
@@ -205,7 +205,7 @@
 
   (deff close [self]  ; cannot be a defk: the ledger's entry point touched by both the round-trip thread and the finishing procedure (a resource outside the VM)
     {:pre [(: self RoundTrips)] :post [(: % tuple)]}
-    "At the start of settling, to refuse later round trips and answer the running round trips (triples of request, end marker and withdrawal)."
+    "At the start of settling, to refuse later round trips and answer the running round trips (RunningRoundTrip entries)."
     (with [_ self.lock]
       (setv self.closing True)
       (tuple (.values self.running)))))
@@ -250,6 +250,32 @@
 
 ;; The mark of a round trip that no caller can withdraw (inserts, DDL, and the settling at the end of the process).
 (val NEVER-WITHDRAWN (Withdrawal))
+
+
+(defrecord RunningRead
+  "A read on the ledger (request, done = the end marker, withdrawal = the mark the settling withdraws at once -- nobody is left to receive its answer)."
+  (#^ ClickHouseRequest request)
+  (#^ threading.Event done)
+  (#^ Withdrawal withdrawal))
+
+
+(defrecord RunningWrite
+  "An insert or DDL on the ledger (request, done = the end marker). keep-going: the settling lets it end by itself and fires KILL QUERY only after EXIT-SETTLE-SECONDS."
+  (#^ ClickHouseRequest request)
+  (#^ threading.Event done))
+
+
+;; The closed kinds of a ledger entry (header comment -- settled differently at the end of the process).
+(val RunningRoundTrip (| RunningRead RunningWrite))
+
+
+(deff running-round-trip [request done withdrawal]  ; cannot be a defk: called inside the ledger's lock from the round-trip thread (a resource outside the VM)
+  {:pre [(: request ClickHouseRequest) (: done threading.Event) (: withdrawal Withdrawal)] :post [(: % RunningRoundTrip)]
+   :tags {:context "sql" :role "foundation"}}
+  "The one place a round trip's withdrawal mark becomes its ledger kind: NEVER-WITHDRAWN (inserts, DDL) is a RunningWrite, any other mark a RunningRead."
+  (if (is withdrawal NEVER-WITHDRAWN)
+      (RunningWrite :request request :done done)
+      (RunningRead :request request :done done :withdrawal withdrawal)))
 
 
 (defk clickhouse-type [value]
@@ -541,7 +567,7 @@
    cancellation sets (header comment -- a read withdrawn before connecting is not sent, and one withdrawn before the POST went out is stopped with clickhouse-abandon right after it)."
   (when (.dropped withdrawal)
     (return (SqlUnreachable :reason (.format "The caller withdrew the read, so the round trip is not started (query_id {})" request.query-id))))
-  (val done (.enter ROUND-TRIPS request (if (is withdrawal NEVER-WITHDRAWN) None withdrawal)))
+  (val done (.enter ROUND-TRIPS request withdrawal))
   (when (is done None)
     (return (SqlUnreachable :reason (.format "The process is ending, so the round trip is not started (query_id {})" request.query-id))))
   (try
@@ -605,20 +631,39 @@
   (.submit CLICKHOUSE-THREADS (fn [] (run-detached (clickhouse-exit-withdraw request withdrawal grace)))))
 
 
-(deff await-ends [pairs deadline]  ; cannot be a defk: a part of the entry point called from outside the VM at process end (atexit, signal receiver)
-  {:pre [(: pairs tuple) (: deadline float)] :post [(: % "None")]
+(deff await-ends [entries deadline]  ; cannot be a defk: a part of the entry point called from outside the VM at process end (atexit, signal receiver)
+  {:pre [(: entries tuple) (: deadline float)] :post [(: % "None")]
    :tags {:context "sql" :role "foundation"}}
-  "To block until the end markers of pairs #(request done) are set, up to the monotonic deadline at most."
-  (for [#(_ done) pairs]
-    (.wait done (max 0.0 (- deadline (time.monotonic)))))
+  "To block until the end markers of the ledger entries (RunningRoundTrip) are set, up to the monotonic deadline at most."
+  (for [entry entries]
+    (.wait entry.done (max 0.0 (- deadline (time.monotonic)))))
   None)
 
 
-(deff unended [pairs]  ; cannot be a defk: a part of the entry point called from outside the VM at process end (atexit, signal receiver)
-  {:pre [(: pairs tuple)] :post [(: % tuple)]
+(deff unended [entries]  ; cannot be a defk: a part of the entry point called from outside the VM at process end (atexit, signal receiver)
+  {:pre [(: entries tuple)] :post [(: % tuple)]
    :tags {:context "sql" :role "foundation"}}
-  "To answer the pairs #(request done) whose end marker is not set yet."
-  (tuple (gfor #(request done) pairs :if (not (.is-set done)) #(request done))))
+  "To answer the ledger entries (RunningRoundTrip) whose end marker is not set yet."
+  (tuple (gfor entry entries :if (not (.is-set entry.done)) entry)))
+
+
+(deff withdraw-read-at-exit [read grace]  ; cannot be a defk: a part of the entry point called from outside the VM at process end (atexit, signal receiver)
+  {:pre [(: read RunningRead) (: grace float)] :post [(: % "None")]
+   :tags {:context "sql" :role "foundation"}}
+  "The settling of a RunningRead: withdraw it at once when it has not ended (nobody is left to receive its answer -- header comment)."
+  (when (not (.is-set read.done))
+    (submit-exit-withdraw read.request read.withdrawal grace))
+  None)
+
+
+(deff begin-settling [entry grace]  ; cannot be a defk: a part of the entry point called from outside the VM at process end (atexit, signal receiver)
+  {:pre [(: entry RunningRoundTrip) (: grace float)] :post [(: % (| RunningWrite None))]
+   :tags {:context "sql" :role "foundation"}}
+  "The one dispatch over the ledger kinds at the start of settling: a RunningRead is withdrawn at once (answer None), a RunningWrite is answered to be given
+   EXIT-SETTLE-SECONDS to end by itself (keep-going)."
+  (match entry
+    (RunningRead) (withdraw-read-at-exit entry grace)
+    (RunningWrite) entry))
 
 
 (deff settle-round-trips [settle-seconds grace]  ; cannot be a defk: the entry point called from outside the VM at process end (atexit, signal receiver)
@@ -632,25 +677,21 @@
    (only when an insert or DDL is running; reads alone take at most 2 x grace seconds)."
   (setv started (time.monotonic))
   (setv running (.close ROUND-TRIPS))
-  (setv reads (tuple (gfor #(request done withdrawal) running :if (is-not withdrawal None) #(request done withdrawal))))
-  (setv writes (tuple (gfor #(request done withdrawal) running :if (is withdrawal None) #(request done))))
-  (for [#(request done withdrawal) reads]
-    (when (not (.is-set done))
-      (submit-exit-withdraw request withdrawal grace)))
+  (setv writes (tuple (gfor entry running :setv write (begin-settling entry grace) :if (is-not write None) write)))
+  (setv reads (tuple (gfor entry running :if (not-in entry writes) entry)))
   (await-ends writes (+ started settle-seconds))
   (setv stuck (unended writes))
   (setv asked (time.monotonic))
-  (for [#(request _) stuck]
-    (submit-exit-kill request grace))
-  (setv read-pairs (tuple (gfor #(request done _) reads #(request done))))
-  (await-ends read-pairs (+ started grace grace))
+  (for [write stuck]
+    (submit-exit-kill write.request grace))
+  (await-ends reads (+ started grace grace))
   (await-ends stuck (+ asked grace grace))
-  (setv left (+ (unended read-pairs) (unended stuck)))
+  (setv left (+ (unended reads) (unended stuck)))
   (when running
     (print (.format "doeff clickhouse: settled at exit: reads withdrawn {}, inserts/DDL running {} (KILLed after {} s: {}), left unsettled {}, took {:.0f} ms"
                     (len reads) (len writes) settle-seconds (len stuck) (len left) (* 1000 (- (time.monotonic) started)))
            :file sys.stderr :flush True))
-  (tuple (gfor #(request _) left request)))
+  (tuple (gfor entry left entry.request)))
 
 
 (deff settle-at-exit []  ; cannot be a defk: a plain callback called by Python's exit (atexit)
