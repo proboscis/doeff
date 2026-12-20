@@ -32,6 +32,7 @@ re-read lands somewhere else than its row, a ``.`` in a keyword) raises, and the
 This module imports Hy, so it is imported only once Hy is loaded (the install of the Rust read path), never at startup.
 """
 
+import dataclasses
 import functools
 from collections.abc import Callable, Iterator
 from collections.abc import Sequence as AbstractSequence
@@ -81,6 +82,9 @@ _SEQUENCE_TYPES: "dict[str, type[HySequence]]" = {
 
 #: The kinds that have children (the others are leaves of the row list).
 _COMPOSITE_KINDS = frozenset((*_SEQUENCE_TYPES, "prefix", "annotate"))
+
+#: The names of the four positions of a model, in the order of a row's place.
+_POSITION_NAMES = ("_start_line", "_start_column", "_end_line", "_end_column")
 
 _NEW_SYMBOL = str.__new__
 _NEW_INTEGER = int.__new__
@@ -133,9 +137,11 @@ def build_forms(
     Each leaf (and each top-level form) carries ``reader`` itself. ``source`` is what the rows were read from -- it is only read to check an
     atom read again (the text of its row must be what stands at its positions). Raises ``ValueError`` (or what Hy raises) for what cannot be
     built exactly -- the caller falls back to reading the file with ``hy.reader``."""
-    atoms = _Atoms(source, filename, reader)
-    pending = iter(rows)
+    return _top_forms(iter(rows), _Atoms(_SourceText(source), filename, reader))
 
+
+def _top_forms(pending: Iterator[Row], atoms: "_Atoms") -> list[Object]:
+    """Build every top-level form of the rows left in ``pending``, raising ``ValueError`` when the rows end inside a form."""
     try:
         return [_build(row, pending, atoms, True) for row in pending]
     except StopIteration as error:
@@ -253,7 +259,10 @@ def _string(
     """The model of a string text: built from the text when it has no escape, else read again alone as an atom."""
     plain = _plain_string(text, atoms.reader)
     if plain is None:
-        return atoms.read(text, place, top)
+        model = atoms.read(text, place)
+        if not top and isinstance(model, HySequence):
+            model.__dict__.pop("reader", None)  # an inner form is a copy of the one the reader returned, and the copy carries no reader
+        return model
     plain.__dict__.update(fields)
     plain.reader = atoms.reader
     return plain
@@ -296,65 +305,21 @@ def _bracket_string(text: str, bracketed_templates: bool) -> "String | None":
     )  # Hy drops one newline right after the opening
 
 
-class _Atoms:
-    """What the build reads from outside the rows -- the reader of the read, and the reading of the string atoms that need Hy's own reader
-    (a prefix, an escape, an f-string, bytes), each one's text read alone."""
+@dataclasses.dataclass(frozen=True)
+class _SourceText:
+    """The source of one read, which tells what stands at a row's positions."""
 
-    def __init__(self, source: str, filename: str, reader: HyReader) -> None:
-        """Keep what an atom read needs; the reader of the atoms and the lines of the source are made at the first atom."""
-        self._source = source
-        self._filename = filename
-        self.reader = reader
-        self._mut_atom_reader: HyReader | None = None
-        self._mut_lines: list[str] | None = None
+    source: str
 
-    def read(self, text: str, place: tuple[int, int, int, int], top: bool) -> Object:
-        """The model ``HyReader`` makes of the atom ``text`` standing at ``place`` in the source: read alone, then moved there."""
-        self._check_text(text, place)
-        if self._mut_atom_reader is None:
-            self._mut_atom_reader = HyReader(bracketed_templates=self.reader.bracketed_templates)
-        atom_reader = self._mut_atom_reader
-        atom_reader._set_source(StringIO(text), self._filename)
-        model = atom_reader.parse_one_form()
-        start_line, start_column, _, _ = place
-        line_shift = start_line - 1
-        column_shift = start_column - 1
-        seen: set[int] = set()
-        pending: list[object] = [model]
-        while pending:
-            node = pending.pop()
-            if id(node) in seen:
-                continue
-            seen.add(id(node))
-            fields = vars(node)
-            _shift(node, "_start_line", "_start_column", line_shift, column_shift)
-            _shift(node, "_end_line", "_end_column", line_shift, column_shift)
-            if fields.get("reader") is atom_reader:
-                fields["reader"] = self.reader
-            if isinstance(node, HySequence):
-                pending.extend(node)
-        fields = vars(model)
-        if (
-            fields.get("_start_line"),
-            fields.get("_start_column"),
-            fields.get("_end_line"),
-            fields.get("_end_column"),
-        ) != place:
-            raise ValueError(
-                f"atom {text!r} read at {fields.get('_start_line')}:{fields.get('_start_column')} instead of {start_line}:{start_column}"
-            )
-        if not top and isinstance(model, HySequence):
-            fields.pop(
-                "reader", None
-            )  # an inner form is a copy of the one the reader returned, and the copy carries no reader
-        return model
+    @functools.cached_property
+    def lines(self) -> list[str]:
+        """The lines of the source, split at ``"\\n"`` as Hy counts them."""
+        return self.source.split("\n")
 
-    def _check_text(self, text: str, place: tuple[int, int, int, int]) -> None:
-        """The text of the row must be what stands at its positions in the source (``"\\n"`` ends a line, a column is a code point)."""
-        if self._mut_lines is None:
-            self._mut_lines = self._source.split("\n")
+    def check(self, text: str, place: tuple[int, int, int, int]) -> None:
+        """Raise ``ValueError`` unless ``text`` is what stands at ``place`` in the source (``"\\n"`` ends a line, a column is a code point)."""
         start_line, start_column, end_line, end_column = place
-        lines = self._mut_lines
+        lines = self.lines
         if not 1 <= start_line <= end_line <= len(lines):
             raise ValueError(f"atom positions {place} are outside the source")
         if start_line == end_line:
@@ -369,6 +334,63 @@ class _Atoms:
             )
         if found != text:
             raise ValueError(f"atom text {text!r} is not what stands at {place} ({found!r})")
+
+
+@dataclasses.dataclass(frozen=True)
+class _Atoms:
+    """The reader of one read with the source its string atoms stand in, which reads each atom that needs Hy's own reader (a prefix, an escape, an f-string, bytes)."""
+
+    text: _SourceText
+    filename: str
+    reader: HyReader
+
+    @functools.cached_property
+    def atom_reader(self) -> HyReader:
+        """The reader that reads the atoms one by one, made at the first atom."""
+        return HyReader(bracketed_templates=self.reader.bracketed_templates)
+
+    def read(self, text: str, place: tuple[int, int, int, int]) -> Object:
+        """Answer the model ``HyReader`` makes of the atom ``text`` standing at ``place`` in the source, read alone and then moved there."""
+        self.text.check(text, place)
+        atom_reader = self.atom_reader
+        atom_reader._set_source(StringIO(text), self.filename)
+        model = atom_reader.parse_one_form()
+        _move_to_place(model, place, atom_reader, self.reader)
+        found = _place_of(model)
+        if found != place:
+            raise ValueError(f"atom {text!r} read at {found} instead of {place}")
+        return model
+
+
+def _place_of(model: object) -> tuple[object, ...]:
+    """The four positions of a model (``None`` for one it does not have)."""
+    fields = vars(model)
+    return tuple(fields.get(name) for name in _POSITION_NAMES)
+
+
+def _move_to_place(
+    model: Object,
+    place: tuple[int, int, int, int],
+    atom_reader: HyReader,
+    reader: HyReader,
+) -> None:
+    """Shift every position of a model read alone (its first line is the atom's first line) to ``place``, and give what carries ``atom_reader`` the read's ``reader``."""
+    start_line, start_column, _, _ = place
+    line_shift = start_line - 1
+    column_shift = start_column - 1
+    seen: set[int] = set()
+    pending: list[object] = [model]
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        _shift(node, "_start_line", "_start_column", line_shift, column_shift)
+        _shift(node, "_end_line", "_end_column", line_shift, column_shift)
+        if vars(node).get("reader") is atom_reader:
+            vars(node)["reader"] = reader
+        if isinstance(node, HySequence):
+            pending.extend(node)
 
 
 def _shift(

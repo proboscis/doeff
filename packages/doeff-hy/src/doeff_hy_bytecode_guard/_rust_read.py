@@ -5,23 +5,69 @@ macro can change how subsequent forms are parsed. Only the importer's plain,
 verified reader and a whole file accepted by the indexer may use the fast path.
 """
 
+import dataclasses
 import sys
 from _thread import RLock
 from collections import Counter
 from collections.abc import Callable
+from types import ModuleType
 
 from doeff_hy_bytecode_guard import _tree_rebuild
 
-_lock = RLock()
-_counts: Counter[str] = Counter()
-# A missing key means Hy has not loaded yet. None means explicitly disabled.
-_binding: dict[str, "_Importer | None"] = {}
+#: The name of the binding this guard owns in ``hy.importer``.
+_BINDING_NAME = "read_many"
+
+
+@dataclasses.dataclass
+class _Guard:
+    """The importer binding of this process and the fallbacks counted since, all under one lock."""
+
+    lock: RLock = dataclasses.field(default_factory=RLock)
+    counts: Counter[str] = dataclasses.field(default_factory=Counter)
+    # A missing key means Hy has not loaded yet. None means explicitly disabled.
+    bindings: "dict[str, _Importer | None]" = dataclasses.field(default_factory=dict)
+
+    def snapshot(self) -> dict[str, int]:
+        """Answer the fallback counts by reason, copied under the lock."""
+        with self.lock:
+            return dict(self.counts)
+
+    def count(self, reason: str) -> None:
+        """Add one fallback for ``reason`` under the lock."""
+        with self.lock:
+            self.counts[reason] += 1
+
+    def owns(self) -> bool:
+        """Answer whether this guard's hook is the binding ``hy.importer`` has now."""
+        module = sys.modules.get("hy.importer")
+        current = self.bindings.get(_BINDING_NAME)
+        return current is not None and module is not None and vars(module).get(_BINDING_NAME) is current
+
+    def bind(self, importer: ModuleType) -> None:
+        """Replace ``importer.read_many`` with a hook that captures it, unless this guard's hook is already there."""
+        with self.lock:
+            if not self.owns():
+                hook = _Importer(importer.read_many, _native_reading())
+                self.bindings[_BINDING_NAME] = hook
+                importer.read_many = hook
+
+    def release(self) -> None:
+        """Put back the captured binding when this guard owns it, and stop reinstalling it automatically."""
+        with self.lock:
+            hook = self.bindings.get(_BINDING_NAME)
+            if hook is not None and self.owns():
+                import hy.importer
+
+                hy.importer.read_many = hook.original
+            self.bindings[_BINDING_NAME] = None
+
+
+_guard = _Guard()
 
 
 def fallback_counts() -> dict[str, int]:
     """Cumulative importer fallbacks in this process, by reason."""
-    with _lock:
-        return dict(_counts)
+    return _guard.snapshot()
 
 
 def identifier_cache_info():
@@ -33,14 +79,12 @@ def identifier_cache_info():
 
 def installed() -> bool:
     """Whether this guard owns the importer's read_many binding."""
-    module = sys.modules.get("hy.importer")
-    current = _binding.get("read_many")
-    return current is not None and module is not None and vars(module).get("read_many") is current
+    return _guard.owns()
 
 
 def install_if_hy_loaded() -> None:
     """Retry after partial imports, without loading Hy at interpreter startup."""
-    if _binding:
+    if _guard.bindings:
         return
     importer = sys.modules.get("hy.importer")
     if importer is not None and "read_many" in vars(importer):
@@ -51,94 +95,106 @@ def install() -> bool:
     """Install once. Even when disabled, count files passed through to Hy."""
     import hy.importer
 
-    with _lock:
-        if not installed():
-            hook = _Importer(hy.importer.read_many)
-            _binding["read_many"] = hook
-            hy.importer.read_many = hook
-        return True
+    _guard.bind(hy.importer)
+    return True
 
 
 def uninstall() -> None:
     """Restore the captured binding and suppress automatic reinstallation."""
-    with _lock:
-        hook = _binding.get("read_many")
-        if hook is not None and installed():
-            import hy.importer
-
-            hy.importer.read_many = hook.original
-        _binding["read_many"] = None
+    _guard.release()
 
 
+@dataclasses.dataclass(frozen=True)
+class _Native:
+    """The Rust extension with the plain Hy reader its callers' readers are compared to."""
+
+    extension: ModuleType
+    plain: object
+
+    def accepts(self, reader: object) -> bool:
+        """Answer whether ``reader`` reads exactly like the plain reader, so the Rust rows are what it would have read."""
+        plain = self.plain
+        return not (
+            type(reader) is not type(plain)
+            or reader.bracketed_templates  # type: ignore[attr-defined]
+            or reader.reader_table != plain.reader_table  # type: ignore[attr-defined]
+            or reader.ends_ident != plain.ends_ident  # type: ignore[attr-defined]
+            or reader.reader_macros != plain.reader_macros  # type: ignore[attr-defined]
+        )
+
+
+def _native_reading() -> "_Native | None":
+    """Answer the Rust extension with the plain reader, or None when the Hy version is not the verified one or the optional wheel is missing or incompatible."""
+    import hy
+
+    if hy.__version__ != _tree_rebuild.VERIFIED_HY_VERSION:
+        return None
+    try:
+        import doeff_hy_reader
+    except ImportError:
+        return None
+    from hy.reader import HyReader
+
+    return _Native(doeff_hy_reader, HyReader())
+
+
+@dataclasses.dataclass(frozen=True)
 class _Importer:
-    """One binding captures its original function, even across a later reinstall."""
+    """The replacement of ``hy.importer.read_many`` that answers from the Rust reader when it can answer exactly and from the original otherwise."""
 
-    def __init__(self, original: Callable) -> None:
-        import hy
+    original: Callable
+    native: "_Native | None"
 
-        self.original = original
-        self.extension = None
-        if hy.__version__ != _tree_rebuild.VERIFIED_HY_VERSION:
-            return
+    def __call__(self, stream, filename="<string>", reader=None, skip_shebang=False):
+        """Answer like ``hy.importer.read_many``, counting the reason whenever the original had to answer."""
+        reason, result = self._attempt(stream, filename, reader, skip_shebang)
+        if result is not None:
+            return result
+        _guard.count(reason)
+        return self.original(stream, filename=filename, reader=reader, skip_shebang=skip_shebang)
+
+    def _attempt(self, stream, filename: str, reader, skip_shebang: bool):
+        """Answer ``(reason, result)``: the Lazy of the Rust read with an empty reason, or no result and the reason the original must read."""
+        reason = self._unsupported(stream, reader, skip_shebang)
+        if reason:
+            return reason, None
         try:
-            import doeff_hy_reader
-        except ImportError:
-            return  # Optional wheel missing or incompatible with this interpreter.
-        from hy.reader import HyReader
-
-        self.default = HyReader()
-        self.extension = doeff_hy_reader
+            return self._build(stream, filename, reader)
+        except Exception as error:
+            # Let Hy diagnose invalid input lazily at its original source location.
+            return "model_" + type(error).__name__, None
 
     def _unsupported(self, stream, reader, skip_shebang: bool) -> str:
+        """Answer the reason this call cannot be read by Rust, or an empty string when it can."""
         import hy
 
         if hy.__version__ != _tree_rebuild.VERIFIED_HY_VERSION:
             return "version"
-        if self.extension is None:
+        if self.native is None:
             return "missing"
         if type(stream) is not str:
             return "stream"
-        if reader is not None and (
-            type(reader) is not type(self.default)
-            or reader.bracketed_templates
-            or reader.reader_table != self.default.reader_table
-            or reader.ends_ident != self.default.ends_ident
-            or reader.reader_macros != self.default.reader_macros
-        ):
+        if reader is not None and not self.native.accepts(reader):
             return "reader"
         if not skip_shebang and stream.startswith("#!"):
             return "issues"
         return ""
 
-    def __call__(self, stream, filename="<string>", reader=None, skip_shebang=False):
-        reason = self._unsupported(stream, reader, skip_shebang)
-        if not reason:
-            try:
-                reason, result = self._build(stream, filename, reader)
-            except Exception as error:
-                # Let Hy diagnose invalid input lazily at its original source location.
-                reason = "model_" + type(error).__name__
-            else:
-                if not reason:
-                    return result
-        with _lock:
-            _counts[reason] += 1
-        return self.original(stream, filename=filename, reader=reader, skip_shebang=skip_shebang)
-
     def _build(self, stream: str, filename: str, reader):
+        """Read ``stream`` with the Rust extension and answer ``(reason, Lazy)``, where a non-empty reason means Rust refused the source."""
         from hy.models import Lazy
         from hy.reader import HyReader
 
         from doeff_hy_bytecode_guard._rust_models import build_forms
 
+        assert self.native is not None
         # Preserve the original source on Lazy and the line numbers after a shebang.
         source = "\n" + stream.partition("\n")[2] if stream.startswith("#!") else stream
-        reason, rows = self.extension.read_forms(source)
+        reason, rows = self.native.extension.read_forms(source)
         if reason:
             return reason, None
         active = HyReader() if reader is None else reader
-        forms = build_forms(rows, stream, filename, active)
-        result = Lazy(iter(forms))
+        result = Lazy(iter(build_forms(rows, stream, filename, active)))
         result.source = stream
         result.filename = filename
         result.reader = active
