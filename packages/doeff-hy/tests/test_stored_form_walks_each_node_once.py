@@ -18,6 +18,7 @@ import pytest
 from doeff_hy_bytecode_guard import _definition_split as definition_split
 from doeff_hy_bytecode_guard import _expansion_trees as expansion_trees
 from doeff_hy_bytecode_guard._definition_split import definition_name, is_definition_statement
+from doeff_hy_bytecode_guard._records import MacroRecord
 
 FIXED_MODULE = '''
 import os
@@ -126,41 +127,79 @@ def test_stored_form_is_byte_identical_to_the_one_made_with_ast_walk(label: str,
 
 
 @pytest.mark.parametrize(("label", "tree"), corpus(), ids=[label for label, _ in corpus()])
-def test_the_count_and_the_cut_are_what_the_ast_helpers_give(label: str, tree: ast.Module) -> None:
-    """``_nodes`` counts what ``ast.walk`` yields (any node, so a part's or the whole tree's) and ``top_level_definitions`` yields the same roots in the same order."""
-    assert expansion_trees._nodes(tree) == reference_nodes(tree), label
+def test_the_cut_yields_the_roots_the_ast_helpers_would(label: str, tree: ast.Module) -> None:
+    """``top_level_definitions`` (public) yields the same roots in the same order as the cut made with ``ast.iter_child_nodes``."""
     assert [id(root) for root in definition_split.top_level_definitions(tree.body)] == [id(root) for root in reference_top_level_definitions(tree.body)], label
 
 
-def test_storing_a_tree_visits_each_node_at_most_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Baking one fixed module (``add_import_tree``): the nodes ``ast.walk`` and ``ast.iter_child_nodes`` yield, plus the ``generic_visit`` calls, are at most the node count of the module's tree
-    (before: ``ast.walk`` alone yielded the whole tree once and the prelude's roots were cut twice — more than the node count)."""
-    tree = ast.parse(FIXED_MODULE)
-    total = reference_nodes(tree)
-    visits = {"count": 0}
-    real_walk, real_children, real_generic = ast.walk, ast.iter_child_nodes, ast.NodeVisitor.generic_visit
-
-    def walk(node: ast.AST) -> Iterator[ast.AST]:
-        for item in real_walk(node):
-            visits["count"] += 1
-            yield item
-
-    def children(node: ast.AST) -> Iterator[ast.AST]:
-        for item in real_children(node):
-            visits["count"] += 1
-            yield item
-
-    def generic_visit(self: ast.NodeVisitor, node: ast.AST) -> object:
-        visits["count"] += 1
-        return real_generic(self, node)
-
-    monkeypatch.setattr(ast, "walk", walk)
-    monkeypatch.setattr(ast, "iter_child_nodes", children)
-    monkeypatch.setattr(ast.NodeVisitor, "generic_visit", generic_visit)
+@pytest.mark.parametrize(("label", "tree"), corpus(), ids=[label for label, _ in corpus()])
+def test_an_added_tree_is_read_back_with_its_names_roots_and_node_count(
+    label: str, tree: ast.Module, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """What ``add_import_tree`` stores, ``read_import_tree`` gives back: the same tree, the names and roots of the cut, and the node count the reader reports (``read_statistics``)."""
     monkeypatch.setenv("DOEFF_HY_CODE_STORE", str(tmp_path / "code-store"))
-    from doeff_hy_bytecode_guard._records import MacroRecord
-
+    monkeypatch.setattr(expansion_trees, "record_is_current_here", lambda _macros: True)
     record = MacroRecord(hy_version="probe", macros=(), absent=(), providers=(), values=(), files=())
-    expansion_trees.add_import_tree("pkg.fixed", "(setv answer 42)\n", record, tree)
-    assert 0 < len(list(tmp_path.rglob("*.tree"))), "the tree was not stored, so nothing was measured"
-    assert visits["count"] <= total, f"{visits['count']} node visits for a tree of {total} nodes"
+    source = f"# {label}\n"
+    before = expansion_trees.read_statistics().nodes_total
+    expansion_trees.add_import_tree("pkg.fixed", source, record, tree)
+    found = expansion_trees.read_import_tree("pkg.fixed", source)
+    assert found is not None, label
+    roots = list(reference_top_level_definitions(tree.body))
+    assert found.definitions.names == tuple(definition_name(root) for root in roots), label
+    assert [ast.dump(found.definitions.root(number)) for number in range(len(roots))] == [ast.dump(root) for root in roots], label
+    assert ast.dump(found.tree) == ast.dump(tree), label
+    assert expansion_trees.read_statistics().nodes_total - before == reference_nodes(tree) - 1, label
+
+
+class FieldReads:
+    """Counts how often a syntax node's child fields are read (``node.<field>``), whatever code reads them — the cost of walking a tree, without naming the function that walks it."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+
+def count_field_reads(tree: ast.Module, reads: FieldReads) -> int:
+    """Make every node of ``tree`` that has child fields count its field reads into ``reads``; returns the number of fields the tree has (each node's fields counted once)."""
+    fields = 0
+    for node in list(ast.walk(tree)):
+        names = frozenset(type(node)._fields)
+        if not names:
+            continue  # the singletons (``Load()``, operators) have no fields and are shared by every tree, so they are left alone
+        fields += len(names)
+        node.__class__ = counting_class(type(node), names, reads)
+    return fields
+
+
+_COUNTING: dict[type, type] = {}
+
+
+def counting_class(base: type, names: frozenset[str], reads: FieldReads) -> type:
+    """A subclass of ``base`` (named in this module so that it can be pickled) that adds to ``reads`` each time one of ``names`` is read."""
+    key = (base, id(reads))
+    found = _COUNTING.get(key)
+    if found is None:
+        name = f"Counting{base.__name__}{len(_COUNTING)}"
+
+        def __getattribute__(self: ast.AST, attribute: str) -> object:
+            if attribute in names:
+                reads.count += 1
+            return super(found, self).__getattribute__(attribute)
+
+        found = type(name, (base,), {"__getattribute__": __getattribute__, "__module__": __name__})
+        globals()[name] = found
+        _COUNTING[key] = found
+    return found
+
+
+def test_storing_a_tree_reads_each_field_a_bounded_number_of_times() -> None:
+    """Storing one fixed module reads the child fields of its nodes at most ``FIELD_READ_LIMIT`` times the fields the tree has. Measured on the fixed module: 413 reads for 342 fields
+    (1.21) now; the computation before this change (``reference_stored_form``) made 478 (1.40). No function is replaced: the nodes count their own field reads."""
+    reads = FieldReads()
+    tree = ast.parse(FIXED_MODULE)
+    fields = count_field_reads(tree, reads)
+    expansion_trees.stored_form(tree)
+    assert 0 < reads.count <= FIELD_READ_LIMIT * fields, f"{reads.count} field reads for a tree of {fields} fields"
+
+
+FIELD_READ_LIMIT = 1.3
