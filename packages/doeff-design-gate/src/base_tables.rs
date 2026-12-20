@@ -21,6 +21,8 @@ pub(crate) fn base_text(base: &BaseTree, rel: &str) -> Result<Option<String>, St
         FileRead::Absent => Ok(None),
         FileRead::Present(text) => Ok(Some(text)),
         FileRead::Unreadable(reason) => Err(format!("{} at the base cannot be read: {}", rel, reason)),
+        // A link holds no source of its own: the base has no text at this path.
+        FileRead::Link(_) => Ok(None),
     }
 }
 

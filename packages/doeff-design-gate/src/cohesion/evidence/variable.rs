@@ -18,6 +18,7 @@ fn variable_in(read: FileRead) -> Result<String, String> {
         FileRead::Absent => return Ok(normal(DEFAULT_VARIABLE)),
         FileRead::Present(text) => text,
         FileRead::Unreadable(reason) => return Err(format!("pyproject.toml cannot be read: {}", reason)),
+        FileRead::Link(kind) => return Err(format!("pyproject.toml is a {:?}, not a file", kind)),
     };
     let table: toml::Table = text.parse().map_err(|e| format!("pyproject.toml is not TOML: {}", e))?;
     let set = table.get("tool").and_then(|t| t.get("doeff-linter")).and_then(|t| t.get("tags")).and_then(|t| t.get("module_variable_hy")).and_then(|v| v.as_str());

@@ -52,6 +52,7 @@ fn present(base: &BaseTree, rel: &str) -> Result<String, String> {
         FileRead::Present(text) => Ok(text),
         FileRead::Absent => Err(format!("{} is not at the base", rel)),
         FileRead::Unreadable(reason) => Err(reason),
+        FileRead::Link(kind) => Err(format!("{} at the base is a {:?}, not a file", rel, kind)),
     }
 }
 
@@ -82,6 +83,7 @@ pub(crate) fn at_base(base: &BaseTree, clock: &Clock) -> Result<Declaration, Str
         FileRead::Present(text) => text,
         FileRead::Absent => return Ok(Declaration::Absent(format!("{} is not at the base", PYPROJECT))),
         FileRead::Unreadable(reason) => return Err(reason),
+        FileRead::Link(kind) => return Err(format!("{} at the base is a {:?}, not a file", PYPROJECT, kind)),
     };
     let patterns = architecture_patterns(&pyproject)?;
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -113,6 +115,7 @@ pub(crate) fn declaration_files(tree: &CommitTree) -> Result<Option<Vec<(String,
         FileRead::Present(text) => text,
         FileRead::Absent => return Ok(None),
         FileRead::Unreadable(reason) => return Err(reason),
+        FileRead::Link(kind) => return Err(format!("{} is a {:?}, not a file", PYPROJECT, kind)),
     };
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut files = Vec::new();
@@ -122,6 +125,7 @@ pub(crate) fn declaration_files(tree: &CommitTree) -> Result<Option<Vec<(String,
                 FileRead::Present(text) => files.push((rel, text)),
                 FileRead::Absent => return Err(format!("{} is listed but cannot be read", rel)),
                 FileRead::Unreadable(reason) => return Err(reason),
+                FileRead::Link(kind) => return Err(format!("{} is a {:?}, not a declaration file", rel, kind)),
             }
         }
     }
@@ -132,7 +136,8 @@ pub(crate) fn declaration_files(tree: &CommitTree) -> Result<Option<Vec<(String,
 pub(crate) fn spelling_now(now: &ChangedTree, file: &str) -> Result<Option<String>, String> {
     match now.read(file) {
         FileRead::Present(text) => Ok(declaration_spelling(&text)),
-        FileRead::Absent => Ok(None),
+        // A declaration the change turned into a link spells nothing at this path: read as removed (a change, judged as one).
+        FileRead::Absent | FileRead::Link(_) => Ok(None),
         FileRead::Unreadable(reason) => Err(reason),
     }
 }

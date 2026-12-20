@@ -24,6 +24,9 @@
 //!   it was;
 //! - a changed module the base's declaration places in a `:types-only` layer has no `module-islands` finding: its k_mod* stays a fact of `after` and
 //!   `before` (src/cohesion/types_only.rs — v1.md 5.6 item 6, DOEFF221);
+//! - a changed path a git link holds after the change (a symlink, mode 120000, or a submodule, 160000 — src/git.rs) has no source: it is not parsed, and
+//!   its entry carries `link` (`symlink` | `submodule`) with the measure of an empty module as `after`, nothing touched and no finding — the file a symlink
+//!   points at is measured under its own path when the change has it. A link at the base is no base;
 //! - the outcome carries `measure_version` (`MEASURE_VERSION`), so a reader can refuse the facts of an older reading that lacks the fields above.
 //!
 //! The measures are facts: the exit code is 0 when they were written, 2 when the trees or the arguments cannot be read (a file one reader cannot parse is
@@ -38,7 +41,7 @@ use std::time::Instant;
 use doeff_linter::project::entity_cohesion::{self, EntityKind, Language, ModuleCohesion, ModuleIr, SpecProblem};
 use serde::Serialize;
 
-use crate::git::{BaseTree, ChangedTree, FileRead, ReadSource};
+use crate::git::{BaseTree, ChangedTree, FileRead, LinkKind, ReadSource};
 use evidence::{Ask, Evidence, Reading, Scope};
 use crate::moves::{moved_paths, Moved};
 
@@ -58,11 +61,13 @@ struct Finding {
     detail: String,
 }
 
-/// One changed path of `--base` as read at the base and after the change (None = the tree has no such file).
+/// One changed path of `--base` as read at the base and after the change (None = the tree has no such file, or a git link holds the path: a link has
+/// no text), with the link that holds it after the change (`link`).
 struct Change {
     rel: String,
     was: Option<String>,
     now: Option<String>,
+    link: Option<LinkKind>,
 }
 
 /// One file of `--files`.
@@ -151,6 +156,12 @@ enum Measure {
     },
     Error {
         error: String,
+    },
+    /// A git link holds the path after the change (`link` = `symlink` or `submodule`): it has no source, so it is left out of the measures — `after` is
+    /// the measure of an empty module and nothing is touched (the file a symlink points at is measured under its own path when the change has it).
+    Linked {
+        link: LinkKind,
+        after: ModuleCohesion,
     },
     Gone {},
 }
@@ -275,9 +286,18 @@ fn unmeasured(rel: &str, measure: Measure) -> ChangedEntry {
 
 /// The entry of the changed path `change` given the moves `moved` of the comparison (a path the change removed is gone).
 fn entry_of(change: &Change, moved: &BTreeMap<String, Moved>, reading: &Reading) -> ChangedEntry {
-    match change.now.as_deref() {
-        Some(now) => changed_entry(&change.rel, base_state(change, moved), now, reading),
-        None => unmeasured(&change.rel, Measure::Gone {}),
+    match (change.link, change.now.as_deref()) {
+        (Some(link), _) => linked_entry(&change.rel, link),
+        (None, Some(now)) => changed_entry(&change.rel, base_state(change, moved), now, reading),
+        (None, None) => unmeasured(&change.rel, Measure::Gone {}),
+    }
+}
+
+/// The entry of the changed path `rel` that the git link `link` holds after the change: left out of the measures, written as an empty module with the link.
+fn linked_entry(rel: &str, link: LinkKind) -> ChangedEntry {
+    match entity_cohesion::analyze(rel, "") {
+        Ok(after) => unmeasured(rel, Measure::Linked { link, after }),
+        Err(error) => unmeasured(rel, Measure::Error { error }),
     }
 }
 
@@ -372,10 +392,11 @@ fn base_state<'c>(change: &'c Change, moved: &'c BTreeMap<String, Moved>) -> Bas
     }
 }
 
+/// The text a read gives (None = no such file, or a link — a link has no text of its own).
 fn text_of(read: FileRead) -> Result<Option<String>, String> {
     match read {
         FileRead::Present(text) => Ok(Some(text)),
-        FileRead::Absent => Ok(None),
+        FileRead::Absent | FileRead::Link(_) => Ok(None),
         FileRead::Unreadable(reason) => Err(reason),
     }
 }
@@ -461,7 +482,12 @@ fn run(repo: PathBuf, mode: Mode) -> Result<ExitCode, String> {
                 }
                 // A base that cannot be read counts as no base: every entity is then touched (more findings, never fewer).
                 let was = text_of(at_base).unwrap_or(None);
-                changes.push(Change { rel: rel.clone(), was, now: text_of(now.read(rel))? });
+                let after = now.read(rel);
+                let link = match after {
+                    FileRead::Link(kind) => Some(kind),
+                    FileRead::Present(_) | FileRead::Absent | FileRead::Unreadable(_) => None,
+                };
+                changes.push(Change { rel: rel.clone(), was, now: text_of(after)?, link });
             }
             let moved = now.as_commit().map(|head| moved_paths(&tree.as_commit(), &head, &absent)).unwrap_or_default();
             eprintln!("doeff-design-gate cohesion: {} moved of {} added", moved.len(), absent.len());

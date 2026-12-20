@@ -74,6 +74,8 @@ fn now_text(now: &ChangedTree, rel: &str) -> Result<Option<String>, String> {
         FileRead::Present(text) => Ok(Some(text)),
         FileRead::Absent => Ok(None),
         FileRead::Unreadable(reason) => Err(reason),
+        // A link holds no source of its own (the file a symlink points at is read under its own path).
+        FileRead::Link(_) => Ok(None),
     }
 }
 
@@ -95,7 +97,8 @@ fn is_design_doc(rel: &str) -> bool {
 fn module_facts(base: &BaseTree, rel: &str, source: &str, changed: &BTreeMap<String, String>) -> Result<Vec<Fact>, String> {
     let was = match base.read(rel) {
         FileRead::Present(text) => Some(text),
-        FileRead::Absent => None,
+        // A link at the base holds no source: the module has no base (every type is new — more review, never less).
+        FileRead::Absent | FileRead::Link(_) => None,
         FileRead::Unreadable(reason) => return Err(format!("{} at the base cannot be read: {}", rel, reason)),
     };
     let shapes = shapes_of(rel, source)?;

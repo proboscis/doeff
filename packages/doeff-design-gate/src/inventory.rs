@@ -58,6 +58,8 @@ fn text_of(tree: &CommitTree<'_>, rel: &str) -> Result<String, String> {
         FileRead::Present(text) => Ok(text),
         FileRead::Absent => Err(format!("{} is not in the tree", rel)),
         FileRead::Unreadable(reason) => Err(reason),
+        // A link holds no source of its own: read as an empty file (the file a symlink points at is read under its own path).
+        FileRead::Link(_) => Ok(String::new()),
     }
 }
 

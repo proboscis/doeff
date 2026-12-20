@@ -2,7 +2,7 @@
 //! commit (the move of a file, the declaration read at both sides) takes a `CommitTree`, so the work tree and the index never reach it: the narrowing is the one
 //! `as_commit` of `BaseTree` and `ChangedTree`. Everything is read through the base's one `git cat-file --batch`.
 
-use super::{file_of, BaseTree, CatFile, CommitId, FileRead, Object};
+use super::{read_in, BaseTree, CatFile, CommitId, FileRead, Listings, Object};
 
 mod grep;
 
@@ -94,7 +94,7 @@ impl<'a> CommitTree<'a> {
     pub(crate) fn read(&self, rel: &str) -> FileRead {
         match self.at {
             At::Base => self.base.read(rel),
-            At::Head(commit) => self.base.reader.read(&self.base.repo, &format!("{}:{}", commit.0, rel), rel, &format!("at {}", commit.0)),
+            At::Head(commit) => self.base.reader.read_at(&self.base.repo, commit, rel, &format!("at {}", commit.0)),
         }
     }
 
@@ -120,22 +120,19 @@ impl<'a> CommitTree<'a> {
                     let (at, make) = (&at, &make);
                     scope.spawn(move || {
                         let mut cat: Option<CatFile> = None;
-                        chunk
-                            .iter()
-                            .map(|rel| {
-                                let object = match cat.take().map_or_else(|| CatFile::start(repo), Ok) {
-                                    Ok(mut started) => {
-                                        let object = started.object(&format!("{}:{}", commit, rel));
-                                        if object.is_ok() {
-                                            cat = Some(started);
-                                        }
-                                        object
-                                    }
-                                    Err(reason) => Err(reason),
-                                };
-                                make(file_of(object, rel, at))
-                            })
-                            .collect::<Vec<T>>()
+                        let mut ask = |name: &str| -> Result<Object, String> {
+                            let mut started = match cat.take() {
+                                Some(started) => started,
+                                None => CatFile::start(repo)?,
+                            };
+                            let object = started.object(name);
+                            if object.is_ok() {
+                                cat = Some(started);
+                            }
+                            object
+                        };
+                        let mut listings = Listings::new();
+                        chunk.iter().map(|rel| make(read_in(&mut listings, commit, rel, at, &mut ask))).collect::<Vec<T>>()
                     })
                 })
                 .collect();

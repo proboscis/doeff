@@ -135,6 +135,7 @@ fn judge_module(at: &AtBase, now: &ChangedTree, rel: &str, source: String) -> Re
         FileRead::Present(text) => Some(text),
         FileRead::Absent => None,
         FileRead::Unreadable(reason) => return Err(reason),
+        FileRead::Link(kind) => return Err(format!("{} is a {:?}, not an evidence file", evidence_rel, kind)),
     };
     let base = base_source(at, rel)?;
     let ledger = module_shapes(at, rel, base.as_deref())?;
@@ -173,6 +174,8 @@ fn judge_guarded(at: &AtBase, now: &ChangedTree, rel: &str) -> Result<Vec<Hit>, 
             FileRead::Present(text) => parse(&text).map(|_| Some(text)).map_err(|reason| format!("{} cannot be parsed: {}", rel, reason)),
             FileRead::Absent => Ok(None),
             FileRead::Unreadable(reason) => Err(reason),
+            // A ledger or approvals file a link stands for would be judged through a path the gate does not read: refused, never passed as removed.
+            FileRead::Link(kind) => Err(format!("{} is a {:?}, not a ledger file", rel, kind)),
         }
     };
     let mut hits = Vec::new();
@@ -233,6 +236,8 @@ pub(crate) fn judge(base: &BaseTree, now: &ChangedTree, declaration: &BaseDeclar
             FileRead::Present(source) => hits.extend(judge_module(&at, now, &rel, source)?),
             FileRead::Absent => removed += 1,
             FileRead::Unreadable(reason) => return Err(reason),
+            // A link holds no source: the file a symlink points at is judged under its own path when the change has it.
+            FileRead::Link(_) => {}
         }
     }
     clock.tally("removed_modules_skipped", removed);
@@ -261,6 +266,7 @@ pub(crate) fn judge_undeclared(base: &BaseTree, now: &ChangedTree, paths: &[Stri
             }
             FileRead::Absent => removed += 1,
             FileRead::Unreadable(reason) => return Err(reason),
+            FileRead::Link(_) => {}
         }
     }
     clock.tally("removed_modules_skipped", removed);

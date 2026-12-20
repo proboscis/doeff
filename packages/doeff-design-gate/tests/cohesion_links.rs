@@ -95,6 +95,15 @@ fn a_symlink_and_a_submodule_at_head_are_left_out_and_the_rest_is_measured() {
 }
 
 #[test]
+fn a_symlink_at_head_is_not_parsed_as_python() {
+    // The shape of the failing review: the symlink and the file it points at, with no submodule (before the fix: "invalid syntax … at byte offset 0").
+    let dir = repo(true);
+    let outcome = measure(dir.path(), &["--head", "HEAD", "--include-meso", "--include-evidence"], &[LINK, "tools/backend.py"]);
+    assert_left_out(&outcome, LINK, "symlink");
+    assert_target_measured(&outcome);
+}
+
+#[test]
 fn a_symlink_and_a_submodule_in_the_index_are_left_out() {
     let dir = repo(false);
     let outcome = measure(dir.path(), &["--index"], &[LINK, SUBMODULE, "tools/backend.py"]);

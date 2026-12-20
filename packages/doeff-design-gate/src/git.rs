@@ -7,12 +7,19 @@
 //! paths). Each object is read once: a second read of the same name is answered from memory. Only `cohesion --include-meso` lists the whole
 //! base (`paths`, one `ls-tree`). A comparison of two commits reads, for a move (`moves`), the entries of each dir a path was added to once at each side
 //! through the same batch (`CommitTree::listing`).
+//!
+//! A path is read by its git mode, not only by its object: a symlink (mode 120000 — its blob is the path it points at) and a submodule (160000 — a commit
+//! of another repo) hold no source, so every reader is given `FileRead::Link` for them, never their blob as a file's text (a symlink `x.py` was parsed as
+//! Python and failed every land that added one). A commit's mode is read from the tree of the path's dir (one tree read
+//! per dir, kept), the index's from one `git ls-files -s`, the work tree's from the path's own metadata.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use serde::Serialize;
 
 mod commit_tree;
 
@@ -30,6 +37,27 @@ pub(crate) enum FileRead {
     Present(String),
     Absent,
     Unreadable(String),
+    /// A git link: the path holds no source of its own (the file a symlink points at is read under its own path).
+    Link(LinkKind),
+}
+
+/// The kind of a git link — an entry with no source of its own: a symlink (mode 120000) or a submodule (mode 160000).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum LinkKind {
+    Symlink,
+    Submodule,
+}
+
+impl LinkKind {
+    /// The link a tree entry of the kind `mode` is (None for a file, an executable, or a dir).
+    fn of(mode: EntryMode) -> Option<LinkKind> {
+        match mode {
+            EntryMode::Symlink => Some(LinkKind::Symlink),
+            EntryMode::Submodule => Some(LinkKind::Submodule),
+            EntryMode::File | EntryMode::Executable | EntryMode::Dir => None,
+        }
+    }
 }
 
 /// The repo the gate runs in and its base commit, with the one `git cat-file --batch` of the run.
@@ -53,6 +81,8 @@ pub(crate) enum ReadSource {
 pub(crate) struct ChangedTree<'a> {
     base: &'a BaseTree,
     at: ChangedAt,
+    /// The links of the index (`--index` — one `git ls-files -s`, read on the first read of a path).
+    index_links: OnceCell<Result<HashMap<String, LinkKind>, String>>,
 }
 
 enum ChangedAt {
@@ -65,7 +95,12 @@ enum ChangedAt {
 struct Batch {
     cat: RefCell<Option<CatFile>>,
     read: RefCell<HashMap<String, FileRead>>,
+    /// The entries of each tree read for the mode of a path (`<commit>:<dir>` → None when the commit has no such dir).
+    listings: RefCell<Listings>,
 }
+
+/// Tree entries by tree name (`<commit>:<dir>`), None when the commit has no such dir.
+type Listings = HashMap<String, Option<Vec<TreeEntry>>>;
 
 /// The running `git cat-file --batch` (killed and waited for on drop, so a gate stopped early leaves no git behind).
 struct CatFile {
@@ -141,6 +176,30 @@ fn commit_id(reference: &str, id: &str) -> Result<CommitId, String> {
     }
 }
 
+/// The link `rel` is at the commit `commit` (None = a file, a dir, or no such path), from the entries of its dir's tree read through `ask` and kept in
+/// `listings` (one tree read per dir).
+fn link_of(listings: &mut Listings, commit: &str, rel: &str, ask: &mut impl FnMut(&str) -> Result<Object, String>) -> Result<Option<LinkKind>, String> {
+    let (dir, name) = rel.trim_end_matches('/').rsplit_once('/').unwrap_or(("", rel));
+    let tree = format!("{}:{}", commit, dir);
+    if !listings.contains_key(&tree) {
+        let entries = match ask(&tree)? {
+            Object::Found { kind, body, .. } if kind == "tree" => Some(tree_entries(&body)?),
+            _ => None,
+        };
+        listings.insert(tree.clone(), entries);
+    }
+    Ok(listings.get(&tree).and_then(Option::as_ref).and_then(|entries| entries.iter().find(|entry| entry.name == name)).and_then(|entry| LinkKind::of(entry.mode)))
+}
+
+/// The path `rel` of the commit `commit` by its mode: a link, else its blob as a file (`at` names the commit in a reason).
+fn read_in(listings: &mut Listings, commit: &str, rel: &str, at: &str, ask: &mut impl FnMut(&str) -> Result<Object, String>) -> FileRead {
+    match link_of(listings, commit, rel, ask) {
+        Ok(Some(kind)) => FileRead::Link(kind),
+        Ok(None) => file_of(ask(&format!("{}:{}", commit, rel)), rel, at),
+        Err(reason) => FileRead::Unreadable(reason),
+    }
+}
+
 /// The file an object read gives: absent if git says it is missing, unreadable if git fails, it is not a file, or the bytes are not UTF-8 (`rel` and `at` name it in the reason).
 fn file_of(object: Result<Object, String>, rel: &str, at: &str) -> FileRead {
     match object {
@@ -155,7 +214,7 @@ fn file_of(object: Result<Object, String>, rel: &str, at: &str) -> FileRead {
 
 impl Batch {
     fn new() -> Batch {
-        Batch { cat: RefCell::new(None), read: RefCell::new(HashMap::new()) }
+        Batch { cat: RefCell::new(None), read: RefCell::new(HashMap::new()), listings: RefCell::new(HashMap::new()) }
     }
 
     fn object(&self, repo: &Path, name: &str) -> Result<Object, String> {
@@ -175,6 +234,17 @@ impl Batch {
         }
         let read = file_of(self.object(repo, name), rel, at);
         self.read.borrow_mut().insert(name.to_string(), read.clone());
+        read
+    }
+
+    /// The path `rel` of the commit `commit` by its mode (a link, else its blob as text — `at` names the commit in a reason). Read once per path.
+    fn read_at(&self, repo: &Path, commit: &CommitId, rel: &str, at: &str) -> FileRead {
+        let name = format!("{}:{}", commit.0, rel);
+        if let Some(known) = self.read.borrow().get(&name) {
+            return known.clone();
+        }
+        let read = read_in(&mut self.listings.borrow_mut(), &commit.0, rel, at, &mut |object| self.object(repo, object));
+        self.read.borrow_mut().insert(name, read.clone());
         read
     }
 
@@ -222,13 +292,14 @@ impl BaseTree {
         &self.repo
     }
 
-    /// A file's contents at the base: absent if the base has no such path, unreadable if git fails or the bytes are not UTF-8.
+    /// A file's contents at the base: absent if the base has no such path, a link if it is a symlink or a submodule, unreadable if git fails or the bytes
+    /// are not UTF-8.
     pub(crate) fn read(&self, rel: &str) -> FileRead {
         let name = format!("{}:{}", self.commit.0, rel);
         if !self.reader.read.borrow().contains_key(&name) {
             self.blobs_read.set(self.blobs_read.get() + 1);
         }
-        self.reader.read(&self.repo, &name, rel, "at the base")
+        self.reader.read_at(&self.repo, &self.commit, rel, "at the base")
     }
 
     /// How many files the run read at the base (`--timings` and the refusal line report it).
@@ -267,17 +338,24 @@ impl<'a> ChangedTree<'a> {
             }
             ReadSource::Commit(reference) => ChangedAt::Commit(base.reader.resolve(&base.repo, &reference)?),
         };
-        Ok(ChangedTree { base, at })
+        Ok(ChangedTree { base, at, index_links: OnceCell::new() })
     }
 
-    /// A file of the tree after the change (absent if the change removed it — from the index or the commit, never from the work tree).
+    /// A file of the tree after the change (absent if the change removed it — from the index or the commit, never from the work tree; a link if it is a
+    /// symlink or a submodule).
     pub(crate) fn read(&self, rel: &str) -> FileRead {
         let (repo, reader) = (&self.base.repo, &self.base.reader);
         match &self.at {
             ChangedAt::Worktree => read_worktree(repo, rel),
-            // `:<path>` is the path's entry of stage 0 in the index — the entry a commit takes (an unmerged path has none, and cannot be committed).
-            ChangedAt::Index => reader.read(repo, &format!(":{}", rel), rel, "in the index"),
-            ChangedAt::Commit(commit) => reader.read(repo, &format!("{}:{}", commit.0, rel), rel, &format!("at {}", commit.0)),
+            ChangedAt::Index => match self.index_links.get_or_init(|| index_links(repo)) {
+                Ok(links) => match links.get(rel) {
+                    Some(kind) => FileRead::Link(*kind),
+                    // `:<path>` is the path's entry of stage 0 in the index — the entry a commit takes (an unmerged path has none, and cannot be committed).
+                    None => reader.read(repo, &format!(":{}", rel), rel, "in the index"),
+                },
+                Err(reason) => FileRead::Unreadable(reason.clone()),
+            },
+            ChangedAt::Commit(commit) => reader.read_at(repo, commit, rel, &format!("at {}", commit.0)),
         }
     }
 
@@ -292,16 +370,37 @@ impl<'a> ChangedTree<'a> {
     /// Whether the tree after the change has the path (a path that cannot be read counts as there, so reading it fails closed).
     pub(crate) fn has(&self, rel: &str) -> bool {
         match &self.at {
-            ChangedAt::Worktree => self.base.repo.join(rel).exists(),
+            ChangedAt::Worktree => std::fs::symlink_metadata(self.base.repo.join(rel)).is_ok(),
             ChangedAt::Index | ChangedAt::Commit(_) => !matches!(self.read(rel), FileRead::Absent),
         }
     }
 }
 
+/// The links of the index (its entries of mode 120000 and 160000 — one `git ls-files -s`; the index `GIT_INDEX_FILE` names, else the repo's).
+fn index_links(repo: &Path) -> Result<HashMap<String, LinkKind>, String> {
+    let out = git(repo, &["ls-files", "-s", "-z"])?;
+    let mut links = HashMap::new();
+    for entry in out.split(|b| *b == 0).filter(|entry| !entry.is_empty()) {
+        let text = String::from_utf8_lossy(entry);
+        let Some((head, path)) = text.split_once('\t') else { return Err(format!("git ls-files -s gives {:?}", text)) };
+        let kind = match head.split(' ').next() {
+            Some("120000") => LinkKind::Symlink,
+            Some("160000") => LinkKind::Submodule,
+            _ => continue,
+        };
+        links.insert(path.to_string(), kind);
+    }
+    Ok(links)
+}
+
 fn read_worktree(repo: &Path, rel: &str) -> FileRead {
     let path = repo.join(rel);
-    if !path.exists() {
-        return FileRead::Absent;
+    let Ok(meta) = std::fs::symlink_metadata(&path) else { return FileRead::Absent };
+    if meta.file_type().is_symlink() {
+        return FileRead::Link(LinkKind::Symlink);
+    }
+    if meta.is_dir() && path.join(".git").exists() {
+        return FileRead::Link(LinkKind::Submodule);
     }
     match std::fs::read_to_string(&path) {
         Ok(text) => FileRead::Present(text),

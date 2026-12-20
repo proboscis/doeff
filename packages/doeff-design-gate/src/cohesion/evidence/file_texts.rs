@@ -26,7 +26,7 @@ impl<'a, 'c> FileTexts<'a, 'c> {
         let tree = self.tree;
         let text = self.read.entry(path.to_string()).or_insert_with(|| match tree.read(path) {
             FileRead::Present(text) => Some(text),
-            FileRead::Absent | FileRead::Unreadable(_) => None,
+            FileRead::Absent | FileRead::Unreadable(_) | FileRead::Link(_) => None,
         });
         text.as_deref()
     }

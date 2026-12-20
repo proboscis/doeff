@@ -39,6 +39,8 @@ impl HyFile {
             FileRead::Present(text) => text,
             FileRead::Absent => return HyFile { unresolved: vec!["the file is absent".to_string()], ..HyFile::default() },
             FileRead::Unreadable(reason) => return HyFile { unresolved: vec![format!("the file cannot be read: {}", reason)], ..HyFile::default() },
+            // A link holds no forms: the file a symlink points at is read under its own path.
+            FileRead::Link(_) => return HyFile::default(),
         };
         let mut reader = Reader::new(&source, 0, source.len());
         let forms = reader.read_all();

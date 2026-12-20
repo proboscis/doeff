@@ -70,6 +70,7 @@ pub(super) fn base_rules(base: &BaseTree, watched: &str, paths: &[String]) -> Ba
         FileRead::Present(text) => Watched::Present(text),
         FileRead::Absent => Watched::Absent(format!("{} is not at the base", watched)),
         FileRead::Unreadable(why) => return BaseRules::Unreadable(format!("{} at the base cannot be read: {}", watched, why)),
+        FileRead::Link(kind) => return BaseRules::Unreadable(format!("{} at the base is a {:?}, not a file", watched, kind)),
     };
     let watched_bytes = match &watched {
         Watched::Present(text) => text.len(),
