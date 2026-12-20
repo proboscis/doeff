@@ -605,12 +605,19 @@
   (.submit CLICKHOUSE-THREADS (fn [] (run-detached (clickhouse-exit-withdraw request withdrawal grace)))))
 
 
-(deff settled-in-time [pairs deadline]  ; cannot be a defk: a part of the entry point called from outside the VM at process end (atexit, signal receiver)
-  {:pre [(: pairs tuple) (: deadline float)] :post [(: % tuple)]
+(deff await-ends [pairs deadline]  ; cannot be a defk: a part of the entry point called from outside the VM at process end (atexit, signal receiver)
+  {:pre [(: pairs tuple) (: deadline float)] :post [(: % "None")]
    :tags {:context "sql" :role "foundation"}}
-  "To answer the pairs #(request done) whose end marker is still unset at the monotonic deadline (blocking until that deadline at most)."
+  "To block until the end markers of pairs #(request done) are set, up to the monotonic deadline at most."
   (for [#(_ done) pairs]
     (.wait done (max 0.0 (- deadline (time.monotonic)))))
+  None)
+
+
+(deff unended [pairs]  ; cannot be a defk: a part of the entry point called from outside the VM at process end (atexit, signal receiver)
+  {:pre [(: pairs tuple)] :post [(: % tuple)]
+   :tags {:context "sql" :role "foundation"}}
+  "To answer the pairs #(request done) whose end marker is not set yet."
   (tuple (gfor #(request done) pairs :if (not (.is-set done)) #(request done))))
 
 
@@ -630,12 +637,15 @@
   (for [#(request done withdrawal) reads]
     (when (not (.is-set done))
       (submit-exit-withdraw request withdrawal grace)))
-  (setv stuck (settled-in-time writes (+ started settle-seconds)))
+  (await-ends writes (+ started settle-seconds))
+  (setv stuck (unended writes))
   (setv asked (time.monotonic))
   (for [#(request _) stuck]
     (submit-exit-kill request grace))
-  (setv left (+ (settled-in-time (tuple (gfor #(request done _) reads #(request done))) (+ started grace grace))
-                (settled-in-time stuck (+ asked grace grace))))
+  (setv read-pairs (tuple (gfor #(request done _) reads #(request done))))
+  (await-ends read-pairs (+ started grace grace))
+  (await-ends stuck (+ asked grace grace))
+  (setv left (+ (unended read-pairs) (unended stuck)))
   (when running
     (print (.format "doeff clickhouse: settled at exit: reads withdrawn {}, inserts/DDL running {} (KILLed after {} s: {}), left unsettled {}, took {:.0f} ms"
                     (len reads) (len writes) settle-seconds (len stuck) (len left) (* 1000 (- (time.monotonic) started)))
