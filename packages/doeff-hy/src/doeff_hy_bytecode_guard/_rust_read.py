@@ -34,12 +34,10 @@ def _locked(method):
 
 
 @dataclasses.dataclass
-class _Guard:
-    """The importer binding of this process and the fallbacks counted since."""
+class _Tally:
+    """The fallbacks counted in this process, by reason."""
 
     counts: Counter[str] = dataclasses.field(default_factory=Counter)
-    # A missing key means Hy has not loaded yet. None means explicitly disabled.
-    bindings: "dict[str, _Importer | None]" = dataclasses.field(default_factory=dict)
 
     @_locked
     def snapshot(self) -> dict[str, int]:
@@ -51,37 +49,46 @@ class _Guard:
         """Add one fallback for ``reason``."""
         self.counts[reason] += 1
 
+
+@dataclasses.dataclass
+class _Binding:
+    """The importer binding of this process, whose hooks count their fallbacks in one tally."""
+
+    tally: _Tally
+    # A missing key means Hy has not loaded yet. None means explicitly disabled.
+    hooks: "dict[str, _Importer | None]" = dataclasses.field(default_factory=dict)
+
     def owns(self) -> bool:
         """Answer whether this guard's hook is the binding ``hy.importer`` has now."""
         module = sys.modules.get("hy.importer")
-        current = self.bindings.get(_BINDING_NAME)
+        current = self.hooks.get(_BINDING_NAME)
         return current is not None and module is not None and vars(module).get(_BINDING_NAME) is current
 
     @_locked
     def bind(self, importer: ModuleType) -> None:
         """Replace ``importer.read_many`` with a hook that captures it unless this guard's hook is already there."""
         if not self.owns():
-            hook = _Importer(importer.read_many, _native_reading())
-            self.bindings[_BINDING_NAME] = hook
+            hook = _Importer(importer.read_many, _native_reading(), self.tally)
+            self.hooks[_BINDING_NAME] = hook
             importer.read_many = hook
 
     @_locked
     def release(self) -> None:
-        """Put back the captured binding when this guard owns it, then stop automatic reinstalling."""
-        hook = self.bindings.get(_BINDING_NAME)
+        """Put back the captured binding when this guard owns it, which also stops automatic reinstalling."""
+        hook = self.hooks.get(_BINDING_NAME)
         if hook is not None and self.owns():
             import hy.importer
 
             hy.importer.read_many = hook.original
-        self.bindings[_BINDING_NAME] = None
+        self.hooks[_BINDING_NAME] = None
 
 
-_guard = _Guard()
+_guard = _Binding(_Tally())
 
 
 def fallback_counts() -> dict[str, int]:
     """Cumulative importer fallbacks in this process, by reason."""
-    return _guard.snapshot()
+    return _guard.tally.snapshot()
 
 
 def identifier_cache_info():
@@ -98,7 +105,7 @@ def installed() -> bool:
 
 def install_if_hy_loaded() -> None:
     """Retry after partial imports, without loading Hy at interpreter startup."""
-    if _guard.bindings:
+    if _guard.hooks:
         return
     importer = sys.modules.get("hy.importer")
     if importer is not None and "read_many" in vars(importer):
@@ -158,13 +165,14 @@ class _Importer:
 
     original: Callable
     native: "_Native | None"
+    tally: _Tally
 
     def __call__(self, stream, filename="<string>", reader=None, skip_shebang=False):
         """Answer like ``hy.importer.read_many``, counting the reason whenever the original had to answer."""
         reason, result = self._attempt(stream, filename, reader, skip_shebang)
         if result is not None:
             return result
-        _guard.count(reason)
+        self.tally.count(reason)
         return self.original(stream, filename=filename, reader=reader, skip_shebang=skip_shebang)
 
     def _attempt(self, stream, filename: str, reader, skip_shebang: bool):
