@@ -2,6 +2,8 @@
 //! commit (the move of a file, the declaration read at both sides) takes a `CommitTree`, so the work tree and the index never reach it: the narrowing is the one
 //! `as_commit` of `BaseTree` and `ChangedTree`. Everything is read through the base's one `git cat-file --batch`.
 
+use std::path::Path;
+
 use super::{read_in, BaseTree, CatFile, CommitId, FileRead, Listings, Object};
 
 mod grep;
@@ -55,6 +57,26 @@ pub(super) fn tree_entries(body: &[u8]) -> Result<Vec<TreeEntry>, String> {
         rest = &rest[nul + 21..];
     }
     Ok(entries)
+}
+
+/// One worker of `CommitTree::read_apart`: the files `chunk` of the commit `commit` (`at` names it in a reason), each read by its mode through the worker's own
+/// `git cat-file --batch` (started on the first read and started again after a failed one) and made into `T` by `make`, in the order of `chunk`.
+fn read_chunk<T>(repo: &Path, commit: &str, at: &str, chunk: &[&str], make: &impl Fn(FileRead) -> T) -> Vec<T> {
+    let mut cat: Option<CatFile> = None;
+    let mut ask = |name: &str| -> Result<Object, String> {
+        let mut started = match cat.take() {
+            Some(started) => started,
+            None => CatFile::start(repo)?,
+        };
+        let object = started.object(name);
+        if object.is_ok() {
+            cat = Some(started);
+        }
+        object
+    };
+    // The modes are read per worker: a tree read through another worker's batch would serialize the workers again.
+    let mut listings = Listings::new();
+    chunk.iter().map(|rel| make(read_in(&mut listings, commit, rel, at, &mut ask))).collect()
 }
 
 /// Which commit a `CommitTree` reads.
@@ -118,22 +140,7 @@ impl<'a> CommitTree<'a> {
                 .chunks(per)
                 .map(|chunk| {
                     let (at, make) = (&at, &make);
-                    scope.spawn(move || {
-                        let mut cat: Option<CatFile> = None;
-                        let mut ask = |name: &str| -> Result<Object, String> {
-                            let mut started = match cat.take() {
-                                Some(started) => started,
-                                None => CatFile::start(repo)?,
-                            };
-                            let object = started.object(name);
-                            if object.is_ok() {
-                                cat = Some(started);
-                            }
-                            object
-                        };
-                        let mut listings = Listings::new();
-                        chunk.iter().map(|rel| make(read_in(&mut listings, commit, rel, at, &mut ask))).collect::<Vec<T>>()
-                    })
+                    scope.spawn(move || read_chunk(repo, commit, at, chunk, make))
                 })
                 .collect();
             handles.into_iter().flat_map(|handle| handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
