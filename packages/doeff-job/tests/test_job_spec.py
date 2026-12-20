@@ -80,7 +80,7 @@ def test_entry_at_spells_the_entry_under_a_place() -> None:
 def test_dataclasses_tools_see_the_fields_in_constructor_order() -> None:
     assert dataclasses.is_dataclass(BASE) and not isinstance(BASE, type)
     names = [f.name for f in dataclasses.fields(BASE)]
-    assert names[:5] == ["name", "entry", "args", "revision", "once"] and len(names) == 30 and names[-2:] == ["warm_floor", "binary"]
+    assert names[:5] == ["name", "entry", "args", "revision", "once"] and len(names) == 31 and names[-2:] == ["binary", "lapsed_instance"]
     assert dataclasses.replace(BASE, revision="rev9").revision == "rev9"
     assert {f.name: getattr(BASE, f.name) for f in dataclasses.fields(BASE)}["args"] == BASE.args
 

@@ -57,6 +57,7 @@ class JobSpec:
         cold_start: bool = False,
         warm_floor: Sequence[str] = (),
         binary: BinarySpec | None = None,
+        lapsed_instance: str | None = None,
     ) -> None: ...
     @property
     def name(self) -> str: ...
@@ -119,6 +120,8 @@ class JobSpec:
     @property
     def binary(self) -> BinarySpec | None: ...
     @property
+    def lapsed_instance(self) -> str | None: ...
+    @property
     def fingerprint(self) -> str: ...
     def entry_at(self, place: str | None) -> str: ...
     def replace(
@@ -154,6 +157,7 @@ class JobSpec:
         cold_start: bool = ...,
         warm_floor: Sequence[str] = ...,
         binary: BinarySpec | None = ...,
+        lapsed_instance: str | None = ...,
     ) -> JobSpec: ...
 
 class DeclaredReplyMalformed(ValueError):

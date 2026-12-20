@@ -23,7 +23,7 @@ use crate::fingerprint::{self, Materials};
 
 /// The fields in the order the constructor takes them (the order the Hy dataclass had), with whether the field is compared. Only the fingerprint
 /// compares, so the flag is recorded for the `__dataclass_fields__` table, which tools read.
-const FIELDS: [(&str, bool); 30] = [
+const FIELDS: [(&str, bool); 31] = [
     ("name", true),
     ("entry", true),
     ("args", true),
@@ -54,6 +54,7 @@ const FIELDS: [(&str, bool); 30] = [
     ("cold_start", false),
     ("warm_floor", false),
     ("binary", false),
+    ("lapsed_instance", false),
 ];
 
 /// How many leading fields have no default (name, entry, args, revision).
@@ -184,6 +185,9 @@ pub struct JobSpec {
     pub(crate) cold_start: bool,
     pub(crate) warm_floor: Vec<String>,
     pub(crate) binary: Option<BinarySpec>,
+    /// The generation name of the process the coordinator found unresponsive (a Ready-counted process whose readiness lapsed for the readiness's
+    /// `livenessSeconds`): the worker retires that process without waiting for it to end and starts the same spec again. Not in the fingerprint.
+    pub(crate) lapsed_instance: Option<String>,
     /// The fingerprint, computed on the first read.
     pub(crate) fingerprint: OnceLock<String>,
 }
@@ -249,6 +253,7 @@ impl JobSpec {
             self.cold_start.into_bound_py_any(py)?,
             PyTuple::new(py, &self.warm_floor)?.into_any(),
             self.binary.clone().into_bound_py_any(py)?,
+            self.lapsed_instance.clone().into_bound_py_any(py)?,
         ])
     }
 }
@@ -262,7 +267,7 @@ impl JobSpec {
         name, entry, args, revision, once=false, placement=None, handoff=false, ready_instance=None, handover=None, retired_ms=None,
         retired_limit=None, retired_held=Vec::new(), elder_runs=false, detached=false, runtime_env=None, env_key=None, program=None,
         environ=Vec::new(), keep_when_cut_off=false, hold_version=false, versions=None, content=None, peak_mib=None, cpu_share=None,
-        priority=0, task_name=None, memory_mib=None, cold_start=false, warm_floor=Vec::new(), binary=None
+        priority=0, task_name=None, memory_mib=None, cold_start=false, warm_floor=Vec::new(), binary=None, lapsed_instance=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -296,6 +301,7 @@ impl JobSpec {
         cold_start: bool,
         warm_floor: Vec<String>,
         binary: Option<BinarySpec>,
+        lapsed_instance: Option<String>,
     ) -> PyResult<Self> {
         if name.is_empty() || entry.is_empty() || revision.is_empty() {
             return Err(PyValueError::new_err("a job needs name, entry and revision"));
@@ -334,6 +340,7 @@ impl JobSpec {
             cold_start,
             warm_floor,
             binary,
+            lapsed_instance,
             fingerprint: OnceLock::new(),
         })
     }
@@ -461,6 +468,11 @@ impl JobSpec {
     #[getter]
     fn binary(&self) -> Option<BinarySpec> {
         self.binary.clone()
+    }
+    /// The generation name of the process the coordinator found unresponsive (the worker retires it and starts the same spec again), or `None`.
+    #[getter]
+    fn lapsed_instance(&self) -> Option<&str> {
+        self.lapsed_instance.as_deref()
     }
 
     /// The fingerprint `spec-hash`: the first 16 hex digits of the sha256 of the fields that decide what process runs (name, entry, args, revision, once,

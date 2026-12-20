@@ -173,6 +173,9 @@ pub fn spec_json<'py>(spec: &Bound<'py, JobSpec>, handover_state: bool) -> PyRes
     if s.handoff {
         row.set_item("handoff", true)?;
         row.set_item("readyInstance", &s.ready_instance)?;
+        if let Some(lapsed) = &s.lapsed_instance {
+            row.set_item("lapsedInstance", lapsed)?;
+        }
         let (state, by) = handover_parts(py, s)?;
         if handover_state {
             if state != "owned" {
@@ -383,6 +386,7 @@ pub fn declared_job_spec<'py>(
     kwargs.set_item("placement", row("placement")?)?;
     kwargs.set_item("handoff", flag("handoff")?)?;
     kwargs.set_item("ready_instance", row("readyInstance")?)?;
+    kwargs.set_item("lapsed_instance", row("lapsedInstance")?)?;
     kwargs.set_item("runtime_env", runtime_env)?;
     kwargs.set_item("env_key", env_key)?;
     kwargs.set_item("handover", handover_of_row(py, job, &name)?)?;
