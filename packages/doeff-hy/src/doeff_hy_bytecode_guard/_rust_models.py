@@ -350,7 +350,7 @@ class _Atoms:
         return HyReader(bracketed_templates=self.reader.bracketed_templates)
 
     def read(self, text: str, place: tuple[int, int, int, int]) -> Object:
-        """Answer the model ``HyReader`` makes of the atom ``text`` standing at ``place`` in the source, read alone and then moved there."""
+        """Answer the model ``HyReader`` makes of the atom ``text`` standing at ``place`` in the source."""
         self.text.check(text, place)
         atom_reader = self.atom_reader
         atom_reader._set_source(StringIO(text), self.filename)
@@ -374,7 +374,9 @@ def _move_to_place(
     atom_reader: HyReader,
     reader: HyReader,
 ) -> None:
-    """Shift every position of a model read alone (its first line is the atom's first line) to ``place``, and give what carries ``atom_reader`` the read's ``reader``."""
+    """Shift every position of a model read alone (its first line is the atom's first line) to ``place``.
+
+    What carries ``atom_reader`` gets the read's ``reader`` instead."""
     start_line, start_column, _, _ = place
     line_shift = start_line - 1
     column_shift = start_column - 1

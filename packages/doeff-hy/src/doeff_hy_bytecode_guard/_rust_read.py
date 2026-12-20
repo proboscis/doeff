@@ -6,6 +6,7 @@ verified reader and a whole file accepted by the indexer may use the fast path.
 """
 
 import dataclasses
+import functools
 import sys
 from _thread import RLock
 from collections import Counter
@@ -18,24 +19,37 @@ from doeff_hy_bytecode_guard import _tree_rebuild
 _BINDING_NAME = "read_many"
 
 
+_LOCK = RLock()
+
+
+def _locked(method):
+    """Make ``method`` run under the one lock that guards the importer binding and the counts."""
+
+    @functools.wraps(method)
+    def locked(*args, **kwargs):
+        with _LOCK:
+            return method(*args, **kwargs)
+
+    return locked
+
+
 @dataclasses.dataclass
 class _Guard:
-    """The importer binding of this process and the fallbacks counted since, all under one lock."""
+    """The importer binding of this process and the fallbacks counted since."""
 
-    lock: RLock = dataclasses.field(default_factory=RLock)
     counts: Counter[str] = dataclasses.field(default_factory=Counter)
     # A missing key means Hy has not loaded yet. None means explicitly disabled.
     bindings: "dict[str, _Importer | None]" = dataclasses.field(default_factory=dict)
 
+    @_locked
     def snapshot(self) -> dict[str, int]:
-        """Answer the fallback counts by reason, copied under the lock."""
-        with self.lock:
-            return dict(self.counts)
+        """Answer the fallback counts by reason, copied."""
+        return dict(self.counts)
 
+    @_locked
     def count(self, reason: str) -> None:
-        """Add one fallback for ``reason`` under the lock."""
-        with self.lock:
-            self.counts[reason] += 1
+        """Add one fallback for ``reason``."""
+        self.counts[reason] += 1
 
     def owns(self) -> bool:
         """Answer whether this guard's hook is the binding ``hy.importer`` has now."""
@@ -43,23 +57,23 @@ class _Guard:
         current = self.bindings.get(_BINDING_NAME)
         return current is not None and module is not None and vars(module).get(_BINDING_NAME) is current
 
+    @_locked
     def bind(self, importer: ModuleType) -> None:
-        """Replace ``importer.read_many`` with a hook that captures it, unless this guard's hook is already there."""
-        with self.lock:
-            if not self.owns():
-                hook = _Importer(importer.read_many, _native_reading())
-                self.bindings[_BINDING_NAME] = hook
-                importer.read_many = hook
+        """Replace ``importer.read_many`` with a hook that captures it unless this guard's hook is already there."""
+        if not self.owns():
+            hook = _Importer(importer.read_many, _native_reading())
+            self.bindings[_BINDING_NAME] = hook
+            importer.read_many = hook
 
+    @_locked
     def release(self) -> None:
-        """Put back the captured binding when this guard owns it, and stop reinstalling it automatically."""
-        with self.lock:
-            hook = self.bindings.get(_BINDING_NAME)
-            if hook is not None and self.owns():
-                import hy.importer
+        """Put back the captured binding when this guard owns it, then stop automatic reinstalling."""
+        hook = self.bindings.get(_BINDING_NAME)
+        if hook is not None and self.owns():
+            import hy.importer
 
-                hy.importer.read_many = hook.original
-            self.bindings[_BINDING_NAME] = None
+            hy.importer.read_many = hook.original
+        self.bindings[_BINDING_NAME] = None
 
 
 _guard = _Guard()

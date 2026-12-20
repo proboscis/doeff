@@ -218,7 +218,7 @@ impl<'a> Walker<'a> {
         count
     }
 
-    /// Pushes the rows of the one form a mark or an annotation takes, and says whether it was a row.
+    /// Answers whether the one form a mark or an annotation takes was a row.
     ///
     /// A `#_` form there is a spot where Hy reads on to the next form, which the tree does not show.
     fn child(&mut self, form: &Form) -> bool {
@@ -228,18 +228,12 @@ impl<'a> Walker<'a> {
         self.row(form)
     }
 
-    /// Records the spot where a mark or an annotation has no form to take, and answers that no row was pushed.
+    /// Answers that no row was pushed for a mark or an annotation that has no form to take.
+    ///
+    /// The spot is recorded as one where Hy might read differently.
     fn missing_child(&mut self) -> bool {
         self.unsure("a mark or an annotation has no form to take, or a #_ form");
         false
-    }
-
-    /// Pushes the rows of an optional child (the tree leaves it out when the form is missing), and says whether it was a row.
-    fn optional_child(&mut self, form: Option<&Form>) -> bool {
-        match form {
-            Some(form) => self.child(form),
-            None => self.missing_child(),
-        }
     }
 
     /// Checks a `#_` form against what Hy needs and leaves its rows out.
@@ -349,7 +343,7 @@ impl<'a> Walker<'a> {
                 row.text = mark;
                 let at = self.rows.len();
                 self.rows.push(row);
-                let count = usize::from(self.optional_child(inner.as_deref()));
+                let count = usize::from(match inner.as_deref() { Some(form) => self.child(form), None => self.missing_child() });
                 self.rows[at].child_count = count;
             }
             Node::Annotated { annotation, target } => {
@@ -361,7 +355,8 @@ impl<'a> Walker<'a> {
                 row.kind = Kind::Annotate;
                 let at = self.rows.len();
                 self.rows.push(row);
-                let count = usize::from(self.optional_child(annotation.as_deref())) + usize::from(self.optional_child(target.as_deref()));
+                let count = usize::from(match annotation.as_deref() { Some(form) => self.child(form), None => self.missing_child() })
+                    + usize::from(match target.as_deref() { Some(form) => self.child(form), None => self.missing_child() });
                 self.rows[at].child_count = count;
             }
             Node::Tagged { .. } => {
