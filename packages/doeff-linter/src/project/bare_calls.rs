@@ -92,7 +92,7 @@ impl DefkNames {
         DefkNames { names, params }
     }
 
-    /// Also knows the defk `canonical` under the spelling `alias` (a package that re-exports it — `doeff_hy.dump_json` for `doeff_hy._wire.dump_json`).
+    /// Adds the spelling `alias` of the defk `canonical` to this set, or nothing when `canonical` is not in it (a re-exporting package's `doeff_hy.dump_json` for `doeff_hy._wire.dump_json`).
     pub fn alias(&mut self, canonical: &str, alias: &str) {
         if canonical == alias || !self.names.contains(canonical) {
             return;

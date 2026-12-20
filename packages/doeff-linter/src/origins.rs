@@ -23,18 +23,18 @@ use rustpython_parser::{parse, Mode};
 use crate::utils::each_statement;
 
 /// The upper limit on the steps of tracing a re-export.
-pub const MAX_REEXPORT_DEPTH: usize = 8;
+pub(crate) const MAX_REEXPORT_DEPTH: usize = 8;
 
 /// The shapes of files that a Python module is looked up as (`a/b.py` or `a/b/__init__.py`).
-pub const PYTHON_FILES: &[ModuleFile] = &[ModuleFile::Module("py"), ModuleFile::Package("py")];
+pub(crate) const PYTHON_FILES: &[ModuleFile] = &[ModuleFile::Module("py"), ModuleFile::Package("py")];
 
 /// The shapes of files that a Python and Hy module is looked up as (Hy first — the `.pyi` next to a Hy module is a copy of the types, not the definition).
-pub const SOURCE_FILES: &[ModuleFile] =
+pub(crate) const SOURCE_FILES: &[ModuleFile] =
     &[ModuleFile::Module("hy"), ModuleFile::Module("py"), ModuleFile::Package("py"), ModuleFile::Package("hy")];
 
 /// One file shape of a module (with an extension).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModuleFile {
+pub(crate) enum ModuleFile {
     /// `a/b.<ext>`
     Module(&'static str),
     /// `a/b/__init__.<ext>` (a module with no name is the starting point's `__init__.<ext>`)
@@ -43,7 +43,7 @@ pub enum ModuleFile {
 
 /// Name bindings in a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Binding {
+pub(crate) enum Binding {
     /// `import a.b` (the bound name is `a` — dotted is `a`), `import a.b as c` (dotted is `a.b`).
     Module { dotted: String },
     /// The name of `from <module> import <name>` (level = the number of dots of a relative import).
@@ -54,14 +54,14 @@ pub enum Binding {
 
 /// One step beyond a re-export (`from <module> import <name>` — level is the number of dots of a relative import, 0 is absolute).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Hop {
-    pub module: String,
-    pub level: u32,
-    pub name: String,
+pub(crate) struct Hop {
+    pub(crate) module: String,
+    pub(crate) level: u32,
+    pub(crate) name: String,
 }
 
 /// The import bindings of a Python module (all import statements directly under the module and nested inside functions, classes, if, and so on).
-pub fn python_bindings(body: &[Stmt]) -> HashMap<String, Binding> {
+pub(crate) fn python_bindings(body: &[Stmt]) -> HashMap<String, Binding> {
     let mut bindings = HashMap::new();
     each_statement(body, &mut |stmt| match stmt {
         Stmt::Import(import) => {
@@ -106,7 +106,7 @@ fn bind(bindings: &mut HashMap<String, Binding>, name: String, binding: Binding)
 
 /// The table of names loaded lazily by `__getattr__` (name -> module) — only when `def __getattr__` exists directly under the module, among the dict literals directly under it,
 /// reads those whose keys and values are all strings (`_LAZY_EXPORTS = {"LeaseOp": "pkg._shared.model", …}`).
-pub fn lazy_exports(body: &[Stmt]) -> HashMap<String, String> {
+pub(crate) fn lazy_exports(body: &[Stmt]) -> HashMap<String, String> {
     let has_getattr = body.iter().any(|stmt| matches!(stmt, Stmt::FunctionDef(def) if def.name.as_str() == "__getattr__"));
     let mut out = HashMap::new();
     if !has_getattr {
@@ -141,7 +141,7 @@ fn string(expr: &Expr) -> Option<String> {
 
 /// One step beyond the re-export of the name `name` — `from x import name` (including an aliased binding) or a row of the lazily loaded name table. Does not trace a binding of the module itself or
 /// a binding that cannot be decided.
-pub fn reexport_hop(bindings: &HashMap<String, Binding>, lazy: &HashMap<String, String>, name: &str) -> Option<Hop> {
+pub(crate) fn reexport_hop(bindings: &HashMap<String, Binding>, lazy: &HashMap<String, String>, name: &str) -> Option<Hop> {
     match bindings.get(name) {
         Some(Binding::Member { module, level, name }) => Some(Hop { module: module.clone(), level: *level, name: name.clone() }),
         Some(Binding::Module { .. } | Binding::Ambiguous) => None,
@@ -149,12 +149,12 @@ pub fn reexport_hop(bindings: &HashMap<String, Binding>, lazy: &HashMap<String, 
     }
 }
 
-pub fn dotted_parts(dotted: &str) -> impl Iterator<Item = String> + '_ {
+pub(crate) fn dotted_parts(dotted: &str) -> impl Iterator<Item = String> + '_ {
     dotted.split('.').filter(|part| !part.is_empty()).map(str::to_string)
 }
 
 /// Looks up a module's path from the starting dir (tries in the order of `files`).
-pub fn lookup(root: &Path, parts: &[String], files: &[ModuleFile]) -> Option<PathBuf> {
+pub(crate) fn lookup(root: &Path, parts: &[String], files: &[ModuleFile]) -> Option<PathBuf> {
     let base = parts.iter().fold(root.to_path_buf(), |path, part| path.join(part));
     files.iter().find_map(|file| {
         let path = match file {
@@ -168,7 +168,7 @@ pub fn lookup(root: &Path, parts: &[String], files: &[ModuleFile]) -> Option<Pat
 
 /// Among the dirs above the file being read, those that do not have `__init__.py` (dirs that become import starting points — a package dir is not a starting point), and its `src`
 /// (nearest first). Up to `bound` (the repo root), or if absent, up to a dir that has `.git`.
-pub fn import_roots_within(from: &Path, bound: Option<&Path>) -> Vec<PathBuf> {
+pub(crate) fn import_roots_within(from: &Path, bound: Option<&Path>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut dir = from.parent();
     while let Some(current) = dir {
@@ -252,7 +252,7 @@ enum Facts {
 }
 
 /// Resolves a name of an effect and the like (full name `<module>.<name>`) to the canonical name of its definition. Resolved once per name and per file within one judgment.
-pub struct Origins<'a> {
+pub(crate) struct Origins<'a> {
     project_root: PathBuf,
     /// The starting dirs for looking up an absolute module (nearest first).
     roots: Vec<PathBuf>,
@@ -267,7 +267,7 @@ pub struct Origins<'a> {
 
 impl<'a> Origins<'a> {
     /// The resolver that looks up the project root `root`'s modules and the sources of path dependencies outside it.
-    pub fn new(root: &Path, project_hy: &'a HashMap<String, HyFileIndex>) -> Self {
+    pub(crate) fn new(root: &Path, project_hy: &'a HashMap<String, HyFileIndex>) -> Self {
         let mut roots: Vec<PathBuf> = Vec::new();
         let mut push = |dir: PathBuf| {
             let dir = dir.canonicalize().unwrap_or(dir);
@@ -292,7 +292,7 @@ impl<'a> Origins<'a> {
     }
 
     /// Adds a starting dir (for the checks, and for other locations the caller knows).
-    pub fn with_roots(mut self, extra: impl IntoIterator<Item = PathBuf>) -> Self {
+    pub(crate) fn with_roots(mut self, extra: impl IntoIterator<Item = PathBuf>) -> Self {
         for dir in extra {
             if !self.roots.contains(&dir) {
                 self.roots.push(dir);
@@ -302,12 +302,12 @@ impl<'a> Origins<'a> {
     }
 
     /// The canonical name of the definition of the full name `name` (the defining module + name). None when the module's file is not found, or the name's definition is not found and no traceable re-export exists.
-    pub fn origin(&mut self, name: &str) -> Option<String> {
+    pub(crate) fn origin(&mut self, name: &str) -> Option<String> {
         self.origin_from(name, None)
     }
 
     /// The same as `origin` — also looks up the import starting dirs above the file where the name was written (path from the project root) (packages in nested dirs).
-    pub fn origin_from(&mut self, name: &str, written_in: Option<&str>) -> Option<String> {
+    pub(crate) fn origin_from(&mut self, name: &str, written_in: Option<&str>) -> Option<String> {
         let from = written_in.map(|rel| self.project_root.join(rel));
         let key = (from.as_ref().and_then(|f| f.parent().map(Path::to_path_buf)), name.to_string());
         if let Some(hit) = self.names.get(&key) {
@@ -319,7 +319,7 @@ impl<'a> Origins<'a> {
     }
 
     /// The same as `origin_from`, with the file of the defining module (the file the canonical name's definition is read from).
-    pub fn origin_file(&mut self, name: &str, written_in: Option<&str>) -> Option<(String, PathBuf)> {
+    pub(crate) fn origin_file(&mut self, name: &str, written_in: Option<&str>) -> Option<(String, PathBuf)> {
         let canonical = self.origin_from(name, written_in)?;
         let module = canonical.rsplit_once('.')?.0.to_string();
         let from = written_in.map(|rel| self.project_root.join(rel));
@@ -431,7 +431,7 @@ fn derived_dirs(root: &Path) -> Vec<PathBuf> {
 /// elsewhere (the commit hook's HEAD tree under the fact cache) cannot derive them: the relative paths of `[tool.uv.sources]` (`../doeff/packages/…`) do not reach the package's
 /// repo from there, and the copy has no `.venv`. So the hook reads them from the checkout and passes them to that run as `--import-root` (without them a name defined in
 /// a path dependency does not resolve on the HEAD side only, and its hits look new on the tip).
-pub fn dependency_roots(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn dependency_roots(root: &Path) -> Vec<PathBuf> {
     let inside = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut out: Vec<PathBuf> = Vec::new();
     for dir in derived_dirs(root) {

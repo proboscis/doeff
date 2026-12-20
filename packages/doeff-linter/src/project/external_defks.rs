@@ -32,7 +32,7 @@ pub struct ExternalDefks {
 
 /// The names (`module.name`, mangled) a Hy source spells through its imports — the candidates that may be a defk of an imported package.
 /// A name of the file's own module (a bare symbol with no import) is not a candidate.
-pub fn imported_names_in(source: &str, own: &str) -> BTreeSet<String> {
+fn imported_names_in(source: &str, own: &str) -> BTreeSet<String> {
     let bindings = hy_bindings(source, own);
     if bindings.is_empty() {
         return BTreeSet::new();
@@ -67,20 +67,31 @@ fn spelled_through_an_import(symbol: &str, bindings: &BTreeMap<String, String>) 
     symbol.rmatch_indices('.').any(|(at, _)| bindings.contains_key(&symbol[..at]))
 }
 
-/// The candidates of the files (cached per file by contents — the same kind of fact for a whole run and a one-file run).
-pub fn imported_names_over(root: &Path, reach: facts_cache::Reach, files: &[(String, PathBuf)]) -> BTreeSet<String> {
-    let found: Vec<BTreeSet<String>> = facts_cache::per_file_in(reach, root, "imported-names", "", files, |rel, path| {
+/// The candidates of each file (cached per file by contents — the same kind of fact for a whole run and a one-file run), with the file they were spelled in.
+fn candidates_over(root: &Path, reach: facts_cache::Reach, files: &[(String, PathBuf)]) -> Vec<(String, BTreeSet<String>)> {
+    facts_cache::per_file_in(reach, root, "imported-names-by-file", "", files, |rel, path| {
         let source = std::fs::read_to_string(path).ok()?;
-        source.contains("(import").then(|| imported_names_in(&source, &super::affected_tests::module_name(root, rel))).filter(|names| !names.is_empty())
-    });
-    found.into_iter().flatten().collect()
+        let names = source.contains("(import").then(|| imported_names_in(&source, &super::affected_tests::module_name(root, rel)))?;
+        (!names.is_empty()).then(|| (rel.to_string(), names))
+    })
 }
 
-/// The defks among the candidates that live outside `root`. `written_in` is the file a one-file run judges (the import roots above it are tried first — a package in a nested dir);
-/// a whole run passes None. `import_roots` are the extra starting dirs of the architecture declaration (and the commit hook's `--import-root`).
-pub fn resolve(root: &Path, import_roots: &[PathBuf], written_in: Option<&str>, candidates: &BTreeSet<String>) -> ExternalDefks {
+/// The defks outside `root` that the imports of the Hy `files` reach (a whole run, or the few files a one-file run names). `import_roots` are the extra starting dirs of the
+/// architecture declaration (and the commit hook's `--import-root`).
+pub fn over(root: &Path, import_roots: &[PathBuf], reach: facts_cache::Reach, files: &[(String, PathBuf)]) -> ExternalDefks {
+    resolve(root, import_roots, &candidates_over(root, reach, files))
+}
+
+/// The defks outside `root` that the imports of the file `rel` (its `source` as the run holds it) reach.
+pub fn of_source(root: &Path, import_roots: &[PathBuf], rel: &str, source: &str) -> ExternalDefks {
+    let names = imported_names_in(source, &super::affected_tests::module_name(root, rel));
+    resolve(root, import_roots, &[(rel.to_string(), names)])
+}
+
+/// The defks among the candidates of each file that live outside `root` (the import roots above a file are tried first for its candidates — a package in a nested dir).
+fn resolve(root: &Path, import_roots: &[PathBuf], per_file: &[(String, BTreeSet<String>)]) -> ExternalDefks {
     let mut out = ExternalDefks::default();
-    if candidates.is_empty() {
+    if per_file.is_empty() {
         return out;
     }
     let inside = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
@@ -90,9 +101,9 @@ pub fn resolve(root: &Path, import_roots: &[PathBuf], written_in: Option<&str>, 
     // The defks of one defining module, read once (module -> its names; None when its file could not be read).
     let mut read: BTreeMap<String, Option<DefkNames>> = BTreeMap::new();
     let mut unresolved: BTreeSet<String> = BTreeSet::new();
-    for qualified in candidates {
+    for (written_in, qualified) in per_file.iter().flat_map(|(rel, names)| names.iter().map(move |name| (rel.as_str(), name))) {
         let Some((module, _)) = qualified.rsplit_once('.') else { continue };
-        match origins.origin_file(qualified, written_in) {
+        match origins.origin_file(qualified, Some(written_in)) {
             Some((canonical, file)) => {
                 let file = file.canonicalize().unwrap_or(file);
                 if file.starts_with(&inside) {
@@ -174,7 +185,7 @@ mod tests {
     fn resolved(dir: &tempfile::TempDir, source: &str) -> ExternalDefks {
         let root = dir.path().join("app");
         let candidates = imported_names_in(source, "app.m");
-        resolve(&root, &[], None, &candidates)
+        resolve(&root, &[], &[("m.hy".to_string(), candidates)])
     }
 
     #[test]
@@ -205,7 +216,7 @@ mod tests {
         let dir = tree(&[("app/pyproject.toml", "[project]\nname = \"app\"\ndependencies = [\"missing-pkg>=1\"]\n")]);
         let root = dir.path().join("app");
         let candidates = imported_names_in("(import missing-pkg._x [f])\n(import os.path [join])\n(f 1)\n(join 1)\n", "app.m");
-        let found = resolve(&root, &[], None, &candidates);
+        let found = resolve(&root, &[], &[("m.hy".to_string(), candidates)]);
         assert!(found.names.is_empty());
         assert_eq!(found.notes.len(), 1, "{:?}", found.notes);
         assert!(found.notes[0].contains("`missing_pkg`"), "{:?}", found.notes);
@@ -216,7 +227,7 @@ mod tests {
         let dir = tree(&[("app/pyproject.toml", "[project]\nname = \"app\"\ndependencies = []\n"), ("app/app/__init__.py", ""), ("app/app/inner.hy", "(defk f [x] x)\n")]);
         let root = dir.path().join("app");
         let candidates = imported_names_in("(import app.inner [f])\n(f 1)\n", "app.m");
-        let found = resolve(&root, &[], None, &candidates);
+        let found = resolve(&root, &[], &[("m.hy".to_string(), candidates)]);
         assert!(found.names.is_empty());
     }
 

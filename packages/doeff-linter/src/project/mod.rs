@@ -713,8 +713,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                     let failure = crate::timing::timed("failure-types", || failure_types_for(root, enabled, &definitions.tags));
                     let mut defks = crate::timing::timed("defk-names", || defk_names_for(root, enabled));
                     if enabled.contains(&ProjectRule::DefkCalledBare) {
-                        let candidates = crate::timing::timed("imported-names", || external_defks::imported_names_over(root, facts_cache::Reach::Whole, &hy_rel_files(root)));
-                        let external = crate::timing::timed("external-defks", || resolve_external_defks(root, settings, None, &candidates));
+                        let external = crate::timing::timed("external-defks", || external_defks::over(root, &external_import_roots(settings), facts_cache::Reach::Whole, &hy_rel_files(root)));
                         defks.extend(external.names);
                         report.notes.extend(external.notes);
                     }
@@ -939,8 +938,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
                     }
                     let mut defks = crate::timing::timed("defk-names", || bare_calls::defk_names_over(root, enabled, facts_cache::Reach::Named, &named_files));
                     if enabled.contains(&ProjectRule::DefkCalledBare) {
-                        let candidates = external_defks::imported_names_in(source, &affected_tests::module_name(root, &file.rel));
-                        let external = crate::timing::timed("external-defks", || resolve_external_defks(root, settings, Some(&file.rel), &candidates));
+                        let external = crate::timing::timed("external-defks", || external_defks::of_source(root, &external_import_roots(settings), &file.rel, source));
                         defks.extend(external.names);
                         report.notes.extend(external.notes);
                     }
@@ -5602,10 +5600,9 @@ fn defk_names_for(root: &Path, enabled: &BTreeSet<ProjectRule>) -> bare_calls::D
     bare_calls::defk_names_over(root, enabled, facts_cache::Reach::Whole, &hy_rel_files(root))
 }
 
-/// The defks of the packages the candidates (names spelled through imports) reach outside the repo — the import roots come from the architecture declaration (the commit hook's `--import-root` is among them).
-fn resolve_external_defks(root: &Path, settings: &ProjectSettings, written_in: Option<&str>, candidates: &BTreeSet<String>) -> external_defks::ExternalDefks {
-    let import_roots: Vec<PathBuf> = settings.architecture.as_ref().map(|architecture| architecture.import_roots.clone()).unwrap_or_default();
-    external_defks::resolve(root, &import_roots, written_in, candidates)
+/// The extra starting dirs for finding a package outside the repo — from the architecture declaration (the commit hook's `--import-root` is among them).
+fn external_import_roots(settings: &ProjectSettings) -> Vec<PathBuf> {
+    settings.architecture.as_ref().map(|architecture| architecture.import_roots.clone()).unwrap_or_default()
 }
 
 /// The repo's Hy files (path from the root and absolute path — in walk order).
