@@ -35,7 +35,7 @@ queue per subscriber (agora-controllers docs/design/event-waits/README.md 2 (b))
 
 import heapq
 from collections.abc import Hashable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from itertools import count
 from typing import Any
@@ -110,24 +110,28 @@ _STALE_FACTOR = 2
 _STALE_FLOOR = 64
 
 
+@dataclass
 class _Deadlines:
-    """The armed deadlines: the current arming of each tag, and a min-heap of armings by (instant, arming order).
+    """The armed deadlines: the current arming of each tag beside a min-heap of armings ordered by instant and arming order.
 
     A host that arms a deadline per session paid, for a scan over every armed deadline, loop time in proportion
-    to its sessions on every arming and every wait. The heap answers the earliest in O(log n). Re-arming or disarming only changes the tag's current arming: the heap entry it replaces stays
-    behind and is dropped when it reaches the head (its order is not the tag's current one)."""
+    to its sessions on every arming and every wait; the heap answers the earliest in O(log n). Re-arming or
+    disarming only changes the tag's current arming: the heap entry it replaces stays behind and is dropped when it
+    reaches the head (its order is not the tag's current one)."""
 
-    def __init__(self) -> None:
-        self.armed: dict[Hashable, _Arming] = {}
-        self._heap: list[_Entry] = []
+    armed: dict[Hashable, _Arming] = field(default_factory=dict)
+    _heap: list[_Entry] = field(default_factory=list, init=False, repr=False)
 
     def __bool__(self) -> bool:
+        """Answer whether any deadline is armed."""
         return bool(self.armed)
 
     def get(self, tag: Hashable) -> _Arming | None:
+        """Answer the current arming of ``tag``, or None when it is not armed."""
         return self.armed.get(tag)
 
     def arm(self, tag: Hashable, arming: _Arming) -> None:
+        """Make ``arming`` the current arming of ``tag`` and push it on the heap, rebuilding the heap from the armed deadlines once stale entries outnumber them."""
         self.armed[tag] = arming
         heapq.heappush(self._heap, (arming.at, arming.order, tag))
         if len(self._heap) > _STALE_FACTOR * len(self.armed) + _STALE_FLOOR:
@@ -135,18 +139,16 @@ class _Deadlines:
             heapq.heapify(self._heap)
 
     def disarm(self, tag: Hashable) -> _Arming | None:
+        """Remove the current arming of ``tag`` and answer it, or answer None when the tag was not armed."""
         return self.armed.pop(tag, None)
 
-    def clear(self) -> None:
-        self.armed.clear()
-        self._heap.clear()
-
     def _current(self, entry: _Entry) -> _Arming | None:
+        """Answer the arming a heap entry stands for when it is still its tag's current one, else None."""
         arming = self.armed.get(entry[2])
         return arming if arming is not None and arming.order == entry[1] else None
 
     def earliest(self) -> _Arming | None:
-        """The arming the task waits until: the earliest deadline, the earliest arming among the same instant."""
+        """Answer the arming the task waits until (the earliest deadline, the earliest arming among the same instant), dropping stale heap heads on the way, or None when nothing is armed."""
         heap = self._heap
         while heap:
             arming = self._current(heap[0])
@@ -156,8 +158,7 @@ class _Deadlines:
         return None
 
     def take_due(self, reached: datetime) -> tuple[tuple[Hashable, _Arming], ...]:
-        """Take out of the heap the armed deadlines that have come once the clock reached ``reached``, in firing
-        order. They stay armed: the caller removes each as it fires it."""
+        """Take out of the heap the armed deadlines that have come once the clock reached ``reached`` and answer them in firing order, leaving them armed for the caller to remove as it fires each."""
         due: list[tuple[Hashable, _Arming]] = []
         heap = self._heap
         while heap:
@@ -310,10 +311,10 @@ def timer_handler(priority: TaskPriority | int = TaskPriority.NORMAL) -> Program
         # End the task with the body: the deadlines were the body's, and nobody waits for them any more. The
         # handler goes back to its first state, so an arming after the end (a task the body spawned and left
         # running) starts a task of its own.
-        nonlocal task
+        nonlocal task, armed
         handle = task.handle
         task = _TaskState()
-        armed.clear()
+        armed = _Deadlines()
         if handle is None:
             return None
         yield Cancel(handle)
