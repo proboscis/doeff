@@ -318,6 +318,23 @@ impl BaseTree {
     }
 }
 
+/// The paths a change from `base` to the commit `--head` names holds as binary files, by git's own judgment (`None` for the work tree and the index, and when git
+/// fails: no list is not an empty one). One `git diff --numstat`, over the whole diff and not only the gate's paths; a binary file is `-<TAB>-<TAB><path>`. The
+/// attributes are read at the base (`--attr-source`), so a change cannot mark its own source `binary` in the `.gitattributes` it brings and hide it.
+pub(crate) fn binary_changes(repo: &Path, base: &str, source: &ReadSource) -> Option<Vec<String>> {
+    let ReadSource::Commit(head) = source else { return None };
+    let attr_source = format!("--attr-source={}", base);
+    let out = git(repo, &[&attr_source, "diff", "--numstat", "-z", "--no-renames", base, head]).ok()?;
+    let mut paths: Vec<String> = out
+        .split(|b| *b == 0)
+        .filter_map(|entry| entry.strip_prefix(b"-\t-\t"))
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    Some(paths)
+}
+
 /// The index git reads: Err if `GIT_INDEX_FILE` names a file that is not there (git would read it as an empty index, and every path would pass as removed).
 fn index_is_there(repo: &Path) -> Result<(), String> {
     match std::env::var_os("GIT_INDEX_FILE") {
