@@ -148,7 +148,7 @@ struct JsonClassification {
 }
 
 impl JsonClassification {
-    /// The classification that the triggers of the facts give, needing the review also when the verdict is unjudgeable.
+    /// The classification that the triggers of the facts give (an unjudgeable verdict needs the review, fail closed).
     fn of(verdict: &Verdict, facts: &[Fact]) -> JsonClassification {
         let triggers = facts::triggers(facts);
         JsonClassification { srp_review_required: !triggers.is_empty() || matches!(verdict, Verdict::Unjudgeable(_)), triggers }
