@@ -8,7 +8,7 @@
 //!   9856 files, measured), and the gate needs the base's hits of the changed files only.
 //! - `gate --base <rev> --counts <json> --paths <path…>` — run in the tip tree: judges each changed `.hy` file as the editor's one-file run does (the defks it needs are read from the files it imports,
 //!   in the working tree, so a defk the change itself defines — in the same file or in another changed file — is known, and the repo's other files are not walked). The hits the base file had are
-//!   those of its blob at `--base` (`git cat-file`) judged the same way, so a hit is identified by what it says (`DOEFF126::<defining defk>::<called defk>`), not by its line, and counted: a second
+//!   those of its blob at `--base` (`git cat-file`) judged the same way, so a hit is identified by what it calls bare (`BareCallee`: the definition and the called defk), not by its line, and counted: a second
 //!   bare call of the same defk in a file that already had one is new; the same hit moved by an edit, or carried through a rename, is not. A hit whose called defk the change itself made a defk (it was
 //!   defined plainly at the base) is new even though the base blob reads the same, because the base blob is read against the tip's defk names.
 //! - Exit 0 = no new hit (or nothing to judge — said in one line), 1 = a new hit (printed on stdout), 2 = cannot judge (the reason on stderr; never a silent 0).
@@ -19,17 +19,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use doeff_indexer::hy_index::HY_EXTENSIONS;
 use serde::{Deserialize, Serialize};
 
 use crate::commit_hook::{git, git_toplevel};
 use crate::project::rule::ProjectRule;
 use crate::project::settings::ProjectSettings;
-use crate::project::{self, bare_calls, facts_cache, path_dependencies, Finding, ProjectReport, Target};
+use crate::project::{self, bare_calls, facts_cache, path_dependencies, BareCallee, Finding, ProjectReport, Target};
 
 const PREFIX: &str = "doeff-linter defk-calls: ";
 /// Bumped when the shape of the counts file changes (a file of another format is not read).
 const FORMAT: u32 = 2;
-const SUFFIXES: [&str; 3] = [".hy", ".hyk", ".hyp"];
 
 /// What `count` writes: the base the gate may compare against.
 #[derive(Debug, Serialize, Deserialize)]
@@ -44,12 +44,12 @@ struct Counts {
 }
 
 /// How a run ends.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Outcome {
     /// Exit 0. The lines are printed on stdout (nothing to say = empty).
     Passed(Vec<String>),
-    /// Exit 1. The new hits, printed on stdout.
-    Rejected(Vec<String>),
+    /// Exit 1. The new hits, printed on stdout (each with its hint) and counted on stderr.
+    Rejected(Vec<Finding>),
     /// Exit 2. The reason, printed on stderr.
     Unjudgeable(String),
 }
@@ -62,9 +62,9 @@ impl Outcome {
                 lines.iter().for_each(|line| println!("{line}"));
                 0
             }
-            Outcome::Rejected(lines) => {
-                lines.iter().for_each(|line| println!("{line}"));
-                eprintln!("{PREFIX}{} new bare call(s) of a defk — the change is refused", lines.iter().filter(|line| !line.starts_with(' ')).count());
+            Outcome::Rejected(hits) => {
+                hits.iter().for_each(|finding| println!("{}:{}: DOEFF126 {}\n  {}", finding.rel, finding.range.start.line + 1, finding.message, finding.hint));
+                eprintln!("{PREFIX}{} new bare call(s) of a defk — the change is refused", hits.len());
                 1
             }
             Outcome::Unjudgeable(reason) => {
@@ -80,23 +80,23 @@ fn rules() -> BTreeSet<ProjectRule> {
     BTreeSet::from([ProjectRule::DefkCalledBare])
 }
 
-/// The hits of a run (with `DOEFF126::<definition>::<callee>` as their identity), or the reason the run cannot be trusted.
-fn hits_of(report: &ProjectReport, root: &Path) -> Result<Vec<(Finding, String)>, String> {
+/// The hits of a run with what each calls bare (their identity), or the reason the run cannot be trusted (a note, a read error, or a hit that does not say what it calls).
+fn hits_of(report: &ProjectReport, root: &Path) -> Result<Vec<(Finding, BareCallee)>, String> {
     if let Some(note) = report.notes.first() {
         return Err(format!("{note}{}", if report.notes.len() > 1 { format!(" (and {} more notes)", report.notes.len() - 1) } else { String::new() }));
     }
     if let Some(error) = report.errors.first() {
         return Err(format!("the run could not read something under {}: {error}", root.display()));
     }
-    Ok(report
+    report
         .findings
         .iter()
         .filter(|finding| finding.rule == ProjectRule::DefkCalledBare)
-        .map(|finding| {
-            let own = format!("{}::", finding.rel);
-            (finding.clone(), finding.key.strip_prefix(&own).unwrap_or(&finding.key).to_string())
+        .map(|finding| match &finding.bare_callee {
+            Some(callee) => Ok((finding.clone(), callee.clone())),
+            None => Err(format!("the hit {} does not say what it calls bare", finding.key)),
         })
-        .collect())
+        .collect()
 }
 
 fn rev_of(root: &Path, name: &str) -> Result<String, String> {
@@ -173,7 +173,7 @@ fn files_to_judge(root: &Path, paths: &[String]) -> Vec<String> {
     let mut found: Vec<String> = paths
         .iter()
         .map(|path| path.trim_start_matches("./").to_string())
-        .filter(|path| SUFFIXES.iter().any(|suffix| path.ends_with(suffix)) && root.join(path).is_file())
+        .filter(|path| Path::new(path).extension().and_then(|extension| extension.to_str()).is_some_and(|extension| HY_EXTENSIONS.contains(&extension)) && root.join(path).is_file())
         .collect();
     found.sort();
     found.dedup();
@@ -200,22 +200,21 @@ fn blob_at(root: &Path, base: &str, rel: &str) -> Option<String> {
 }
 
 /// One one-file run of `source` as the file `rel` (the defks it needs are read from the working tree).
-fn hits_in(root: &Path, settings: &ProjectSettings, rel: &str, source: &str) -> Result<Vec<(Finding, String)>, String> {
+fn hits_in(root: &Path, settings: &ProjectSettings, rel: &str, source: &str) -> Result<Vec<(Finding, BareCallee)>, String> {
     let report = project::run(root, settings, &rules(), Target::Single { path: root.join(rel), source });
     hits_of(&report, root)
 }
 
-/// The new hits of `tip`: those beyond the base's count of the same key and every one that calls a defk the change made a defk (`fresh`: short names).
-fn new_among(tip: Vec<(Finding, String)>, base: &[String], fresh: &BTreeSet<String>) -> Vec<Finding> {
-    let mut left: BTreeMap<&str, usize> = BTreeMap::new();
-    base.iter().for_each(|key| *left.entry(key.as_str()).or_default() += 1);
+/// The new hits of `tip`: those beyond the base's count of the same callee and every one that calls a defk the change made a defk (`fresh`: names including the module).
+fn new_among<Hit>(tip: Vec<(Hit, BareCallee)>, base: &[BareCallee], fresh: &BTreeSet<String>) -> Vec<Hit> {
+    let mut left: BTreeMap<&BareCallee, usize> = BTreeMap::new();
+    base.iter().for_each(|callee| *left.entry(callee).or_default() += 1);
     tip.into_iter()
-        .filter(|(_, key)| {
-            let callee = key.rsplit("::").next().and_then(|callee| callee.rsplit('.').next()).unwrap_or(key);
-            if fresh.contains(callee) {
+        .filter(|(_, callee)| {
+            if callee.calls_one_of(fresh) {
                 return true;
             }
-            match left.get_mut(key.as_str()) {
+            match left.get_mut(callee) {
                 Some(count) if *count > 0 => {
                     *count -= 1;
                     false
@@ -227,7 +226,7 @@ fn new_among(tip: Vec<(Finding, String)>, base: &[String], fresh: &BTreeSet<Stri
         .collect()
 }
 
-/// The defks the change made: those of the changed files that their base blobs did not have (short names, mangled the way a hit names its callee).
+/// The defks the change made: those of the changed files that their base blobs did not have (names including the module, as a hit's `BareCallee` names its defk).
 fn fresh_defks(root: &Path, files: &[(String, Option<String>)]) -> BTreeSet<String> {
     let mut fresh = BTreeSet::new();
     for (rel, blob) in files {
@@ -235,13 +234,9 @@ fn fresh_defks(root: &Path, files: &[(String, Option<String>)]) -> BTreeSet<Stri
         let module = project::affected_tests::module_name(root, rel);
         let tip = bare_calls::defk_names_in(&source, &module);
         let base = blob.as_deref().map(|blob| bare_calls::defk_names_in(blob, &module)).unwrap_or_default();
-        fresh.extend(tip.not_in(&base).into_iter().filter_map(|name| name.rsplit('.').next().map(str::to_string)));
+        fresh.extend(tip.not_in(&base));
     }
     fresh
-}
-
-fn line_of(finding: &Finding) -> String {
-    format!("{}:{}: DOEFF126 {}", finding.rel, finding.range.start.line + 1, finding.message)
 }
 
 /// `gate`: judges the changed files against the base's hits.
@@ -281,10 +276,10 @@ pub fn gate(root: &Path, settings: &ProjectSettings, base: &str, counts_path: &P
             continue;
         }
         base_judged += usize::from(blob.is_some());
-        let had: Vec<String> = match blob {
+        let had: Vec<BareCallee> = match blob {
             None => Vec::new(),
             Some(blob) => match crate::timing::timed("defk-calls.gate.base", || hits_in(root, settings, file, blob)) {
-                Ok(hits) => hits.into_iter().map(|(_, key)| key).collect(),
+                Ok(hits) => hits.into_iter().map(|(_, callee)| callee).collect(),
                 Err(reason) => return Outcome::Unjudgeable(format!("the base of {file} cannot be judged: {reason}")),
             },
         };
@@ -305,12 +300,7 @@ pub fn gate(root: &Path, settings: &ProjectSettings, base: &str, counts_path: &P
     if new_hits.is_empty() {
         return Outcome::Passed(Vec::new());
     }
-    let mut lines = Vec::new();
-    for finding in &new_hits {
-        lines.push(line_of(finding));
-        lines.push(format!("  {}", finding.hint));
-    }
-    Outcome::Rejected(lines)
+    Outcome::Rejected(new_hits)
 }
 
 #[cfg(test)]
@@ -331,6 +321,27 @@ mod tests {
         let given = keys(&["./a/x.hy", "a/x.hy", "a/y.hyk", "a/z.py", "a/w.md", "a/gone.hy"]);
         assert_eq!(files_to_judge(dir.path(), &given), keys(&["a/x.hy", "a/y.hyk"]));
         assert!(files_to_judge(dir.path(), &[]).is_empty());
+    }
+
+    fn defk(definition: &str, qualified: &str) -> BareCallee {
+        BareCallee::Defk { definition: definition.into(), qualified: qualified.into() }
+    }
+
+    #[test]
+    fn a_hit_is_new_beyond_the_base_count_of_its_callee_or_when_it_calls_a_defk_the_change_made() {
+        let fresh = BTreeSet::from(["app.b.load".to_string()]);
+        let base = [defk("run", "app.a.fetch")];
+        let tip = vec![
+            ("kept", defk("run", "app.a.fetch")),
+            ("second", defk("run", "app.a.fetch")),
+            ("made-a-defk", defk("run", "app.b.load")),
+            ("same-short-name-elsewhere", defk("run", "app.c.load")),
+            ("argument", BareCallee::Argument { definition: "run".into(), param: "load".into() }),
+        ];
+        assert_eq!(new_among(tip, &base, &fresh), vec!["second", "made-a-defk", "same-short-name-elsewhere", "argument"]);
+        let base = [defk("run", "app.c.load"), BareCallee::Argument { definition: "run".into(), param: "load".into() }];
+        let tip = vec![("same-short-name-elsewhere", defk("run", "app.c.load")), ("argument", BareCallee::Argument { definition: "run".into(), param: "load".into() })];
+        assert!(new_among(tip, &base, &fresh).is_empty(), "a hit of the base whose callee only shares the fresh defk's short name is not new");
     }
 
     #[test]

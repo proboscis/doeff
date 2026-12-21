@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use crate::models::Severity;
 use crate::position::Range;
 
-use super::explain::Explanation;
+use super::explain::{Explain, Explanation};
+use super::names::hy_mangle;
 use super::rule::ProjectRule;
 use super::{semantic, signatures};
 
@@ -39,6 +40,38 @@ pub struct Finding {
     pub origin: FindingOrigin,
     /// Probability of the Jev judgment (only for Jev violations).
     pub probability: Option<f64>,
+    /// What a DOEFF126 hit calls bare (None for the other rules): the facts the key's detail spells, kept as data so a reader compares them without parsing the key.
+    pub bare_callee: Option<BareCallee>,
+}
+
+/// What a DOEFF126 hit calls bare: the closed set of its two forms (built from `Explain::BareDefkCall` and `Explain::ParamCalledBare` in one place, `project::finish`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BareCallee {
+    /// A defk called bare in `definition` (mangled); `qualified` is the defk's name including the module, as `DefkNames` holds it.
+    Defk { definition: String, qualified: String },
+    /// An argument `param` (mangled) of `definition` called bare, whose caller passes a defk or fnk.
+    Argument { definition: String, param: String },
+}
+
+impl BareCallee {
+    /// What the explanation material of a DOEFF126 hit calls bare (None for the material of any other rule).
+    pub fn of(explain: &Explain) -> Option<BareCallee> {
+        if let Explain::BareDefkCall { call } = explain {
+            return Some(BareCallee::Defk { definition: call.definition.clone(), qualified: call.qualified.clone() });
+        }
+        if let Explain::ParamCalledBare { call } = explain {
+            return Some(BareCallee::Argument { definition: call.definition.clone(), param: hy_mangle(&call.param) });
+        }
+        None
+    }
+
+    /// Whether the hit calls one of `defks` (names including the module); an argument call names no defk of its own, so it calls none of them.
+    pub fn calls_one_of(&self, defks: &BTreeSet<String>) -> bool {
+        match self {
+            BareCallee::Defk { qualified, .. } => defks.contains(qualified),
+            BareCallee::Argument { .. } => false,
+        }
+    }
 }
 
 /// Standing of a violation: a closed set of the reasons the severity was lowered (so the editor can count "untouched heavy violations").

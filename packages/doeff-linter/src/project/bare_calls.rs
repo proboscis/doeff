@@ -513,6 +513,8 @@ pub struct BareCall {
     pub container: String,
     /// Spelling of the called defk (as written).
     pub callee: String,
+    /// The called defk's name including the module, as `DefkNames` holds it (the spelling resolved through the file's imports).
+    pub qualified: String,
     pub span: ByteSpan,
 }
 
@@ -645,6 +647,11 @@ impl Walker<'_> {
         }
     }
 
+    /// The bare call of `callee` (as written) at `span` in the definition being descended, with the callee resolved through this file's imports.
+    fn bare_call(&self, context: &Context, callee: &str, span: ByteSpan) -> BareCall {
+        BareCall { definition: context.definition.clone(), container: context.container.clone(), callee: callee.to_string(), qualified: self.scope.qualify(callee), span }
+    }
+
     /// Descends into a form. `value` is whether this form's answer is in a position used as a value.
     fn walk(&self, form: &Form, value: bool, context: &Context, out: &mut Vec<BareCall>) {
         self.walk_at(form, value, false, context, out);
@@ -659,7 +666,7 @@ impl Walker<'_> {
                 let text = self.hy.text(form);
                 let name = text.split('.').next().unwrap_or(text);
                 if let Some((callee, span)) = context.bound.get(name) {
-                    out.push(BareCall { definition: context.definition.clone(), container: context.container.clone(), callee: callee.clone(), span: *span });
+                    out.push(self.bare_call(context, callee, *span));
                 }
             }
             // Inside quote / quasiquote (`'(f …)`, `` `(f …) ``) is not evaluated: leave module-level and clear enclosing defk `:post`.
@@ -701,10 +708,10 @@ impl Walker<'_> {
         let is_defk = qualified.as_deref().is_some_and(|q| self.defks.contains(q)) && !head.is_some_and(|h| context.shadowed.contains(h));
         // `(all.get k)` — calling a method of a bound name is also a place that uses that name as an answer.
         if let Some((callee, span)) = head.and_then(|h| h.split_once('.')).and_then(|(name, _)| context.bound.get(name)) {
-            out.push(BareCall { definition: context.definition.clone(), container: context.container.clone(), callee: callee.clone(), span: *span });
+            out.push(self.bare_call(context, callee, *span));
         }
         if let (true, true, Some(callee)) = (is_defk, value || context.module_level, head) {
-            out.push(BareCall { definition: context.definition.clone(), container: context.container.clone(), callee: callee.to_string(), span: span_of(form) });
+            out.push(self.bare_call(context, callee, span_of(form)));
         }
         let doeff = qualified.as_deref().is_some_and(|q| q.starts_with("doeff"));
         // Outside a definition, in a place where the inside takes a Program, a function body, or an argument to a defk call (that defk may take a Program — the call itself was pushed)

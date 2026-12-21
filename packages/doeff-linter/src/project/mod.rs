@@ -117,7 +117,7 @@ pub use paths::{declared_rel, glob_matches, relative_path};
 // The definition of the diagnostic types is in report.rs, and the kinds of DOEFF137 hits are in contract_breach.rs. The names read by outside crates (main.rs, tests) are kept, and modules
 // inside project and editor.rs read the defining modules directly (re-reading through mod.rs makes a dependency cycle — #2121).
 pub use contract_breach::ContractTestBreach;
-pub use report::{Finding, FindingOrigin, ModuleSummary, ProjectReport, Standing};
+pub use report::{BareCallee, Finding, FindingOrigin, ModuleSummary, ProjectReport, Standing};
 use paths::segments_match;
 use spans::innermost_definition;
 use law::LawSpec;
@@ -6717,6 +6717,7 @@ fn finish(drafts: Vec<Draft>, settings: &ProjectSettings, registry: &Registry, f
                 standing: Standing::of(registered, reconciling),
                 registered,
                 explanation: narrator.explain(&draft.explain, law),
+                bare_callee: BareCallee::of(&draft.explain),
             })
         })
         .collect();
