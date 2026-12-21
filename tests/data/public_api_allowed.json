@@ -3287,6 +3287,13 @@
   {
    "package": "doeff-effect-analyzer",
    "module": "doeff_effect_analyzer",
+   "name": "ExactDeclaration",
+   "group": "Allowed — effect value type",
+   "basis": "ADR-DOE-API-001 R2"
+  },
+  {
+   "package": "doeff-effect-analyzer",
+   "module": "doeff_effect_analyzer",
    "name": "FoldCarried",
    "group": "Allowed — effect value type",
    "basis": "ADR-DOE-API-001 R2"
