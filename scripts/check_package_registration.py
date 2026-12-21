@@ -129,11 +129,11 @@ def _relevant(path: str) -> bool:
     return path in (ROOT_PYPROJECT, RUNBOOK) or bool(PACKAGE_PYPROJECT.match(path))
 
 
-def staged_gaps(repo: Path) -> RegistrationGaps | None:
-    """Return the gaps of the staged inputs laid out in a temporary dir, or None when the commit stages none of them."""
+def staged_gaps(repo: Path) -> RegistrationGaps:
+    """Return the gaps of the staged inputs laid out in a temporary dir, empty when the commit stages none of them."""
     staged = _git(repo, "diff", "--cached", "--name-only", "-z").split("\0")
     if not any(_relevant(path) for path in staged if path):
-        return None
+        return RegistrationGaps(contract=(), release=())
     indexed = [p for p in _git(repo, "ls-files", "-z", "--", ROOT_PYPROJECT, RUNBOOK, "packages/*/pyproject.toml").split("\0") if _relevant(p)]
     with tempfile.TemporaryDirectory(prefix="doeff-package-registration-") as tmp:
         subprocess.run(
@@ -157,10 +157,9 @@ def read_outcome() -> Outcome:
     """Return the gaps of the staged snapshot of the current repo, empty when nothing relevant is staged, or UnreadableIndex."""
     try:
         repo = Path(_git(Path.cwd(), "rev-parse", "--show-toplevel").strip())
-        gaps = staged_gaps(repo)
+        return staged_gaps(repo)
     except (StopError, AssertionError, subprocess.CalledProcessError, OSError, tomllib.TOMLDecodeError, KeyError) as exc:
         return UnreadableIndex(reason=str(exc))
-    return RegistrationGaps(contract=(), release=()) if gaps is None else gaps
 
 
 def _gap_lines(gaps: RegistrationGaps) -> list[str]:
