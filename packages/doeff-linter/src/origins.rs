@@ -389,6 +389,7 @@ impl<'a> Origins<'a> {
 
 /// Adds starting dirs after the derived ones (for the checks, for other locations the caller knows); a dir already there is not added twice.
 impl Extend<PathBuf> for Origins<'_> {
+    /// Appends each dir of `extra` to the end of the resolver's starting dirs, skipping one already among them.
     fn extend<I: IntoIterator<Item = PathBuf>>(&mut self, extra: I) {
         for dir in extra {
             if !self.roots.contains(&dir) {
