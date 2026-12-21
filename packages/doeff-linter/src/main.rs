@@ -687,7 +687,7 @@ struct DefkCallsCli {
     command: DefkCallsCommand,
 }
 
-/// The two steps of `defk-calls`: `count` in the base tree, then `gate` in the tip tree.
+/// The two steps of `defk-calls`: `count` in the base tree and `gate` in the tip tree.
 #[derive(clap::Subcommand, Debug)]
 enum DefkCallsCommand {
     /// In the base tree: judge the whole repo once and write the hits (to --out, or stdout). Exit 0 = written, 2 = the base cannot be trusted

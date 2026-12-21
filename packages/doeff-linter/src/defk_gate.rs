@@ -205,7 +205,7 @@ fn hits_in(root: &Path, settings: &ProjectSettings, rel: &str, source: &str) -> 
     hits_of(&report, root)
 }
 
-/// The hits of `tip` that are new: those beyond the base's count of the same key, plus every one that calls a defk the change made a defk (`fresh`: short names).
+/// The new hits of `tip`: those beyond the base's count of the same key and every one that calls a defk the change made a defk (`fresh`: short names).
 fn new_among(tip: Vec<(Finding, String)>, base: &[String], fresh: &BTreeSet<String>) -> Vec<Finding> {
     let mut left: BTreeMap<&str, usize> = BTreeMap::new();
     base.iter().for_each(|key| *left.entry(key.as_str()).or_default() += 1);
