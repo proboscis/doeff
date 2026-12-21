@@ -59,6 +59,7 @@ class RegistrationGaps:
 
     @property
     def empty(self) -> bool:
+        """Return True when neither table is missing a package."""
         return not self.contract and not self.release
 
 
@@ -98,8 +99,10 @@ def workspace_package_names(repo: Path) -> set[str]:
 
 
 def contract_table_prefixes(repo: Path) -> ContractTable:
-    """The rows of the contract table by prefix only -- the full reader (read_contract_table) also requires every listed test file,
-    which a snapshot holding only the tables does not have; that requirement is checked by the daily test."""
+    """Return the contract table rows read by prefix only, without requiring the listed test files that a tables-only snapshot lacks.
+
+    The full reader (read_contract_table) also requires every listed test file; the daily test checks that requirement.
+    """
     config = tomllib.loads((repo / ROOT_PYPROJECT).read_text(encoding="utf-8"))
     raw_rows = config.get("tool", {}).get("doeff", {}).get("contract-tests") or []
     rows = [row for row in raw_rows if isinstance(row, dict) and isinstance(row.get("prefix"), str)]
@@ -118,6 +121,7 @@ def registration_gaps(repo: Path, table: ContractTable | None = None) -> Registr
 
 
 def _git(repo: Path, *args: str) -> str:
+    """Return the stdout of `git -C repo args`, raising CalledProcessError when git fails."""
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
 
 
@@ -126,7 +130,7 @@ def _relevant(path: str) -> bool:
 
 
 def staged_gaps(repo: Path) -> RegistrationGaps | None:
-    """Judge the index: None when the commit stages none of the inputs; otherwise lay the staged inputs in a temporary dir and judge it."""
+    """Return the gaps of the staged inputs laid out in a temporary dir, or None when the commit stages none of them."""
     staged = _git(repo, "diff", "--cached", "--name-only", "-z").split("\0")
     if not any(_relevant(path) for path in staged if path):
         return None
@@ -139,15 +143,8 @@ def staged_gaps(repo: Path) -> RegistrationGaps | None:
         return registration_gaps(Path(tmp))
 
 
-def main() -> int:
-    repo = Path(_git(Path.cwd(), "rev-parse", "--show-toplevel").strip())
-    try:
-        gaps = staged_gaps(repo)
-    except (StopError, AssertionError, subprocess.CalledProcessError, OSError, tomllib.TOMLDecodeError, KeyError) as exc:
-        print(f"package registration: cannot read the staged tables: {exc}", file=sys.stderr)
-        return 2
-    if gaps is None or gaps.empty:
-        return 0
+def report_gaps(gaps: RegistrationGaps) -> int:
+    """Print one line per missing package on stderr and return 1 when any is missing, else 0."""
     for prefix in gaps.contract:
         print(
             f"package registration: {prefix} has no row in [[tool.doeff.contract-tests]] of pyproject.toml"
@@ -160,7 +157,18 @@ def main() -> int:
             " -- add it to the root tag, independent or not published table",
             file=sys.stderr,
         )
-    return 1
+    return 0 if gaps.empty else 1
+
+
+def main() -> int:
+    """Judge the staged snapshot of the current repo and return 0 when registered or irrelevant, 1 when gaps are printed, 2 when the index is unreadable."""
+    try:
+        repo = Path(_git(Path.cwd(), "rev-parse", "--show-toplevel").strip())
+        gaps = staged_gaps(repo)
+    except (StopError, AssertionError, subprocess.CalledProcessError, OSError, tomllib.TOMLDecodeError, KeyError) as exc:
+        print(f"package registration: cannot read the staged tables: {exc}", file=sys.stderr)
+        return 2
+    return 0 if gaps is None else report_gaps(gaps)
 
 
 if __name__ == "__main__":
