@@ -466,7 +466,7 @@ pub(crate) fn path_dependencies(root: &Path, named: &PathDependencyDirs) -> Vec<
         .iter()
         .filter_map(|(package, source)| {
             let path = source.get("path")?.as_str()?;
-            let dir = named.dir_of(package).map_or_else(|| root.join(path), Path::to_path_buf);
+            let dir = named.dir_of(package, path).unwrap_or_else(|| root.join(path));
             Some(PathDependency { package: package.clone(), path: path.to_string(), dir })
         })
         .collect()

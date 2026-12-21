@@ -390,3 +390,26 @@ fn a_path_dep_flag_wins_over_a_path_dependency_dir_that_exists() {
     let rejected = repo.linter(&["defk-calls", "gate", "--base", &repo.base(), "--counts", counts, "--paths", "controllers/user.hy", "--path-dep", &named]);
     assert_eq!(code(&rejected), 1, "the named dir wins over the existing one: {}", describe(&rejected));
 }
+
+/// A monorepo's packages are path dependencies under one dir (`../mono`, `../mono/packages/wire`). Naming the dir of `../mono` stands for the checkout beside the tree, so the package under it is read from
+/// `<dir>/packages/wire` too (the `--path-dep doeff=<dir>` of a merge gate reaches `../doeff/packages/doeff-hy` the same way).
+#[test]
+fn a_path_dep_flag_stands_for_the_checkout_so_the_packages_under_it_are_read_from_it() {
+    const MONO_CONFIG: &str = "[project]\nname = \"app\"\ndependencies = [\"mono\", \"wire\"]\n\n[tool.uv.sources]\nmono = { path = \"../mono\", editable = true }\nwire = { path = \"../mono/packages/wire\", editable = true }\n\n[tool.doeff-linter]\nenable = [\"DOEFF126\"]\n\n[tool.doeff-linter.definitions]\npaths = [\"controllers\"]\n";
+    const BARE: &str = "(import wire._wire [dump-json])\n(defk record-text [value]\n  {:pre [(: value object)] :post [(: % str)]}\n  (dump-json value))\n";
+    const RUN_FIRST: &str = "(import wire._wire [dump-json])\n(defk record-text [value]\n  {:pre [(: value object)] :post [(: % str)]}\n  (<- text (dump-json value))\n  text)\n";
+    let repo = repo_with_config(MONO_CONFIG, &[("controllers/user.hy", RUN_FIRST)]);
+    let mono = repo.side.path().join("mono-checkout");
+    write(&mono, "packages/wire/src/wire/__init__.py", "");
+    write(&mono, "packages/wire/src/wire/_wire.hy", "(defk dump-json [value]\n  {:pre [(: value object)] :post [(: % str)]}\n  \"x\")\n");
+    let named = format!("mono={}", mono.display());
+    let counts = repo.counts();
+    let counts = counts.to_str().unwrap();
+    assert_eq!(code(&repo.count()), 2, "without the flag the packages are missing");
+    let counted = repo.linter(&["defk-calls", "count", "--out", counts, "--path-dep", &named]);
+    assert_eq!(code(&counted), 0, "{}", describe(&counted));
+    write(repo.root(), "controllers/user.hy", BARE);
+    let rejected = repo.linter(&["defk-calls", "gate", "--base", &repo.base(), "--counts", counts, "--paths", "controllers/user.hy", "--path-dep", &named]);
+    assert_eq!(code(&rejected), 1, "the defk of the package under the named dir is found: {}", describe(&rejected));
+    assert!(stdout(&rejected).contains("dump-json"), "{}", describe(&rejected));
+}

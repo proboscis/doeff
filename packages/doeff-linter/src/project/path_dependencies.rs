@@ -14,7 +14,7 @@ use crate::path_dep_flag::PathDependencyDirs;
 
 /// Returns the dirs `specs` (`--path-dep NAME=DIR`) name for the path dependencies of `root`'s `[tool.uv.sources]` (read by `origins::path_dependencies`), or the reason a spec cannot be used.
 pub fn named_dirs(root: &Path, cwd: &Path, specs: &[String]) -> Result<PathDependencyDirs, String> {
-    let declared: Vec<String> = sources(root, &PathDependencyDirs::default()).into_iter().map(|dependency| dependency.package).collect();
+    let declared: Vec<(String, String)> = sources(root, &PathDependencyDirs::default()).into_iter().map(|dependency| (dependency.package, dependency.path)).collect();
     PathDependencyDirs::parse(&declared, cwd, specs)
 }
 
