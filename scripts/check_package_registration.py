@@ -143,32 +143,55 @@ def staged_gaps(repo: Path) -> RegistrationGaps | None:
         return registration_gaps(Path(tmp))
 
 
-def report_gaps(gaps: RegistrationGaps) -> int:
-    """Print one line per missing package on stderr and return 1 when any is missing, else 0."""
-    for prefix in gaps.contract:
-        print(
-            f"package registration: {prefix} has no row in [[tool.doeff.contract-tests]] of pyproject.toml"
-            " -- add a contract set, or a prefix and reason row saying why none is needed",
-            file=sys.stderr,
-        )
-    for name in gaps.release:
-        print(
-            f"package registration: {name} is not classified in {RUNBOOK}"
-            " -- add it to the root tag, independent or not published table",
-            file=sys.stderr,
-        )
-    return 0 if gaps.empty else 1
+@dataclass(frozen=True)
+class UnreadableIndex:
+    """The staged tables could not be read, with the reason."""
+
+    reason: str
 
 
-def main() -> int:
-    """Judge the staged snapshot of the current repo and return 0 when registered or irrelevant, 1 when gaps are printed, 2 when the index is unreadable."""
+Outcome = RegistrationGaps | UnreadableIndex
+
+
+def read_outcome() -> Outcome:
+    """Return the gaps of the staged snapshot of the current repo, empty when nothing relevant is staged, or UnreadableIndex."""
     try:
         repo = Path(_git(Path.cwd(), "rev-parse", "--show-toplevel").strip())
         gaps = staged_gaps(repo)
     except (StopError, AssertionError, subprocess.CalledProcessError, OSError, tomllib.TOMLDecodeError, KeyError) as exc:
-        print(f"package registration: cannot read the staged tables: {exc}", file=sys.stderr)
-        return 2
-    return 0 if gaps is None else report_gaps(gaps)
+        return UnreadableIndex(reason=str(exc))
+    return RegistrationGaps(contract=(), release=()) if gaps is None else gaps
+
+
+def _gap_lines(gaps: RegistrationGaps) -> list[str]:
+    """Return one message line per package missing from a table."""
+    contract = [
+        f"package registration: {prefix} has no row in [[tool.doeff.contract-tests]] of pyproject.toml"
+        " -- add a contract set, or a prefix and reason row saying why none is needed"
+        for prefix in gaps.contract
+    ]
+    release = [
+        f"package registration: {name} is not classified in {RUNBOOK} -- add it to the root tag, independent or not published table"
+        for name in gaps.release
+    ]
+    return contract + release
+
+
+def report(outcome: Outcome) -> int:
+    """Print the outcome on stderr when it is not clean, returning 0 for no gaps, 1 for gaps, 2 for an unreadable index."""
+    match outcome:
+        case UnreadableIndex(reason=reason):
+            print(f"package registration: cannot read the staged tables: {reason}", file=sys.stderr)
+            return 2
+        case RegistrationGaps() as gaps:
+            for line in _gap_lines(gaps):
+                print(line, file=sys.stderr)
+            return 0 if gaps.empty else 1
+
+
+def main() -> int:
+    """Return the exit status for the staged snapshot of the current repo."""
+    return report(read_outcome())
 
 
 if __name__ == "__main__":
