@@ -58,7 +58,6 @@ pub fn findings(notices: &[ConfigNotice], root: &Path) -> Vec<Finding> {
                 },
                 origin: FindingOrigin::Linter,
                 probability: None,
-                bare_callee: None,
             }
         })
         .collect()

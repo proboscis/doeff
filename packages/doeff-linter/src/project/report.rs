@@ -40,8 +40,13 @@ pub struct Finding {
     pub origin: FindingOrigin,
     /// Probability of the Jev judgment (only for Jev violations).
     pub probability: Option<f64>,
-    /// What a DOEFF126 hit calls bare (None for the other rules): the facts the key's detail spells, kept as data so a reader compares them without parsing the key.
-    pub bare_callee: Option<BareCallee>,
+}
+
+/// One DOEFF126 hit paired with what it calls bare (returned by `project::bare_call_hits`, so a reader compares hits without parsing the key).
+#[derive(Debug, Clone)]
+pub struct BareCallHit {
+    pub finding: Finding,
+    pub callee: BareCallee,
 }
 
 /// What a DOEFF126 hit calls bare: the closed set of its two forms (built from `Explain::BareDefkCall` and `Explain::ParamCalledBare` in one place, `project::finish`).
@@ -55,7 +60,7 @@ pub enum BareCallee {
 
 impl BareCallee {
     /// What the explanation material of a DOEFF126 hit calls bare (None for the material of any other rule).
-    pub fn of(explain: &Explain) -> Option<BareCallee> {
+    pub(crate) fn of(explain: &Explain) -> Option<BareCallee> {
         if let Explain::BareDefkCall { call } = explain {
             return Some(BareCallee::Defk { definition: call.definition.clone(), qualified: call.qualified.clone() });
         }

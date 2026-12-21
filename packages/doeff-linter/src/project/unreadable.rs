@@ -63,7 +63,6 @@ pub fn finding(rel: &str, path: &Path, source: &str) -> Option<Finding> {
         },
         origin: FindingOrigin::Linter,
         probability: None,
-        bare_callee: None,
     })
 }
 

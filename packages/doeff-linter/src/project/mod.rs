@@ -117,7 +117,7 @@ pub use paths::{declared_rel, glob_matches, relative_path};
 // The definition of the diagnostic types is in report.rs, and the kinds of DOEFF137 hits are in contract_breach.rs. The names read by outside crates (main.rs, tests) are kept, and modules
 // inside project and editor.rs read the defining modules directly (re-reading through mod.rs makes a dependency cycle — #2121).
 pub use contract_breach::ContractTestBreach;
-pub use report::{BareCallee, Finding, FindingOrigin, ModuleSummary, ProjectReport, Standing};
+pub use report::{BareCallHit, BareCallee, Finding, FindingOrigin, ModuleSummary, ProjectReport, Standing};
 use paths::segments_match;
 use spans::innermost_definition;
 use law::LawSpec;
@@ -198,6 +198,23 @@ pub fn run(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<ProjectRu
 
 /// Runs the layer rules (how to treat the semantic rules can be chosen — the default `run` only reads the cache).
 pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<ProjectRule>, target: Target, semantic_mode: &semantic::SemanticMode) -> ProjectReport {
+    run_pairing(root, settings, enabled, target, semantic_mode).0
+}
+
+/// The report of a one-file run of DOEFF126 alone on `source` as the file `path`, with each of its hits paired with what it calls bare.
+pub fn bare_call_hits(root: &Path, settings: &ProjectSettings, path: PathBuf, source: &str) -> (ProjectReport, Vec<BareCallHit>) {
+    let enabled = BTreeSet::from([ProjectRule::DefkCalledBare]);
+    run_pairing(root, settings, &enabled, Target::Single { path, source }, &semantic::SemanticMode::CacheOnly)
+}
+
+/// The report of a run of the layer rules with its DOEFF126 hits paired with what each calls bare (the one body behind `run_with` and `bare_call_hits`).
+fn run_pairing(
+    root: &Path,
+    settings: &ProjectSettings,
+    enabled: &BTreeSet<ProjectRule>,
+    target: Target,
+    semantic_mode: &semantic::SemanticMode,
+) -> (ProjectReport, Vec<BareCallHit>) {
     crate::timing::mark("run-with-start");
     let semantic_files: Vec<(LayerFile, Option<String>)>;
     let plain_files: Vec<(SourceFile, Option<String>)>;
@@ -1099,7 +1116,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
     drafts.retain(|draft| !lent.contains(&draft.rule));
     crate::timing::mark("before-labels");
     let labels = crate::timing::timed("labels", || judged_labels(root, settings, &mut report.errors));
-    let (findings, dropped) = crate::timing::timed("finish", || finish(drafts, settings, &registry, &labels.false_positives));
+    let (findings, dropped, bare_call_hits) = crate::timing::timed("finish", || finish(drafts, settings, &registry, &labels.false_positives));
     report.findings = findings;
     if let Some(summary) = report.semantic.as_mut() {
         summary.false_positives = dropped;
@@ -1109,7 +1126,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
     report.findings.extend(crate::timing::timed("unreadable-findings", || unreadable_findings(root, settings, &target)));
     report.judged = judged_rules;
     report.judged.insert(ProjectRule::UnreadableFile);
-    report
+    (report, bare_call_hits)
 }
 
 /// The groups for the enabled rules (if DOEFF150 is disabled, the word groups are empty; if DOEFF151 is disabled, the call groups are empty).
@@ -6665,12 +6682,11 @@ fn labeled_summary(settings: &ProjectSettings, labels: &JudgedLabels, probes: &[
     summary
 }
 
-/// Turns drafts into violations by applying law, key, registry and reconciling (in path and position order). Those hit by a semantic rule whose key is in the false-positive list are not emitted
-/// (the returned count = the number removed).
-fn finish(drafts: Vec<Draft>, settings: &ProjectSettings, registry: &Registry, false_positives: &BTreeMap<String, String>) -> (Vec<Finding>, usize) {
+/// The violations of the drafts (law, key, registry and reconciling applied, in path and position order), the count of those a semantic rule's false-positive list removed, and the DOEFF126 ones paired with what each calls bare.
+fn finish(drafts: Vec<Draft>, settings: &ProjectSettings, registry: &Registry, false_positives: &BTreeMap<String, String>) -> (Vec<Finding>, usize, Vec<BareCallHit>) {
     let narrator = Narrator { layers: settings.layers.as_ref(), raw: settings.raw.as_ref() };
     let mut dropped = 0;
-    let mut findings: Vec<Finding> = drafts
+    let mut paired: Vec<(Finding, Option<BareCallee>)> = drafts
         .into_iter()
         .filter_map(|draft| {
             let law = settings.law_for(draft.rule, draft.layer);
@@ -6700,7 +6716,8 @@ fn finish(drafts: Vec<Draft>, settings: &ProjectSettings, registry: &Registry, f
                 Explain::MixedConcerns { probability, .. } => Some(*probability),
                 _ => None,
             };
-            Some(Finding {
+            let callee = BareCallee::of(&draft.explain);
+            let finding = Finding {
                 origin: if probability.is_some() { FindingOrigin::Jev } else { FindingOrigin::Linter },
                 probability,
                 rule: draft.rule,
@@ -6717,12 +6734,13 @@ fn finish(drafts: Vec<Draft>, settings: &ProjectSettings, registry: &Registry, f
                 standing: Standing::of(registered, reconciling),
                 registered,
                 explanation: narrator.explain(&draft.explain, law),
-                bare_callee: BareCallee::of(&draft.explain),
-            })
+            };
+            Some((finding, callee))
         })
         .collect();
-    findings.sort_by(|a, b| (&a.rel, a.range.start, a.rule).cmp(&(&b.rel, b.range.start, b.rule)));
-    (findings, dropped)
+    paired.sort_by(|(a, _), (b, _)| (&a.rel, a.range.start, a.rule).cmp(&(&b.rel, b.range.start, b.rule)));
+    let hits = paired.iter().filter_map(|(finding, callee)| callee.clone().map(|callee| BareCallHit { finding: finding.clone(), callee })).collect();
+    (paired.into_iter().map(|(finding, _)| finding).collect(), dropped, hits)
 }
 
 /// The set of rules to judge (from the list of IDs with `enable` and `disable` expanded. None means all).

@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::commit_hook::{git, git_toplevel};
 use crate::project::rule::ProjectRule;
 use crate::project::settings::ProjectSettings;
-use crate::project::{self, bare_calls, facts_cache, path_dependencies, BareCallee, Finding, ProjectReport, Target};
+use crate::project::{self, bare_calls, facts_cache, path_dependencies, BareCallHit, BareCallee, Finding, ProjectReport};
 
 const PREFIX: &str = "doeff-linter defk-calls: ";
 /// Bumped when the shape of the counts file changes (a file of another format is not read).
@@ -48,23 +48,27 @@ struct Counts {
 pub enum Outcome {
     /// Exit 0. The lines are printed on stdout (nothing to say = empty).
     Passed(Vec<String>),
-    /// Exit 1. The new hits, printed on stdout (each with its hint) and counted on stderr.
-    Rejected(Vec<Finding>),
+    /// Exit 0 when `new` is empty, else 1. `reads` (what the gate read) is printed on stderr, each new hit with its hint on stdout and their count on stderr.
+    Judged { reads: String, new: Vec<Finding> },
     /// Exit 2. The reason, printed on stderr.
     Unjudgeable(String),
 }
 
 impl Outcome {
-    /// Exit code of the outcome (0 passed, 1 rejected, 2 cannot judge), with its lines printed on stdout or its reason on stderr.
+    /// Exit code of the outcome (0 passed or judged with no new hit, 1 new hits, 2 cannot judge) with its lines and new hits printed on stdout and its reads, hit count and reason on stderr.
     pub fn finish(self) -> u8 {
         match self {
             Outcome::Passed(lines) => {
                 lines.iter().for_each(|line| println!("{line}"));
                 0
             }
-            Outcome::Rejected(hits) => {
-                hits.iter().for_each(|finding| println!("{}:{}: DOEFF126 {}\n  {}", finding.rel, finding.range.start.line + 1, finding.message, finding.hint));
-                eprintln!("{PREFIX}{} new bare call(s) of a defk — the change is refused", hits.len());
+            Outcome::Judged { reads, new } => {
+                eprintln!("{PREFIX}{reads}");
+                if new.is_empty() {
+                    return 0;
+                }
+                new.iter().for_each(|finding| println!("{}:{}: DOEFF126 {}\n  {}", finding.rel, finding.range.start.line + 1, finding.message, finding.hint));
+                eprintln!("{PREFIX}{} new bare call(s) of a defk — the change is refused", new.len());
                 1
             }
             Outcome::Unjudgeable(reason) => {
@@ -80,23 +84,15 @@ fn rules() -> BTreeSet<ProjectRule> {
     BTreeSet::from([ProjectRule::DefkCalledBare])
 }
 
-/// The hits of a run with what each calls bare (their identity), or the reason the run cannot be trusted (a note, a read error, or a hit that does not say what it calls).
-fn hits_of(report: &ProjectReport, root: &Path) -> Result<Vec<(Finding, BareCallee)>, String> {
+/// Ok when the run has no note and no read error, else the reason the run cannot be trusted.
+fn trusted(report: &ProjectReport, root: &Path) -> Result<(), String> {
     if let Some(note) = report.notes.first() {
         return Err(format!("{note}{}", if report.notes.len() > 1 { format!(" (and {} more notes)", report.notes.len() - 1) } else { String::new() }));
     }
     if let Some(error) = report.errors.first() {
         return Err(format!("the run could not read something under {}: {error}", root.display()));
     }
-    report
-        .findings
-        .iter()
-        .filter(|finding| finding.rule == ProjectRule::DefkCalledBare)
-        .map(|finding| match &finding.bare_callee {
-            Some(callee) => Ok((finding.clone(), callee.clone())),
-            None => Err(format!("the hit {} does not say what it calls bare", finding.key)),
-        })
-        .collect()
+    Ok(())
 }
 
 fn rev_of(root: &Path, name: &str) -> Result<String, String> {
@@ -199,10 +195,10 @@ fn blob_at(root: &Path, base: &str, rel: &str) -> Option<String> {
     git(root, &["cat-file", "blob", &format!("{base}:{rel}")]).ok().map(|out| String::from_utf8_lossy(&out).into_owned())
 }
 
-/// One one-file run of `source` as the file `rel` (the defks it needs are read from the working tree).
-fn hits_in(root: &Path, settings: &ProjectSettings, rel: &str, source: &str) -> Result<Vec<(Finding, BareCallee)>, String> {
-    let report = project::run(root, settings, &rules(), Target::Single { path: root.join(rel), source });
-    hits_of(&report, root)
+/// The DOEFF126 hits of one one-file run of `source` as the file `rel` (the defks it needs are read from the working tree), or the reason the run cannot be trusted.
+fn hits_in(root: &Path, settings: &ProjectSettings, rel: &str, source: &str) -> Result<Vec<BareCallHit>, String> {
+    let (report, hits) = project::bare_call_hits(root, settings, root.join(rel), source);
+    trusted(&report, root).map(|()| hits)
 }
 
 /// The new hits of `tip`: those beyond the base's count of the same callee and every one that calls a defk the change made a defk (`fresh`: names including the module).
@@ -239,7 +235,7 @@ fn fresh_defks(root: &Path, files: &[(String, Option<String>)]) -> BTreeSet<Stri
     fresh
 }
 
-/// `gate`: judges the changed files against the base's hits.
+/// `gate`: the outcome of judging the changed files against the base's hits (what it read and the new hits, or why it cannot judge).
 pub fn gate(root: &Path, settings: &ProjectSettings, base: &str, counts_path: &Path, paths: &[String]) -> Outcome {
     if let Err(reason) = tree_rev(root) {
         return Outcome::Unjudgeable(reason);
@@ -279,15 +275,15 @@ pub fn gate(root: &Path, settings: &ProjectSettings, base: &str, counts_path: &P
         let had: Vec<BareCallee> = match blob {
             None => Vec::new(),
             Some(blob) => match crate::timing::timed("defk-calls.gate.base", || hits_in(root, settings, file, blob)) {
-                Ok(hits) => hits.into_iter().map(|(_, callee)| callee).collect(),
+                Ok(hits) => hits.into_iter().map(|hit| hit.callee).collect(),
                 Err(reason) => return Outcome::Unjudgeable(format!("the base of {file} cannot be judged: {reason}")),
             },
         };
         base_hit_files += usize::from(!had.is_empty());
-        new_hits.extend(new_among(tip, &had, &fresh));
+        new_hits.extend(new_among(tip.into_iter().map(|hit| (hit.finding, hit.callee)).collect(), &had, &fresh));
     }
-    eprintln!(
-        "{PREFIX}gate reads — paths={} judged={} base_blobs={} base_judged={} base_hit_files={} fresh_defks={} base_defks={} renamed={} whole_walk=no",
+    let reads = format!(
+        "gate reads — paths={} judged={} base_blobs={} base_judged={} base_hit_files={} fresh_defks={} base_defks={} renamed={} whole_walk=no",
         paths.len(),
         files.len(),
         blobs.iter().filter(|(_, blob)| blob.is_some()).count(),
@@ -297,10 +293,7 @@ pub fn gate(root: &Path, settings: &ProjectSettings, base: &str, counts_path: &P
         counts.defks,
         renamed.len()
     );
-    if new_hits.is_empty() {
-        return Outcome::Passed(Vec::new());
-    }
-    Outcome::Rejected(new_hits)
+    Outcome::Judged { reads, new: new_hits }
 }
 
 #[cfg(test)]
