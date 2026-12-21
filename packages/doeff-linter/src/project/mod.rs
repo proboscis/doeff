@@ -26,6 +26,7 @@ pub mod module_probe;
 pub mod named_modules;
 pub mod names;
 pub mod param_calls;
+pub mod spell_index;
 pub mod spelled_callers;
 pub mod spelled_failures;
 pub mod spelling;
@@ -199,13 +200,20 @@ pub fn run(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<ProjectRu
 
 /// Runs the layer rules (how to treat the semantic rules can be chosen — the default `run` only reads the cache).
 pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<ProjectRule>, target: Target, semantic_mode: &semantic::SemanticMode) -> ProjectReport {
-    run_pairing(root, settings, enabled, target, semantic_mode, &PathDependencyDirs::default()).0
+    run_pairing(root, settings, enabled, target, semantic_mode, &PathDependencyDirs::default(), spelled_callers::CallerSource::Repo).0
 }
 
 /// The report of a one-file run of DOEFF126 alone on `source` as the file `path`, with each of its hits paired with what it calls bare.
-pub(crate) fn bare_call_hits(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs, path: PathBuf, source: &str) -> (ProjectReport, Vec<BareCallHit>) {
+pub(crate) fn bare_call_hits(
+    root: &Path,
+    settings: &ProjectSettings,
+    named: &PathDependencyDirs,
+    callers: spelled_callers::BaseCallers<'_>,
+    path: PathBuf,
+    source: &str,
+) -> (ProjectReport, Vec<BareCallHit>) {
     let enabled = BTreeSet::from([ProjectRule::DefkCalledBare]);
-    run_pairing(root, settings, &enabled, Target::Single { path, source }, &semantic::SemanticMode::CacheOnly, named)
+    run_pairing(root, settings, &enabled, Target::Single { path, source }, &semantic::SemanticMode::CacheOnly, named, spelled_callers::CallerSource::Base(callers))
 }
 
 /// One DOEFF126 hit paired with what it calls bare (returned by `bare_call_hits`, so a reader compares hits without parsing the key).
@@ -248,6 +256,7 @@ fn run_pairing(
     target: Target,
     semantic_mode: &semantic::SemanticMode,
     named: &PathDependencyDirs,
+    callers: spelled_callers::CallerSource<'_>,
 ) -> (ProjectReport, Vec<BareCallHit>) {
     crate::timing::mark("run-with-start");
     let semantic_files: Vec<(LayerFile, Option<String>)>;
@@ -260,11 +269,11 @@ fn run_pairing(
     let program_params = match &target {
         Target::Single { path, source } if enabled.contains(&ProjectRule::DefkCalledBare) && target.judges(ProjectRule::DefkCalledBare) => {
             match bare_call_population_rel(root, settings, enabled, path) {
-                Some(rel) => spelled_callers::SpelledCallers::started(root, enabled, &rel, source),
-                None => spelled_callers::SpelledCallers::new(root, enabled),
+                Some(rel) => spelled_callers::SpelledCallers::started(root, enabled, &rel, source, callers),
+                None => spelled_callers::SpelledCallers::new(root, enabled, callers),
             }
         }
-        _ => spelled_callers::SpelledCallers::new(root, enabled),
+        _ => spelled_callers::SpelledCallers::new(root, enabled, callers),
     };
     crate::timing::mark("before-registry");
     let mut registry = crate::timing::timed("registry", || Registry::load(root, &settings.registry.dirs, &settings.registry.files));

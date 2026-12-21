@@ -5,7 +5,8 @@
 //!
 //! - `count [--out <json>]` — run in the base tree: checks that the base can be trusted (the tree is at a commit, no path dependency is missing) and writes the commit and the linter build, and warms
 //!   the fact cache of the defk names the gate reads. It does not judge the whole repo: that costs a parse of every Hy file (about 20-40 wall seconds and 60-230 CPU seconds in agora-controllers'
-//!   9856 files, measured), and the gate needs the base's hits of the changed files only.
+//!   9856 files, measured), and the gate needs the base's hits of the changed files only. It does keep, for each name the base tree defines, the files that spell it (`SpellIndex`): the gate finds the
+//!   callers of a changed definition from it and from the files the change touched, so it reads no other file of the repo and needs no cache — cold or warm it costs the same.
 //! - `gate --base <rev> --counts <json> --paths <path…>` — run in the tip tree: judges each changed `.hy` file as the editor's one-file run does (the defks it needs are read from the files it imports,
 //!   in the working tree, so a defk the change itself defines — in the same file or in another changed file — is known, and the repo's other files are not walked). The hits the base file had are
 //!   those of its blob at `--base` (`git cat-file`) judged the same way, so a hit is identified by what it calls bare (`BareCallee`: the definition and the called defk), not by its line, and counted: a second
@@ -26,11 +27,13 @@ use crate::commit_hook::{git, git_toplevel};
 use crate::project::rule::ProjectRule;
 use crate::path_dep_flag::PathDependencyDirs;
 use crate::project::settings::ProjectSettings;
+use crate::project::spell_index::SpellIndex;
+use crate::project::spelled_callers::BaseCallers;
 use crate::project::{self, bare_calls, facts_cache, path_dependencies, BareCallHit, BareCallee, Finding, ProjectReport};
 
 const PREFIX: &str = "doeff-linter defk-calls: ";
 /// Bumped when the shape of the counts file changes (a file of another format is not read).
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 /// What `count` writes: the base the gate may compare against.
 #[derive(Debug, Serialize, Deserialize)]
@@ -42,6 +45,8 @@ struct Counts {
     linter: String,
     /// How many defks the base tree's Hy files define (the names the gate reads from the fact cache `count` warmed).
     defks: usize,
+    /// Which of the base tree's Hy files spell each name the tree defines: the gate finds the callers of a changed definition from it instead of reading the repo.
+    callers: SpellIndex,
 }
 
 /// How a run ends.
@@ -118,7 +123,8 @@ fn counts_of(root: &Path, named: &PathDependencyDirs) -> Result<Counts, String> 
     }
     let files: Vec<(String, std::path::PathBuf)> = project::hy_files::collect(root).into_iter().filter_map(|path| project::relative_path(root, &path).map(|rel| (rel, path))).collect();
     let defks = crate::timing::timed("defk-calls.count", || bare_calls::defk_names_over(root, &rules(), facts_cache::Reach::Whole, &files)).len();
-    Ok(Counts { format: FORMAT, rev, linter: crate::INPUT_KEY.to_string(), defks })
+    let callers = crate::timing::timed("defk-calls.count.callers", || SpellIndex::build(root, &files));
+    Ok(Counts { format: FORMAT, rev, linter: crate::INPUT_KEY.to_string(), defks, callers })
 }
 
 /// The base tree's counts as one JSON line on stdout (it also warms the fact cache of the defk names the gate reads).
@@ -191,14 +197,22 @@ fn renamed_from(root: &Path, base: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// The Hy files (paths from the root) that differ between the base and the tree: changed, added, deleted (each side of a rename) and untracked ones — the files whose text the base's index does not describe.
+fn changed_since(root: &Path, base: &str) -> Result<BTreeSet<String>, String> {
+    let lines = |args: &[&str]| git(root, args).map(|out| String::from_utf8_lossy(&out).lines().map(str::to_string).collect::<Vec<_>>()).map_err(|reason| format!("cannot list the files that differ from {base}: {reason}"));
+    let differing = lines(&["diff", "--name-only", "--no-renames", base, "--"])?;
+    let untracked = lines(&["ls-files", "--others", "--exclude-standard"])?;
+    Ok(differing.into_iter().chain(untracked).filter(|rel| project::hy_files::walks_to(&project::hy_files::HY_WALK, rel)).collect())
+}
+
 /// The file's contents at the base (None when the base has no such file).
 fn blob_at(root: &Path, base: &str, rel: &str) -> Option<String> {
     git(root, &["cat-file", "blob", &format!("{base}:{rel}")]).ok().map(|out| String::from_utf8_lossy(&out).into_owned())
 }
 
 /// The DOEFF126 hits of one one-file run of `source` as the file `rel` (the defks it needs are read from the working tree), or the reason the run cannot be trusted.
-fn hits_in(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs, rel: &str, source: &str) -> Result<Vec<BareCallHit>, String> {
-    let (report, hits) = project::bare_call_hits(root, settings, named, root.join(rel), source);
+fn hits_in(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs, callers: BaseCallers<'_>, rel: &str, source: &str) -> Result<Vec<BareCallHit>, String> {
+    let (report, hits) = project::bare_call_hits(root, settings, named, callers, root.join(rel), source);
     trusted(&report, root).map(|()| hits)
 }
 
@@ -261,6 +275,11 @@ pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs,
     if files.is_empty() {
         return Outcome::Passed(vec![format!("{PREFIX}nothing to judge — none of the {} given path(s) is a changed .hy file that still exists", paths.len())]);
     }
+    let changed = match changed_since(root, &base) {
+        Ok(changed) => changed,
+        Err(reason) => return Outcome::Unjudgeable(reason),
+    };
+    let callers = BaseCallers { index: &counts.callers, changed: &changed };
     let renamed = renamed_from(root, &base);
     let blobs: Vec<(String, Option<String>)> = files.iter().map(|file| (file.clone(), blob_at(root, &base, renamed.get(file).unwrap_or(file)))).collect();
     let fresh = fresh_defks(root, &blobs);
@@ -272,7 +291,7 @@ pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs,
             Ok(source) => source,
             Err(error) => return Outcome::Unjudgeable(format!("cannot read {file}: {error}")),
         };
-        let tip = match crate::timing::timed("defk-calls.gate.file", || hits_in(root, settings, named, file, &source)) {
+        let tip = match crate::timing::timed("defk-calls.gate.file", || hits_in(root, settings, named, callers, file, &source)) {
             Ok(tip) => tip,
             Err(reason) => return Outcome::Unjudgeable(format!("{file} cannot be judged: {reason}")),
         };
@@ -283,7 +302,7 @@ pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs,
         base_judged += usize::from(blob.is_some());
         let had: Vec<BareCallee> = match blob {
             None => Vec::new(),
-            Some(blob) => match crate::timing::timed("defk-calls.gate.base", || hits_in(root, settings, named, file, blob)) {
+            Some(blob) => match crate::timing::timed("defk-calls.gate.base", || hits_in(root, settings, named, callers, file, blob)) {
                 Ok(hits) => hits.into_iter().map(|hit| hit.callee).collect(),
                 Err(reason) => return Outcome::Unjudgeable(format!("the base of {file} cannot be judged: {reason}")),
             },
@@ -350,7 +369,7 @@ mod tests {
     fn a_rev_that_is_not_a_counts_rev_is_refused_with_both_revs_in_the_reason() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("counts.json");
-        let counts = Counts { format: FORMAT, rev: "aaa".into(), linter: crate::INPUT_KEY.to_string(), defks: 0 };
+        let counts = Counts { format: FORMAT, rev: "aaa".into(), linter: crate::INPUT_KEY.to_string(), defks: 0, callers: SpellIndex::default() };
         std::fs::write(&path, serde_json::to_string(&counts).unwrap()).unwrap();
         assert!(read_counts(&path, "aaa").is_ok());
         let reason = read_counts(&path, "bbb").unwrap_err();
@@ -361,7 +380,7 @@ mod tests {
     fn counts_of_another_format_or_linter_build_or_a_broken_file_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("counts.json");
-        let mut counts = Counts { format: FORMAT + 1, rev: "aaa".into(), linter: crate::INPUT_KEY.to_string(), defks: 0 };
+        let mut counts = Counts { format: FORMAT + 1, rev: "aaa".into(), linter: crate::INPUT_KEY.to_string(), defks: 0, callers: SpellIndex::default() };
         std::fs::write(&path, serde_json::to_string(&counts).unwrap()).unwrap();
         assert!(read_counts(&path, "aaa").unwrap_err().contains("format"));
         counts.format = FORMAT;

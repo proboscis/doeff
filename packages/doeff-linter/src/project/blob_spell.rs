@@ -71,6 +71,11 @@ fn ends_symbol(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | ';')
 }
 
+/// The last segment of every symbol-like word of `source` (the words `Spelling::in_source` looks at: delimited by whitespace and `( ) [ ] { } " ;`, the part after the last `.`; empty ones dropped).
+pub fn symbol_tails(source: &str) -> impl Iterator<Item = &str> {
+    source.split(ends_symbol).filter_map(|word| word.rsplit('.').next()).filter(|last| !last.is_empty())
+}
+
 /// Hash of a word (FNV-1a — the same value across builds. `-` is folded into `_`: a name's spelling may write `_` as `-` too).
 fn hash_of(token: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -105,12 +110,7 @@ pub struct BlobSpell {
 
 impl BlobSpell {
     pub fn of(source: &str) -> BlobSpell {
-        let mut hashes: Vec<u64> = source
-            .split(ends_symbol)
-            .filter_map(|word| word.rsplit('.').next())
-            .filter(|last| !last.is_empty())
-            .map(hash_of)
-            .collect();
+        let mut hashes: Vec<u64> = symbol_tails(source).map(hash_of).collect();
         hashes.sort_unstable();
         hashes.dedup();
         let bits = (hashes.len() * BITS_PER_WORD).next_power_of_two().max(256);

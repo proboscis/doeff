@@ -262,6 +262,38 @@ fn the_gate_judges_only_the_changed_files_and_reports_how_many_it_read() {
     assert!(log.contains("base_hit_files=0"), "{log}");
 }
 
+/// A definition whose argument the caller passes a defk to, and that does not call the argument yet.
+const HOF_QUIET: &str = "(defk apply-pick [rows pick-of]\n  {:pre [(: rows object)] :post [(: % object)]}\n  rows)\n";
+/// The same definition after the change: it calls the argument bare.
+const HOF_CALLING: &str = "(defk apply-pick [rows pick-of]\n  {:pre [(: rows object)] :post [(: % object)]}\n  (pick-of rows))\n";
+/// A caller that passes the defk `helper`.
+const PASSES_A_DEFK: &str = "(import controllers.lib [helper])\n(import controllers.hof [apply-pick])\n(defk go [x]\n  {:pre [(: x object)] :post [(: % object)]}\n  (<- r (apply-pick x helper))\n  r)\n";
+
+/// A change that makes a definition call its argument bare is judged by the callers of the base — found from the index `count` wrote, in a file the change did not touch — and the gate reads no other
+/// file of the repo for it (the whole-repo read of the callers is not run, with or without a cache).
+#[test]
+fn the_callers_of_a_changed_definition_come_from_the_counts_file_and_the_repo_is_not_read() {
+    let repo = repo(&[("controllers/lib.hy", LIB), ("controllers/hof.hy", HOF_QUIET), ("controllers/caller.hy", PASSES_A_DEFK), ("controllers/other.hy", USER_OK)]);
+    assert_eq!(code(&repo.count()), 0);
+    write(repo.root(), "controllers/hof.hy", HOF_CALLING);
+    let counts = repo.counts();
+    let args = ["defk-calls", "gate", "--base", &repo.base(), "--counts", counts.to_str().unwrap(), "--paths", "controllers/hof.hy"];
+    let rejected = Command::new(env!("CARGO_BIN_EXE_doeff-linter")).args(args).env("DOEFF_LINTER_TIMING", "1").env("DOEFF_LINTER_NO_CACHE", "1").current_dir(repo.root()).output().unwrap();
+    assert_eq!(code(&rejected), 1, "{}", describe(&rejected));
+    assert!(stdout(&rejected).contains("pick-of") || stdout(&rejected).contains("pick_of"), "{}", describe(&rejected));
+    assert!(!stderr(&rejected).contains("program-params.scan"), "the gate read the repo to find the callers: {}", stderr(&rejected));
+    // Without a caller that passes a defk, the same change is not a hit.
+    let quiet = repo_with_files_without_caller();
+    assert_eq!(code(&quiet.count()), 0);
+    write(quiet.root(), "controllers/hof.hy", HOF_CALLING);
+    let passed = quiet.gate(&["controllers/hof.hy"]);
+    assert_eq!(code(&passed), 0, "{}", describe(&passed));
+}
+
+fn repo_with_files_without_caller() -> Repo {
+    repo(&[("controllers/lib.hy", LIB), ("controllers/hof.hy", HOF_QUIET), ("controllers/other.hy", USER_OK)])
+}
+
 /// The architecture declaration's own checks (a :wraps outside the catalog, a world_catalogs file that is not checked out next to the repo) find nothing DOEFF126 reads. The land gate's prepare
 /// runs in a lone tree with no sibling repos, so `defk-calls` says those errors and goes on; any other config error still stops it with exit 2.
 const ARCHITECTURE_OUTSIDE_THE_CATALOG: &str = r#"
