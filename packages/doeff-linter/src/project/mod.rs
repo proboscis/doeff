@@ -117,7 +117,8 @@ pub use paths::{declared_rel, glob_matches, relative_path};
 // The definition of the diagnostic types is in report.rs, and the kinds of DOEFF137 hits are in contract_breach.rs. The names read by outside crates (main.rs, tests) are kept, and modules
 // inside project and editor.rs read the defining modules directly (re-reading through mod.rs makes a dependency cycle — #2121).
 pub use contract_breach::ContractTestBreach;
-pub use report::{BareCallHit, BareCallee, Finding, FindingOrigin, ModuleSummary, ProjectReport, Standing};
+pub(crate) use report::{BareCallHit, BareCallee};
+pub use report::{Finding, FindingOrigin, ModuleSummary, ProjectReport, Standing};
 use paths::segments_match;
 use spans::innermost_definition;
 use law::LawSpec;
@@ -202,7 +203,7 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
 }
 
 /// The report of a one-file run of DOEFF126 alone on `source` as the file `path`, with each of its hits paired with what it calls bare.
-pub fn bare_call_hits(root: &Path, settings: &ProjectSettings, path: PathBuf, source: &str) -> (ProjectReport, Vec<BareCallHit>) {
+pub(crate) fn bare_call_hits(root: &Path, settings: &ProjectSettings, path: PathBuf, source: &str) -> (ProjectReport, Vec<BareCallHit>) {
     let enabled = BTreeSet::from([ProjectRule::DefkCalledBare]);
     run_pairing(root, settings, &enabled, Target::Single { path, source }, &semantic::SemanticMode::CacheOnly)
 }
@@ -6682,7 +6683,7 @@ fn labeled_summary(settings: &ProjectSettings, labels: &JudgedLabels, probes: &[
     summary
 }
 
-/// The violations of the drafts (law, key, registry and reconciling applied, in path and position order), the count of those a semantic rule's false-positive list removed, and the DOEFF126 ones paired with what each calls bare.
+/// The violations of the drafts (law, key, registry and reconciling applied, in path and position order) with the count a semantic rule's false-positive list removed and the DOEFF126 hits paired with what each calls bare.
 fn finish(drafts: Vec<Draft>, settings: &ProjectSettings, registry: &Registry, false_positives: &BTreeMap<String, String>) -> (Vec<Finding>, usize, Vec<BareCallHit>) {
     let narrator = Narrator { layers: settings.layers.as_ref(), raw: settings.raw.as_ref() };
     let mut dropped = 0;

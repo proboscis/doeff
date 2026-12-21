@@ -44,15 +44,15 @@ pub struct Finding {
 
 /// One DOEFF126 hit paired with what it calls bare (returned by `project::bare_call_hits`, so a reader compares hits without parsing the key).
 #[derive(Debug, Clone)]
-pub struct BareCallHit {
-    pub finding: Finding,
-    pub callee: BareCallee,
+pub(crate) struct BareCallHit {
+    pub(crate) finding: Finding,
+    pub(crate) callee: BareCallee,
 }
 
 /// What a DOEFF126 hit calls bare: the closed set of its two forms (built from `Explain::BareDefkCall` and `Explain::ParamCalledBare` in one place, `project::finish`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum BareCallee {
-    /// A defk called bare in `definition` (mangled); `qualified` is the defk's name including the module, as `DefkNames` holds it.
+pub(crate) enum BareCallee {
+    /// A defk called bare in `definition` (mangled) whose name including the module is `qualified` (the spelling `DefkNames` holds).
     Defk { definition: String, qualified: String },
     /// An argument `param` (mangled) of `definition` called bare, whose caller passes a defk or fnk.
     Argument { definition: String, param: String },
@@ -71,7 +71,7 @@ impl BareCallee {
     }
 
     /// Whether the hit calls a defk named in `defks` (names including the module — an argument call names no defk of its own and is never one of them).
-    pub fn calls_one_of(&self, defks: &BTreeSet<String>) -> bool {
+    pub(crate) fn calls_one_of(&self, defks: &BTreeSet<String>) -> bool {
         match self {
             BareCallee::Defk { qualified, .. } => defks.contains(qualified),
             BareCallee::Argument { .. } => false,
