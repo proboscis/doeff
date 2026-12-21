@@ -183,26 +183,22 @@ fn files_to_judge(root: &Path, paths: &[String]) -> Vec<String> {
     found
 }
 
-/// The path a file had at the base, for the files this change renamed (`git diff -M --name-status`: `R<score>\t<old>\t<new>`).
-fn renamed_from(root: &Path, base: &str) -> BTreeMap<String, String> {
-    let Ok(out) = git(root, &["diff", "-M", "--name-status", base, "--"]) else { return BTreeMap::new() };
-    String::from_utf8_lossy(&out)
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            let status = fields.next()?;
-            let (old, new) = (fields.next()?, fields.next()?);
-            status.starts_with('R').then(|| (new.to_string(), old.to_string()))
-        })
-        .collect()
+/// What the tracked files differ by between the base and the tree.
+struct Diff {
+    /// The path a file had at the base, for the files this change renamed.
+    renamed: BTreeMap<String, String>,
+    /// The Hy files (paths from the root) the change touched, each side of a rename included: the files whose text the base's index does not describe.
+    changed: BTreeSet<String>,
 }
 
-/// The Hy files (paths from the root) that differ between the base and the tree: changed, added, deleted (each side of a rename) and untracked ones — the files whose text the base's index does not describe.
-fn changed_since(root: &Path, base: &str) -> Result<BTreeSet<String>, String> {
-    let lines = |args: &[&str]| git(root, args).map(|out| String::from_utf8_lossy(&out).lines().map(str::to_string).collect::<Vec<_>>()).map_err(|reason| format!("cannot list the files that differ from {base}: {reason}"));
-    let differing = lines(&["diff", "--name-only", "--no-renames", base, "--"])?;
-    let untracked = lines(&["ls-files", "--others", "--exclude-standard"])?;
-    Ok(differing.into_iter().chain(untracked).filter(|rel| project::hy_files::walks_to(&project::hy_files::HY_WALK, rel)).collect())
+/// The tracked files that differ between the base and the tree (`git diff -M --name-status`: `R<score>\t<old>\t<new>`, `M\t<path>`, …).
+fn diff_since(root: &Path, base: &str) -> Result<Diff, String> {
+    let out = git(root, &["diff", "-M", "--name-status", base, "--"]).map_err(|reason| format!("cannot list the files that differ from {base}: {reason}"))?;
+    let text = String::from_utf8_lossy(&out);
+    let rows: Vec<Vec<&str>> = text.lines().map(|line| line.split('\t').collect()).collect();
+    let renamed = rows.iter().filter(|fields| fields.first().is_some_and(|status| status.starts_with('R'))).filter_map(|fields| Some((fields.get(2)?.to_string(), fields.get(1)?.to_string()))).collect();
+    let changed = rows.iter().flat_map(|fields| fields.iter().skip(1)).filter(|rel| project::hy_files::walks_to(&project::hy_files::HY_WALK, rel)).map(|rel| rel.to_string()).collect();
+    Ok(Diff { renamed, changed })
 }
 
 /// The file's contents at the base (None when the base has no such file).
@@ -275,12 +271,11 @@ pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs,
     if files.is_empty() {
         return Outcome::Passed(vec![format!("{PREFIX}nothing to judge — none of the {} given path(s) is a changed .hy file that still exists", paths.len())]);
     }
-    let changed = match changed_since(root, &base) {
-        Ok(changed) => changed,
+    let Diff { renamed, changed } = match diff_since(root, &base) {
+        Ok(diff) => diff,
         Err(reason) => return Outcome::Unjudgeable(reason),
     };
     let callers = BaseCallers { index: &counts.callers, changed: &changed };
-    let renamed = renamed_from(root, &base);
     let blobs: Vec<(String, Option<String>)> = files.iter().map(|file| (file.clone(), blob_at(root, &base, renamed.get(file).unwrap_or(file)))).collect();
     let fresh = fresh_defks(root, &blobs);
     let mut new_hits: Vec<Finding> = Vec::new();
