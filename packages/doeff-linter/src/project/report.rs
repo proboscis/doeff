@@ -65,7 +65,7 @@ impl BareCallee {
         None
     }
 
-    /// Whether the hit calls one of `defks` (names including the module); an argument call names no defk of its own, so it calls none of them.
+    /// Whether the hit calls a defk named in `defks` (names including the module — an argument call names no defk of its own and is never one of them).
     pub fn calls_one_of(&self, defks: &BTreeSet<String>) -> bool {
         match self {
             BareCallee::Defk { qualified, .. } => defks.contains(qualified),
