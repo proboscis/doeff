@@ -115,7 +115,7 @@ struct JsonHit<'a> {
     reason: &'a str,
 }
 
-/// The verdict of a JSON outcome: its name, the reason it cannot judge (only then), and the hits.
+/// The verdict part of a JSON outcome, written as the fields verdict, reason (only when unjudgeable) and hits.
 #[derive(Serialize)]
 struct JsonVerdict<'a> {
     verdict: &'static str,
@@ -125,6 +125,7 @@ struct JsonVerdict<'a> {
 }
 
 impl<'a> JsonVerdict<'a> {
+    /// The verdict part that a verdict is written as.
     fn of(verdict: &'a Verdict) -> JsonVerdict<'a> {
         let (name, reason, hits): (&str, Option<&str>, &[Hit]) = match verdict {
             Verdict::Pass => ("pass", None, &[]),
@@ -147,6 +148,7 @@ struct JsonClassification {
 }
 
 impl JsonClassification {
+    /// The classification that the triggers of the facts give, needing the review also when the verdict is unjudgeable.
     fn of(verdict: &Verdict, facts: &[Fact]) -> JsonClassification {
         let triggers = facts::triggers(facts);
         JsonClassification { srp_review_required: !triggers.is_empty() || matches!(verdict, Verdict::Unjudgeable(_)), triggers }
@@ -161,6 +163,7 @@ struct JsonDeclaration {
 }
 
 impl JsonDeclaration {
+    /// The declaration part that whether the base declared `:design-evidence` is written as.
     fn of(declared: Declared) -> JsonDeclaration {
         match declared {
             Declared::Present => JsonDeclaration { declaration: "present", not_applicable: &[] },
