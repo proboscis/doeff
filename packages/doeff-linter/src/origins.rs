@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use doeff_indexer::hy_index::{self, HyFileIndex};
 use rustpython_ast::{Constant, Expr, Mod, Stmt};
@@ -442,15 +442,7 @@ fn uv_source_dirs(root: &Path) -> Vec<PathBuf> {
     path_dependencies(root).into_iter().map(|dependency| dependency.dir).collect()
 }
 
-/// The dirs a run was told to use for path dependencies of `[tool.uv.sources]` instead of the dirs their `path` names (set once, before the table is read).
-static PATH_DEPENDENCY_DIRS: OnceLock<std::collections::BTreeMap<String, PathBuf>> = OnceLock::new();
-
-/// Remember, for this run, the dir to use for each named path dependency of `[tool.uv.sources]` instead of the dir its `path` names from the project root (only once).
-pub(crate) fn set_path_dependency_dirs(dirs: std::collections::BTreeMap<String, PathBuf>) {
-    let _ = PATH_DEPENDENCY_DIRS.set(dirs);
-}
-
-/// A path dependency read from `[tool.uv.sources]` (the package key, the `path` as written, the dir that path names from the project root, or the dir the run was told to use).
+/// A path dependency read from `[tool.uv.sources]` (the package key, the `path` as written, the dir that path names from the project root).
 pub(crate) struct PathDependency {
     pub(crate) package: String,
     pub(crate) path: String,
@@ -471,8 +463,8 @@ pub(crate) fn path_dependencies(root: &Path) -> Vec<PathDependency> {
         .iter()
         .filter_map(|(package, source)| {
             let path = source.get("path")?.as_str()?;
-            let told = PATH_DEPENDENCY_DIRS.get().and_then(|dirs| dirs.get(package));
-            Some(PathDependency { package: package.clone(), path: path.to_string(), dir: told.cloned().unwrap_or_else(|| root.join(path)) })
+            let dir = crate::path_dep_flag::told_dir(package).unwrap_or_else(|| root.join(path));
+            Some(PathDependency { package: package.clone(), path: path.to_string(), dir })
         })
         .collect()
 }

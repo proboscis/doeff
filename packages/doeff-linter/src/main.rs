@@ -856,7 +856,7 @@ fn run_defk_calls(argv: &[String]) -> ExitCode {
         Ok(setup) => setup,
         Err(reason) => return doeff_linter::defk_gate::Outcome::Unjudgeable(reason).finish().into(),
     };
-    if let Err(reason) = doeff_linter::defk_gate::use_path_dependency_dirs(&setup.root, &cli.path_dep) {
+    if let Err(reason) = doeff_linter::path_dep_flag::use_dirs(&setup.root, &cli.path_dep) {
         return doeff_linter::defk_gate::Outcome::Unjudgeable(reason).finish().into();
     }
     let outcome = match &cli.command {

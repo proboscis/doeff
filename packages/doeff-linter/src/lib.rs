@@ -20,6 +20,7 @@ pub mod logging;
 pub mod models;
 pub mod noqa;
 pub(crate) mod origins;
+pub mod path_dep_flag;
 pub mod population;
 pub mod position;
 pub mod project;
