@@ -48,6 +48,7 @@ fn repo(files: &[(&str, &str)]) -> Repo {
     repo_with_config(CONFIG, files)
 }
 
+/// A git repo whose one commit holds `files` with `config` as its pyproject.toml.
 fn repo_with_config(config: &str, files: &[(&str, &str)]) -> Repo {
     let dir = tempfile::tempdir().unwrap();
     git(dir.path(), &["init", "-q", "-b", "main"]);
@@ -273,6 +274,7 @@ const ARCHITECTURE_OUTSIDE_THE_CATALOG: &str = r#"
                      :wraps ["doeff_cluster.host_contract:host-reader"])])
 "#;
 
+/// Count and gate go on past a :wraps outside the catalog (said on stderr), which stops the whole run.
 #[test]
 fn an_architecture_declaration_error_does_not_stop_count_or_gate_but_a_broken_config_does() {
     let config = format!("{CONFIG}world_catalogs = [\"../doeff-agent-tools/doeff-linter/world_handlers.json\"]\n");
@@ -294,4 +296,30 @@ fn an_architecture_declaration_error_does_not_stop_count_or_gate_but_a_broken_co
     write(repo.root(), "pyproject.toml", "[tool.doeff-linter\nenable = \n");
     let broken = repo.count();
     assert_eq!(code(&broken), 2, "{}", describe(&broken));
+}
+
+/// A declaration file the declaration reader cannot take (valid Hy, but no defarchitecture) is an architecture-declaration error too.
+const ARCHITECTURE_WITHOUT_DEFARCHITECTURE: &str = "(setv sample 1)\n";
+
+/// Count goes on past a declaration file without defarchitecture (said on stderr), which stops the whole run.
+#[test]
+fn an_unreadable_architecture_declaration_does_not_stop_count_but_stops_the_whole_run() {
+    let repo = repo(&[("architecture.hy", ARCHITECTURE_WITHOUT_DEFARCHITECTURE), ("controllers/lib.hy", LIB), ("controllers/user.hy", USER_OK)]);
+    let whole = repo.linter(&["--no-log"]);
+    assert_eq!(code(&whole), 2, "{}", describe(&whole));
+    assert!(stderr(&whole).contains("architecture.hy errors"), "{}", describe(&whole));
+    let counted = repo.count();
+    assert_eq!(code(&counted), 0, "{}", describe(&counted));
+    assert!(stderr(&counted).contains("DOEFF126 does not read the architecture declaration"), "the skipped error is said: {}", describe(&counted));
+}
+
+/// A config error of the config alone stops count with exit 2, naming the error without saying it as a skipped declaration error.
+#[test]
+fn a_config_error_outside_the_declaration_stops_count_without_being_said_as_skipped() {
+    let config = format!("{CONFIG}\n[tool.doeff-linter.rules.DOEFF126]\nlevel = \"bogus\"\n");
+    let repo = repo_with_config(&config, &[("architecture.hy", ARCHITECTURE_OUTSIDE_THE_CATALOG), ("controllers/lib.hy", LIB), ("controllers/user.hy", USER_OK)]);
+    let counted = repo.count();
+    assert_eq!(code(&counted), 2, "{}", describe(&counted));
+    assert!(stderr(&counted).contains("rules.DOEFF126.level"), "the config error is the reason: {}", describe(&counted));
+    assert!(!stderr(&counted).contains("DOEFF126 does not read the architecture declaration"), "a config error is not said as skipped: {}", describe(&counted));
 }

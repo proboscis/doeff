@@ -483,7 +483,7 @@ fn prepare(args: &Args) -> Result<Setup, String> {
 
 /// How much of the config a command needs to be right. `defk-calls` judges only DOEFF126, which reads no architecture declaration, so a mistake that only the architecture
 /// declaration's checks find (a :wraps outside the catalog, a world_catalogs file that is not checked out next to the repo) does not stop it — the land gate's prepare runs in a lone tree.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Strictness {
     /// Every config error stops the run (exit 2).
     Whole,
@@ -516,47 +516,27 @@ fn prepare_with(args: &Args, strictness: Strictness) -> Result<Setup, String> {
     let config = loaded.map(|l| l.config);
     // The service and layer declaration: the config's architecture (one path or a list of paths and globs, from the config file's dir), or architecture.hy at the repo root.
     let declaration = config::declaration_files(config.as_ref(), config_dir.as_deref().unwrap_or(&root), &root)?;
-    let mut architecture = match declaration.is_empty() {
-        false => Some(
-            project::architecture::Architecture::load_all(&declaration, &root)
-                .map_err(|problems| format!("architecture.hy errors:\n  {}", problems.join("\n  ")))?,
-        ),
-        true => None,
-    };
     // The repo's catalogs of real I/O handlers (--world-catalog wins over the config's world_catalogs, which are from the config file's dir).
     let world_catalogs = config::repo_world_catalogs(&args.world_catalog, config.as_ref(), config_dir.as_deref().unwrap_or(&root));
-    if let (Some(architecture), false) = (architecture.as_mut(), world_catalogs.is_empty()) {
-        match project::world_catalog::WorldCatalog::with_repo_catalogs(&world_catalogs) {
-            Ok(catalog) => architecture.repo_catalog = Some(std::sync::Arc::new(catalog)),
-            Err(problems) if strictness == Strictness::DefkCalls => skipped_for_defk_calls(&problems),
-            Err(problems) => return Err(format!("config errors:\n  {}", problems.join("\n  "))),
-        }
-    }
-    if let Some(architecture) = architecture.as_mut() {
-        architecture.import_roots = args.import_root.iter().map(|dir| cwd.join(dir)).collect();
-    }
-    // The population query (`population_of`) re-reads the same declaration with the declaration's dir as the root. When the way of reading is the same, pass what was read so it is not read twice.
-    // (A declaration split into files is remembered at the file of defarchitecture — the one the query finds; the layers it reads are all written there.)
-    if let Some(architecture) = &architecture {
-        if architecture.path.parent() == Some(root.as_path()) {
-            doeff_linter::population::remember_declaration(&architecture.path, std::sync::Arc::new(architecture.clone()));
-        }
-    }
-    notices.extend(architecture.iter().flat_map(|a| a.notices.iter().cloned()));
-    let mut settings = match (&config, architecture) {
-        (Some(config), architecture) => match config.project_settings_with(architecture) {
-            Ok(settings) => settings,
-            Err(problems) if strictness == Strictness::DefkCalls => {
-                skipped_for_defk_calls(&problems);
-                config.project_settings_with(None).map_err(|problems| format!("config errors:\n  {}", problems.join("\n  ")))?
-            }
-            Err(problems) => return Err(format!("config errors:\n  {}", problems.join("\n  "))),
-        },
-        (None, Some(architecture)) => config::Config::default()
-            .project_settings_with(Some(architecture))
-            .map_err(|problems| format!("config errors:\n  {}", problems.join("\n  ")))?,
-        (None, None) => ProjectSettings::default(),
+    // The settings from the config alone, without the architecture declaration (the defaults without a config).
+    let plain = match &config {
+        Some(config) => config.project_settings_with(None).map_err(config_errors),
+        None => Ok(ProjectSettings::default()),
     };
+    let unconfigured = config::Config::default();
+    let reading = DeclarationReading {
+        config: config.as_ref().unwrap_or(&unconfigured),
+        files: &declaration,
+        root: &root,
+        world_catalogs: &world_catalogs,
+        import_roots: args.import_root.iter().map(|dir| cwd.join(dir)).collect(),
+    };
+    let resolved = match strictness {
+        Strictness::Whole => settings_whole(plain, reading)?,
+        Strictness::DefkCalls => settings_for_defk_calls(plain, reading)?,
+    };
+    notices.extend(resolved.notices);
+    let mut settings = resolved.settings;
     // Dirs to walk outside the root (from the config file's dir). A nonexistent dir is stopped as a config error rather than silently walking nothing.
     let include_base = config_dir.clone().unwrap_or_else(|| root.clone());
     settings.include = config.iter().flat_map(|c| c.include.iter()).map(|dir| include_base.join(dir)).collect();
@@ -576,6 +556,98 @@ fn prepare_with(args: &Args, strictness: Strictness) -> Result<Setup, String> {
     // The upper bound so that the rule that looks for a class's base in files of the same repo (DOEFF002) does not search dirs above the root.
     doeff_linter::rules::class_inheritance::set_repo_root(&root);
     Ok(Setup { config, root, enabled_rules, exclude_patterns, settings, notices, declaration })
+}
+
+/// What the architecture declaration is read with: the config its settings are built on (the defaults without a config), its files (none when the repo declares none),
+/// the repo root, the repo's catalogs of real I/O handlers and the dirs its imports resolve from.
+struct DeclarationReading<'a> {
+    config: &'a config::Config,
+    files: &'a [PathBuf],
+    root: &'a Path,
+    world_catalogs: &'a [PathBuf],
+    import_roots: Vec<PathBuf>,
+}
+
+/// The settings for the layer rules with the notices the architecture declaration gave.
+struct Resolved {
+    settings: ProjectSettings,
+    notices: Vec<project::notice::ConfigNotice>,
+}
+
+/// Why the architecture declaration could not be taken into the settings.
+enum DeclarationError {
+    /// The declaration files could not be read or parsed.
+    Unreadable(Vec<String>),
+    /// The repo's catalogs of real I/O handlers or the settings built with the declaration (a :wraps outside the catalog, layers also written in the config) have errors.
+    Settings(Vec<String>),
+}
+
+impl DeclarationError {
+    /// The reason sentence that stops a run (exit code 2).
+    fn into_reason(self) -> String {
+        match self {
+            DeclarationError::Unreadable(problems) => format!("architecture.hy errors:\n  {}", problems.join("\n  ")),
+            DeclarationError::Settings(problems) => config_errors(problems),
+        }
+    }
+
+    /// The problems one per line.
+    fn problems(&self) -> &[String] {
+        match self {
+            DeclarationError::Unreadable(problems) | DeclarationError::Settings(problems) => problems,
+        }
+    }
+}
+
+/// The reason sentence of config errors (exit code 2).
+fn config_errors(problems: Vec<String>) -> String {
+    format!("config errors:\n  {}", problems.join("\n  "))
+}
+
+/// Returns the settings built with the architecture declaration (`None` when the repo declares none) or the `DeclarationError` that kept it out, with a declaration at
+/// the repo root remembered for the population query once its settings are built.
+fn declared_settings(reading: DeclarationReading<'_>) -> Result<Option<Resolved>, DeclarationError> {
+    if reading.files.is_empty() {
+        return Ok(None);
+    }
+    let mut architecture = project::architecture::Architecture::load_all(reading.files, reading.root).map_err(DeclarationError::Unreadable)?;
+    if !reading.world_catalogs.is_empty() {
+        let catalog = project::world_catalog::WorldCatalog::with_repo_catalogs(reading.world_catalogs).map_err(DeclarationError::Settings)?;
+        architecture.repo_catalog = Some(std::sync::Arc::new(catalog));
+    }
+    architecture.import_roots = reading.import_roots;
+    let notices = architecture.notices.clone();
+    // The population query (`population_of`) re-reads the same declaration with the declaration's dir as the root. When the way of reading is the same, pass what was read so it is not read twice.
+    // (A declaration split into files is remembered at the file of defarchitecture — the one the query finds; the layers it reads are all written there.)
+    let remembered = (architecture.path.parent() == Some(reading.root)).then(|| (architecture.path.clone(), std::sync::Arc::new(architecture.clone())));
+    let settings = reading.config.project_settings_with(Some(architecture)).map_err(DeclarationError::Settings)?;
+    if let Some((path, declared)) = remembered {
+        doeff_linter::population::remember_declaration(&path, declared);
+    }
+    Ok(Some(Resolved { settings, notices }))
+}
+
+/// Returns the settings of `Strictness::Whole` — built with the architecture declaration, or the `plain` settings of the config alone when the repo declares none — or
+/// an `Err` reason sentence for any error of the config or the declaration (exit code 2).
+fn settings_whole(plain: Result<ProjectSettings, String>, reading: DeclarationReading<'_>) -> Result<Resolved, String> {
+    match declared_settings(reading).map_err(DeclarationError::into_reason)? {
+        Some(resolved) => Ok(resolved),
+        None => Ok(Resolved { settings: plain?, notices: Vec::new() }),
+    }
+}
+
+/// Returns the settings of `Strictness::DefkCalls` — built with the architecture declaration, or the `plain` settings of the config alone with each declaration error
+/// written to stderr — or an `Err` reason sentence for an error of the config alone (exit code 2).
+fn settings_for_defk_calls(plain: Result<ProjectSettings, String>, reading: DeclarationReading<'_>) -> Result<Resolved, String> {
+    let plain = plain?;
+    match declared_settings(reading) {
+        Ok(Some(resolved)) => Ok(resolved),
+        Ok(None) => Ok(Resolved { settings: plain, notices: Vec::new() }),
+        Err(error) => {
+            skipped_for_defk_calls(error.problems());
+            Ok(Resolved { settings: plain, notices: Vec::new() })
+        }
+    }
 }
 
 /// Says on stderr which architecture-declaration errors `defk-calls` went on without (it never hides them from the other commands, which stop on them).

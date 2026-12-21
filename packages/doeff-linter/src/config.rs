@@ -451,7 +451,10 @@ pub fn find_pyproject_toml(start_path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Find pyproject.toml with [tool.doeff-linter] section
+/// Returns the nearest pyproject.toml upward from `start_path` that declares the [tool.doeff-linter] section (`None` when no such file is found).
+///
+/// A file that opens the section but is not TOML is still the config: `load_config_checked` then names its read error instead of the run going on as if there
+/// were no config.
 pub fn find_config_pyproject_toml(start_path: &Path) -> Option<PathBuf> {
     let mut current = if start_path.is_file() {
         start_path.parent()?
@@ -463,18 +466,23 @@ pub fn find_config_pyproject_toml(start_path: &Path) -> Option<PathBuf> {
         let pyproject = current.join("pyproject.toml");
         if pyproject.exists() {
             if let Ok(content) = std::fs::read_to_string(&pyproject) {
-                if let Ok(value) = toml::from_str::<toml::Value>(&content) {
-                    if let Some(tool) = value.get("tool") {
-                        if tool.get("doeff-linter").is_some() {
-                            return Some(pyproject);
-                        }
-                    }
+                let declares = match toml::from_str::<toml::Value>(&content) {
+                    Ok(value) => value.get("tool").is_some_and(|tool| tool.get("doeff-linter").is_some()),
+                    Err(_) => opens_linter_section(&content),
+                };
+                if declares {
+                    return Some(pyproject);
                 }
             }
         }
 
         current = current.parent()?;
     }
+}
+
+/// Whether a text that is not TOML has a line opening the [tool.doeff-linter] section or one of its sub-tables.
+fn opens_linter_section(content: &str) -> bool {
+    content.lines().any(|line| line.trim_start().starts_with("[tool.doeff-linter"))
 }
 
 /// Load configuration from pyproject.toml
