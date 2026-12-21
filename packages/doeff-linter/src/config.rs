@@ -154,17 +154,18 @@ impl Config {
     /// Builds the settings for the layer rules. If architecture.hy exists, layers and roles are copied from it, and TOML layers, roles, and services cannot be placed
     /// (to keep the declaration in one place).
     pub fn project_settings_with(&self, architecture: Option<Architecture>) -> Result<ProjectSettings, Vec<String>> {
-        self.project_settings_checked(architecture, None)
+        let (settings, outside) = self.build_project_settings(architecture)?;
+        if outside.is_empty() { Ok(settings) } else { Err(outside) }
     }
 
     /// Returns the settings of `project_settings_with` plus the `:wraps` outside the catalog of real I/O handlers, which are handed back instead of stopping the build (for a command that judges no rule of the declaration).
     pub fn project_settings_skipping_wraps(&self, architecture: Architecture) -> Result<(ProjectSettings, Vec<String>), Vec<String>> {
-        let mut outside = Vec::new();
-        let settings = self.project_settings_checked(Some(architecture), Some(&mut outside))?;
-        Ok((settings, outside))
+        self.build_project_settings(Some(architecture))
     }
 
-    fn project_settings_checked(&self, architecture: Option<Architecture>, mut skipped_wraps: Option<&mut Vec<String>>) -> Result<ProjectSettings, Vec<String>> {
+    /// Returns the settings for the layer rules together with the reason sentences of the `:wraps` outside the catalog of real I/O handlers (empty when there are none), or the `Err` reason sentences of the first other config error; it writes nothing and changes no state.
+    fn build_project_settings(&self, architecture: Option<Architecture>) -> Result<(ProjectSettings, Vec<String>), Vec<String>> {
+        let mut wraps_outside = Vec::new();
         let mut settings = match &architecture {
             None => self.project_settings_toml()?,
             Some(arch) => {
@@ -218,10 +219,7 @@ impl Config {
                     format!("{}: {} is not in the catalog of real I/O handlers (doeff-linter data/world_handlers.json and the files of [tool.doeff-linter] world_catalogs) -- add it to the catalog of the package that defines it and name that file in world_catalogs, or remove it from :wraps{}", arch.path.display(), what, absent)
                 })
                     .collect();
-                match skipped_wraps.as_deref_mut() {
-                    Some(skipped) => skipped.extend(problems),
-                    None => return Err(problems),
-                }
+                wraps_outside = problems;
             }
         }
         // In a repo that wrote an allowlist, where raw side effects are allowed = the modules of the allowlist's definitions (judged even without the TOML raw_side_effects section).
@@ -313,7 +311,7 @@ impl Config {
             let lines = settings.architecture.as_ref().map(|arch| arch.semantic_lines.clone()).unwrap_or_default();
             settings.semantic = Some(crate::project::semantic::SemanticSettings { lines, ..checked });
         }
-        Ok(settings)
+        Ok((settings, wraps_outside))
     }
 
     /// Builds the settings for the layer rules from the TOML sections (also reads the severity per rule).
