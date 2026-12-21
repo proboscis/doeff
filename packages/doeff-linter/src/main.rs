@@ -679,6 +679,51 @@ fn run_commit_baseline(argv: &[String]) -> ExitCode {
     }
 }
 
+/// `doeff-linter defk-calls count|gate` -- DOEFF126 judged on the changed paths against the base's hits (the shape of `doeff-complexity count|gate`; the body is doeff_linter::defk_gate).
+#[derive(Parser, Debug)]
+#[command(name = "doeff-linter defk-calls", about = "Judge DOEFF126 (a defk called bare) on the changed paths only, against the hits of the base tree")]
+struct DefkCallsCli {
+    #[command(subcommand)]
+    command: DefkCallsCommand,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum DefkCallsCommand {
+    /// In the base tree: judge the whole repo once and write the hits (to --out, or stdout). Exit 0 = written, 2 = the base cannot be trusted
+    Count {
+        /// The file to write the counts JSON to
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// In the tip tree: judge only the changed .hy files and refuse the hits the base did not have. Exit 0 = none, 1 = new hits, 2 = cannot judge
+    Gate {
+        /// The base rev the counts were written at
+        #[arg(long)]
+        base: String,
+        /// The JSON `count` wrote in the base tree
+        #[arg(long)]
+        counts: PathBuf,
+        /// The changed paths (from the repo root)
+        #[arg(long, num_args = 0..)]
+        paths: Vec<String>,
+    },
+}
+
+/// Runs `defk-calls`. The judged repo is the one of the current dir's config (`prepare`, the same reading as the main command with only DOEFF126 judged).
+fn run_defk_calls(argv: &[String]) -> ExitCode {
+    let cli = DefkCallsCli::parse_from(argv.iter().skip(1));
+    let args = Args::parse_from(["doeff-linter", "--no-log"]);
+    let setup = match prepare(&args) {
+        Ok(setup) => setup,
+        Err(reason) => return doeff_linter::defk_gate::Outcome::Unjudgeable(reason).finish().into(),
+    };
+    let outcome = match &cli.command {
+        DefkCallsCommand::Count { out } => doeff_linter::defk_gate::count(&setup.root, out.as_deref()),
+        DefkCallsCommand::Gate { base, counts, paths } => doeff_linter::defk_gate::gate(&setup.root, &setup.settings, base, counts, paths),
+    };
+    outcome.finish().into()
+}
+
 /// `doeff-linter fix <transform>` -- the rewriting command (a separate entry from the main command that reports violations).
 #[derive(Parser, Debug)]
 #[command(name = "doeff-linter fix", about = "Rewrite violations that can be fixed mechanically")]
@@ -795,6 +840,9 @@ fn main() -> ExitCode {
     }
     if argv.get(1).map(String::as_str) == Some("commit-baseline") {
         return run_commit_baseline(&argv);
+    }
+    if argv.get(1).map(String::as_str) == Some("defk-calls") {
+        return run_defk_calls(&argv);
     }
     if argv.get(1).map(String::as_str) == Some("complexity") {
         return doeff_complexity::run_cli(argv.into_iter().skip(2));

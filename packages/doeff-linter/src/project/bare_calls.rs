@@ -90,6 +90,11 @@ impl DefkNames {
         self.params.get(qualified)
     }
 
+    /// The defks of this set that `other` does not have (names including the module).
+    pub fn not_in(&self, other: &DefkNames) -> Vec<String> {
+        self.names.iter().filter(|name| !other.names.contains(*name)).cloned().collect()
+    }
+
     /// Whether the name including the module is a defk.
     pub fn contains(&self, qualified: &str) -> bool {
         self.names.contains(qualified)

@@ -1,0 +1,258 @@
+//! `doeff-linter defk-calls count|gate` — DOEFF126 judged on the changed paths only, against the hits the base already had (the land gate of agora-controllers).
+//!
+//! The real cases: agora-controllers `f49e758fd8a` and `ee15dd9a35b` each put a bare call of a defk into main (DOEFF126 finds them, but the rule reads the whole repo, so neither the commit hook nor
+//! the land gate ran it, and it was only found by the daily run hours later). The gate exits 1 when a changed `.hy` file has a hit the base did not have, 0 when it has none, and 2 when it cannot judge
+//! (never a silent 0).
+//!
+//!   * a new bare call in a changed file → 1; the same file with the answer run first (`<-`) → 0; a hit that was already in the base file → 0 (also after a rename)
+//!   * a defk defined by the change itself (in another changed file, or in the same file) and used bare in the same change → 1
+//!   * no base rev, no counts file, a broken counts file, counts written for another rev, an unresolvable declared package → 2 with the reason on stderr
+//!   * the defaults — no paths, only deleted files, only files that are not `.hy` → 0 with one line saying nothing was judged
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const CONFIG: &str = "[project]\nname = \"app\"\ndependencies = []\n\n[tool.doeff-linter]\nenable = [\"DOEFF126\"]\n\n[tool.doeff-linter.definitions]\npaths = [\"controllers\"]\n";
+const LIB: &str = "(defk helper [x]\n  {:pre [(: x object)] :post [(: % str)]}\n  \"x\")\n(defn plain [x] x)\n";
+/// The answer is run first.
+const USER_OK: &str = "(import controllers.lib [helper])\n(defk record-text [x]\n  {:pre [(: x object)] :post [(: % str)]}\n  (<- text (helper x))\n  text)\n";
+/// Line 5 returns the answer's Program where the `:post str` needs a string.
+const USER_BAD: &str = "(import controllers.lib [helper])\n(defk record-text [x]\n  {:pre [(: x object)] :post [(: % str)]}\n  \"padding\"\n  (helper x))\n";
+/// The same hit one line lower (an edit that does not touch the call).
+const USER_BAD_MOVED: &str = "(import controllers.lib [helper])\n;; a comment added by the change\n(defk record-text [x]\n  {:pre [(: x object)] :post [(: % str)]}\n  \"padding\"\n  (helper x))\n";
+
+struct Repo {
+    dir: tempfile::TempDir,
+    side: tempfile::TempDir,
+}
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// A git repo whose one commit holds `files` (and the config).
+fn repo(files: &[(&str, &str)]) -> Repo {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q", "-b", "main"]);
+    write(dir.path(), "pyproject.toml", CONFIG);
+    write(dir.path(), "controllers/__init__.py", "");
+    for (rel, text) in files {
+        write(dir.path(), rel, text);
+    }
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "-q", "-m", "base"]);
+    Repo { dir, side: tempfile::tempdir().unwrap() }
+}
+
+impl Repo {
+    fn root(&self) -> &Path {
+        self.dir.path()
+    }
+    fn base(&self) -> String {
+        git(self.root(), &["rev-parse", "HEAD"])
+    }
+    fn counts(&self) -> PathBuf {
+        self.side.path().join("counts.json")
+    }
+    fn linter(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_doeff-linter")).args(args).current_dir(self.root()).output().unwrap()
+    }
+    /// `count` at the base tree (the working tree as committed).
+    fn count(&self) -> Output {
+        let counts = self.counts();
+        self.linter(&["defk-calls", "count", "--out", counts.to_str().unwrap()])
+    }
+    fn gate_with(&self, base: &str, counts: &Path, paths: &[&str]) -> Output {
+        let mut args = vec!["defk-calls", "gate", "--base", base, "--counts", counts.to_str().unwrap(), "--paths"];
+        args.extend_from_slice(paths);
+        self.linter(&args)
+    }
+    /// `gate` against the counts `count` wrote for the base.
+    fn gate(&self, paths: &[&str]) -> Output {
+        self.gate_with(&self.base(), &self.counts(), paths)
+    }
+}
+
+fn code(out: &Output) -> i32 {
+    out.status.code().unwrap_or(-1)
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).to_string()
+}
+
+fn describe(out: &Output) -> String {
+    format!("exit {}\nstdout:\n{}\nstderr:\n{}", code(out), stdout(out), stderr(out))
+}
+
+#[test]
+fn a_new_bare_call_in_a_changed_file_is_exit_1_and_the_answer_run_first_is_exit_0() {
+    let repo = repo(&[("controllers/lib.hy", LIB), ("controllers/user.hy", USER_OK)]);
+    let counted = repo.count();
+    assert_eq!(code(&counted), 0, "{}", describe(&counted));
+    write(repo.root(), "controllers/user.hy", USER_BAD);
+    let rejected = repo.gate(&["controllers/user.hy"]);
+    assert_eq!(code(&rejected), 1, "{}", describe(&rejected));
+    assert!(stdout(&rejected).contains("controllers/user.hy"), "{}", describe(&rejected));
+    assert!(stdout(&rejected).contains("helper"), "{}", describe(&rejected));
+    write(repo.root(), "controllers/user.hy", USER_OK);
+    let passed = repo.gate(&["controllers/user.hy"]);
+    assert_eq!(code(&passed), 0, "{}", describe(&passed));
+}
+
+#[test]
+fn a_hit_the_base_already_had_is_not_new_even_when_the_edit_moves_it_or_renames_the_file() {
+    let repo = repo(&[("controllers/lib.hy", LIB), ("controllers/user.hy", USER_BAD)]);
+    assert_eq!(code(&repo.count()), 0);
+    write(repo.root(), "controllers/user.hy", USER_BAD_MOVED);
+    let moved = repo.gate(&["controllers/user.hy"]);
+    assert_eq!(code(&moved), 0, "{}", describe(&moved));
+    git(repo.root(), &["mv", "controllers/user.hy", "controllers/renamed.hy"]);
+    let renamed = repo.gate(&["controllers/user.hy", "controllers/renamed.hy"]);
+    assert_eq!(code(&renamed), 0, "{}", describe(&renamed));
+}
+
+#[test]
+fn a_second_bare_call_of_the_same_defk_in_a_file_that_had_one_is_new() {
+    let twice = format!("{USER_BAD}(defk again [x]\n  {{:pre [(: x object)] :post [(: % str)]}}\n  (helper x))\n");
+    let repo = repo(&[("controllers/lib.hy", LIB), ("controllers/user.hy", USER_BAD)]);
+    assert_eq!(code(&repo.count()), 0);
+    write(repo.root(), "controllers/user.hy", &twice);
+    let rejected = repo.gate(&["controllers/user.hy"]);
+    assert_eq!(code(&rejected), 1, "{}", describe(&rejected));
+}
+
+#[test]
+fn a_defk_the_same_change_defines_in_another_changed_file_and_uses_bare_is_exit_1() {
+    let repo = repo(&[("controllers/lib.hy", "(defn plain [x] x)\n"), ("controllers/user.hy", "(import controllers.lib [plain])\n(defk record-text [x]\n  {:pre [(: x object)] :post [(: % str)]}\n  (plain x))\n")]);
+    assert_eq!(code(&repo.count()), 0);
+    write(repo.root(), "controllers/lib.hy", "(defn plain [x] x)\n(defk fresh [x]\n  {:pre [(: x object)] :post [(: % str)]}\n  \"x\")\n");
+    write(repo.root(), "controllers/user.hy", "(import controllers.lib [fresh])\n(defk record-text [x]\n  {:pre [(: x object)] :post [(: % str)]}\n  (fresh x))\n");
+    let rejected = repo.gate(&["controllers/lib.hy", "controllers/user.hy"]);
+    assert_eq!(code(&rejected), 1, "{}", describe(&rejected));
+    assert!(stdout(&rejected).contains("fresh"), "{}", describe(&rejected));
+}
+
+#[test]
+fn a_defk_a_new_file_defines_and_uses_bare_in_the_same_file_is_exit_1() {
+    let repo = repo(&[("controllers/lib.hy", LIB)]);
+    assert_eq!(code(&repo.count()), 0);
+    write(
+        repo.root(),
+        "controllers/solo.hy",
+        "(defk inner [x]\n  {:pre [(: x object)] :post [(: % str)]}\n  \"x\")\n(defk outer [x]\n  {:pre [(: x object)] :post [(: % str)]}\n  (inner x))\n",
+    );
+    let rejected = repo.gate(&["controllers/solo.hy"]);
+    assert_eq!(code(&rejected), 1, "{}", describe(&rejected));
+    assert!(stdout(&rejected).contains("controllers/solo.hy"), "{}", describe(&rejected));
+}
+
+#[test]
+fn a_defn_the_change_turns_into_a_defk_makes_the_bare_call_of_a_changed_caller_new() {
+    // At the base `helper` is a plain function, so the caller's last line is fine; the change makes it a defk and touches the caller (a comment), so the same line is now a bare call.
+    let plain = "(defn helper [x] \"x\")\n";
+    let repo = repo(&[("controllers/lib.hy", plain), ("controllers/user.hy", USER_BAD)]);
+    assert_eq!(code(&repo.count()), 0);
+    write(repo.root(), "controllers/lib.hy", LIB);
+    write(repo.root(), "controllers/user.hy", USER_BAD_MOVED);
+    let rejected = repo.gate(&["controllers/lib.hy", "controllers/user.hy"]);
+    assert_eq!(code(&rejected), 1, "{}", describe(&rejected));
+    assert!(stdout(&rejected).contains("helper"), "{}", describe(&rejected));
+}
+
+#[test]
+fn a_base_rev_that_does_not_exist_is_exit_2_with_the_reason() {
+    let repo = repo(&[("controllers/lib.hy", LIB), ("controllers/user.hy", USER_OK)]);
+    assert_eq!(code(&repo.count()), 0);
+    write(repo.root(), "controllers/user.hy", USER_BAD);
+    let out = repo.gate_with("0000000000000000000000000000000000000000", &repo.counts(), &["controllers/user.hy"]);
+    assert_eq!(code(&out), 2, "{}", describe(&out));
+    assert!(stderr(&out).contains("base"), "{}", describe(&out));
+}
+
+#[test]
+fn a_counts_file_that_is_missing_or_broken_or_written_for_another_rev_is_exit_2_with_the_reason() {
+    let repo = repo(&[("controllers/lib.hy", LIB), ("controllers/user.hy", USER_OK)]);
+    write(repo.root(), "controllers/user.hy", USER_BAD);
+    let absent = repo.gate(&["controllers/user.hy"]);
+    assert_eq!(code(&absent), 2, "{}", describe(&absent));
+    assert!(stderr(&absent).contains("counts"), "{}", describe(&absent));
+
+    std::fs::write(repo.counts(), "{ not json").unwrap();
+    let broken = repo.gate(&["controllers/user.hy"]);
+    assert_eq!(code(&broken), 2, "{}", describe(&broken));
+    assert!(stderr(&broken).contains("counts"), "{}", describe(&broken));
+
+    write(repo.root(), "controllers/user.hy", USER_OK);
+    let old = repo.base();
+    assert_eq!(code(&repo.count()), 0);
+    write(repo.root(), "controllers/other.hy", "(defn other [] 1)\n");
+    git(repo.root(), &["add", "-A"]);
+    git(repo.root(), &["commit", "-q", "-m", "second"]);
+    write(repo.root(), "controllers/user.hy", USER_BAD);
+    let mismatched = repo.gate_with(&repo.base(), &repo.counts(), &["controllers/user.hy"]);
+    assert_eq!(code(&mismatched), 2, "{}", describe(&mismatched));
+    assert!(stderr(&mismatched).contains(&old[..12]) || stderr(&mismatched).contains("rev"), "{}", describe(&mismatched));
+}
+
+#[test]
+fn a_declared_package_whose_source_cannot_be_found_is_exit_2_for_both_count_and_gate() {
+    let config = "[project]\nname = \"app\"\ndependencies = [\"lib\"]\n\n[tool.uv.sources]\nlib = { path = \"../missing-lib\", editable = true }\n\n[tool.doeff-linter]\nenable = [\"DOEFF126\"]\n\n[tool.doeff-linter.definitions]\npaths = [\"controllers\"]\n";
+    let repo = repo(&[("controllers/user.hy", "(import lib._wire [dump-json])\n(defk record-text [x]\n  {:pre [(: x object)] :post [(: % str)]}\n  (<- text (dump-json x))\n  text)\n")]);
+    write(repo.root(), "pyproject.toml", config);
+    git(repo.root(), &["add", "-A"]);
+    git(repo.root(), &["commit", "-q", "-m", "declare lib"]);
+    let counted = repo.count();
+    assert_eq!(code(&counted), 2, "{}", describe(&counted));
+    assert!(stderr(&counted).contains("`lib`"), "{}", describe(&counted));
+    // A counts file from an unreliable base cannot exist, so the gate has none to read either.
+    let gated = repo.gate(&["controllers/user.hy"]);
+    assert_eq!(code(&gated), 2, "{}", describe(&gated));
+}
+
+#[test]
+fn nothing_to_judge_is_exit_0_and_says_so() {
+    let repo = repo(&[("controllers/lib.hy", LIB), ("controllers/user.hy", USER_OK), ("README.md", "x\n")]);
+    assert_eq!(code(&repo.count()), 0);
+    let none = repo.gate(&[]);
+    assert_eq!(code(&none), 0, "{}", describe(&none));
+    assert!(stdout(&none).contains("nothing to judge"), "{}", describe(&none));
+    write(repo.root(), "README.md", "y\n");
+    let not_hy = repo.gate(&["README.md"]);
+    assert_eq!(code(&not_hy), 0, "{}", describe(&not_hy));
+    assert!(stdout(&not_hy).contains("nothing to judge"), "{}", describe(&not_hy));
+    git(repo.root(), &["rm", "-q", "controllers/user.hy"]);
+    let deleted = repo.gate(&["controllers/user.hy"]);
+    assert_eq!(code(&deleted), 0, "{}", describe(&deleted));
+    assert!(stdout(&deleted).contains("nothing to judge"), "{}", describe(&deleted));
+}
+
+#[test]
+fn the_gate_judges_only_the_changed_files_and_reports_how_many_it_read() {
+    // `other.hy` has a hit and is not named in --paths, so it is neither judged nor counted against the change.
+    let repo = repo(&[("controllers/lib.hy", LIB), ("controllers/user.hy", USER_OK), ("controllers/other.hy", USER_BAD)]);
+    assert_eq!(code(&repo.count()), 0);
+    write(repo.root(), "controllers/user.hy", USER_OK.replace("record-text", "record-text-2").as_str());
+    let passed = repo.gate(&["controllers/user.hy"]);
+    assert_eq!(code(&passed), 0, "{}", describe(&passed));
+    let log = stderr(&passed);
+    assert!(log.contains("judged=1"), "the log names how many files were judged: {log}");
+    assert!(log.contains("base_hit_files=0"), "{log}");
+}

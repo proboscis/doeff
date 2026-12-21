@@ -14,6 +14,7 @@ pub mod check_slot;
 pub mod commit_baseline;
 pub mod commit_hook;
 pub mod config;
+pub mod defk_gate;
 pub mod editor;
 pub mod logging;
 pub mod models;

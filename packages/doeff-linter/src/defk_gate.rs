@@ -1,0 +1,367 @@
+//! `doeff-linter defk-calls count|gate` — DOEFF126 (a defk called bare) judged on the changed paths only, against the hits the base already had.
+//!
+//! DOEFF126 reads the whole repo (`ProjectRule::needs_whole_repo`), so neither the commit hook's quick run nor the land gate ran it: agora-controllers put `f49e758fd8a` and `ee15dd9a35b` into main
+//! with a bare call of a defk each and only the daily run found them hours later. This is the entry the land gate calls (the same shape as `doeff-complexity count|gate`):
+//!
+//! - `count [--out <json>]` — run in the base tree: checks that the base can be trusted (the tree is at a commit, no path dependency is missing) and writes the commit and the linter build, and warms
+//!   the fact cache of the defk names the gate reads. It does not judge the whole repo: that costs a parse of every Hy file (about 20-40 wall seconds and 60-230 CPU seconds in agora-controllers'
+//!   9856 files, measured), and the gate needs the base's hits of the changed files only.
+//! - `gate --base <rev> --counts <json> --paths <path…>` — run in the tip tree: judges each changed `.hy` file as the editor's one-file run does (the defks it needs are read from the files it imports,
+//!   in the working tree, so a defk the change itself defines — in the same file or in another changed file — is known, and the repo's other files are not walked). The hits the base file had are
+//!   those of its blob at `--base` (`git cat-file`) judged the same way, so a hit is identified by what it says (`DOEFF126::<defining defk>::<called defk>`), not by its line, and counted: a second
+//!   bare call of the same defk in a file that already had one is new; the same hit moved by an edit, or carried through a rename, is not. A hit whose called defk the change itself made a defk (it was
+//!   defined plainly at the base) is new even though the base blob reads the same, because the base blob is read against the tip's defk names.
+//! - Exit 0 = no new hit (or nothing to judge — said in one line), 1 = a new hit (printed on stdout), 2 = cannot judge (the reason on stderr; never a silent 0).
+//!
+//! What cannot be judged: no `--counts` file, a broken one, one written for another rev (`--base` is not the rev `count` ran at) or another linter build, a `--base` that is no commit, a note of the
+//! run (a path dependency of `[tool.uv.sources]` that is not beside the checkout — its defks are not in the index), or a read error. `count` stops the same way.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::commit_hook::{git, git_toplevel};
+use crate::project::rule::ProjectRule;
+use crate::project::settings::ProjectSettings;
+use crate::project::{self, bare_calls, facts_cache, path_dependencies, Finding, ProjectReport, Target};
+
+const PREFIX: &str = "doeff-linter defk-calls: ";
+/// Bumped when the shape of the counts file changes (a file of another format is not read).
+const FORMAT: u32 = 2;
+const SUFFIXES: [&str; 3] = [".hy", ".hyk", ".hyp"];
+
+/// What `count` writes: the base the gate may compare against.
+#[derive(Debug, Serialize, Deserialize)]
+struct Counts {
+    format: u32,
+    /// The commit the base tree was at (`git rev-parse HEAD` of the repo `count` ran in).
+    rev: String,
+    /// The linter build (`INPUT_KEY`): a hit is what this build says, so another build's counts are not compared.
+    linter: String,
+    /// How many defks the base tree's Hy files define (the names the gate reads from the fact cache `count` warmed).
+    defks: usize,
+}
+
+/// How a run ends.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Exit 0. The lines are printed on stdout (nothing to say = empty).
+    Passed(Vec<String>),
+    /// Exit 1. The new hits, printed on stdout.
+    Rejected(Vec<String>),
+    /// Exit 2. The reason, printed on stderr.
+    Unjudgeable(String),
+}
+
+impl Outcome {
+    /// Prints the outcome and returns the exit code.
+    pub fn finish(self) -> u8 {
+        match self {
+            Outcome::Passed(lines) => {
+                lines.iter().for_each(|line| println!("{line}"));
+                0
+            }
+            Outcome::Rejected(lines) => {
+                lines.iter().for_each(|line| println!("{line}"));
+                eprintln!("{PREFIX}{} new bare call(s) of a defk — the change is refused", lines.iter().filter(|line| !line.starts_with(' ')).count());
+                1
+            }
+            Outcome::Unjudgeable(reason) => {
+                eprintln!("{PREFIX}cannot judge — {reason}");
+                2
+            }
+        }
+    }
+}
+
+fn rules() -> BTreeSet<ProjectRule> {
+    BTreeSet::from([ProjectRule::DefkCalledBare])
+}
+
+/// The hits of a run (with `DOEFF126::<definition>::<callee>` as their identity), or the reason the run cannot be trusted.
+fn hits_of(report: &ProjectReport, root: &Path) -> Result<Vec<(Finding, String)>, String> {
+    if let Some(note) = report.notes.first() {
+        return Err(format!("{note}{}", if report.notes.len() > 1 { format!(" (and {} more notes)", report.notes.len() - 1) } else { String::new() }));
+    }
+    if let Some(error) = report.errors.first() {
+        return Err(format!("the run could not read something under {}: {error}", root.display()));
+    }
+    Ok(report
+        .findings
+        .iter()
+        .filter(|finding| finding.rule == ProjectRule::DefkCalledBare)
+        .map(|finding| {
+            let own = format!("{}::", finding.rel);
+            (finding.clone(), finding.key.strip_prefix(&own).unwrap_or(&finding.key).to_string())
+        })
+        .collect())
+}
+
+fn rev_of(root: &Path, name: &str) -> Result<String, String> {
+    let spec = format!("{name}^{{commit}}");
+    git(root, &["rev-parse", "--verify", "--quiet", &spec]).map(|out| String::from_utf8_lossy(&out).trim().to_string()).map_err(|_| format!("--base {name} is not a commit of this repo"))
+}
+
+/// The commit the tree is at; the repo's git root must be the judged root (the paths `gate` is given are from it).
+fn tree_rev(root: &Path) -> Result<String, String> {
+    let toplevel = git_toplevel(root).map_err(|reason| format!("the repo root is not in a git working tree: {reason}"))?;
+    if toplevel.canonicalize().ok() != root.canonicalize().ok() {
+        return Err(format!("the config root {} is not the git root {} — --paths are read from the git root", root.display(), toplevel.display()));
+    }
+    git(root, &["rev-parse", "HEAD"]).map(|out| String::from_utf8_lossy(&out).trim().to_string()).map_err(|reason| format!("cannot read HEAD: {reason}"))
+}
+
+/// `count`: checks the base tree and writes what the gate compares against (to `out`, or stdout).
+pub fn count(root: &Path, out: Option<&Path>) -> Outcome {
+    let rev = match tree_rev(root) {
+        Ok(rev) => rev,
+        Err(reason) => return Outcome::Unjudgeable(reason),
+    };
+    if let Some(note) = path_dependencies::missing_notes(root).first() {
+        return Outcome::Unjudgeable(format!("the base tree cannot be judged: {note}"));
+    }
+    let files: Vec<(String, std::path::PathBuf)> = project::hy_files::collect(root).into_iter().filter_map(|path| project::relative_path(root, &path).map(|rel| (rel, path))).collect();
+    let defks = crate::timing::timed("defk-calls.count", || bare_calls::defk_names_over(root, &rules(), facts_cache::Reach::Whole, &files)).len();
+    let counts = Counts { format: FORMAT, rev, linter: crate::INPUT_KEY.to_string(), defks };
+    let text = match serde_json::to_string(&counts) {
+        Ok(text) => text,
+        Err(error) => return Outcome::Unjudgeable(format!("cannot turn the counts into JSON: {error}")),
+    };
+    match out {
+        Some(path) => match write_atomic(path, text.as_bytes()) {
+            Ok(()) => Outcome::Passed(Vec::new()),
+            Err(reason) => Outcome::Unjudgeable(reason),
+        },
+        None => Outcome::Passed(vec![text]),
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    }
+    let partial = path.with_extension(format!("partial-{}", std::process::id()));
+    std::fs::write(&partial, bytes).map_err(|error| format!("cannot write {}: {error}", partial.display()))?;
+    std::fs::rename(&partial, path).map_err(|error| {
+        let _ = std::fs::remove_file(&partial);
+        format!("cannot place {}: {error}", path.display())
+    })
+}
+
+fn read_counts(path: &Path, base: &str) -> Result<Counts, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| format!("the counts file {} cannot be read: {error} (run `defk-calls count --out` in the base tree first)", path.display()))?;
+    let counts: Counts = serde_json::from_str(&text).map_err(|error| format!("the counts file {} is broken: {error}", path.display()))?;
+    if counts.format != FORMAT {
+        return Err(format!("the counts file {} has format {} (this build reads {FORMAT}) — write it again with `count`", path.display(), counts.format));
+    }
+    if counts.rev != base {
+        return Err(format!("the counts file {} was written at rev {} but --base is {base} — write it again with `count` at the base", path.display(), counts.rev));
+    }
+    if counts.linter != crate::INPUT_KEY {
+        return Err(format!("the counts file {} was written by another linter build ({}) — write it again with `count`", path.display(), counts.linter));
+    }
+    Ok(counts)
+}
+
+/// The changed files to judge: `.hy` files of `--paths` that still exist (a deleted file, and a file of another kind, has nothing to judge). Sorted, each once.
+fn files_to_judge(root: &Path, paths: &[String]) -> Vec<String> {
+    let mut found: Vec<String> = paths
+        .iter()
+        .map(|path| path.trim_start_matches("./").to_string())
+        .filter(|path| SUFFIXES.iter().any(|suffix| path.ends_with(suffix)) && root.join(path).is_file())
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// The path a file had at the base, for the files this change renamed (`git diff -M --name-status`: `R<score>\t<old>\t<new>`).
+fn renamed_from(root: &Path, base: &str) -> BTreeMap<String, String> {
+    let Ok(out) = git(root, &["diff", "-M", "--name-status", base, "--"]) else { return BTreeMap::new() };
+    String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let status = fields.next()?;
+            let (old, new) = (fields.next()?, fields.next()?);
+            status.starts_with('R').then(|| (new.to_string(), old.to_string()))
+        })
+        .collect()
+}
+
+/// The file's contents at the base (None when the base has no such file).
+fn blob_at(root: &Path, base: &str, rel: &str) -> Option<String> {
+    git(root, &["cat-file", "blob", &format!("{base}:{rel}")]).ok().map(|out| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// One one-file run of `source` as the file `rel` (the defks it needs are read from the working tree).
+fn hits_in(root: &Path, settings: &ProjectSettings, rel: &str, source: &str) -> Result<Vec<(Finding, String)>, String> {
+    let report = project::run(root, settings, &rules(), Target::Single { path: root.join(rel), source });
+    hits_of(&report, root)
+}
+
+/// The hits of `tip` that are new: one per hit beyond the base's count of the same key, and every hit that calls a defk the change made a defk (`fresh`: short names).
+fn new_among(tip: Vec<(Finding, String)>, base: &[String], fresh: &BTreeSet<String>) -> Vec<Finding> {
+    let mut left: BTreeMap<&str, usize> = BTreeMap::new();
+    base.iter().for_each(|key| *left.entry(key.as_str()).or_default() += 1);
+    tip.into_iter()
+        .filter(|(_, key)| {
+            let callee = key.rsplit("::").next().and_then(|callee| callee.rsplit('.').next()).unwrap_or(key);
+            if fresh.contains(callee) {
+                return true;
+            }
+            match left.get_mut(key.as_str()) {
+                Some(count) if *count > 0 => {
+                    *count -= 1;
+                    false
+                }
+                _ => true,
+            }
+        })
+        .map(|(finding, _)| finding)
+        .collect()
+}
+
+/// The defks the change made: those of the changed files that their base blobs did not have (short names, mangled the way a hit names its callee).
+fn fresh_defks(root: &Path, files: &[(String, Option<String>)]) -> BTreeSet<String> {
+    let mut fresh = BTreeSet::new();
+    for (rel, blob) in files {
+        let Ok(source) = std::fs::read_to_string(root.join(rel)) else { continue };
+        let module = project::affected_tests::module_name(root, rel);
+        let tip = bare_calls::defk_names_in(&source, &module);
+        let base = blob.as_deref().map(|blob| bare_calls::defk_names_in(blob, &module)).unwrap_or_default();
+        fresh.extend(tip.not_in(&base).into_iter().filter_map(|name| name.rsplit('.').next().map(str::to_string)));
+    }
+    fresh
+}
+
+fn line_of(finding: &Finding) -> String {
+    format!("{}:{}: DOEFF126 {}", finding.rel, finding.range.start.line + 1, finding.message)
+}
+
+/// `gate`: judges the changed files against the base's hits.
+pub fn gate(root: &Path, settings: &ProjectSettings, base: &str, counts_path: &Path, paths: &[String]) -> Outcome {
+    if let Err(reason) = tree_rev(root) {
+        return Outcome::Unjudgeable(reason);
+    }
+    let base = match rev_of(root, base) {
+        Ok(base) => base,
+        Err(reason) => return Outcome::Unjudgeable(reason),
+    };
+    let counts = match read_counts(counts_path, &base) {
+        Ok(counts) => counts,
+        Err(reason) => return Outcome::Unjudgeable(reason),
+    };
+    let files = files_to_judge(root, paths);
+    if files.is_empty() {
+        return Outcome::Passed(vec![format!("{PREFIX}nothing to judge — none of the {} given path(s) is a changed .hy file that still exists", paths.len())]);
+    }
+    let renamed = renamed_from(root, &base);
+    let blobs: Vec<(String, Option<String>)> = files.iter().map(|file| (file.clone(), blob_at(root, &base, renamed.get(file).unwrap_or(file)))).collect();
+    let fresh = fresh_defks(root, &blobs);
+    let mut new_hits: Vec<Finding> = Vec::new();
+    let mut base_hit_files = 0;
+    let mut base_judged = 0;
+    for (file, blob) in &blobs {
+        let source = match std::fs::read_to_string(root.join(file)) {
+            Ok(source) => source,
+            Err(error) => return Outcome::Unjudgeable(format!("cannot read {file}: {error}")),
+        };
+        let tip = match crate::timing::timed("defk-calls.gate.file", || hits_in(root, settings, file, &source)) {
+            Ok(tip) => tip,
+            Err(reason) => return Outcome::Unjudgeable(format!("{file} cannot be judged: {reason}")),
+        };
+        // A file with no hit at the tip has nothing that can be new: its base blob is not judged (the usual case, and half of the gate's cost).
+        if tip.is_empty() {
+            continue;
+        }
+        base_judged += usize::from(blob.is_some());
+        let had: Vec<String> = match blob {
+            None => Vec::new(),
+            Some(blob) => match crate::timing::timed("defk-calls.gate.base", || hits_in(root, settings, file, blob)) {
+                Ok(hits) => hits.into_iter().map(|(_, key)| key).collect(),
+                Err(reason) => return Outcome::Unjudgeable(format!("the base of {file} cannot be judged: {reason}")),
+            },
+        };
+        base_hit_files += usize::from(!had.is_empty());
+        new_hits.extend(new_among(tip, &had, &fresh));
+    }
+    eprintln!(
+        "{PREFIX}gate reads — paths={} judged={} base_blobs={} base_judged={} base_hit_files={} fresh_defks={} base_defks={} renamed={} whole_walk=no",
+        paths.len(),
+        files.len(),
+        blobs.iter().filter(|(_, blob)| blob.is_some()).count(),
+        base_judged,
+        base_hit_files,
+        fresh.len(),
+        counts.defks,
+        renamed.len()
+    );
+    if new_hits.is_empty() {
+        return Outcome::Passed(Vec::new());
+    }
+    let mut lines = Vec::new();
+    for finding in &new_hits {
+        lines.push(line_of(finding));
+        lines.push(format!("  {}", finding.hint));
+    }
+    Outcome::Rejected(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn files_to_judge_keeps_the_existing_hy_files_once_and_drops_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        for name in ["a/x.hy", "a/y.hyk", "a/z.py", "a/w.md"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let given = keys(&["./a/x.hy", "a/x.hy", "a/y.hyk", "a/z.py", "a/w.md", "a/gone.hy"]);
+        assert_eq!(files_to_judge(dir.path(), &given), keys(&["a/x.hy", "a/y.hyk"]));
+        assert!(files_to_judge(dir.path(), &[]).is_empty());
+    }
+
+    #[test]
+    fn a_rev_that_is_not_a_counts_rev_is_refused_with_both_revs_in_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("counts.json");
+        let counts = Counts { format: FORMAT, rev: "aaa".into(), linter: crate::INPUT_KEY.to_string(), defks: 0 };
+        std::fs::write(&path, serde_json::to_string(&counts).unwrap()).unwrap();
+        assert!(read_counts(&path, "aaa").is_ok());
+        let reason = read_counts(&path, "bbb").unwrap_err();
+        assert!(reason.contains("aaa") && reason.contains("bbb"), "{reason}");
+    }
+
+    #[test]
+    fn counts_of_another_format_or_linter_build_or_a_broken_file_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("counts.json");
+        let mut counts = Counts { format: FORMAT + 1, rev: "aaa".into(), linter: crate::INPUT_KEY.to_string(), defks: 0 };
+        std::fs::write(&path, serde_json::to_string(&counts).unwrap()).unwrap();
+        assert!(read_counts(&path, "aaa").unwrap_err().contains("format"));
+        counts.format = FORMAT;
+        counts.linter = "another-build".into();
+        std::fs::write(&path, serde_json::to_string(&counts).unwrap()).unwrap();
+        assert!(read_counts(&path, "aaa").unwrap_err().contains("another linter build"));
+        std::fs::write(&path, "{ nope").unwrap();
+        assert!(read_counts(&path, "aaa").unwrap_err().contains("broken"));
+        assert!(read_counts(&dir.path().join("absent.json"), "aaa").unwrap_err().contains("cannot be read"));
+    }
+
+    #[test]
+    fn the_atomic_write_places_the_whole_file_and_creates_the_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deep/er/counts.json");
+        write_atomic(&path, b"{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "no partial file is left");
+    }
+}
