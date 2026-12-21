@@ -5717,30 +5717,28 @@ fn named_files_by_source_root(
 
 /// The body of `program_fields_for` — receives the files to collect and how to look up (the same as `defk_names_over`. A record's type is looked up by a name including the module).
 fn program_fields_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: facts_cache::Reach, files: &[(String, PathBuf)]) -> bare_calls::ProgramFields {
-    // A process that judges many files (`batch_memo`) builds the fields of one set of modules once, however many files name that set.
-    match batch_memo::stamps(files).filter(|_| reach == facts_cache::Reach::Named) {
-        Some(stamps) => batch_memo::once(&format!("program-fields-over\0{}\0{}\0{stamps}", root.display(), enabled.contains(&ProjectRule::DefkCalledBare)), || program_fields_built(root, enabled, reach, files)),
-        None => program_fields_built(root, enabled, reach, files),
-    }
-}
-
-/// The body of `program_fields_over`.
-fn program_fields_built(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: facts_cache::Reach, files: &[(String, PathBuf)]) -> bare_calls::ProgramFields {
     let mut all = bare_calls::ProgramFields::default();
     if !enabled.contains(&ProjectRule::DefkCalledBare) {
         return all;
     }
-    let found: Vec<bare_calls::ProgramFields> = facts_cache::per_file_in(reach, root, "program-fields", "", files, |rel, path| {
-        let source = std::fs::read_to_string(path).ok()?;
-        if rel.ends_with(".py") {
-            return Some(bare_calls::py_value_classes_in(&source, &affected_tests::module_name(root, rel))).filter(|f| !f.is_empty());
-        }
-        ["(defrecord", "(defwire", "(defenum"]
-            .iter()
-            .any(|head| source.contains(head))
-            .then(|| bare_calls::program_fields_in(&source, &affected_tests::module_name(root, rel)))
-            .filter(|f| !f.is_empty())
-    });
+    let build = || {
+        facts_cache::per_file_in(reach, root, "program-fields", "", files, |rel, path| {
+            let source = std::fs::read_to_string(path).ok()?;
+            if rel.ends_with(".py") {
+                return Some(bare_calls::py_value_classes_in(&source, &affected_tests::module_name(root, rel))).filter(|f| !f.is_empty());
+            }
+            ["(defrecord", "(defwire", "(defenum"]
+                .iter()
+                .any(|head| source.contains(head))
+                .then(|| bare_calls::program_fields_in(&source, &affected_tests::module_name(root, rel)))
+                .filter(|f| !f.is_empty())
+        })
+    };
+    // A process that judges many files (`batch_memo`) builds the fields of one set of modules once, however many files name that set.
+    let found: Vec<bare_calls::ProgramFields> = match batch_memo::stamps(files).filter(|_| reach == facts_cache::Reach::Named) {
+        Some(stamps) => batch_memo::once(&format!("program-fields-over\0{}\0{stamps}", root.display()), build),
+        None => build(),
+    };
     for (rel, _) in files {
         all.insert_module(affected_tests::module_name(root, rel));
     }

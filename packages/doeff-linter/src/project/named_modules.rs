@@ -24,7 +24,8 @@ fn is_hy(rel: &str) -> bool {
 
 /// Spellings of symbols in the source (no duplicates — all of calls, types, argument names, and binding names. Keywords are not included).
 fn symbols(source: &str) -> BTreeSet<String> {
-    let forms = super::shared_forms::read(source);
+    let (shared, _) = super::shared_forms::read(source);
+    let forms: &Vec<doeff_indexer::hy_index::reader::Form> = &shared;
     let hy = Hy { src: source };
     let mut found = BTreeSet::new();
     let mut pending: Vec<&doeff_indexer::hy_index::reader::Form> = forms.iter().collect();

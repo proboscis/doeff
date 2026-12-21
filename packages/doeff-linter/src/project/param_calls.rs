@@ -57,7 +57,8 @@ pub enum Argument<'a> {
 /// (callee, argument position, argument, description of where it was passed — rel is for the description). In call order, with one call's arguments in their order, and the calls descended from a call after it.
 /// It does not ask whether the symbol is a defk — that is asked of the caller (the collection across the whole repo, or only the looked-up modules).
 fn each_argument<'s>(source: &'s str, rel: &str, scope: Scope<'_>, wants: &dyn Fn(&str) -> bool, visit: &mut dyn FnMut(&str, Slot, Argument<'s>, &str)) {
-    let forms = super::shared_forms::read(source);
+    let (shared, _) = super::shared_forms::read(source);
+    let forms: &Vec<Form> = &shared;
     let hy = Hy { src: source };
     for (definition, form) in top_definitions(&hy, &forms) {
         let caller = format!("{} in {}", rel, definition);
@@ -251,7 +252,8 @@ fn top_definitions<'f>(hy: &Hy<'_>, forms: &'f [Form]) -> Vec<(String, &'f Form)
 
 /// The names (mangled) of the top-level definitions of one source: the names a definition that calls its own argument bare is looked up by (`asked_callees` names the same ones, with the module).
 pub fn definition_names_in(source: &str) -> Vec<String> {
-    let forms = super::shared_forms::read(source);
+    let (shared, _) = super::shared_forms::read(source);
+    let forms: &Vec<Form> = &shared;
     let hy = Hy { src: source };
     top_definitions(&hy, &forms).into_iter().map(|(name, _)| name).filter(|name| name != "<module>").collect()
 }
@@ -343,14 +345,16 @@ fn asking_definitions<'a, 'f>(hy: &Hy<'a>, forms: &'f [Form], scope: Scope<'_>, 
 /// In one source, the callees (the name including the module) of the definitions that look up the caller's facts. If `defks` is an empty collection, it includes all definitions that would be looked up with the actual collection
 /// (the larger the collection of defks, the more "positions where a Program is passed" there are, and the fewer bare calls — monotonic). An estimate for starting to collect the caller's facts before the collection of defks is decided.
 pub fn asked_callees(source: &str, scope: Scope<'_>, defks: &DefkNames) -> Vec<String> {
-    let forms = super::shared_forms::read(source);
+    let (shared, _) = super::shared_forms::read(source);
+    let forms: &Vec<Form> = &shared;
     let hy = Hy { src: source };
     asking_definitions(&hy, &forms, scope, defks).iter().map(|asked| format!("{}.{}", scope.module, asked.definition)).collect()
 }
 
 /// In one source, picks up every place where the body calls bare an argument for which the caller passes a function returning a Program (one finding per argument of one definition).
 pub fn param_calls_in(source: &str, scope: Scope<'_>, defks: &DefkNames, params: &dyn ProgramParamsLookup) -> Vec<ParamCall> {
-    let forms = super::shared_forms::read(source);
+    let (shared, _) = super::shared_forms::read(source);
+    let forms: &Vec<Form> = &shared;
     let hy = Hy { src: source };
     let asking = asking_definitions(&hy, &forms, scope, defks);
     if asking.is_empty() {

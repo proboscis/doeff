@@ -45,7 +45,7 @@ pub fn stamps(files: &[(String, std::path::PathBuf)]) -> Option<String> {
     files.iter().map(|(rel, path)| stamp(path).map(|stamp| format!("{rel}\0{stamp}"))).collect::<Option<Vec<String>>>().map(|all| all.join("\u{1}"))
 }
 
-/// How many values were made, and how many answers came from what was kept, since the memo was turned on.
+/// The (made, kept) counts since the memo was turned on: the values it made and the answers it took from what it kept.
 pub fn counts() -> (usize, usize) {
     (MADE.load(Ordering::Relaxed), KEPT.load(Ordering::Relaxed))
 }

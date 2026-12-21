@@ -134,7 +134,8 @@ impl DefkNames {
 
 /// Names of top-level defks in one source (`<module>.<name>`).
 pub fn defk_names_in(source: &str, module: &str) -> DefkNames {
-    let forms = super::shared_forms::read(source);
+    let (shared, _) = super::shared_forms::read(source);
+    let forms: &Vec<Form> = &shared;
     let hy = Hy { src: source };
     let bindings = super::facts::hy_bindings(source, module);
     let scope = Scope { module, bindings: &bindings };
@@ -248,25 +249,23 @@ fn type_arms(hy: &Hy<'_>, scope: Scope<'_>, ty: &Form) -> Option<Vec<String>> {
 /// names including the module. A single-file run passes only the module files that the written file names (the set of defks is looked up by names including the module, and the names looked up are those obtained by resolving the written file's
 /// symbols — the answer is the same with only those modules' files).
 pub fn defk_names_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: facts_cache::Reach, files: &[(String, PathBuf)]) -> DefkNames {
-    // A process that judges many files (`batch_memo`) builds the names of one set of modules once, however many files name that set.
-    match super::batch_memo::stamps(files).filter(|_| reach == facts_cache::Reach::Named) {
-        Some(stamps) => super::batch_memo::once(&format!("defk-names-over\0{}\0{}\0{stamps}", root.display(), enabled.contains(&ProjectRule::DefkCalledBare)), || defk_names_built(root, enabled, reach, files)),
-        None => defk_names_built(root, enabled, reach, files),
-    }
-}
-
-/// The body of `defk_names_over`.
-fn defk_names_built(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: facts_cache::Reach, files: &[(String, PathBuf)]) -> DefkNames {
     let mut all = DefkNames::default();
     if !enabled.contains(&ProjectRule::DefkCalledBare) {
         return all;
     }
     // A file's defk names are decided by that file's contents alone, so only changed files are re-read (even a single-file run on every save
     // needs the names of the whole repo — #1025).
-    let found: Vec<DefkNames> = facts_cache::per_file_in(reach, root, "defk-names", "", files, |rel, path| {
-        let source = std::fs::read_to_string(path).ok()?;
-        source.contains("(defk").then(|| defk_names_in(&source, &super::affected_tests::module_name(root, rel)))
-    });
+    let build = || {
+        facts_cache::per_file_in(reach, root, "defk-names", "", files, |rel, path| {
+            let source = std::fs::read_to_string(path).ok()?;
+            source.contains("(defk").then(|| defk_names_in(&source, &super::affected_tests::module_name(root, rel)))
+        })
+    };
+    // A process that judges many files (`batch_memo`) builds the names of one set of modules once, however many files name that set.
+    let found: Vec<DefkNames> = match super::batch_memo::stamps(files).filter(|_| reach == facts_cache::Reach::Named) {
+        Some(stamps) => super::batch_memo::once(&format!("defk-names-over\0{}\0{stamps}", root.display()), build),
+        None => build(),
+    };
     for names in found {
         all.extend(names);
     }
@@ -350,7 +349,8 @@ impl<'a> DependencyDefks<'a> {
 
 /// The spellings of every call head in one source (symbols only — keywords and literals are not heads).
 fn call_heads(source: &str) -> BTreeSet<String> {
-    let forms = super::shared_forms::read(source);
+    let (shared, _) = super::shared_forms::read(source);
+    let forms: &Vec<Form> = &shared;
     let hy = Hy { src: source };
     let mut heads = BTreeSet::new();
     let mut pending: Vec<&Form> = forms.iter().collect();
@@ -450,7 +450,8 @@ fn names_program_type(annotation: &str) -> bool {
 /// Fields of a source's top-level `defrecord` whose declared type names Program or EffectBase (`<module>.<type name>` -> field names).
 /// A field has 2 spellings, `(#^ type name)` and `#^ type name` (doeff-hy's defrecord). The type names of top-level `defrecord`, `defwire`, `defenum` are also recorded.
 pub fn program_fields_in(source: &str, module: &str) -> ProgramFields {
-    let forms = super::shared_forms::read(source);
+    let (shared, _) = super::shared_forms::read(source);
+    let forms: &Vec<Form> = &shared;
     let hy = Hy { src: source };
     let mut found = ProgramFields::default();
     found.insert_module(module.to_string());
@@ -589,10 +590,11 @@ pub fn bare_calls_in(source: &str, scope: Scope<'_>, defks: &DefkNames) -> Vec<B
 /// Same as `bare_calls_in` — except that for a `:field value` in a type-building call, if the field's declared type names Program or EffectBase (`fields`), the value is
 /// not counted as an answer (the field is a declaration that carries a Program).
 pub fn bare_calls_with(source: &str, scope: Scope<'_>, defks: &DefkNames, fields: &ProgramFields) -> Vec<BareCall> {
-    let forms = super::shared_forms::read(source);
+    let (shared, _) = super::shared_forms::read(source);
+    let forms: &Vec<Form> = &shared;
     let walker = Walker { hy: Hy { src: source }, scope, defks, fields };
     let mut found: Vec<BareCall> = Vec::new();
-    for form in &forms {
+    for form in forms {
         walker.top(form, &mut found);
     }
     let mut seen = BTreeSet::new();
