@@ -116,14 +116,14 @@ repos:
 
       # Every workspace package is registered in both hand-kept tables: the contract table [[tool.doeff.contract-tests]] of the
       # root pyproject.toml and the release classification tables of docs/release-publish-runbook.md. The script judges the staged
-      # snapshot and only when the commit stages a packages/*/pyproject.toml or one of the tables (it reads files only, under a
-      # second). The daily tests tests/test_contract_table_follows_packages.py and tests/test_release_publish_contract.py call the
+      # snapshot and only when the commit stages a pyproject.toml (a package's or the root's) or the runbook (it reads files only,
+      # under a second). The daily tests tests/test_contract_table_follows_packages.py and tests/test_release_publish_contract.py call the
       # same judgment. The plain commit hook (scripts/git-hooks/pre-commit) runs the same entry when this id is in the config.
       - id: package-registration
         name: new workspace packages are in the contract table and the release tables
         entry: uv run --no-project --python 3.12 python scripts/check_package_registration.py
         language: system
-        files: '^(pyproject\.toml|docs/release-publish-runbook\.md|packages/[^/]+/pyproject\.toml)$'
+        files: '^(docs/release-publish-runbook\.md|(.*/)?pyproject\.toml)$'
         pass_filenames: false
 
       # ADR-DOE-ENFORCE-001 R5/R7/R9: enforcement assets and the ledger move in the same commit.

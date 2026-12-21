@@ -24,6 +24,7 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 PUBLISH_WORKFLOW = WORKFLOWS / "publish.yml"
 sys.path.insert(0, str(ROOT / "scripts"))
 REGISTRATION = importlib.import_module("check_package_registration")
+CONTRACT_TABLE_READER = importlib.import_module("run_changed_tests")
 
 # The runbook's three release classification tables and its post-publish section.
 ROOT_RELEASE_TABLE = REGISTRATION.ROOT_RELEASE_TABLE
@@ -188,7 +189,8 @@ def _unpublished_check_jobs(jobs: dict[str, dict]) -> dict[str, tuple[str, ...]]
 def test_every_workspace_package_has_release_classification() -> None:
     """The judgment shared with the commit hook (scripts/check_package_registration.py) finds no unclassified package."""
     assert _workspace_package_names(), "0 workspace packages -- the package reading is broken"
-    assert REGISTRATION.registration_gaps(ROOT).release == ()
+    table = CONTRACT_TABLE_READER.read_contract_table(ROOT)
+    assert REGISTRATION.registration_gaps(ROOT, table).release == ()
 
 
 def test_public_readme_install_surface_has_release_owner() -> None:

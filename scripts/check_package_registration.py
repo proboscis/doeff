@@ -12,7 +12,7 @@ by the commit hooks. This script is the one judgment shared by the commit hooks 
 .pre-commit-config.yaml and scripts/git-hooks/pre-commit) and by those two daily tests, so the three cannot disagree.
 
 Usage (at the repo root): `python scripts/check_package_registration.py` -- judges the staged snapshot (the git index), not the
-working tree, and only when the commit stages a `packages/*/pyproject.toml` or one of the two tables. It reads files only (no
+working tree, and only when the commit stages a `pyproject.toml` (a package's or the root's) or the runbook. It reads files only (no
 test, no build). Exit 0 = registered (or nothing relevant staged), 1 = gaps named on stderr, 2 = the index could not be read.
 Standard library only.
 """
@@ -30,18 +30,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from run_changed_tests import (  # noqa: E402
-    ContractExemption,
-    ContractRow,
     ContractTable,
-    PackageUnits,
     StopError,
+    parse_contract_table,
     table_gaps,
     workspace_packages,
 )
 
 ROOT_PYPROJECT = "pyproject.toml"
 RUNBOOK = "docs/release-publish-runbook.md"
-PACKAGE_PYPROJECT = re.compile(r"^packages/[^/]+/pyproject\.toml$")
+PYPROJECT_NAME = "pyproject.toml"
 
 # The runbook's three release classification tables.
 ROOT_RELEASE_TABLE = "### Packages released by the root tag"
@@ -91,31 +89,16 @@ def release_classified_packages(repo: Path) -> set[str]:
 
 
 def workspace_package_names(repo: Path) -> set[str]:
-    """The project names of `packages/*/pyproject.toml`."""
+    """Return the project names of the uv workspace members (the package units of run_changed_tests.workspace_packages)."""
     return {
-        tomllib.loads(path.read_text(encoding="utf-8"))["project"]["name"]
-        for path in repo.glob("packages/*/pyproject.toml")
+        tomllib.loads((repo / prefix / "pyproject.toml").read_text(encoding="utf-8"))["project"]["name"]
+        for prefix in workspace_packages(repo).prefixes
     }
 
 
-def contract_table_prefixes(repo: Path) -> ContractTable:
-    """Return the contract table rows read by prefix only, without requiring the listed test files that a tables-only snapshot lacks.
-
-    The full reader (read_contract_table) also requires every listed test file; the daily test checks that requirement.
-    """
-    config = tomllib.loads((repo / ROOT_PYPROJECT).read_text(encoding="utf-8"))
-    raw_rows = config.get("tool", {}).get("doeff", {}).get("contract-tests") or []
-    rows = [row for row in raw_rows if isinstance(row, dict) and isinstance(row.get("prefix"), str)]
-    return ContractTable(
-        rows=tuple(ContractRow(prefix=r["prefix"], tests=tuple(r.get("tests", ()))) for r in rows if "tests" in r),
-        exemptions=tuple(ContractExemption(prefix=r["prefix"], reason=str(r.get("reason", ""))) for r in rows if "tests" not in r),
-    )
-
-
-def registration_gaps(repo: Path, table: ContractTable | None = None) -> RegistrationGaps:
-    """The one judgment: packages missing from the contract table and from the release tables. `table` defaults to the prefix-only read."""
-    units: PackageUnits = workspace_packages(repo)
-    contract = table_gaps(table if table is not None else contract_table_prefixes(repo), units).uncovered
+def registration_gaps(repo: Path, table: ContractTable) -> RegistrationGaps:
+    """Return the packages of repo missing from the given contract table and from the runbook's release tables (the one judgment)."""
+    contract = table_gaps(table, workspace_packages(repo)).uncovered
     release = tuple(sorted(workspace_package_names(repo) - release_classified_packages(repo)))
     return RegistrationGaps(contract=contract, release=release)
 
@@ -131,7 +114,8 @@ def _repo_root() -> Path:
 
 
 def _relevant(path: str) -> bool:
-    return path in (ROOT_PYPROJECT, RUNBOOK) or bool(PACKAGE_PYPROJECT.match(path))
+    """Return True for the files the judgment reads: the runbook and every pyproject.toml (the root's and the workspace members')."""
+    return path == RUNBOOK or Path(path).name == PYPROJECT_NAME
 
 
 def staged_gaps(repo: Path) -> RegistrationGaps:
@@ -139,13 +123,14 @@ def staged_gaps(repo: Path) -> RegistrationGaps:
     staged = _git(repo, "diff", "--cached", "--name-only", "-z").split("\0")
     if not any(_relevant(path) for path in staged if path):
         return RegistrationGaps(contract=(), release=())
-    indexed = [p for p in _git(repo, "ls-files", "-z", "--", ROOT_PYPROJECT, RUNBOOK, "packages/*/pyproject.toml").split("\0") if _relevant(p)]
+    listed = _git(repo, "ls-files", "-z", "--", ROOT_PYPROJECT, RUNBOOK, f":(glob)**/{PYPROJECT_NAME}").split("\0")
+    indexed = [path for path in listed if path and _relevant(path)]
     with tempfile.TemporaryDirectory(prefix="doeff-package-registration-") as tmp:
         subprocess.run(
             ["git", "-C", str(repo), "checkout-index", f"--prefix={tmp}/", "--", *indexed],
             check=True, capture_output=True,
         )
-        return registration_gaps(Path(tmp))
+        return registration_gaps(Path(tmp), parse_contract_table(Path(tmp)))
 
 
 @dataclass(frozen=True)

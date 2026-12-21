@@ -122,11 +122,11 @@ if [ -f "$RULES" ] && grep -q 'id: no-japanese' "$TOP/.pre-commit-config.yaml" 2
 fi
 
 # (3e) A new workspace package missing from the contract table (pyproject.toml) or the release tables
-# (docs/release-publish-runbook.md). The entry is the single id package-registration of .pre-commit-config.yaml; the script
-# reads the staged snapshot itself and only acts when the commit stages a packages/*/pyproject.toml or one of the tables, so it is
-# called directly with the same command as the entry. Old snapshots without the entry are not blocked.
-if [ -f "$TOP/scripts/check_package_registration.py" ] && grep -q 'id: package-registration' "$TOP/.pre-commit-config.yaml" 2>/dev/null; then
-  (cd "$TOP" && uv run --no-project --python 3.12 python scripts/check_package_registration.py) || {
+# (docs/release-publish-runbook.md). The entry is the single id package-registration of .pre-commit-config.yaml, and here we
+# only fire that id with the same pre-commit (its command and its file filter live in the config alone). Old snapshots without
+# the entry are not blocked.
+if [ -f "$RULES" ] && grep -q 'id: package-registration' "$TOP/.pre-commit-config.yaml" 2>/dev/null; then
+  (cd "$TOP" && uv run --no-project --python 3.12 python "$RULES" run package-registration) || {
     echo "doeff commit hook: a workspace package is missing from a package table (see the output above)." \
       "Register it in the named table and stage again." >&2
     exit 1

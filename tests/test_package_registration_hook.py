@@ -13,16 +13,28 @@ import os
 import shutil
 import subprocess
 import sys
+from enum import Enum
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 NEW = "doeff-unregistered-sample"
-# A fake uv: the hook entries are `uv run --no-project --python 3.12 python <script> ...`; run the script with this interpreter.
+# uv.lock of the model repo: the plain hook calls pre-commit (and the semgrep entries call semgrep) at the uv.lock version.
+FAKE_LOCK = "".join(
+    f'\n[[package]]\nname = "{name}"\nversion = "0.0.0-fake"\nsource = {{ registry = "https://pypi.org/simple" }}\n'
+    for name in ("pre-commit", "semgrep")
+)
+# A fake uv. `uv tool run --python V --from <tool>==<version> <tool> ...` (scripts/precommit_locked.py, scripts/semgrep_locked.py) runs this
+# environment's pre-commit, and answers for semgrep with no findings (the semgrep entries are not under test here). The hook entries
+# `uv run --no-project --python 3.12 python <script> ...` run the script with this interpreter.
 FAKE_UV = f"""#!{sys.executable}
 import os, sys
 args = sys.argv[1:]
+if args[:2] == ["tool", "run"]:
+    if args[6] == "pre-commit":
+        os.execv({sys.executable!r}, [{sys.executable!r}, "-m", "pre_commit", *args[7:]])
+    raise SystemExit(0)
 rest = args[args.index("python") + 1:]
 os.execv({sys.executable!r}, [{sys.executable!r}, *rest])
 """
@@ -59,11 +71,13 @@ def _tables(repo: Path, *, contract: list[str], release: list[str]) -> None:
 
 @pytest.fixture
 def model(tmp_path: Path) -> Path:
-    """A model repo with one registered package committed, the check, and both hook routes."""
+    """A model repo with one registered package committed, the tracked scripts/ (the check and both hook routes) and the hook config."""
     repo = tmp_path / "repo"
-    (repo / "scripts" / "git-hooks").mkdir(parents=True)
-    for rel in ("scripts/check_package_registration.py", "scripts/run_changed_tests.py", "scripts/git-hooks/pre-commit", ".pre-commit-config.yaml"):
-        shutil.copyfile(ROOT / rel, repo / rel)
+    tracked = subprocess.run(["git", "ls-files", "scripts"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()
+    for rel in (*tracked, ".pre-commit-config.yaml"):
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / rel, repo / rel)
+    (repo / "uv.lock").write_text("version = 1\n" + FAKE_LOCK, encoding="utf-8")
     _package(repo, "doeff")
     _tables(repo, contract=["doeff"], release=["doeff"])
     _git(repo, "init", "-q")
@@ -82,19 +96,32 @@ def _env(tmp_path: Path) -> dict[str, str]:
     return {"PATH": os.pathsep.join(tool_dirs), "HOME": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1", "PRE_COMMIT_HOME": str(tmp_path / "pc")}
 
 
-def _run_route(route: str, repo: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    command = (
-        ["sh", "scripts/git-hooks/pre-commit"]
-        if route == "plain"
-        else [sys.executable, "-m", "pre_commit", "run", "package-registration"]
-    )
+class HookRoute(Enum):
+    """The two commit hook routes that run the check: the plain hook file, and the pre-commit entry of the config."""
+
+    PLAIN = "plain"
+    PRE_COMMIT = "pre-commit"
+
+
+def _route_command(route: HookRoute) -> list[str]:
+    """Return the command that fires one hook route at the model repo's root."""
+    match route:
+        case HookRoute.PLAIN:
+            return ["sh", "scripts/git-hooks/pre-commit"]
+        case HookRoute.PRE_COMMIT:
+            return [sys.executable, "-m", "pre_commit", "run", "package-registration"]
+
+
+def _run_route(route: HookRoute, repo: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Run one hook route in the model repo and return its result."""
+    command = _route_command(route)
     return subprocess.run(command, cwd=repo, env={**env, "DOEFF_PRE_COMMIT_FROM_TREE": "1"}, capture_output=True, text=True, check=False)
 
 
-ROUTES = ("plain", "pre-commit")
+ROUTES = tuple(HookRoute)
 
 
-@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("route", ROUTES, ids=[route.value for route in ROUTES])
 @pytest.mark.parametrize(
     ("contract", "release", "missing_from"),
     [
@@ -104,7 +131,7 @@ ROUTES = ("plain", "pre-commit")
     ids=["contract-table-missing", "release-table-missing"],
 )
 def test_unregistered_package_stops_the_commit(
-    model: Path, tmp_path: Path, route: str, contract: list[str], release: list[str], missing_from: str
+    model: Path, tmp_path: Path, route: HookRoute, contract: list[str], release: list[str], missing_from: str
 ) -> None:
     _package(model, NEW)
     _tables(model, contract=contract, release=release)
@@ -115,8 +142,8 @@ def test_unregistered_package_stops_the_commit(
     assert NEW in output and missing_from in output, output
 
 
-@pytest.mark.parametrize("route", ROUTES)
-def test_package_registered_in_both_tables_passes(model: Path, tmp_path: Path, route: str) -> None:
+@pytest.mark.parametrize("route", ROUTES, ids=[route.value for route in ROUTES])
+def test_package_registered_in_both_tables_passes(model: Path, tmp_path: Path, route: HookRoute) -> None:
     _package(model, NEW)
     _tables(model, contract=["doeff", NEW], release=["doeff", NEW])
     _git(model, "add", "-A")
@@ -124,11 +151,27 @@ def test_package_registered_in_both_tables_passes(model: Path, tmp_path: Path, r
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("route", ROUTES)
-def test_the_staged_snapshot_is_judged_not_the_working_tree(model: Path, tmp_path: Path, route: str) -> None:
+@pytest.mark.parametrize("route", ROUTES, ids=[route.value for route in ROUTES])
+def test_the_staged_snapshot_is_judged_not_the_working_tree(model: Path, tmp_path: Path, route: HookRoute) -> None:
     """A registration written in the working tree but not staged does not pass the commit."""
     _package(model, NEW)
     _git(model, "add", "-A")
     _tables(model, contract=["doeff", NEW], release=["doeff", NEW])
     result = _run_route(route, model, _env(tmp_path))
     assert result.returncode != 0 and NEW in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("route", ROUTES, ids=[route.value for route in ROUTES])
+def test_an_exemption_without_a_reason_stops_the_commit(model: Path, tmp_path: Path, route: HookRoute) -> None:
+    """The check reads the contract table with the row checks of the test selection's reader (scripts/run_changed_tests.py), so an
+    exemption row with an empty reason stops the commit instead of first failing the daily run."""
+    _package(model, NEW)
+    _tables(model, contract=["doeff", NEW], release=["doeff", NEW])
+    pyproject = model / "pyproject.toml"
+    registered = f'prefix = "packages/{NEW}/"\nreason = "sample"'
+    pyproject.write_text(pyproject.read_text(encoding="utf-8").replace(registered, f'prefix = "packages/{NEW}/"\nreason = ""'), encoding="utf-8")
+    _git(model, "add", "-A")
+    result = _run_route(route, model, _env(tmp_path))
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output
+    assert "non-empty" in output, output

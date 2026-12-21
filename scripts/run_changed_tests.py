@@ -232,7 +232,8 @@ def _parse_exemption(where: str, raw: dict[str, object], units: PackageUnits) ->
     return ContractExemption(prefix=prefix, reason=reason.strip())
 
 
-def _parse_row(index: int, raw: object, repo: Path, units: PackageUnits) -> TableRow:
+def _parse_row(index: int, raw: object, units: PackageUnits) -> TableRow:
+    """Return one table row checked by its own text alone (keys, types, a non-empty test list without repeats, an exemption's reason and package), raising StopError on the first violation."""
     where = f"row {index + 1} of [[tool.doeff.contract-tests]]"
     match raw:
         case dict() if set(raw) == CONTRACT_ROW_KEYS:
@@ -251,24 +252,17 @@ def _parse_row(index: int, raw: object, repo: Path, units: PackageUnits) -> Tabl
             pass
         case _:
             raise StopError(f"{where}: prefix must be a string and tests a non-empty list of strings: {raw!r}")
-    if prefix and not (
-        (prefix.endswith("/") and (repo / prefix).is_dir())
-        or (not prefix.endswith("/") and (repo / prefix).is_file())
-    ):
-        raise StopError(
-            f"{where}: prefix {prefix!r} is missing from the tree (end a dir with `/`; write a file by its exact name)"
-        )
-    missing = [t for t in tests if not (repo / _test_path(t)).is_file()]
-    if missing:
-        raise StopError(f"{where} (prefix {prefix!r}): listed test file is missing from the tree: {missing}")
     if len(set(tests)) != len(tests):
         raise StopError(f"{where} (prefix {prefix!r}): the same test is written twice: {tests}")
     return ContractRow(prefix=prefix, tests=tuple(tests))
 
 
-def read_contract_table(repo: Path) -> ContractTable:
-    """Read `[[tool.doeff.contract-tests]]` of the root pyproject.toml (this is the one reader). Prefixes of contract rows and exemption rows
-    must not overlap (writing both a set and an exemption for one package would silently decide which is true)."""
+def parse_contract_table(repo: Path) -> ContractTable:
+    """Return `[[tool.doeff.contract-tests]]` of the root pyproject.toml with every row checked by the table's text and the workspace members alone, raising StopError on the first violation.
+
+    It does not look for the prefixes and listed test files in the tree, so it reads a snapshot that holds only the pyproject files (the
+    commit hook's staged copy). Prefixes of contract rows and exemption rows must not overlap (writing both a set and an exemption for one
+    package would silently decide which is true)."""
     pyproject = repo / "pyproject.toml"
     if not pyproject.is_file():
         raise StopError(f"{pyproject} is missing")
@@ -281,7 +275,7 @@ def read_contract_table(repo: Path) -> ContractTable:
         case other:
             raise StopError(f"[[tool.doeff.contract-tests]] must be a non-empty list of tables: {other!r}")
     units = workspace_packages(repo)
-    parsed = tuple(_parse_row(i, raw, repo, units) for i, raw in enumerate(raw_rows))
+    parsed = tuple(_parse_row(i, raw, units) for i, raw in enumerate(raw_rows))
     prefixes = [row.prefix for row in parsed]
     duplicated = sorted({p for p in prefixes if prefixes.count(p) > 1})
     if duplicated:
@@ -290,6 +284,29 @@ def read_contract_table(repo: Path) -> ContractTable:
         rows=tuple(row for row in parsed if isinstance(row, ContractRow)),
         exemptions=tuple(row for row in parsed if isinstance(row, ContractExemption)),
     )
+
+
+def _require_in_tree(repo: Path, row: ContractRow) -> None:
+    """Raise StopError when the row's prefix or one of its listed test files is missing from the tree at repo."""
+    where = f"the [[tool.doeff.contract-tests]] row with prefix {row.prefix!r}"
+    if row.prefix and not (
+        (row.prefix.endswith("/") and (repo / row.prefix).is_dir())
+        or (not row.prefix.endswith("/") and (repo / row.prefix).is_file())
+    ):
+        raise StopError(
+            f"{where}: prefix {row.prefix!r} is missing from the tree (end a dir with `/`; write a file by its exact name)"
+        )
+    missing = [t for t in row.tests if not (repo / _test_path(t)).is_file()]
+    if missing:
+        raise StopError(f"{where}: listed test file is missing from the tree: {missing}")
+
+
+def read_contract_table(repo: Path) -> ContractTable:
+    """Return the table of parse_contract_table after also requiring every contract row's prefix and listed test files in the tree, raising StopError on the first violation (this is the reader of the test selection)."""
+    table = parse_contract_table(repo)
+    for row in table.rows:
+        _require_in_tree(repo, row)
+    return table
 
 
 def table_gaps(table: ContractTable, units: PackageUnits) -> TableGaps:
