@@ -20,6 +20,7 @@ use doeff_indexer::hy_index::{self, HyFileIndex};
 use rustpython_ast::{Constant, Expr, Mod, Stmt};
 use rustpython_parser::{parse, Mode};
 
+use crate::path_dep_flag::PathDependencyDirs;
 use crate::utils::each_statement;
 
 /// The upper limit on the steps of tracing a re-export.
@@ -268,6 +269,11 @@ pub(crate) struct Origins<'a> {
 impl<'a> Origins<'a> {
     /// The resolver that looks up the project root `root`'s modules and the sources of path dependencies outside it.
     pub(crate) fn new(root: &Path, project_hy: &'a HashMap<String, HyFileIndex>) -> Self {
+        Self::with_path_dependencies(root, project_hy, &PathDependencyDirs::default())
+    }
+
+    /// The resolver starting at the dirs of `root`'s files, with the path dependencies in `named` taken from their named dirs.
+    pub(crate) fn with_path_dependencies(root: &Path, project_hy: &'a HashMap<String, HyFileIndex>, named: &PathDependencyDirs) -> Self {
         let mut roots: Vec<PathBuf> = Vec::new();
         let mut push = |dir: PathBuf| {
             let dir = dir.canonicalize().unwrap_or(dir);
@@ -277,7 +283,7 @@ impl<'a> Origins<'a> {
         };
         push(root.to_path_buf());
         push(root.join("src"));
-        for dir in derived_dirs(root) {
+        for dir in derived_dirs(root, named) {
             push(dir);
         }
         let project_modules = project_hy.iter().map(|(rel, index)| (index.module.clone(), rel.clone())).collect();
@@ -417,8 +423,8 @@ fn absolute(module: &str, package: bool, hop: &Hop) -> Option<String> {
 
 /// The starting dirs the resolver derives from the project root's own files, in lookup order: each path dependency of `[tool.uv.sources]` (its `src` first)
 /// and the dirs of `.venv` (`uv_source_dirs`, `venv_dirs`).
-fn derived_dirs(root: &Path) -> Vec<PathBuf> {
-    uv_source_dirs(root).into_iter().flat_map(|dir| [dir.join("src"), dir]).chain(venv_dirs(root)).collect()
+fn derived_dirs(root: &Path, named: &PathDependencyDirs) -> Vec<PathBuf> {
+    uv_source_dirs(root, named).into_iter().flat_map(|dir| [dir.join("src"), dir]).chain(venv_dirs(root)).collect()
 }
 
 /// The starting dirs outside the project root that the resolver derives from root's files (absolute, existing, in lookup order). A run on a copy of the project placed
@@ -426,9 +432,14 @@ fn derived_dirs(root: &Path) -> Vec<PathBuf> {
 /// repo from there, and the copy has no `.venv`. So the hook reads them from the checkout and passes them to that run as `--import-root` (without them a name defined in
 /// a path dependency does not resolve on the HEAD side only, and its hits look new on the tip).
 pub(crate) fn dependency_roots(root: &Path) -> Vec<PathBuf> {
+    dependency_roots_with(root, &PathDependencyDirs::default())
+}
+
+/// The dirs outside the project root of `dependency_roots`, with the path dependencies in `named` taken from their named dirs.
+pub(crate) fn dependency_roots_with(root: &Path, named: &PathDependencyDirs) -> Vec<PathBuf> {
     let inside = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut out: Vec<PathBuf> = Vec::new();
-    for dir in derived_dirs(root) {
+    for dir in derived_dirs(root, named) {
         let dir = dir.canonicalize().unwrap_or(dir);
         if dir.is_dir() && !dir.starts_with(&inside) && !out.contains(&dir) {
             out.push(dir);
@@ -438,8 +449,8 @@ pub(crate) fn dependency_roots(root: &Path) -> Vec<PathBuf> {
 }
 
 /// The dir of a path dependency in `[tool.uv.sources]` of `pyproject.toml` (a path relative to root is from root), read by `path_dependencies`.
-fn uv_source_dirs(root: &Path) -> Vec<PathBuf> {
-    path_dependencies(root).into_iter().map(|dependency| dependency.dir).collect()
+fn uv_source_dirs(root: &Path, named: &PathDependencyDirs) -> Vec<PathBuf> {
+    path_dependencies_with(root, named).into_iter().map(|dependency| dependency.dir).collect()
 }
 
 /// A path dependency read from `[tool.uv.sources]` (the package key, the `path` as written, the dir that path names from the project root).
@@ -454,6 +465,11 @@ pub(crate) struct PathDependency {
 /// It is the one reader of that table. The resolver's starting dirs (`uv_source_dirs`) take the dirs; DOEFF126's note for a dependency missing beside the checkout
 /// (`project::path_dependencies`) takes the entries whose dir does not exist. So the two cannot read the table differently.
 pub(crate) fn path_dependencies(root: &Path) -> Vec<PathDependency> {
+    path_dependencies_with(root, &PathDependencyDirs::default())
+}
+
+/// The entries of `path_dependencies`, each with the dir `named` gives it instead of the dir its `path` names.
+pub(crate) fn path_dependencies_with(root: &Path, named: &PathDependencyDirs) -> Vec<PathDependency> {
     let Ok(text) = std::fs::read_to_string(root.join("pyproject.toml")) else { return Vec::new() };
     let Ok(value) = text.parse::<toml::Table>() else { return Vec::new() };
     let Some(sources) = value.get("tool").and_then(|t| t.get("uv")).and_then(|u| u.get("sources")).and_then(|s| s.as_table()) else {
@@ -463,7 +479,8 @@ pub(crate) fn path_dependencies(root: &Path) -> Vec<PathDependency> {
         .iter()
         .filter_map(|(package, source)| {
             let path = source.get("path")?.as_str()?;
-            Some(PathDependency { package: package.clone(), path: path.to_string(), dir: root.join(path) })
+            let dir = named.dir_of(package).map_or_else(|| root.join(path), Path::to_path_buf);
+            Some(PathDependency { package: package.clone(), path: path.to_string(), dir })
         })
         .collect()
 }

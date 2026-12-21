@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::commit_hook::{git, git_toplevel};
 use crate::project::rule::ProjectRule;
+use crate::path_dep_flag::PathDependencyDirs;
 use crate::project::settings::ProjectSettings;
 use crate::project::{self, bare_calls, facts_cache, path_dependencies, BareCallHit, BareCallee, Finding, ProjectReport};
 
@@ -110,9 +111,9 @@ fn tree_rev(root: &Path) -> Result<String, String> {
 }
 
 /// The counts of the base tree, or the reason the base cannot be trusted (not at a commit, or a path dependency is missing).
-fn counts_of(root: &Path, settings: &ProjectSettings) -> Result<Counts, String> {
+fn counts_of(root: &Path, named: &PathDependencyDirs) -> Result<Counts, String> {
     let rev = tree_rev(root)?;
-    if let Some(note) = path_dependencies::missing_notes(root, &settings.path_dependency_dirs).first() {
+    if let Some(note) = path_dependencies::missing_notes(root, named).first() {
         return Err(format!("the base tree cannot be judged: {note}"));
     }
     let files: Vec<(String, std::path::PathBuf)> = project::hy_files::collect(root).into_iter().filter_map(|path| project::relative_path(root, &path).map(|rel| (rel, path))).collect();
@@ -121,16 +122,16 @@ fn counts_of(root: &Path, settings: &ProjectSettings) -> Result<Counts, String> 
 }
 
 /// The base tree's counts as one JSON line on stdout (it also warms the fact cache of the defk names the gate reads).
-pub fn count(root: &Path, settings: &ProjectSettings) -> Outcome {
-    match counts_of(root, settings).and_then(|counts| serde_json::to_string(&counts).map_err(|error| format!("cannot turn the counts into JSON: {error}"))) {
+pub fn count(root: &Path, named: &PathDependencyDirs) -> Outcome {
+    match counts_of(root, named).and_then(|counts| serde_json::to_string(&counts).map_err(|error| format!("cannot turn the counts into JSON: {error}"))) {
         Ok(text) => Outcome::Passed(vec![text]),
         Err(reason) => Outcome::Unjudgeable(reason),
     }
 }
 
 /// The base tree's counts written to the file `out` (it also warms the fact cache of the defk names the gate reads).
-pub fn count_to(root: &Path, settings: &ProjectSettings, out: &Path) -> Outcome {
-    match counts_of(root, settings).and_then(|counts| serde_json::to_string(&counts).map_err(|error| format!("cannot turn the counts into JSON: {error}"))).and_then(|text| write_atomic(out, text.as_bytes())) {
+pub fn count_to(root: &Path, named: &PathDependencyDirs, out: &Path) -> Outcome {
+    match counts_of(root, named).and_then(|counts| serde_json::to_string(&counts).map_err(|error| format!("cannot turn the counts into JSON: {error}"))).and_then(|text| write_atomic(out, text.as_bytes())) {
         Ok(()) => Outcome::Passed(Vec::new()),
         Err(reason) => Outcome::Unjudgeable(reason),
     }
@@ -196,8 +197,8 @@ fn blob_at(root: &Path, base: &str, rel: &str) -> Option<String> {
 }
 
 /// The DOEFF126 hits of one one-file run of `source` as the file `rel` (the defks it needs are read from the working tree), or the reason the run cannot be trusted.
-fn hits_in(root: &Path, settings: &ProjectSettings, rel: &str, source: &str) -> Result<Vec<BareCallHit>, String> {
-    let (report, hits) = project::bare_call_hits(root, settings, root.join(rel), source);
+fn hits_in(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs, rel: &str, source: &str) -> Result<Vec<BareCallHit>, String> {
+    let (report, hits) = project::bare_call_hits(root, settings, named, root.join(rel), source);
     trusted(&report, root).map(|()| hits)
 }
 
@@ -244,7 +245,7 @@ fn fresh_defks(root: &Path, files: &[(String, Option<String>)]) -> BTreeSet<Stri
 }
 
 /// `gate`: the outcome of judging the changed files against the base's hits (what it read and the new hits, or why it cannot judge).
-pub fn gate(root: &Path, settings: &ProjectSettings, base: &str, counts_path: &Path, paths: &[String]) -> Outcome {
+pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs, base: &str, counts_path: &Path, paths: &[String]) -> Outcome {
     if let Err(reason) = tree_rev(root) {
         return Outcome::Unjudgeable(reason);
     }
@@ -271,7 +272,7 @@ pub fn gate(root: &Path, settings: &ProjectSettings, base: &str, counts_path: &P
             Ok(source) => source,
             Err(error) => return Outcome::Unjudgeable(format!("cannot read {file}: {error}")),
         };
-        let tip = match crate::timing::timed("defk-calls.gate.file", || hits_in(root, settings, file, &source)) {
+        let tip = match crate::timing::timed("defk-calls.gate.file", || hits_in(root, settings, named, file, &source)) {
             Ok(tip) => tip,
             Err(reason) => return Outcome::Unjudgeable(format!("{file} cannot be judged: {reason}")),
         };
@@ -282,7 +283,7 @@ pub fn gate(root: &Path, settings: &ProjectSettings, base: &str, counts_path: &P
         base_judged += usize::from(blob.is_some());
         let had: Vec<BareCallee> = match blob {
             None => Vec::new(),
-            Some(blob) => match crate::timing::timed("defk-calls.gate.base", || hits_in(root, settings, file, blob)) {
+            Some(blob) => match crate::timing::timed("defk-calls.gate.base", || hits_in(root, settings, named, file, blob)) {
                 Ok(hits) => hits.into_iter().map(|hit| hit.callee).collect(),
                 Err(reason) => return Outcome::Unjudgeable(format!("the base of {file} cannot be judged: {reason}")),
             },

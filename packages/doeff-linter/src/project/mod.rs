@@ -105,6 +105,7 @@ use doeff_indexer::hy_index::{self, Definition, DefinitionKind, HyFileIndex, Raw
 use rayon::prelude::*;
 use walkdir::WalkDir;
 
+use crate::path_dep_flag::PathDependencyDirs;
 use crate::models::Severity;
 use crate::position::{first_line_range, LineIndex, Position, Range};
 use explain::{Explain, NameSubject, Narrator, Placement};
@@ -198,13 +199,13 @@ pub fn run(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<ProjectRu
 
 /// Runs the layer rules (how to treat the semantic rules can be chosen — the default `run` only reads the cache).
 pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<ProjectRule>, target: Target, semantic_mode: &semantic::SemanticMode) -> ProjectReport {
-    run_pairing(root, settings, enabled, target, semantic_mode).0
+    run_pairing(root, settings, enabled, target, semantic_mode, &PathDependencyDirs::default()).0
 }
 
 /// The report of a one-file run of DOEFF126 alone on `source` as the file `path`, with each of its hits paired with what it calls bare.
-pub(crate) fn bare_call_hits(root: &Path, settings: &ProjectSettings, path: PathBuf, source: &str) -> (ProjectReport, Vec<BareCallHit>) {
+pub(crate) fn bare_call_hits(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs, path: PathBuf, source: &str) -> (ProjectReport, Vec<BareCallHit>) {
     let enabled = BTreeSet::from([ProjectRule::DefkCalledBare]);
-    run_pairing(root, settings, &enabled, Target::Single { path, source }, &semantic::SemanticMode::CacheOnly)
+    run_pairing(root, settings, &enabled, Target::Single { path, source }, &semantic::SemanticMode::CacheOnly, named)
 }
 
 /// One DOEFF126 hit paired with what it calls bare (returned by `bare_call_hits`, so a reader compares hits without parsing the key).
@@ -246,6 +247,7 @@ fn run_pairing(
     enabled: &BTreeSet<ProjectRule>,
     target: Target,
     semantic_mode: &semantic::SemanticMode,
+    named: &PathDependencyDirs,
 ) -> (ProjectReport, Vec<BareCallHit>) {
     crate::timing::mark("run-with-start");
     let semantic_files: Vec<(LayerFile, Option<String>)>;
@@ -762,11 +764,11 @@ fn run_pairing(
                     let failure = crate::timing::timed("failure-types", || failure_types_for(root, enabled, &definitions.tags));
                     let mut defks = crate::timing::timed("defk-names", || defk_names_for(root, enabled));
                     if enabled.contains(&ProjectRule::DefkCalledBare) {
-                        report.notes.extend(path_dependencies::missing_notes(root, &settings.path_dependency_dirs));
+                        report.notes.extend(path_dependencies::missing_notes(root, named));
                     }
                     let program_params = crate::timing::timed("program-params", || program_params_for(root, enabled, &defks));
                     let program_fields = crate::timing::timed("program-fields", || program_fields_for(root, enabled));
-                    let dependency_defks = dependency_defks(root, settings, hy);
+                    let dependency_defks = dependency_defks(root, settings, hy, named);
                     // The range walked (under the root plus the settings' include — also test dirs outside the root).
                     let files: Vec<SourceFile> = crate::timing::timed("walk-definition-files", || hy_files::walked(root, &settings.include)
                         .into_iter()
@@ -985,13 +987,13 @@ fn run_pairing(
                     }
                     let mut defks = crate::timing::timed("defk-names", || bare_calls::defk_names_over(root, enabled, facts_cache::Reach::Named, &named_files));
                     if enabled.contains(&ProjectRule::DefkCalledBare) {
-                        report.notes.extend(path_dependencies::missing_notes(root, &settings.path_dependency_dirs));
+                        report.notes.extend(path_dependencies::missing_notes(root, named));
                     }
                     let program_fields = crate::timing::timed("program-fields", || {
                         let files: Vec<(String, PathBuf)> = named_files.iter().chain(&named_py_files).cloned().collect();
                         program_fields_over(root, enabled, facts_cache::Reach::Named, &files)
                     });
-                    let dependency_defks = dependency_defks(root, settings, &indexes);
+                    let dependency_defks = dependency_defks(root, settings, &indexes, named);
                     found.extend(crate::timing::timed("single.bare-calls", || judge_bare_calls(root, &file, source, definitions, enabled, &defks, &dependency_defks, &program_params, &program_fields)));
                     if enabled.contains(&ProjectRule::EffectsDisagreeWithInference) && !only_bare_calls {
                         found.extend(crate::timing::timed("single.effect-mismatches", || judge_effect_mismatches(&file, source, definitions, effect_world.as_ref())));
@@ -5991,14 +5993,12 @@ fn judge_bare_calls(
     drafts
 }
 
-/// The resolver of outside defks for DOEFF126 — the same `origins::Origins` (and `architecture.import_roots`, the commit hook's `--import-root`) the effect rules use.
-fn dependency_defks<'a>(root: &Path, settings: &ProjectSettings, hy: &'a HashMap<String, HyFileIndex>) -> bare_calls::DependencyDefks<'a> {
+/// The resolver of outside defks for DOEFF126 — the same `origins::Origins` (and `architecture.import_roots`, the commit hook's `--import-root`) the effect rules use, with the path dependencies in `named` taken from their named dirs.
+fn dependency_defks<'a>(root: &Path, settings: &ProjectSettings, hy: &'a HashMap<String, HyFileIndex>, named: &PathDependencyDirs) -> bare_calls::DependencyDefks<'a> {
     let roots = settings.architecture.as_ref().map(|architecture| architecture.import_roots.clone()).unwrap_or_default();
-    let mut outside = crate::origins::dependency_roots(root);
-    let named: Vec<PathBuf> = settings.path_dependency_dirs.values().flat_map(|dir| [dir.join("src"), dir.clone()]).collect();
-    let roots: Vec<PathBuf> = roots.into_iter().chain(named).collect();
+    let mut outside = crate::origins::dependency_roots_with(root, named);
     outside.extend(roots.iter().filter(|dir| !outside.contains(dir)).cloned().collect::<Vec<_>>());
-    let mut origins = crate::origins::Origins::new(root, hy);
+    let mut origins = crate::origins::Origins::with_path_dependencies(root, hy, named);
     origins.extend(roots);
     bare_calls::DependencyDefks::new(origins, outside)
 }

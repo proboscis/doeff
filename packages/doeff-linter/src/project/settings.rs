@@ -345,8 +345,6 @@ pub struct ProjectSettings {
     pub semantic: Option<super::semantic::SemanticSettings>,
     pub laws: Vec<LawSpec>,
     pub registry: RegistrySpec,
-    /// The dir to use for a path dependency of `[tool.uv.sources]` (by package name) instead of the dir its `path` names (`defk-calls --path-dep`, for a gate tree with no sibling checkouts).
-    pub path_dependency_dirs: BTreeMap<String, std::path::PathBuf>,
     /// IDs of rules that the settings referenced but this binary lacks (the form `DOEFF` plus 3 digits) — not made an error; only that reference is left unread and reported with DOEFF100.
     pub unknown_rules: Vec<super::notice::UnknownRuleRef>,
 }
@@ -540,7 +538,6 @@ impl ProjectSettings {
                 semantic: None,
                 laws,
                 registry,
-                path_dependency_dirs: BTreeMap::new(),
                 unknown_rules,
             })
         } else {

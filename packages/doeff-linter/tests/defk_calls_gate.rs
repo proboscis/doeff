@@ -367,3 +367,26 @@ fn a_path_dep_flag_names_the_dir_of_a_missing_path_dependency_and_without_it_the
     let malformed = repo.linter(&["defk-calls", "count", "--out", counts, "--path-dep", "lib"]);
     assert_eq!(code(&malformed), 2, "{}", describe(&malformed));
 }
+
+/// `--path-dep` replaces the dir a path dependency's `path` names even when that dir exists (a stale checkout beside the tree): the defks of the named dir are the ones found.
+#[test]
+fn a_path_dep_flag_wins_over_a_path_dependency_dir_that_exists() {
+    const CONFIG_WITH_STALE: &str = "[project]\nname = \"app\"\ndependencies = [\"lib\"]\n\n[tool.uv.sources]\nlib = { path = \"stale-lib\", editable = true }\n\n[tool.doeff-linter]\nenable = [\"DOEFF126\"]\n\n[tool.doeff-linter.definitions]\npaths = [\"controllers\"]\n";
+    const BARE: &str = "(import lib._wire [dump-json])\n(defk record-text [value]\n  {:pre [(: value object)] :post [(: % str)]}\n  (dump-json value))\n";
+    const RUN_FIRST: &str = "(import lib._wire [dump-json])\n(defk record-text [value]\n  {:pre [(: value object)] :post [(: % str)]}\n  (<- text (dump-json value))\n  text)\n";
+    let repo = repo_with_config(CONFIG_WITH_STALE, &[("controllers/user.hy", RUN_FIRST), ("stale-lib/src/lib/__init__.py", ""), ("stale-lib/src/lib/_wire.hy", "(defn dump-json [value] \"x\")\n")]);
+    let fresh = repo.side.path().join("fresh-lib");
+    write(&fresh, "src/lib/__init__.py", "");
+    write(&fresh, "src/lib/_wire.hy", "(defk dump-json [value]\n  {:pre [(: value object)] :post [(: % str)]}\n  \"x\")\n");
+    let named = format!("lib={}", fresh.display());
+    let counts = repo.counts();
+    let counts = counts.to_str().unwrap();
+    assert_eq!(code(&repo.count()), 0);
+    write(repo.root(), "controllers/user.hy", BARE);
+    let stale = repo.gate(&["controllers/user.hy"]);
+    assert_eq!(code(&stale), 0, "the stale dir has a plain function, so the bare call is not a defk's: {}", describe(&stale));
+    let counted = repo.linter(&["defk-calls", "count", "--out", counts, "--path-dep", &named]);
+    assert_eq!(code(&counted), 0, "{}", describe(&counted));
+    let rejected = repo.linter(&["defk-calls", "gate", "--base", &repo.base(), "--counts", counts, "--paths", "controllers/user.hy", "--path-dep", &named]);
+    assert_eq!(code(&rejected), 1, "the named dir wins over the existing one: {}", describe(&rejected));
+}
