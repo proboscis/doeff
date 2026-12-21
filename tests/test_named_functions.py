@@ -131,6 +131,7 @@ def test_making_handlers_does_not_wait_for_another_threads_c_call() -> None:
 
 _NAME_WRITE = re.compile(
     r"\.__(name|qualname|doc|module)__\s*=(?!=)|setv\s+[\w.-]+\.__(name|qualname|doc|module)__"
+    r"|setattr\s+\S+\s+\"__(name|qualname|doc|module)__\""
 )
 # The modules that make functions while a program runs (installers, @do wrappers, boundaries).
 _RUNTIME_MODULES = (
@@ -138,6 +139,8 @@ _RUNTIME_MODULES = (
     "doeff/program.py",
     "packages/doeff-core-effects/doeff_core_effects/_outcomes.py",
     "packages/doeff-core-effects/doeff_core_effects/_http_handlers_impl.hy",
+    # defhandler's expansion: a handler factory makes its handler function on every call.
+    "packages/doeff-hy/src/doeff_hy/handle.hy",
 )
 
 
@@ -146,3 +149,34 @@ def test_runtime_modules_do_not_write_function_names(relative: str) -> None:
     text = (ROOT / relative).read_text()
     found = [line.strip() for line in text.splitlines() if _NAME_WRITE.search(line)]
     assert not found, f"{relative} writes a function's names; make it with doeff._named: {found}"
+
+
+_FACTORY_SOURCE = """
+(require doeff-hy.macros [defhandler])
+(defhandler doc-probe-factory [step]
+  "documentation of the probe factory"
+  (Ping [] (resume step)))
+"""
+
+
+def test_factory_handler_carries_its_docstring_in_its_code() -> None:
+    import types
+
+    import hy
+
+    module = types.ModuleType("factory_doc_probe")
+    module.__dict__["Ping"] = type("Ping", (), {})
+    hy.eval(hy.read_many(_FACTORY_SOURCE), module=module)
+    factory = module.__dict__["doc_probe_factory"]
+    handler = factory(1)
+    doc = "documentation of the probe factory"
+    # The docstring is the code's own (not written into __doc__ after the function was made, which
+    # stalls the writer on the free-threaded build each time the factory is called).
+    for function in (factory, handler):
+        code = function.__code__
+        assert code.co_consts and code.co_consts[0] == doc, (function, code.co_consts[:1])
+        if sys.version_info >= (3, 14):
+            import inspect
+
+            assert code.co_flags & inspect.CO_HAS_DOCSTRING, function
+        assert function.__doc__ == doc

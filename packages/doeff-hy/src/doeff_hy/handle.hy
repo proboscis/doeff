@@ -100,16 +100,25 @@
   (_import-form (+ (_node-names (_static-view-enabled)) ["Pass" "WithHandlerType"])))
 
 
-(defn _handler-fn-form [endings-check]
+(defn _docstring-forms [docstring]
+  "The docstring form to put at the head of a definition made by defhandler: none when the handler has no docstring."
+  (if (is docstring None) [] [docstring]))
+
+
+(defn _handler-fn-form [endings-check docstring]
   "Definition of the function __doeff-handler-fn__ that wraps the body with the handler. In the expansion for type checking, the body is annotated as
    `HandlerBody[HandledAnswer]` and the answer as `HandledScope[HandledAnswer]` (carrying the body's answer type as is)
-   (doeff_hy/_static_types.pyi). The runtime expansion adds no annotations."
+   (doeff_hy/_static_types.pyi). The runtime expansion adds no annotations.
+   The handler's docstring is put at the head of the definition, so the function's code carries it: writing `__doc__` after the function is made
+   stalls the writer on the free-threaded build of CPython 3.14 (doeff/_named.py), and a handler factory makes this function on every call."
   (if (_static-view-enabled)
       `(defn #^ (get _doeff_HandledScope _doeff_HandledAnswer) __doeff-handler-fn__
              [#^ (get _doeff_HandlerBody _doeff_HandledAnswer) __doeff-body__]
+         ~@(_docstring-forms docstring)
          ~endings-check
          (~(_alias-symbol "WithHandlerType") __doeff-handler-data__ __doeff-body__))
       `(defn __doeff-handler-fn__ [__doeff-body__]
+         ~@(_docstring-forms docstring)
          ~endings-check
          (~(_alias-symbol "WithHandlerType") __doeff-handler-data__ __doeff-body__))))
 
@@ -1053,8 +1062,7 @@
             ~@inner-imports
             (setv __doeff-handler-data__ ~handler-expr)
             (setv __doeff-clause-endings__ (fn [] [~@specs]))
-            ~(_handler-fn-form endings-check)
-            (setattr __doeff-handler-fn__ "__doc__" ~docstring)
+            ~(_handler-fn-form endings-check docstring)
             (setattr __doeff-handler-fn__ "_doeff_is_handler_fn" True)
             (setattr __doeff-handler-fn__ "__doeff_handler_data__"
                   __doeff-handler-data__)
@@ -1065,17 +1073,16 @@
       [#* outer-imports
        #* factory-imports
        `(defn ~factory-head [~@params]
+         ~@(_docstring-forms docstring)
          ~@inner-imports
          (setv __doeff-handler-data__ ~handler-expr)
          (setv __doeff-clause-endings__ (fn [] [~@specs]))
-         ~(_handler-fn-form endings-check)
-         (setattr __doeff-handler-fn__ "__doc__" ~docstring)
+         ~(_handler-fn-form endings-check docstring)
          (setattr __doeff-handler-fn__ "_doeff_is_handler_fn" True)
          (setattr __doeff-handler-fn__ "__doeff_handler_data__"
                __doeff-handler-data__)
          (setattr __doeff-handler-fn__ "__doeff_name__" ~(str name))
          __doeff-handler-fn__)
-       `(setattr ~name "__doc__" ~docstring)
        `(setattr ~name "__doeff_body__" ~quoted-body)
        `(setattr ~name "__doeff_name__" ~(str name))
        #* declared]))))
