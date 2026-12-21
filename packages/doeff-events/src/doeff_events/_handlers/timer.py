@@ -33,6 +33,7 @@ overdue ones published just before its wait. A worker must not rely on ``ArmTime
 queue per subscriber (agora-controllers docs/design/event-waits/README.md 2 (b)).
 """
 
+import heapq
 from collections.abc import Hashable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -96,19 +97,77 @@ class _TaskState:
     handle: Task[None] | None = None
 
 
-def _earliest(armed: dict[Hashable, _Arming]) -> _Arming | None:
-    """The arming the task waits until: the earliest deadline, the earliest arming among the same instant."""
-    return min(armed.values(), key=lambda arming: (arming.at, arming.order), default=None)
-
-
 def _in_order(armed: dict[Hashable, _Arming]) -> tuple[tuple[Hashable, _Arming], ...]:
     """The armed deadlines in firing order — by instant, then by arming order (``ArmedTimers`` answers this order)."""
     return tuple(sorted(armed.items(), key=lambda item: (item[1].at, item[1].order)))
 
 
-def _due(armed: dict[Hashable, _Arming], reached: datetime) -> tuple[tuple[Hashable, _Arming], ...]:
-    """The armed deadlines that have come once the clock reached ``reached``, in firing order."""
-    return tuple((tag, arming) for tag, arming in _in_order(armed) if arming.at <= reached)
+# A heap entry: (instant, arming order, tag). The order is unique, so two entries never compare their tags.
+_Entry = tuple[datetime, int, Hashable]
+# The heap is rebuilt from the armed deadlines once it holds this many times as many entries (most of them left
+# behind by re-arming or disarming), so it stays within a constant factor of the armed count.
+_STALE_FACTOR = 2
+_STALE_FLOOR = 64
+
+
+class _Deadlines:
+    """The armed deadlines: the current arming of each tag, and a min-heap of armings by (instant, arming order).
+
+    A host that arms a deadline per session paid, for a scan over every armed deadline, loop time in proportion
+    to its sessions on every arming and every wait. The heap answers the earliest in O(log n). Re-arming or disarming only changes the tag's current arming: the heap entry it replaces stays
+    behind and is dropped when it reaches the head (its order is not the tag's current one)."""
+
+    def __init__(self) -> None:
+        self.armed: dict[Hashable, _Arming] = {}
+        self._heap: list[_Entry] = []
+
+    def __bool__(self) -> bool:
+        return bool(self.armed)
+
+    def get(self, tag: Hashable) -> _Arming | None:
+        return self.armed.get(tag)
+
+    def arm(self, tag: Hashable, arming: _Arming) -> None:
+        self.armed[tag] = arming
+        heapq.heappush(self._heap, (arming.at, arming.order, tag))
+        if len(self._heap) > _STALE_FACTOR * len(self.armed) + _STALE_FLOOR:
+            self._heap[:] = [(arming.at, arming.order, tag) for tag, arming in self.armed.items()]
+            heapq.heapify(self._heap)
+
+    def disarm(self, tag: Hashable) -> _Arming | None:
+        return self.armed.pop(tag, None)
+
+    def clear(self) -> None:
+        self.armed.clear()
+        self._heap.clear()
+
+    def _current(self, entry: _Entry) -> _Arming | None:
+        arming = self.armed.get(entry[2])
+        return arming if arming is not None and arming.order == entry[1] else None
+
+    def earliest(self) -> _Arming | None:
+        """The arming the task waits until: the earliest deadline, the earliest arming among the same instant."""
+        heap = self._heap
+        while heap:
+            arming = self._current(heap[0])
+            if arming is not None:
+                return arming
+            heapq.heappop(heap)
+        return None
+
+    def take_due(self, reached: datetime) -> tuple[tuple[Hashable, _Arming], ...]:
+        """Take out of the heap the armed deadlines that have come once the clock reached ``reached``, in firing
+        order. They stay armed: the caller removes each as it fires it."""
+        due: list[tuple[Hashable, _Arming]] = []
+        heap = self._heap
+        while heap:
+            arming = self._current(heap[0])
+            if arming is not None and arming.at > reached:
+                break
+            entry = heapq.heappop(heap)
+            if arming is not None:
+                due.append((entry[2], arming))
+        return tuple(due)
 
 
 def timer_handler(priority: TaskPriority | int = TaskPriority.NORMAL) -> ProgramHandler:
@@ -124,7 +183,7 @@ def timer_handler(priority: TaskPriority | int = TaskPriority.NORMAL) -> Program
 
     # The queue: the current arming of each armed tag (a handler-local cache — re-arming or disarming a tag replaces
     # or removes its entry). Arming order numbers come from ``orders``; the task's place is the frozen ``task``.
-    armed: dict[Hashable, _Arming] = {}
+    armed = _Deadlines()
     orders = count()
     task = _TaskState()
 
@@ -132,10 +191,10 @@ def timer_handler(priority: TaskPriority | int = TaskPriority.NORMAL) -> Program
     def fire_due(reached: datetime):
         """Take the armed deadlines that have come by ``reached`` out of the queue and publish their ``TimerFired``,
         in firing order. The queue is the handler's own cache (a closure), not a caller's argument."""
-        for tag, arming in _due(armed, reached):
+        for tag, arming in armed.take_due(reached):
             # A deadline moved or disarmed while an earlier fire was being published is not fired.
             if armed.get(tag) is arming:
-                del armed[tag]
+                armed.disarm(tag)
                 yield Publish(TimerFired(tag))
 
     @do
@@ -149,7 +208,8 @@ def timer_handler(priority: TaskPriority | int = TaskPriority.NORMAL) -> Program
         order is unchanged.
         """
         now = yield GetTime()
-        if not any(arming.at < now for arming in armed.values()):
+        earliest = armed.earliest()
+        if earliest is None or not earliest.at < now:
             return False
         _ = yield fire_due(now - _JUST_BEFORE)
         return True
@@ -171,7 +231,7 @@ def timer_handler(priority: TaskPriority | int = TaskPriority.NORMAL) -> Program
             else:
                 now = yield GetTime()
                 # No yield between choosing the target and the wait: an arming in between would be missed.
-                target = _earliest(armed)
+                target = armed.earliest()
                 if target is None:
                     continue
                 task = replace(task, waiting=True, target=target)
@@ -200,7 +260,7 @@ def timer_handler(priority: TaskPriority | int = TaskPriority.NORMAL) -> Program
             task = replace(task, handle=handle)
             return None
         wake = task.wake
-        if task.waiting and wake is not None and _earliest(armed) is not task.target:
+        if task.waiting and wake is not None and armed.earliest() is not task.target:
             task = replace(task, wake=None)
             yield CompletePromise(wake, _WOKEN)
         return None
@@ -231,15 +291,17 @@ def timer_handler(priority: TaskPriority | int = TaskPriority.NORMAL) -> Program
                 # The same deadline is already armed: nothing changes (a worker re-arms its deadlines after every
                 # pass).
                 return (yield Transfer(k, None))
-            armed[effect.tag] = _Arming(at=effect.at, order=next(orders))
+            armed.arm(effect.tag, _Arming(at=effect.at, order=next(orders)))
             _ = yield queue_changed()
             return (yield Transfer(k, None))
         if isinstance(effect, DisarmTimerEffect):
-            if armed.pop(effect.tag, None) is not None:
+            if armed.disarm(effect.tag) is not None:
                 _ = yield queue_changed()
             return (yield Transfer(k, None))
         if isinstance(effect, ArmedTimersEffect):
-            timers = tuple(ArmedTimer(tag=tag, at=arming.at) for tag, arming in _in_order(armed))
+            timers = tuple(
+                ArmedTimer(tag=tag, at=arming.at) for tag, arming in _in_order(armed.armed)
+            )
             return (yield Transfer(k, timers))
         yield Pass(effect, k)
 

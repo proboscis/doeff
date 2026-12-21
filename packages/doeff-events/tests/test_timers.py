@@ -421,3 +421,88 @@ def test_a_body_cancelled_while_its_deadline_waits_ends_the_queue_task() -> None
 
     # The outer queue task (the program's own ticks) is the one left parked while the program runs.
     assert run_on_sim(program()) == 1
+
+
+class _CountedInstant(datetime):
+    """A deadline that counts every comparison made with it (the timer handler's work of keeping its queue)."""
+
+    compared = 0
+
+    def _count(self, answer: Any) -> Any:
+        _CountedInstant.compared += 1
+        return answer
+
+    def __lt__(self, other: Any) -> bool:
+        return self._count(datetime.__lt__(self, other))
+
+    def __le__(self, other: Any) -> bool:
+        return self._count(datetime.__le__(self, other))
+
+    def __gt__(self, other: Any) -> bool:
+        return self._count(datetime.__gt__(self, other))
+
+    def __ge__(self, other: Any) -> bool:
+        return self._count(datetime.__ge__(self, other))
+
+    def __eq__(self, other: object) -> bool:
+        return self._count(datetime.__eq__(self, other))
+
+    __hash__ = datetime.__hash__
+
+
+def _counted(instant: datetime) -> _CountedInstant:
+    return _CountedInstant.fromtimestamp(instant.timestamp(), tz=instant.tzinfo)
+
+
+_ROUNDS = 10
+
+
+def _comparisons_beside(armed_count: int) -> int:
+    """Deadline comparisons of ``_ROUNDS`` rounds of arming, disarming and firing beside ``armed_count`` far deadlines.
+
+    Each round arms a near deadline (the new earliest: the waiting task is woken), arms and disarms a far one, and
+    waits for the near one (the wait goes through the overdue check, the task fires it and waits for the next)."""
+
+    @do
+    def program():
+        for index in range(armed_count):
+            yield ArmTimer(("far", index), _counted(T0 + timedelta(days=1, seconds=index)))
+        _CountedInstant.compared = 0
+        for _ in range(_ROUNDS):
+            now = yield GetTime()
+            yield ArmTimer("near", _counted(now + timedelta(minutes=1)))
+            yield ArmTimer("passing", _counted(now + timedelta(days=2)))
+            yield DisarmTimer("passing")
+            event = yield WaitForEvent(TimerFired)
+            assert event == TimerFired("near")
+        return _CountedInstant.compared
+
+    return run_on_sim(program())
+
+
+def test_the_queue_work_per_arming_does_not_grow_with_the_armed_deadlines() -> None:
+    # A queue that found the earliest deadline by scanning every armed one (min over the armed, a sort to fire)
+    # compared ~8 times as much beside 8 times the deadlines; a heap compares ~log(n) per arming.
+    few = _comparisons_beside(64)
+    many = _comparisons_beside(512)
+    assert many <= 2 * few, (few, many)
+
+
+def test_re_arming_many_times_keeps_only_the_last_arming_of_each_tag() -> None:
+    # Each re-arm leaves the arming it replaced behind in the queue; past twice the armed count the queue is
+    # rebuilt from the current armings. A rebuild that kept a replaced arming would fire "a" at +1 minute.
+    @do
+    def program():
+        for round_ in range(200):
+            yield ArmTimer("a", T0 + timedelta(minutes=1 + round_ % 7))
+            yield ArmTimer("b", T0 + timedelta(minutes=2 + round_ % 5))
+        yield ArmTimer("a", T0 + timedelta(minutes=30))
+        armed = yield ArmedTimers()
+        return (armed, (yield fired_tags(2)))
+
+    armed, tags = run_on_sim(program())
+    assert armed == (
+        ArmedTimer("b", T0 + timedelta(minutes=6)),
+        ArmedTimer("a", T0 + timedelta(minutes=30)),
+    )
+    assert tags == ("b", "a")
