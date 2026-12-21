@@ -115,23 +115,69 @@ struct JsonHit<'a> {
     reason: &'a str,
 }
 
+/// The verdict of a JSON outcome: its name, the reason it cannot judge (only then), and the hits.
 #[derive(Serialize)]
-struct JsonOutcome<'a> {
+struct JsonVerdict<'a> {
     verdict: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'a str>,
     hits: Vec<JsonHit<'a>>,
+}
+
+impl<'a> JsonVerdict<'a> {
+    fn of(verdict: &'a Verdict) -> JsonVerdict<'a> {
+        let (name, reason, hits): (&str, Option<&str>, &[Hit]) = match verdict {
+            Verdict::Pass => ("pass", None, &[]),
+            Verdict::Reject(hits) => ("reject", None, hits),
+            Verdict::Unjudgeable(reason) => ("unjudgeable", Some(reason.as_str()), &[]),
+        };
+        JsonVerdict {
+            verdict: name,
+            reason,
+            hits: hits.iter().map(|h| JsonHit { path: &h.rel, rule: h.rule, detail: &h.detail, reason: &h.reason }).collect(),
+        }
+    }
+}
+
+/// Whether the change needs the Tier 2 review and why — written only with `--classify-trigger`. A change that cannot be judged needs the review (fail closed).
+#[derive(Serialize)]
+struct JsonClassification {
+    srp_review_required: bool,
+    triggers: Vec<Trigger>,
+}
+
+impl JsonClassification {
+    fn of(verdict: &Verdict, facts: &[Fact]) -> JsonClassification {
+        let triggers = facts::triggers(facts);
+        JsonClassification { srp_review_required: !triggers.is_empty() || matches!(verdict, Verdict::Unjudgeable(_)), triggers }
+    }
+}
+
+/// Whether the base declared `:design-evidence` and the rules that did not apply — written only with `--undeclared`.
+#[derive(Serialize)]
+struct JsonDeclaration {
+    declaration: &'static str,
+    not_applicable: &'static [&'static str],
+}
+
+impl JsonDeclaration {
+    fn of(declared: Declared) -> JsonDeclaration {
+        match declared {
+            Declared::Present => JsonDeclaration { declaration: "present", not_applicable: &[] },
+            Declared::Absent => JsonDeclaration { declaration: "absent", not_applicable: &DECLARATION_RULES },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct JsonOutcome<'a> {
+    #[serde(flatten)]
+    verdict: JsonVerdict<'a>,
     facts: &'a [Fact],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    srp_review_required: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    triggers: Option<Vec<Trigger>>,
-    /// `present` or `absent` — written only with `--undeclared`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    declaration: Option<&'static str>,
-    /// The rules that did not apply — written only with `--undeclared`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    not_applicable: Option<&'static [&'static str]>,
+    #[serde(flatten)]
+    classification: Option<JsonClassification>,
+    #[serde(flatten)]
+    declaration: Option<JsonDeclaration>,
     /// The paths of the whole diff base..head that git judges binary — written only with `--head` and only when git could measure (no field = not measured).
     #[serde(skip_serializing_if = "Option::is_none")]
     binary: Option<Vec<String>>,
@@ -166,31 +212,9 @@ fn write_text(verdict: &Verdict, declared: Option<Declared>, clock: &Clock) {
     }
 }
 
-/// The JSON outcome. A change that cannot be judged needs the review (fail closed).
-fn write_json(verdict: &Verdict, facts: &[Fact], declared: Option<Declared>, classified: bool, binary: Option<Vec<String>>) {
-    let (name, reason, hits): (&str, Option<&str>, &[Hit]) = match verdict {
-        Verdict::Pass => ("pass", None, &[]),
-        Verdict::Reject(hits) => ("reject", None, hits),
-        Verdict::Unjudgeable(reason) => ("unjudgeable", Some(reason.as_str()), &[]),
-    };
-    let triggers = classified.then(|| facts::triggers(facts));
-    let outcome = JsonOutcome {
-        verdict: name,
-        reason,
-        hits: hits.iter().map(|h| JsonHit { path: &h.rel, rule: h.rule, detail: &h.detail, reason: &h.reason }).collect(),
-        facts,
-        srp_review_required: triggers.as_ref().map(|t| !t.is_empty() || matches!(verdict, Verdict::Unjudgeable(_))),
-        triggers,
-        declaration: declared.map(|d| match d {
-            Declared::Present => "present",
-            Declared::Absent => "absent",
-        }),
-        not_applicable: declared.map(|d| match d {
-            Declared::Present => &[][..],
-            Declared::Absent => &DECLARATION_RULES[..],
-        }),
-        binary,
-    };
+/// The JSON outcome.
+fn write_json(verdict: &Verdict, facts: &[Fact], declared: Option<Declared>, classification: Option<JsonClassification>, binary: Option<Vec<String>>) {
+    let outcome = JsonOutcome { verdict: JsonVerdict::of(verdict), facts, classification, declaration: declared.map(JsonDeclaration::of), binary };
     match serde_json::to_string(&outcome) {
         Ok(text) => println!("{}", text),
         Err(error) => eprintln!("doeff-design-gate: cannot write the JSON outcome — {}", error),
@@ -358,7 +382,10 @@ fn judge_paths(given: impl Iterator<Item = String>) -> ExitCode {
     let clock = Clock::start();
     let (verdict, facts, declared, format, timings, binary) = match args(given) {
         Ok((args, report)) => {
-            let binary = git::binary_changes(&args.repo, &args.base, &args.source);
+            let binary = match (report.format, &args.source) {
+                (Format::Json | Format::JsonClassified, ReadSource::Commit(head)) => git::binary_changes(&args.repo, &args.base, head),
+                (Format::Text, _) | (Format::Json | Format::JsonClassified, ReadSource::Worktree | ReadSource::Index) => None,
+            };
             let (verdict, facts, declared) = run(args, &report, &clock);
             (verdict, facts, declared, report.format, report.timings, binary)
         }
@@ -366,8 +393,8 @@ fn judge_paths(given: impl Iterator<Item = String>) -> ExitCode {
     };
     match format {
         Format::Text => write_text(&verdict, declared, &clock),
-        Format::Json => write_json(&verdict, &facts, declared, false, binary),
-        Format::JsonClassified => write_json(&verdict, &facts, declared, true, binary),
+        Format::Json => write_json(&verdict, &facts, declared, None, binary),
+        Format::JsonClassified => write_json(&verdict, &facts, declared, Some(JsonClassification::of(&verdict, &facts)), binary),
     }
     clock.mark("output");
     if timings == Timings::Written {

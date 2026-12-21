@@ -7,7 +7,7 @@
 //!   * 265 changed paths are judged with the JSON classification in under a second.
 
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 use std::time::Instant;
 
 use serde_json::Value;
@@ -82,15 +82,21 @@ fn base(files: &[(&str, &str)]) -> tempfile::TempDir {
     dir
 }
 
+fn run(root: &Path, extra: &[&str], paths: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_doeff-design-gate")).args(["--base", "main"]).args(extra).arg("--paths").args(paths).current_dir(root).output().unwrap()
+}
+
 fn gate(root: &Path, extra: &[&str], paths: &[&str]) -> (i32, String) {
-    let output =
-        Command::new(env!("CARGO_BIN_EXE_doeff-design-gate")).args(["--base", "main"]).args(extra).arg("--paths").args(paths).current_dir(root).output().unwrap();
+    let output = run(root, extra, paths);
     (output.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)))
 }
 
+/// Reads the JSON answer from stdout alone (stderr carries the one OpenTelemetry span line of each call — call_span).
 fn json(root: &Path, paths: &[&str]) -> (i32, Value) {
-    let (code, out) = gate(root, &["--format", "json", "--classify-trigger"], paths);
-    (code, serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("not JSON ({}): {}", e, out)))
+    let output = run(root, &["--format", "json", "--classify-trigger"], paths);
+    let out = String::from_utf8_lossy(&output.stdout);
+    let code = output.status.code().unwrap_or(-1);
+    (code, serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("not JSON ({}): {}{}", e, out, String::from_utf8_lossy(&output.stderr))))
 }
 
 fn conditions(outcome: &Value) -> Vec<String> {

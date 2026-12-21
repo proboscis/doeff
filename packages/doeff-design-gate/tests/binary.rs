@@ -87,3 +87,28 @@ fn without_head_the_field_is_not_written() {
     let got = outcome(dir.path(), &[], &["a.rs"]);
     assert!(got.get("binary").is_none());
 }
+
+#[test]
+fn the_json_keys_and_their_order_are_those_of_each_option() {
+    let dir = change(&[]);
+    let keys = |extra: &[&str]| -> Vec<String> { outcome(dir.path(), extra, &["a.rs"]).as_object().unwrap().keys().cloned().collect() };
+    // `Value` keeps keys sorted, so the order is read from the text of the outcome instead.
+    let text = |extra: &[&str]| -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_doeff-design-gate"))
+            .args(["--base", "main", "--format", "json", "--undeclared"])
+            .args(extra)
+            .args(["--paths", "a.rs"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let order = |text: &str, names: &[&str]| -> bool {
+        let at: Vec<usize> = names.iter().map(|n| text.find(&format!("\"{}\":", n)).unwrap_or_else(|| panic!("{} missing in {}", n, text))).collect();
+        at.windows(2).all(|w| w[0] < w[1])
+    };
+    assert!(order(&text(&["--classify-trigger", "--head", "work"]), &["verdict", "hits", "facts", "srp_review_required", "triggers", "declaration", "not_applicable", "binary"]));
+    assert!(order(&text(&[]), &["verdict", "hits", "facts", "declaration", "not_applicable"]));
+    assert!(!text(&[]).contains("srp_review_required"));
+    assert!(!keys(&["--head", "work"]).contains(&"srp_review_required".to_string()));
+}
