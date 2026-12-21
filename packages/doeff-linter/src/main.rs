@@ -491,7 +491,7 @@ enum Strictness {
     DefkCalls,
 }
 
-/// Reads the config and the architecture declaration and returns the `Setup` (root, settings, enabled rules), or an `Err` reason sentence for a config error that `strictness` does not skip (exit code 2), and under `Strictness::DefkCalls` writes each skipped architecture-declaration error to stderr.
+/// Returns the `Setup` (root, settings, enabled rules) read from the config and the architecture declaration, or an `Err` reason sentence for a config error that `strictness` does not skip (exit code 2), with each architecture-declaration error skipped under `Strictness::DefkCalls` written to stderr.
 fn prepare_with(args: &Args, strictness: Strictness) -> Result<Setup, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("cannot read the current dir: {}", e))?;
     let loaded = if args.no_config {
