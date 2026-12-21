@@ -224,6 +224,7 @@ pub(crate) enum BareCallee {
 }
 
 impl TryFrom<&Explain> for BareCallee {
+    /// The material is not a DOEFF126 hit (nothing more to say).
     type Error = ();
 
     /// What the explanation material of a DOEFF126 hit calls bare (Err for the material of any other rule).
