@@ -648,8 +648,7 @@ fn declared_settings_for_defk_calls(reading: DeclarationReading<'_>) -> Result<O
         return Ok(None);
     }
     let (architecture, catalog_problems) = read_declaration(&reading)?;
-    let wraps_outside = architecture.wraps_outside_catalog();
-    let architecture = architecture.without_wraps_outside_catalog();
+    let (architecture, wraps_outside) = architecture.without_wraps_outside_catalog();
     let settings = reading.config.project_settings_with(Some(architecture.clone())).map_err(DeclarationError::Settings)?;
     skipped_for_defk_calls(&catalog_problems);
     skipped_for_defk_calls(&wraps_outside);

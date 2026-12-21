@@ -189,9 +189,24 @@ impl Config {
         // :wraps may contain only handlers that are in the catalog of real I/O handlers -- doeff's bundled catalog plus the repo's world_catalogs
         // (if a handler outside the catalog is wrapped, no rule knows that handler to be real I/O).
         if let Some(arch) = settings.architecture.as_ref() {
-            let problems = arch.wraps_outside_catalog();
-            if !problems.is_empty() {
-                return Err(problems);
+            let catalog = arch.world_catalog();
+            let outside: Vec<String> = arch
+                .world_handlers
+                .iter()
+                .flat_map(|h| h.wraps.iter().filter(|w| !catalog.handlers.contains_key(&w.target())).map(move |w| format!("{} :wraps {}", h.definition.spelling(), w.spelling())))
+                .collect();
+            if !outside.is_empty() {
+                return Err(outside
+                    .into_iter()
+                    .map(|what| {
+                    let absent = if catalog.absent.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (world_catalogs names files that do not exist: {} -- is the package's repo checked out next to this one, at a main that has the file?)", catalog.absent.join(", "))
+                    };
+                    format!("{}: {} is not in the catalog of real I/O handlers (doeff-linter data/world_handlers.json and the files of [tool.doeff-linter] world_catalogs) -- add it to the catalog of the package that defines it and name that file in world_catalogs, or remove it from :wraps{}", arch.path.display(), what, absent)
+                })
+                    .collect());
             }
         }
         // In a repo that wrote an allowlist, where raw side effects are allowed = the modules of the allowlist's definitions (judged even without the TOML raw_side_effects section).
