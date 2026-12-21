@@ -14,13 +14,18 @@ use crate::path_dep_flag::PathDependencyDirs;
 
 /// Returns the dirs `specs` (`--path-dep NAME=DIR`) name for the path dependencies of `root`'s `[tool.uv.sources]` (read by `origins::path_dependencies`), or the reason a spec cannot be used.
 pub fn named_dirs(root: &Path, cwd: &Path, specs: &[String]) -> Result<PathDependencyDirs, String> {
-    let declared: Vec<String> = path_dependencies(root, &PathDependencyDirs::default()).into_iter().map(|dependency| dependency.package).collect();
+    let declared: Vec<String> = sources(root, &PathDependencyDirs::default()).into_iter().map(|dependency| dependency.package).collect();
     PathDependencyDirs::parse(&declared, cwd, specs)
+}
+
+/// The path dependencies of `root`, each in the dir `named` gives it. It is the one read both functions of this module go through, so the names a spec may use are the ones a note is judged on.
+fn sources(root: &Path, named: &PathDependencyDirs) -> Vec<PathDependency> {
+    path_dependencies(root, named)
 }
 
 /// Returns one note per path dependency of `[tool.uv.sources]` (read by `origins::path_dependencies`, the reader the index's lookup uses, with the dirs in `named`) whose directory does not exist.
 pub fn missing_notes(root: &Path, named: &PathDependencyDirs) -> Vec<String> {
-    path_dependencies(root, named)
+    sources(root, named)
         .into_iter()
         .filter(|dependency| !dependency.dir.is_dir())
         .map(|PathDependency { package, path, .. }| {
