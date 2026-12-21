@@ -687,6 +687,7 @@ struct DefkCallsCli {
     command: DefkCallsCommand,
 }
 
+/// The two steps of `defk-calls`: `count` in the base tree, then `gate` in the tip tree.
 #[derive(clap::Subcommand, Debug)]
 enum DefkCallsCommand {
     /// In the base tree: judge the whole repo once and write the hits (to --out, or stdout). Exit 0 = written, 2 = the base cannot be trusted
@@ -718,7 +719,8 @@ fn run_defk_calls(argv: &[String]) -> ExitCode {
         Err(reason) => return doeff_linter::defk_gate::Outcome::Unjudgeable(reason).finish().into(),
     };
     let outcome = match &cli.command {
-        DefkCallsCommand::Count { out } => doeff_linter::defk_gate::count(&setup.root, out.as_deref()),
+        DefkCallsCommand::Count { out: Some(out) } => doeff_linter::defk_gate::count_to(&setup.root, out),
+        DefkCallsCommand::Count { out: None } => doeff_linter::defk_gate::count(&setup.root),
         DefkCallsCommand::Gate { base, counts, paths } => doeff_linter::defk_gate::gate(&setup.root, &setup.settings, base, counts, paths),
     };
     outcome.finish().into()

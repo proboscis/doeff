@@ -55,7 +55,7 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    /// Prints the outcome and returns the exit code.
+    /// Exit code of the outcome (0 passed, 1 rejected, 2 cannot judge), with its lines printed on stdout or its reason on stderr.
     pub fn finish(self) -> u8 {
         match self {
             Outcome::Passed(lines) => {
@@ -75,6 +75,7 @@ impl Outcome {
     }
 }
 
+/// The one rule the gate judges: DOEFF126 (a defk called bare).
 fn rules() -> BTreeSet<ProjectRule> {
     BTreeSet::from([ProjectRule::DefkCalledBare])
 }
@@ -103,7 +104,7 @@ fn rev_of(root: &Path, name: &str) -> Result<String, String> {
     git(root, &["rev-parse", "--verify", "--quiet", &spec]).map(|out| String::from_utf8_lossy(&out).trim().to_string()).map_err(|_| format!("--base {name} is not a commit of this repo"))
 }
 
-/// The commit the tree is at; the repo's git root must be the judged root (the paths `gate` is given are from it).
+/// The commit the tree is at, refusing a config root that is not the git root (the paths `gate` is given are read from the git root).
 fn tree_rev(root: &Path) -> Result<String, String> {
     let toplevel = git_toplevel(root).map_err(|reason| format!("the repo root is not in a git working tree: {reason}"))?;
     if toplevel.canonicalize().ok() != root.canonicalize().ok() {
@@ -112,31 +113,34 @@ fn tree_rev(root: &Path) -> Result<String, String> {
     git(root, &["rev-parse", "HEAD"]).map(|out| String::from_utf8_lossy(&out).trim().to_string()).map_err(|reason| format!("cannot read HEAD: {reason}"))
 }
 
-/// `count`: checks the base tree and writes what the gate compares against (to `out`, or stdout).
-pub fn count(root: &Path, out: Option<&Path>) -> Outcome {
-    let rev = match tree_rev(root) {
-        Ok(rev) => rev,
-        Err(reason) => return Outcome::Unjudgeable(reason),
-    };
+/// The counts of the base tree, or the reason the base cannot be trusted (not at a commit, or a path dependency is missing).
+fn counts_of(root: &Path) -> Result<Counts, String> {
+    let rev = tree_rev(root)?;
     if let Some(note) = path_dependencies::missing_notes(root).first() {
-        return Outcome::Unjudgeable(format!("the base tree cannot be judged: {note}"));
+        return Err(format!("the base tree cannot be judged: {note}"));
     }
     let files: Vec<(String, std::path::PathBuf)> = project::hy_files::collect(root).into_iter().filter_map(|path| project::relative_path(root, &path).map(|rel| (rel, path))).collect();
     let defks = crate::timing::timed("defk-calls.count", || bare_calls::defk_names_over(root, &rules(), facts_cache::Reach::Whole, &files)).len();
-    let counts = Counts { format: FORMAT, rev, linter: crate::INPUT_KEY.to_string(), defks };
-    let text = match serde_json::to_string(&counts) {
-        Ok(text) => text,
-        Err(error) => return Outcome::Unjudgeable(format!("cannot turn the counts into JSON: {error}")),
-    };
-    match out {
-        Some(path) => match write_atomic(path, text.as_bytes()) {
-            Ok(()) => Outcome::Passed(Vec::new()),
-            Err(reason) => Outcome::Unjudgeable(reason),
-        },
-        None => Outcome::Passed(vec![text]),
+    Ok(Counts { format: FORMAT, rev, linter: crate::INPUT_KEY.to_string(), defks })
+}
+
+/// The base tree's counts as one JSON line on stdout (it also warms the fact cache of the defk names the gate reads).
+pub fn count(root: &Path) -> Outcome {
+    match counts_of(root).and_then(|counts| serde_json::to_string(&counts).map_err(|error| format!("cannot turn the counts into JSON: {error}"))) {
+        Ok(text) => Outcome::Passed(vec![text]),
+        Err(reason) => Outcome::Unjudgeable(reason),
     }
 }
 
+/// The base tree's counts written to the file `out` (it also warms the fact cache of the defk names the gate reads).
+pub fn count_to(root: &Path, out: &Path) -> Outcome {
+    match counts_of(root).and_then(|counts| serde_json::to_string(&counts).map_err(|error| format!("cannot turn the counts into JSON: {error}"))).and_then(|text| write_atomic(out, text.as_bytes())) {
+        Ok(()) => Outcome::Passed(Vec::new()),
+        Err(reason) => Outcome::Unjudgeable(reason),
+    }
+}
+
+/// Places `bytes` at `path` through a temporary file in the same dir, so a reader never sees half a file.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
@@ -201,7 +205,7 @@ fn hits_in(root: &Path, settings: &ProjectSettings, rel: &str, source: &str) -> 
     hits_of(&report, root)
 }
 
-/// The hits of `tip` that are new: one per hit beyond the base's count of the same key, and every hit that calls a defk the change made a defk (`fresh`: short names).
+/// The hits of `tip` that are new: those beyond the base's count of the same key, plus every one that calls a defk the change made a defk (`fresh`: short names).
 fn new_among(tip: Vec<(Finding, String)>, base: &[String], fresh: &BTreeSet<String>) -> Vec<Finding> {
     let mut left: BTreeMap<&str, usize> = BTreeMap::new();
     base.iter().for_each(|key| *left.entry(key.as_str()).or_default() += 1);
