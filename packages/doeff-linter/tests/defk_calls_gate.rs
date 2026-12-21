@@ -324,3 +324,46 @@ fn a_config_error_outside_the_declaration_stops_count_without_being_said_as_skip
     assert!(stderr(&counted).contains("rules.DOEFF126.level"), "the config error is the reason: {}", describe(&counted));
     assert!(!stderr(&counted).contains("DOEFF126 does not read the architecture declaration"), "a config error is not said as skipped: {}", describe(&counted));
 }
+
+/// A merge gate's tree has no sibling checkouts, so a path dependency of `[tool.uv.sources]` (`../lib`) is missing there and `count` and `gate` stop with exit 2. `--path-dep NAME=DIR` names the dir to
+/// use instead, so the defks of the package are in the index (the gate keeps its exit 2 when no dir is named, and when the name or the dir is wrong).
+#[test]
+fn a_path_dep_flag_names_the_dir_of_a_missing_path_dependency_and_without_it_the_exit_stays_2() {
+    const SOURCES_CONFIG: &str = "[project]\nname = \"app\"\ndependencies = [\"lib\"]\n\n[tool.uv.sources]\nlib = { path = \"../missing-lib\", editable = true }\n\n[tool.doeff-linter]\nenable = [\"DOEFF126\"]\n\n[tool.doeff-linter.definitions]\npaths = [\"controllers\"]\n";
+    const LIB_WIRE: &str = "(defk dump-json [value]\n  {:pre [(: value object)] :post [(: % str)]}\n  \"x\")\n";
+    const BARE: &str = "(import lib._wire [dump-json])\n(defk record-text [value]\n  {:pre [(: value object)] :post [(: % str)]}\n  (dump-json value))\n";
+    const RUN_FIRST: &str = "(import lib._wire [dump-json])\n(defk record-text [value]\n  {:pre [(: value object)] :post [(: % str)]}\n  (<- text (dump-json value))\n  text)\n";
+    let repo = repo_with_config(SOURCES_CONFIG, &[("controllers/user.hy", RUN_FIRST)]);
+    let lib = repo.side.path().join("lib-checkout");
+    write(&lib, "src/lib/__init__.py", "");
+    write(&lib, "src/lib/_wire.hy", LIB_WIRE);
+    let lib = lib.to_string_lossy().to_string();
+    let named = format!("lib={lib}");
+    let counts = repo.counts();
+    let counts = counts.to_str().unwrap();
+
+    let without = repo.count();
+    assert_eq!(code(&without), 2, "{}", describe(&without));
+    assert!(stderr(&without).contains("`lib`"), "{}", describe(&without));
+
+    let counted = repo.linter(&["defk-calls", "count", "--out", counts, "--path-dep", &named]);
+    assert_eq!(code(&counted), 0, "{}", describe(&counted));
+    write(repo.root(), "controllers/user.hy", BARE);
+    let rejected = repo.linter(&["defk-calls", "gate", "--base", &repo.base(), "--counts", counts, "--paths", "controllers/user.hy", "--path-dep", &named]);
+    assert_eq!(code(&rejected), 1, "{}", describe(&rejected));
+    assert!(stdout(&rejected).contains("dump-json"), "{}", describe(&rejected));
+    let unnamed = repo.gate(&["controllers/user.hy"]);
+    assert_eq!(code(&unnamed), 2, "the gate without the flag stops as before: {}", describe(&unnamed));
+    write(repo.root(), "controllers/user.hy", RUN_FIRST);
+    let passed = repo.linter(&["defk-calls", "gate", "--base", &repo.base(), "--counts", counts, "--paths", "controllers/user.hy", "--path-dep", &named]);
+    assert_eq!(code(&passed), 0, "{}", describe(&passed));
+
+    let unknown = repo.linter(&["defk-calls", "count", "--out", counts, "--path-dep", &format!("nope={lib}")]);
+    assert_eq!(code(&unknown), 2, "{}", describe(&unknown));
+    assert!(stderr(&unknown).contains("`nope` is not a path dependency"), "{}", describe(&unknown));
+    let absent = repo.linter(&["defk-calls", "count", "--out", counts, "--path-dep", "lib=/nonexistent/lib-checkout"]);
+    assert_eq!(code(&absent), 2, "{}", describe(&absent));
+    assert!(stderr(&absent).contains("the dir does not exist"), "{}", describe(&absent));
+    let malformed = repo.linter(&["defk-calls", "count", "--out", counts, "--path-dep", "lib"]);
+    assert_eq!(code(&malformed), 2, "{}", describe(&malformed));
+}

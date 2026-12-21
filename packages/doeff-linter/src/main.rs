@@ -818,6 +818,9 @@ fn run_commit_baseline(argv: &[String]) -> ExitCode {
 #[derive(Parser, Debug)]
 #[command(name = "doeff-linter defk-calls", about = "Judge DOEFF126 (a defk called bare) on the changed paths only, against the hits of the base tree")]
 struct DefkCallsCli {
+    /// The dir to use for a path dependency of `[tool.uv.sources]` instead of the dir its `path` names, as NAME=DIR (may be repeated) — a merge gate's tree has no sibling checkouts. Without it a missing path dependency stops the run with exit 2
+    #[arg(long = "path-dep", value_name = "NAME=DIR", global = true)]
+    path_dep: Vec<String>,
     #[command(subcommand)]
     command: DefkCallsCommand,
 }
@@ -853,6 +856,9 @@ fn run_defk_calls(argv: &[String]) -> ExitCode {
         Ok(setup) => setup,
         Err(reason) => return doeff_linter::defk_gate::Outcome::Unjudgeable(reason).finish().into(),
     };
+    if let Err(reason) = doeff_linter::defk_gate::use_path_dependency_dirs(&setup.root, &cli.path_dep) {
+        return doeff_linter::defk_gate::Outcome::Unjudgeable(reason).finish().into();
+    }
     let outcome = match &cli.command {
         DefkCallsCommand::Count { out: Some(out) } => doeff_linter::defk_gate::count_to(&setup.root, out),
         DefkCallsCommand::Count { out: None } => doeff_linter::defk_gate::count(&setup.root),

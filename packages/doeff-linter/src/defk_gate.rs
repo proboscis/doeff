@@ -100,6 +100,25 @@ fn rev_of(root: &Path, name: &str) -> Result<String, String> {
     git(root, &["rev-parse", "--verify", "--quiet", &spec]).map(|out| String::from_utf8_lossy(&out).trim().to_string()).map_err(|_| format!("--base {name} is not a commit of this repo"))
 }
 
+/// Tells the run to use `NAME=DIR` for each path dependency NAME of `[tool.uv.sources]` instead of the dir its `path` names (a gate tree has no sibling checkouts), or the reason a spec cannot be used.
+pub fn use_path_dependency_dirs(root: &Path, specs: &[String]) -> Result<(), String> {
+    let declared: Vec<String> = crate::origins::path_dependencies(root).into_iter().map(|dependency| dependency.package).collect();
+    let mut dirs = std::collections::BTreeMap::new();
+    for spec in specs {
+        let (name, dir) = spec.split_once('=').filter(|(name, dir)| !name.is_empty() && !dir.is_empty()).ok_or_else(|| format!("--path-dep {spec} is not NAME=DIR"))?;
+        if !declared.iter().any(|package| package == name) {
+            return Err(format!("--path-dep {name}: `{name}` is not a path dependency of [tool.uv.sources] (declared: {})", declared.join(", ")));
+        }
+        let dir = std::env::current_dir().map(|cwd| cwd.join(dir)).map_err(|error| format!("cannot read the current dir: {error}"))?;
+        if !dir.is_dir() {
+            return Err(format!("--path-dep {name}={}: the dir does not exist", dir.display()));
+        }
+        dirs.insert(name.to_string(), dir);
+    }
+    crate::origins::set_path_dependency_dirs(dirs);
+    Ok(())
+}
+
 /// The commit the tree is at, refusing a config root that is not the git root (the paths `gate` is given are read from the git root).
 fn tree_rev(root: &Path) -> Result<String, String> {
     let toplevel = git_toplevel(root).map_err(|reason| format!("the repo root is not in a git working tree: {reason}"))?;
