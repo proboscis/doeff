@@ -74,6 +74,14 @@ LOCKED_HY_READ = re.compile(r'locked[-_]version\b[^\n]*"hy"')
 NOT_WALKED = re.compile(r"^(\..*|node_modules|target|build|dist|__pycache__)$")
 
 
+def _registration() -> ModuleType:
+    """The commit-time registration check (it imports run_changed_tests from scripts/ itself)."""
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import check_package_registration
+
+    return check_package_registration
+
+
 @dataclass(frozen=True)
 class Copy:
     """A model repo holding a copy of the real table, and the table as copied (prefixes of entry rows and test paths)."""
@@ -140,10 +148,11 @@ def test_every_package_has_a_contract_row_or_a_reasoned_exemption(runner: Module
     table = runner.read_contract_table(REPO_ROOT)
     units = runner.workspace_packages(REPO_ROOT)
     assert units.prefixes, "0 uv workspace members — the unit reading is broken"
-    gaps = runner.table_gaps(table, units)
-    assert gaps.uncovered == (), (
+    # The judgment shared with the commit hook (scripts/check_package_registration.py), given the full reader's table.
+    uncovered = _registration().registration_gaps(REPO_ROOT, table).contract
+    assert uncovered == (), (
         "packages with neither a contract entry nor an exclusion with a reason: "
-        f"{list(gaps.uncovered)} — in [[tool.doeff.contract-tests]] of the root pyproject.toml, add an entry for a test that verifies the package's public shape"
+        f"{list(uncovered)} — in [[tool.doeff.contract-tests]] of the root pyproject.toml, add an entry for a test that verifies the package's public shape"
         " as a whole (stub matching, public names, population), or write why it is not needed in prefix and reason rows"
     )
     assert all(row.reason for row in table.exemptions), table.exemptions

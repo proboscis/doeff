@@ -8,8 +8,10 @@ all; docs/release-publish-runbook.md classifies each one.
 from __future__ import annotations
 
 import ast
+import importlib
 import re
 import shlex
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -20,11 +22,13 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNBOOK = ROOT / "docs" / "release-publish-runbook.md"
 WORKFLOWS = ROOT / ".github" / "workflows"
 PUBLISH_WORKFLOW = WORKFLOWS / "publish.yml"
+sys.path.insert(0, str(ROOT / "scripts"))
+REGISTRATION = importlib.import_module("check_package_registration")
 
 # The runbook's three release classification tables and its post-publish section.
-ROOT_RELEASE_TABLE = "### Packages released by the root tag"
-INDEPENDENT_RELEASE_TABLE = "### Packages released independently"
-NOT_PUBLISHED_TABLE = "### Packages not published"
+ROOT_RELEASE_TABLE = REGISTRATION.ROOT_RELEASE_TABLE
+INDEPENDENT_RELEASE_TABLE = REGISTRATION.INDEPENDENT_RELEASE_TABLE
+NOT_PUBLISHED_TABLE = REGISTRATION.NOT_PUBLISHED_TABLE
 POST_PUBLISH_SECTION = "## Checks after publishing"
 
 # What the root tag publishes: the packages released under one version — `pip install doeff`
@@ -55,28 +59,7 @@ NATIVE_RELEASE_WORKFLOWS = {
 
 
 def _markdown_package_table(heading: str) -> set[str]:
-    text = RUNBOOK.read_text(encoding="utf-8")
-    lines = text.splitlines()
-    try:
-        start = lines.index(heading)
-    except ValueError as exc:
-        raise AssertionError(f"Runbook is missing heading: {heading}") from exc
-
-    packages: set[str] = set()
-    for line in lines[start + 1 :]:
-        if line.startswith(("## ", "### ")):
-            break
-        if not line.startswith("|"):
-            continue
-        if "---" in line:
-            continue
-        first_cell = line.split("|")[1].strip()
-        match = re.fullmatch(r"`([^`]+)`", first_cell)
-        if match:
-            packages.add(match.group(1))
-    if not packages:
-        raise AssertionError(f"Runbook table under {heading} has no package rows")
-    return packages
+    return REGISTRATION.markdown_package_table(RUNBOOK.read_text(encoding="utf-8"), heading)
 
 
 def _markdown_section(heading: str) -> str:
@@ -115,11 +98,7 @@ def _readme_install_packages() -> set[str]:
 
 
 def _workspace_package_names() -> set[str]:
-    packages: set[str] = set()
-    for pyproject in ROOT.glob("packages/*/pyproject.toml"):
-        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-        packages.add(data["project"]["name"])
-    return packages
+    return REGISTRATION.workspace_package_names(ROOT)
 
 
 def _package_name(package_dir: str) -> str:
@@ -207,13 +186,9 @@ def _unpublished_check_jobs(jobs: dict[str, dict]) -> dict[str, tuple[str, ...]]
 
 
 def test_every_workspace_package_has_release_classification() -> None:
-    classified_packages = (
-        _markdown_package_table(ROOT_RELEASE_TABLE)
-        | _markdown_package_table(INDEPENDENT_RELEASE_TABLE)
-        | _markdown_package_table(NOT_PUBLISHED_TABLE)
-    )
-
-    assert _workspace_package_names() <= classified_packages
+    """The judgment shared with the commit hook (scripts/check_package_registration.py) finds no unclassified package."""
+    assert _workspace_package_names(), "0 workspace packages -- the package reading is broken"
+    assert REGISTRATION.registration_gaps(ROOT).release == ()
 
 
 def test_public_readme_install_surface_has_release_owner() -> None:
