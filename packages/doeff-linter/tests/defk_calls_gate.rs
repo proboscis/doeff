@@ -45,9 +45,13 @@ fn write(root: &Path, rel: &str, text: &str) {
 
 /// A git repo whose one commit holds `files` (and the config).
 fn repo(files: &[(&str, &str)]) -> Repo {
+    repo_with_config(CONFIG, files)
+}
+
+fn repo_with_config(config: &str, files: &[(&str, &str)]) -> Repo {
     let dir = tempfile::tempdir().unwrap();
     git(dir.path(), &["init", "-q", "-b", "main"]);
-    write(dir.path(), "pyproject.toml", CONFIG);
+    write(dir.path(), "pyproject.toml", config);
     write(dir.path(), "controllers/__init__.py", "");
     for (rel, text) in files {
         write(dir.path(), rel, text);
@@ -255,4 +259,39 @@ fn the_gate_judges_only_the_changed_files_and_reports_how_many_it_read() {
     let log = stderr(&passed);
     assert!(log.contains("judged=1"), "the log names how many files were judged: {log}");
     assert!(log.contains("base_hit_files=0"), "{log}");
+}
+
+/// The architecture declaration's own checks (a :wraps outside the catalog, a world_catalogs file that is not checked out next to the repo) find nothing DOEFF126 reads. The land gate's prepare
+/// runs in a lone tree with no sibling repos, so `defk-calls` says those errors and goes on; any other config error still stops it with exit 2.
+const ARCHITECTURE_OUTSIDE_THE_CATALOG: &str = r#"
+(defarchitecture sample
+  :root "controllers"
+  :layers [(layer core :roles [judgment] :imports [core])
+           (layer foundation :roles [foundation] :imports [foundation])]
+  :foundation foundation
+  :world-handlers [(world-handler "controllers.foundation.host:with-host" :touches [http file]
+                     :wraps ["doeff_cluster.host_contract:host-reader"])])
+"#;
+
+#[test]
+fn an_architecture_declaration_error_does_not_stop_count_or_gate_but_a_broken_config_does() {
+    let config = format!("{CONFIG}world_catalogs = [\"../doeff-agent-tools/doeff-linter/world_handlers.json\"]\n");
+    let repo = repo_with_config(&config, &[("architecture.hy", ARCHITECTURE_OUTSIDE_THE_CATALOG), ("controllers/lib.hy", LIB), ("controllers/user.hy", USER_OK)]);
+    // The whole-run command still stops on it (the declaration's checks are its job there).
+    let whole = repo.linter(&["--no-log"]);
+    assert_eq!(code(&whole), 2, "{}", describe(&whole));
+    let counted = repo.count();
+    assert_eq!(code(&counted), 0, "{}", describe(&counted));
+    assert!(stderr(&counted).contains("DOEFF126 does not read the architecture declaration"), "the skipped error is said: {}", describe(&counted));
+    write(repo.root(), "controllers/user.hy", USER_BAD);
+    let rejected = repo.gate(&["controllers/user.hy"]);
+    assert_eq!(code(&rejected), 1, "{}", describe(&rejected));
+    assert!(stdout(&rejected).contains("helper"), "{}", describe(&rejected));
+    write(repo.root(), "controllers/user.hy", USER_OK);
+    let passed = repo.gate(&["controllers/user.hy"]);
+    assert_eq!(code(&passed), 0, "{}", describe(&passed));
+    // A config that cannot be read at all is still exit 2.
+    write(repo.root(), "pyproject.toml", "[tool.doeff-linter\nenable = \n");
+    let broken = repo.count();
+    assert_eq!(code(&broken), 2, "{}", describe(&broken));
 }

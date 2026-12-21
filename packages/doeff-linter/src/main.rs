@@ -478,6 +478,20 @@ fn git_changed_files(root: &Path) -> Vec<String> {
 
 /// Finds and reads the config and decides the repo root and the enabled rules. When the config cannot be read or names mismatch, a reason sentence (exit code 2).
 fn prepare(args: &Args) -> Result<Setup, String> {
+    prepare_with(args, Strictness::Whole)
+}
+
+/// How much of the config a command needs to be right. `defk-calls` judges only DOEFF126, which reads no architecture declaration, so a mistake that only the architecture
+/// declaration's checks find (a :wraps outside the catalog, a world_catalogs file that is not checked out next to the repo) does not stop it — the land gate's prepare runs in a lone tree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Strictness {
+    /// Every config error stops the run (exit 2).
+    Whole,
+    /// Errors of the architecture declaration's checks are said on stderr and skipped; every other config error still stops the run.
+    DefkCalls,
+}
+
+fn prepare_with(args: &Args, strictness: Strictness) -> Result<Setup, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("cannot read the current dir: {}", e))?;
     let loaded = if args.no_config {
         None
@@ -511,9 +525,11 @@ fn prepare(args: &Args) -> Result<Setup, String> {
     // The repo's catalogs of real I/O handlers (--world-catalog wins over the config's world_catalogs, which are from the config file's dir).
     let world_catalogs = config::repo_world_catalogs(&args.world_catalog, config.as_ref(), config_dir.as_deref().unwrap_or(&root));
     if let (Some(architecture), false) = (architecture.as_mut(), world_catalogs.is_empty()) {
-        let catalog = project::world_catalog::WorldCatalog::with_repo_catalogs(&world_catalogs)
-            .map_err(|problems| format!("config errors:\n  {}", problems.join("\n  ")))?;
-        architecture.repo_catalog = Some(std::sync::Arc::new(catalog));
+        match project::world_catalog::WorldCatalog::with_repo_catalogs(&world_catalogs) {
+            Ok(catalog) => architecture.repo_catalog = Some(std::sync::Arc::new(catalog)),
+            Err(problems) if strictness == Strictness::DefkCalls => skipped_for_defk_calls(&problems),
+            Err(problems) => return Err(format!("config errors:\n  {}", problems.join("\n  "))),
+        }
     }
     if let Some(architecture) = architecture.as_mut() {
         architecture.import_roots = args.import_root.iter().map(|dir| cwd.join(dir)).collect();
@@ -527,9 +543,14 @@ fn prepare(args: &Args) -> Result<Setup, String> {
     }
     notices.extend(architecture.iter().flat_map(|a| a.notices.iter().cloned()));
     let mut settings = match (&config, architecture) {
-        (Some(config), architecture) => {
-            config.project_settings_with(architecture).map_err(|problems| format!("config errors:\n  {}", problems.join("\n  ")))?
-        }
+        (Some(config), architecture) => match config.project_settings_with(architecture) {
+            Ok(settings) => settings,
+            Err(problems) if strictness == Strictness::DefkCalls => {
+                skipped_for_defk_calls(&problems);
+                config.project_settings_with(None).map_err(|problems| format!("config errors:\n  {}", problems.join("\n  ")))?
+            }
+            Err(problems) => return Err(format!("config errors:\n  {}", problems.join("\n  "))),
+        },
         (None, Some(architecture)) => config::Config::default()
             .project_settings_with(Some(architecture))
             .map_err(|problems| format!("config errors:\n  {}", problems.join("\n  ")))?,
@@ -554,6 +575,13 @@ fn prepare(args: &Args) -> Result<Setup, String> {
     // The upper bound so that the rule that looks for a class's base in files of the same repo (DOEFF002) does not search dirs above the root.
     doeff_linter::rules::class_inheritance::set_repo_root(&root);
     Ok(Setup { config, root, enabled_rules, exclude_patterns, settings, notices, declaration })
+}
+
+/// Says on stderr which architecture-declaration errors `defk-calls` went on without (it never hides them from the other commands, which stop on them).
+fn skipped_for_defk_calls(problems: &[String]) {
+    for problem in problems {
+        eprintln!("doeff-linter defk-calls: not judged here, DOEFF126 does not read the architecture declaration — {problem}");
+    }
 }
 
 /// The list of paths when narrowing the files that emit violations by the path arguments (None for the default "." = all). Includes the same-name .pyi next to a named .hy
@@ -714,7 +742,7 @@ enum DefkCallsCommand {
 fn run_defk_calls(argv: &[String]) -> ExitCode {
     let cli = DefkCallsCli::parse_from(argv.iter().skip(1));
     let args = Args::parse_from(["doeff-linter", "--no-log"]);
-    let setup = match prepare(&args) {
+    let setup = match prepare_with(&args, Strictness::DefkCalls) {
         Ok(setup) => setup,
         Err(reason) => return doeff_linter::defk_gate::Outcome::Unjudgeable(reason).finish().into(),
     };
