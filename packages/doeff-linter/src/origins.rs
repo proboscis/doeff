@@ -463,8 +463,7 @@ pub(crate) fn path_dependencies(root: &Path) -> Vec<PathDependency> {
         .iter()
         .filter_map(|(package, source)| {
             let path = source.get("path")?.as_str()?;
-            let dir = crate::path_dep_flag::told_dir(package).unwrap_or_else(|| root.join(path));
-            Some(PathDependency { package: package.clone(), path: path.to_string(), dir })
+            Some(PathDependency { package: package.clone(), path: path.to_string(), dir: root.join(path) })
         })
         .collect()
 }

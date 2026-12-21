@@ -762,7 +762,7 @@ fn run_pairing(
                     let failure = crate::timing::timed("failure-types", || failure_types_for(root, enabled, &definitions.tags));
                     let mut defks = crate::timing::timed("defk-names", || defk_names_for(root, enabled));
                     if enabled.contains(&ProjectRule::DefkCalledBare) {
-                        report.notes.extend(path_dependencies::missing_notes(root));
+                        report.notes.extend(path_dependencies::missing_notes(root, &settings.path_dependency_dirs));
                     }
                     let program_params = crate::timing::timed("program-params", || program_params_for(root, enabled, &defks));
                     let program_fields = crate::timing::timed("program-fields", || program_fields_for(root, enabled));
@@ -985,7 +985,7 @@ fn run_pairing(
                     }
                     let mut defks = crate::timing::timed("defk-names", || bare_calls::defk_names_over(root, enabled, facts_cache::Reach::Named, &named_files));
                     if enabled.contains(&ProjectRule::DefkCalledBare) {
-                        report.notes.extend(path_dependencies::missing_notes(root));
+                        report.notes.extend(path_dependencies::missing_notes(root, &settings.path_dependency_dirs));
                     }
                     let program_fields = crate::timing::timed("program-fields", || {
                         let files: Vec<(String, PathBuf)> = named_files.iter().chain(&named_py_files).cloned().collect();
@@ -5995,6 +5995,8 @@ fn judge_bare_calls(
 fn dependency_defks<'a>(root: &Path, settings: &ProjectSettings, hy: &'a HashMap<String, HyFileIndex>) -> bare_calls::DependencyDefks<'a> {
     let roots = settings.architecture.as_ref().map(|architecture| architecture.import_roots.clone()).unwrap_or_default();
     let mut outside = crate::origins::dependency_roots(root);
+    let named: Vec<PathBuf> = settings.path_dependency_dirs.values().flat_map(|dir| [dir.join("src"), dir.clone()]).collect();
+    let roots: Vec<PathBuf> = roots.into_iter().chain(named).collect();
     outside.extend(roots.iter().filter(|dir| !outside.contains(dir)).cloned().collect::<Vec<_>>());
     let mut origins = crate::origins::Origins::new(root, hy);
     origins.extend(roots);

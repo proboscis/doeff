@@ -7,15 +7,16 @@
 //! Only a dependency with a `path` is expected beside the checkout. A package taken from an index or a git URL is installed into `.venv`, which a checkout without one cannot see,
 //! and noting the dozens of those (agora-controllers has 27) would hold every run forever.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use crate::origins::{path_dependencies, PathDependency};
 
-/// Returns one note per path dependency of `[tool.uv.sources]` (read by `origins::path_dependencies`, the reader the index's lookup uses) whose directory does not exist.
-pub fn missing_notes(root: &Path) -> Vec<String> {
+/// Returns one note per path dependency of `[tool.uv.sources]` (read by `origins::path_dependencies`, the reader the index's lookup uses) whose directory does not exist and for which `named` has no dir.
+pub fn missing_notes(root: &Path, named: &BTreeMap<String, PathBuf>) -> Vec<String> {
     path_dependencies(root)
         .into_iter()
-        .filter(|dependency| !dependency.dir.is_dir())
+        .filter(|dependency| !dependency.dir.is_dir() && !named.contains_key(&dependency.package))
         .map(|PathDependency { package, path, .. }| {
             format!(
                 "DOEFF126: path dependency `{}` (`{package}` of [tool.uv.sources], path = \"{path}\") does not exist beside this checkout — its defks are not in the index, so a bare call of one of them is not found",
@@ -44,7 +45,7 @@ mod tests {
     #[test]
     fn a_path_dependency_that_does_not_exist_is_a_note_and_one_that_does_is_not() {
         let dir = tree(&[("app/pyproject.toml", SOURCES), ("present/pyproject.toml", "")]);
-        let notes = missing_notes(&dir.path().join("app"));
+        let notes = missing_notes(&dir.path().join("app"), &BTreeMap::new());
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("`missing_pkg`") && notes[0].contains("../missing-pkg"), "{notes:?}");
     }
@@ -52,13 +53,13 @@ mod tests {
     #[test]
     fn a_package_from_an_index_or_a_git_url_is_not_noted() {
         let dir = tree(&[("app/pyproject.toml", SOURCES), ("present/pyproject.toml", ""), ("missing-pkg/pyproject.toml", "")]);
-        assert!(missing_notes(&dir.path().join("app")).is_empty());
+        assert!(missing_notes(&dir.path().join("app"), &BTreeMap::new()).is_empty());
     }
 
     #[test]
     fn a_repo_with_no_pyproject_or_no_sources_has_nothing_to_note() {
         let dir = tree(&[("app/pyproject.toml", "[project]\nname = \"app\"\n"), ("bare/x.txt", "")]);
-        assert!(missing_notes(&dir.path().join("app")).is_empty());
-        assert!(missing_notes(&dir.path().join("bare")).is_empty());
+        assert!(missing_notes(&dir.path().join("app"), &BTreeMap::new()).is_empty());
+        assert!(missing_notes(&dir.path().join("bare"), &BTreeMap::new()).is_empty());
     }
 }

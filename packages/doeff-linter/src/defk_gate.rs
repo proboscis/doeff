@@ -110,9 +110,9 @@ fn tree_rev(root: &Path) -> Result<String, String> {
 }
 
 /// The counts of the base tree, or the reason the base cannot be trusted (not at a commit, or a path dependency is missing).
-fn counts_of(root: &Path) -> Result<Counts, String> {
+fn counts_of(root: &Path, settings: &ProjectSettings) -> Result<Counts, String> {
     let rev = tree_rev(root)?;
-    if let Some(note) = path_dependencies::missing_notes(root).first() {
+    if let Some(note) = path_dependencies::missing_notes(root, &settings.path_dependency_dirs).first() {
         return Err(format!("the base tree cannot be judged: {note}"));
     }
     let files: Vec<(String, std::path::PathBuf)> = project::hy_files::collect(root).into_iter().filter_map(|path| project::relative_path(root, &path).map(|rel| (rel, path))).collect();
@@ -121,16 +121,16 @@ fn counts_of(root: &Path) -> Result<Counts, String> {
 }
 
 /// The base tree's counts as one JSON line on stdout (it also warms the fact cache of the defk names the gate reads).
-pub fn count(root: &Path) -> Outcome {
-    match counts_of(root).and_then(|counts| serde_json::to_string(&counts).map_err(|error| format!("cannot turn the counts into JSON: {error}"))) {
+pub fn count(root: &Path, settings: &ProjectSettings) -> Outcome {
+    match counts_of(root, settings).and_then(|counts| serde_json::to_string(&counts).map_err(|error| format!("cannot turn the counts into JSON: {error}"))) {
         Ok(text) => Outcome::Passed(vec![text]),
         Err(reason) => Outcome::Unjudgeable(reason),
     }
 }
 
 /// The base tree's counts written to the file `out` (it also warms the fact cache of the defk names the gate reads).
-pub fn count_to(root: &Path, out: &Path) -> Outcome {
-    match counts_of(root).and_then(|counts| serde_json::to_string(&counts).map_err(|error| format!("cannot turn the counts into JSON: {error}"))).and_then(|text| write_atomic(out, text.as_bytes())) {
+pub fn count_to(root: &Path, settings: &ProjectSettings, out: &Path) -> Outcome {
+    match counts_of(root, settings).and_then(|counts| serde_json::to_string(&counts).map_err(|error| format!("cannot turn the counts into JSON: {error}"))).and_then(|text| write_atomic(out, text.as_bytes())) {
         Ok(()) => Outcome::Passed(Vec::new()),
         Err(reason) => Outcome::Unjudgeable(reason),
     }

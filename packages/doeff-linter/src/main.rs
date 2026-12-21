@@ -852,16 +852,17 @@ enum DefkCallsCommand {
 fn run_defk_calls(argv: &[String]) -> ExitCode {
     let cli = DefkCallsCli::parse_from(argv.iter().skip(1));
     let args = Args::parse_from(["doeff-linter", "--no-log"]);
-    let setup = match prepare_with(&args, Strictness::DefkCalls) {
+    let mut setup = match prepare_with(&args, Strictness::DefkCalls) {
         Ok(setup) => setup,
         Err(reason) => return doeff_linter::defk_gate::Outcome::Unjudgeable(reason).finish().into(),
     };
-    if let Err(reason) = doeff_linter::path_dep_flag::use_dirs(&setup.root, &cli.path_dep) {
-        return doeff_linter::defk_gate::Outcome::Unjudgeable(reason).finish().into();
+    match std::env::current_dir().map_err(|error| format!("cannot read the current dir: {error}")).and_then(|cwd| doeff_linter::path_dep_flag::parse(&setup.root, &cwd, &cli.path_dep)) {
+        Ok(named) => setup.settings.path_dependency_dirs = named,
+        Err(reason) => return doeff_linter::defk_gate::Outcome::Unjudgeable(reason).finish().into(),
     }
     let outcome = match &cli.command {
-        DefkCallsCommand::Count { out: Some(out) } => doeff_linter::defk_gate::count_to(&setup.root, out),
-        DefkCallsCommand::Count { out: None } => doeff_linter::defk_gate::count(&setup.root),
+        DefkCallsCommand::Count { out: Some(out) } => doeff_linter::defk_gate::count_to(&setup.root, &setup.settings, out),
+        DefkCallsCommand::Count { out: None } => doeff_linter::defk_gate::count(&setup.root, &setup.settings),
         DefkCallsCommand::Gate { base, counts, paths } => doeff_linter::defk_gate::gate(&setup.root, &setup.settings, base, counts, paths),
     };
     outcome.finish().into()
