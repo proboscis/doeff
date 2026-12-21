@@ -7,8 +7,7 @@ use std::path::PathBuf;
 use crate::models::Severity;
 use crate::position::Range;
 
-use super::explain::{Explain, Explanation};
-use super::names::hy_mangle;
+use super::explain::Explanation;
 use super::rule::ProjectRule;
 use super::{semantic, signatures};
 
@@ -40,43 +39,6 @@ pub struct Finding {
     pub origin: FindingOrigin,
     /// Probability of the Jev judgment (only for Jev violations).
     pub probability: Option<f64>,
-}
-
-/// One DOEFF126 hit paired with what it calls bare (returned by `project::bare_call_hits`, so a reader compares hits without parsing the key).
-#[derive(Debug, Clone)]
-pub(crate) struct BareCallHit {
-    pub(crate) finding: Finding,
-    pub(crate) callee: BareCallee,
-}
-
-/// What a DOEFF126 hit calls bare: the closed set of its two forms (built from `Explain::BareDefkCall` and `Explain::ParamCalledBare` in one place, `project::finish`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum BareCallee {
-    /// A defk called bare in `definition` (mangled) whose name including the module is `qualified` (the spelling `DefkNames` holds).
-    Defk { definition: String, qualified: String },
-    /// An argument `param` (mangled) of `definition` called bare, whose caller passes a defk or fnk.
-    Argument { definition: String, param: String },
-}
-
-impl BareCallee {
-    /// What the explanation material of a DOEFF126 hit calls bare (None for the material of any other rule).
-    pub(crate) fn of(explain: &Explain) -> Option<BareCallee> {
-        if let Explain::BareDefkCall { call } = explain {
-            return Some(BareCallee::Defk { definition: call.definition.clone(), qualified: call.qualified.clone() });
-        }
-        if let Explain::ParamCalledBare { call } = explain {
-            return Some(BareCallee::Argument { definition: call.definition.clone(), param: hy_mangle(&call.param) });
-        }
-        None
-    }
-
-    /// Whether the hit calls a defk named in `defks` (names including the module — an argument call names no defk of its own and is never one of them).
-    pub(crate) fn calls_one_of(&self, defks: &BTreeSet<String>) -> bool {
-        match self {
-            BareCallee::Defk { qualified, .. } => defks.contains(qualified),
-            BareCallee::Argument { .. } => false,
-        }
-    }
 }
 
 /// Standing of a violation: a closed set of the reasons the severity was lowered (so the editor can count "untouched heavy violations").

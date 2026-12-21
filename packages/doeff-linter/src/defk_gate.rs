@@ -207,7 +207,7 @@ fn new_among<Hit>(tip: Vec<(Hit, BareCallee)>, base: &[BareCallee], fresh: &BTre
     base.iter().for_each(|callee| *left.entry(callee).or_default() += 1);
     tip.into_iter()
         .filter(|(_, callee)| {
-            if callee.calls_one_of(fresh) {
+            if calls_one_of(callee, fresh) {
                 return true;
             }
             match left.get_mut(callee) {
@@ -220,6 +220,14 @@ fn new_among<Hit>(tip: Vec<(Hit, BareCallee)>, base: &[BareCallee], fresh: &BTre
         })
         .map(|(finding, _)| finding)
         .collect()
+}
+
+/// Whether the hit calls a defk named in `defks` (names including the module — an argument call names no defk of its own and is never one of them).
+fn calls_one_of(callee: &BareCallee, defks: &BTreeSet<String>) -> bool {
+    match callee {
+        BareCallee::Defk { qualified, .. } => defks.contains(qualified),
+        BareCallee::Argument { .. } => false,
+    }
 }
 
 /// The defks the change made: those of the changed files that their base blobs did not have (names including the module, as a hit's `BareCallee` names its defk).

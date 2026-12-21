@@ -117,7 +117,6 @@ pub use paths::{declared_rel, glob_matches, relative_path};
 // The definition of the diagnostic types is in report.rs, and the kinds of DOEFF137 hits are in contract_breach.rs. The names read by outside crates (main.rs, tests) are kept, and modules
 // inside project and editor.rs read the defining modules directly (re-reading through mod.rs makes a dependency cycle — #2121).
 pub use contract_breach::ContractTestBreach;
-pub(crate) use report::{BareCallHit, BareCallee};
 pub use report::{Finding, FindingOrigin, ModuleSummary, ProjectReport, Standing};
 use paths::segments_match;
 use spans::innermost_definition;
@@ -206,6 +205,37 @@ pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<Proj
 pub(crate) fn bare_call_hits(root: &Path, settings: &ProjectSettings, path: PathBuf, source: &str) -> (ProjectReport, Vec<BareCallHit>) {
     let enabled = BTreeSet::from([ProjectRule::DefkCalledBare]);
     run_pairing(root, settings, &enabled, Target::Single { path, source }, &semantic::SemanticMode::CacheOnly)
+}
+
+/// One DOEFF126 hit paired with what it calls bare (returned by `bare_call_hits`, so a reader compares hits without parsing the key).
+#[derive(Debug, Clone)]
+pub(crate) struct BareCallHit {
+    pub(crate) finding: Finding,
+    pub(crate) callee: BareCallee,
+}
+
+/// What a DOEFF126 hit calls bare: the closed set of its two forms (read from `Explain::BareDefkCall` and `Explain::ParamCalledBare` by `finish`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BareCallee {
+    /// A defk called bare in `definition` (mangled) whose name including the module is `qualified` (the spelling `DefkNames` holds).
+    Defk { definition: String, qualified: String },
+    /// An argument `param` (mangled) of `definition` called bare, whose caller passes a defk or fnk.
+    Argument { definition: String, param: String },
+}
+
+impl TryFrom<&Explain> for BareCallee {
+    type Error = ();
+
+    /// What the explanation material of a DOEFF126 hit calls bare (Err for the material of any other rule).
+    fn try_from(explain: &Explain) -> Result<BareCallee, ()> {
+        if let Explain::BareDefkCall { call } = explain {
+            return Ok(BareCallee::Defk { definition: call.definition.clone(), qualified: call.qualified.clone() });
+        }
+        if let Explain::ParamCalledBare { call } = explain {
+            return Ok(BareCallee::Argument { definition: call.definition.clone(), param: hy_mangle(&call.param) });
+        }
+        Err(())
+    }
 }
 
 /// The report of a run of the layer rules with its DOEFF126 hits paired with what each calls bare (the one body behind `run_with` and `bare_call_hits`).
@@ -6717,7 +6747,7 @@ fn finish(drafts: Vec<Draft>, settings: &ProjectSettings, registry: &Registry, f
                 Explain::MixedConcerns { probability, .. } => Some(*probability),
                 _ => None,
             };
-            let callee = BareCallee::of(&draft.explain);
+            let callee = BareCallee::try_from(&draft.explain).ok();
             let finding = Finding {
                 origin: if probability.is_some() { FindingOrigin::Jev } else { FindingOrigin::Linter },
                 probability,
