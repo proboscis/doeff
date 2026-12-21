@@ -125,6 +125,11 @@ def _git(repo: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
 
 
+def _repo_root() -> Path:
+    """Return the top-level directory of the git repository containing the current directory."""
+    return Path(_git(Path.cwd(), "rev-parse", "--show-toplevel").strip())
+
+
 def _relevant(path: str) -> bool:
     return path in (ROOT_PYPROJECT, RUNBOOK) or bool(PACKAGE_PYPROJECT.match(path))
 
@@ -156,8 +161,7 @@ Outcome = RegistrationGaps | UnreadableIndex
 def read_outcome() -> Outcome:
     """Return the gaps of the staged snapshot of the current repo, empty when nothing relevant is staged, or UnreadableIndex."""
     try:
-        repo = Path(_git(Path.cwd(), "rev-parse", "--show-toplevel").strip())
-        return staged_gaps(repo)
+        return staged_gaps(_repo_root())
     except (StopError, AssertionError, subprocess.CalledProcessError, OSError, tomllib.TOMLDecodeError, KeyError) as exc:
         return UnreadableIndex(reason=str(exc))
 
