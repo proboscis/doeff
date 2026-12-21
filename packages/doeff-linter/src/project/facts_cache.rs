@@ -55,6 +55,7 @@ use std::time::UNIX_EPOCH;
 mod store;
 mod sweep;
 
+use super::batch_memo;
 use store::{object_key, read_object, write_object, Format, LeakGuard, ObjectKey, OBJECTS_DIR};
 use sweep::{note_object_bytes, tend_roots};
 
@@ -375,7 +376,7 @@ fn save_index_shard(file: &Path, identity: &str, rows: &[&Row]) {
 /// files with nothing to collect are not included). `compute` must determine the fact from that file's contents and `rel` alone (it reads no other file and not the root's absolute path).
 pub fn per_file<T, F>(root: &Path, kind: &str, files: &[(String, PathBuf)], compute: F) -> Vec<T>
 where
-    T: Clone + Send + Sync + Serialize + DeserializeOwned,
+    T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
     F: Fn(&str, &Path) -> Option<T> + Sync,
 {
     per_file_keyed(root, kind, "", files, compute)
@@ -384,7 +385,7 @@ where
 /// Same as `per_file`, but for when the fact depends on `key` as well as the file's contents (if `key` changes, everything is rebuilt).
 pub fn per_file_keyed<T, F>(root: &Path, kind: &str, key: &str, files: &[(String, PathBuf)], compute: F) -> Vec<T>
 where
-    T: Clone + Send + Sync + Serialize + DeserializeOwned,
+    T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
     F: Fn(&str, &Path) -> Option<T> + Sync,
 {
     per_file_at(place(root, kind, Format::Json).as_ref(), &format!("{}/{key}", identity(kind)), files, compute, kept, Format::Json)
@@ -393,7 +394,7 @@ where
 /// Same as `per_file_compact`, but for when the fact depends on `key` as well as the file's contents (e.g., hash of group definitions).
 pub fn per_file_compact_keyed<T, F>(root: &Path, kind: &str, key: &str, files: &[(String, PathBuf)], compute: F) -> Vec<T>
 where
-    T: Clone + Send + Sync + Serialize + DeserializeOwned,
+    T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
     F: Fn(&str, &Path) -> Option<T> + Sync,
 {
     per_file_at(place(root, kind, Format::Compact).as_ref(), &format!("{}/{key}", identity(kind)), files, compute, kept, Format::Compact)
@@ -402,7 +403,7 @@ where
 /// Binary form of `per_file_named` with a caller-supplied `key` (e.g., hash of group definitions).
 pub fn per_file_compact_named_keyed<T, F>(root: &Path, kind: &str, key: &str, files: &[(String, PathBuf)], compute: F) -> Vec<T>
 where
-    T: Clone + Send + Sync + Serialize + DeserializeOwned,
+    T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
     F: Fn(&str, &Path) -> Option<T> + Sync,
 {
     per_file_named_at(place(root, kind, Format::Compact).as_ref(), &format!("{}/{key}", identity(kind)), files, compute, no_bind, Format::Compact)
@@ -411,7 +412,7 @@ where
 /// Depending on `reach`, look up compact keyed facts with `per_file_compact_keyed` (whole) or `per_file_compact_named_keyed` (named).
 pub fn per_file_compact_keyed_in<T, F>(reach: Reach, root: &Path, kind: &str, key: &str, files: &[(String, PathBuf)], compute: F) -> Vec<T>
 where
-    T: Clone + Send + Sync + Serialize + DeserializeOwned,
+    T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
     F: Fn(&str, &Path) -> Option<T> + Sync,
 {
     match reach {
@@ -423,7 +424,7 @@ where
 /// Same as `per_file`, but the cache is placed in binary form without field names (header comment; for large kinds).
 pub fn per_file_compact<T, F>(root: &Path, kind: &str, files: &[(String, PathBuf)], compute: F) -> Vec<T>
 where
-    T: Clone + Send + Sync + Serialize + DeserializeOwned,
+    T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
     F: Fn(&str, &Path) -> Option<T> + Sync,
 {
     per_file_compact_bound(root, kind, files, compute, no_bind)
@@ -434,7 +435,7 @@ where
 /// (header comment: if a working tree's path stayed in the store, another working tree would point at another working tree's files).
 pub fn per_file_compact_bound<T, F, B>(root: &Path, kind: &str, files: &[(String, PathBuf)], compute: F, bind: B) -> Vec<T>
 where
-    T: Clone + Send + Sync + Serialize + DeserializeOwned,
+    T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
     F: Fn(&str, &Path) -> Option<T> + Sync,
     B: Fn(&mut T, &str, &Path) + Sync,
 {
@@ -448,7 +449,7 @@ where
 /// keeps, file by file as each is read (see `per_file_at`) — for a stored form that carries parts the kept form does not hold.
 pub fn per_file_compact_finished<T, U, F, G>(root: &Path, kind: &str, files: &[(String, PathBuf)], compute: F, finish: G) -> Vec<U>
 where
-    T: Clone + Send + Sync + Serialize + DeserializeOwned,
+    T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
     U: Send,
     F: Fn(&str, &Path) -> Option<T> + Sync,
     G: Fn(T, &str, &Path) -> U + Sync,
@@ -459,7 +460,7 @@ where
 /// Same as `per_file_compact_finished`, keyed by a caller-supplied `key` (e.g. hash of raw catalog).
 pub fn per_file_compact_keyed_finished<T, U, F, G>(root: &Path, kind: &str, key: &str, files: &[(String, PathBuf)], compute: F, finish: G) -> Vec<U>
 where
-    T: Clone + Send + Sync + Serialize + DeserializeOwned,
+    T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
     U: Send,
     F: Fn(&str, &Path) -> Option<T> + Sync,
     G: Fn(T, &str, &Path) -> U + Sync,
@@ -483,7 +484,7 @@ pub enum Reach {
 /// Depending on `reach`, look up with `per_file_keyed` (whole) or `per_file_named` (named), so that the caller holds only one way of building facts.
 pub fn per_file_in<T, F>(reach: Reach, root: &Path, kind: &str, key: &str, files: &[(String, PathBuf)], compute: F) -> Vec<T>
 where
-    T: Clone + Send + Sync + Serialize + DeserializeOwned,
+    T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
     F: Fn(&str, &Path) -> Option<T> + Sync,
 {
     match reach {
@@ -498,7 +499,7 @@ where
 /// run puts this file in the table again (the answer does not change). Returns in `files` order, excluding files with nothing to collect.
 pub fn per_file_named<T, F>(root: &Path, kind: &str, key: &str, files: &[(String, PathBuf)], compute: F) -> Vec<T>
 where
-    T: Clone + Send + Sync + Serialize + DeserializeOwned,
+    T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
     F: Fn(&str, &Path) -> Option<T> + Sync,
 {
     per_file_named_at(place(root, kind, Format::Json).as_ref(), &format!("{}/{key}", identity(kind)), files, compute, no_bind, Format::Json)
@@ -508,7 +509,7 @@ where
 /// before returning, `bind` attaches the current root's path).
 pub fn per_file_compact_named_bound<T, F, B>(root: &Path, kind: &str, files: &[(String, PathBuf)], compute: F, bind: B) -> Vec<T>
 where
-    T: Clone + Send + Sync + Serialize + DeserializeOwned,
+    T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
     F: Fn(&str, &Path) -> Option<T> + Sync,
     B: Fn(&mut T, &str, &Path) + Sync,
 {
@@ -538,10 +539,19 @@ where
     (value, written, false)
 }
 
+/// `make()`, kept by the file's identity (`batch_memo::stamp`) when the process judges many files (`batch_memo`), so a module that many of them import is parsed once.
+fn remembered<R: Clone + Send + Sync + 'static>(identity: &str, rel: &str, path: &Path, make: impl FnOnce() -> R) -> R {
+    if !batch_memo::is_on() {
+        return make();
+    }
+    let Some(stamp) = batch_memo::stamp(path) else { return make() };
+    batch_memo::once(&format!("fact\0{identity}\0{rel}\0{stamp}"), make)
+}
+
 /// The body of `per_file_named`: takes the cache's store, marker, and form (store None = do not use the cache).
 fn per_file_named_at<T, F, B>(place: Option<&Place>, identity: &str, files: &[(String, PathBuf)], compute: F, bind: B, format: Format) -> Vec<T>
 where
-    T: Clone + Send + Sync + Serialize + DeserializeOwned,
+    T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
     F: Fn(&str, &Path) -> Option<T> + Sync,
     B: Fn(&mut T, &str, &Path) + Sync,
 {
@@ -555,10 +565,11 @@ where
     let Some(place) = place else {
         crate::timing::count(&format!("facts-cache.{kind}"), "hits", 0);
         crate::timing::count(&format!("facts-cache.{kind}"), "misses", files.len());
-        return files.par_iter().filter_map(|(rel, path)| bound(rel, path, compute(rel, path))).collect();
+        return files.par_iter().filter_map(|(rel, path)| bound(rel, path, remembered(identity, rel, path, || compute(rel, path)))).collect();
     };
-    let resolved: Vec<(Option<T>, u64, bool)> =
-        crate::timing::timed("facts-cache.named", || files.par_iter().map(|(rel, path)| resolve_by_content(place, identity, rel, path, &compute, format)).collect());
+    let resolved: Vec<(Option<T>, u64, bool)> = crate::timing::timed("facts-cache.named", || {
+        files.par_iter().map(|(rel, path)| remembered(identity, rel, path, || resolve_by_content(place, identity, rel, path, &compute, format))).collect()
+    });
     let hits = resolved.iter().filter(|(_, _, hit)| *hit).count();
     crate::timing::count(&format!("facts-cache.{kind}"), "hits", hits);
     crate::timing::count(&format!("facts-cache.{kind}"), "misses", resolved.len() - hits);

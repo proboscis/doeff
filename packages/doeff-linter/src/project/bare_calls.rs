@@ -134,8 +134,7 @@ impl DefkNames {
 
 /// Names of top-level defks in one source (`<module>.<name>`).
 pub fn defk_names_in(source: &str, module: &str) -> DefkNames {
-    let mut reader = Reader::new(source, 0, source.len());
-    let forms = reader.read_all();
+    let forms = super::shared_forms::read(source);
     let hy = Hy { src: source };
     let bindings = super::facts::hy_bindings(source, module);
     let scope = Scope { module, bindings: &bindings };
@@ -249,6 +248,15 @@ fn type_arms(hy: &Hy<'_>, scope: Scope<'_>, ty: &Form) -> Option<Vec<String>> {
 /// names including the module. A single-file run passes only the module files that the written file names (the set of defks is looked up by names including the module, and the names looked up are those obtained by resolving the written file's
 /// symbols — the answer is the same with only those modules' files).
 pub fn defk_names_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: facts_cache::Reach, files: &[(String, PathBuf)]) -> DefkNames {
+    // A process that judges many files (`batch_memo`) builds the names of one set of modules once, however many files name that set.
+    match super::batch_memo::stamps(files).filter(|_| reach == facts_cache::Reach::Named) {
+        Some(stamps) => super::batch_memo::once(&format!("defk-names-over\0{}\0{}\0{stamps}", root.display(), enabled.contains(&ProjectRule::DefkCalledBare)), || defk_names_built(root, enabled, reach, files)),
+        None => defk_names_built(root, enabled, reach, files),
+    }
+}
+
+/// The body of `defk_names_over`.
+fn defk_names_built(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: facts_cache::Reach, files: &[(String, PathBuf)]) -> DefkNames {
     let mut all = DefkNames::default();
     if !enabled.contains(&ProjectRule::DefkCalledBare) {
         return all;
@@ -273,6 +281,8 @@ pub struct DependencyDefks<'a> {
     origins: std::sync::Mutex<crate::origins::Origins<'a>>,
     /// The import starting dirs outside the project (`origins::dependency_roots` and the commit hook's `--import-root`) — where a defining Hy file is looked up.
     outside_roots: Vec<PathBuf>,
+    /// `outside_roots` as text, the part of the process-wide memo's key that says which dirs a file is looked up in (built once — it is part of every lookup's key).
+    roots_key: String,
     /// Defining file outside the project -> its top-level defks (named by the defining module).
     files: std::sync::Mutex<BTreeMap<PathBuf, std::sync::Arc<DefkNames>>>,
 }
@@ -280,21 +290,26 @@ pub struct DependencyDefks<'a> {
 impl<'a> DependencyDefks<'a> {
     /// An empty lookup that resolves call heads with `origins` and finds defining Hy files under `outside_roots` (no outside file read yet).
     pub fn new(origins: crate::origins::Origins<'a>, outside_roots: Vec<PathBuf>) -> Self {
-        DependencyDefks { origins: std::sync::Mutex::new(origins), outside_roots, files: std::sync::Mutex::new(BTreeMap::new()) }
+        let roots_key = format!("{outside_roots:?}");
+        DependencyDefks { origins: std::sync::Mutex::new(origins), outside_roots, roots_key, files: std::sync::Mutex::new(BTreeMap::new()) }
     }
 
     /// `defks` plus the outside defks named by the call heads of `source` (written in the file `rel`), under the spelling's module-qualified name — the name `bare_calls_with`
     /// compares. Borrowed unchanged when the file names none.
     pub fn over<'d>(&self, source: &str, scope: Scope<'_>, rel: &str, defks: &'d DefkNames) -> std::borrow::Cow<'d, DefkNames> {
         let mut added = DefkNames::default();
-        for qualified in call_heads(source).iter().map(|head| scope.qualify(head)) {
-            if defks.contains(&qualified) || added.contains(&qualified) || !qualified.contains('.') {
-                continue;
+        let heads = crate::timing::timed("over.call-heads", || call_heads(source));
+        let qualified_heads: Vec<String> = crate::timing::timed("over.qualify", || heads.iter().map(|head| scope.qualify(head)).collect());
+        crate::timing::timed("over.outside", || {
+            for qualified in qualified_heads {
+                if defks.contains(&qualified) || added.contains(&qualified) || !qualified.contains('.') {
+                    continue;
+                }
+                if let Some(found) = self.outside_defk(&qualified, rel) {
+                    added.extend(found);
+                }
             }
-            if let Some(found) = self.outside_defk(&qualified, rel) {
-                added.extend(found);
-            }
-        }
+        });
         if added.is_empty() {
             return std::borrow::Cow::Borrowed(defks);
         }
@@ -307,14 +322,23 @@ impl<'a> DependencyDefks<'a> {
     fn outside_defk(&self, qualified: &str, rel: &str) -> Option<DefkNames> {
         let canonical = self.origins.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).origin_from(qualified, Some(rel))?;
         let module = canonical.rsplit_once('.').map(|(module, _)| module.to_string())?;
-        let parts: Vec<String> = crate::origins::dotted_parts(&module).collect();
         let hy_files = [crate::origins::ModuleFile::Module("hy"), crate::origins::ModuleFile::Package("hy")];
-        let file = self.outside_roots.iter().find_map(|root| crate::origins::lookup(root, &parts, &hy_files))?;
+        // A process that judges many files (`batch_memo`) looks each defining file up and reads it once for all of them.
+        let file = super::batch_memo::once(&format!("outside-file\0{}\0{module}", self.roots_key), || {
+            let parts: Vec<String> = crate::origins::dotted_parts(&module).collect();
+            self.outside_roots.iter().find_map(|root| crate::origins::lookup(root, &parts, &hy_files))
+        })?;
         let names = {
             let mut files = self.files.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             std::sync::Arc::clone(files.entry(file.clone()).or_insert_with(|| {
-                let source = std::fs::read_to_string(&file).unwrap_or_default();
-                std::sync::Arc::new(if source.contains("(defk") { defk_names_in(&source, &module) } else { DefkNames::default() })
+                let read = || {
+                    let source = std::fs::read_to_string(&file).unwrap_or_default();
+                    std::sync::Arc::new(if source.contains("(defk") { defk_names_in(&source, &module) } else { DefkNames::default() })
+                };
+                match super::batch_memo::is_on().then(|| super::batch_memo::stamp(&file)).flatten() {
+                    Some(stamp) => super::batch_memo::once(&format!("outside-defks\0{stamp}\0{module}"), read),
+                    None => read(),
+                }
             }))
         };
         names.contains(&canonical).then(|| DefkNames {
@@ -326,8 +350,7 @@ impl<'a> DependencyDefks<'a> {
 
 /// The spellings of every call head in one source (symbols only — keywords and literals are not heads).
 fn call_heads(source: &str) -> BTreeSet<String> {
-    let mut reader = Reader::new(source, 0, source.len());
-    let forms = reader.read_all();
+    let forms = super::shared_forms::read(source);
     let hy = Hy { src: source };
     let mut heads = BTreeSet::new();
     let mut pending: Vec<&Form> = forms.iter().collect();
@@ -427,8 +450,7 @@ fn names_program_type(annotation: &str) -> bool {
 /// Fields of a source's top-level `defrecord` whose declared type names Program or EffectBase (`<module>.<type name>` -> field names).
 /// A field has 2 spellings, `(#^ type name)` and `#^ type name` (doeff-hy's defrecord). The type names of top-level `defrecord`, `defwire`, `defenum` are also recorded.
 pub fn program_fields_in(source: &str, module: &str) -> ProgramFields {
-    let mut reader = Reader::new(source, 0, source.len());
-    let forms = reader.read_all();
+    let forms = super::shared_forms::read(source);
     let hy = Hy { src: source };
     let mut found = ProgramFields::default();
     found.insert_module(module.to_string());
@@ -567,8 +589,7 @@ pub fn bare_calls_in(source: &str, scope: Scope<'_>, defks: &DefkNames) -> Vec<B
 /// Same as `bare_calls_in` — except that for a `:field value` in a type-building call, if the field's declared type names Program or EffectBase (`fields`), the value is
 /// not counted as an answer (the field is a declaration that carries a Program).
 pub fn bare_calls_with(source: &str, scope: Scope<'_>, defks: &DefkNames, fields: &ProgramFields) -> Vec<BareCall> {
-    let mut reader = Reader::new(source, 0, source.len());
-    let forms = reader.read_all();
+    let forms = super::shared_forms::read(source);
     let walker = Walker { hy: Hy { src: source }, scope, defks, fields };
     let mut found: Vec<BareCall> = Vec::new();
     for form in &forms {

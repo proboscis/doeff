@@ -147,8 +147,7 @@ impl ModuleFacts {
 /// Reads only the import bindings (name -> module) of Hy source.
 pub fn hy_bindings(source: &str, module: &str) -> std::collections::BTreeMap<String, String> {
     // So that, when resolving the call heads of all files in the repo (following the arguments of DOEFF126), only the import bindings are taken cheaply without reading tags or definitions.
-    let mut reader = Reader::new(source, 0, source.len());
-    let forms = reader.read_all();
+    let forms = super::shared_forms::read(source);
     let hy = HySource { src: source };
     let mut bindings = std::collections::BTreeMap::new();
     for form in &forms {
@@ -192,8 +191,7 @@ pub fn module_dependencies(language: Language, source: &str, module: &str) -> Mo
     let as_dependencies = |targets: Vec<String>, kind: DependencyKind| targets.into_iter().map(move |target| Dependency { target, kind });
     match language {
         Language::Hy => {
-            let mut reader = Reader::new(source, 0, source.len());
-            let forms = reader.read_all();
+            let forms = super::shared_forms::read(source);
             let hy = HySource { src: source };
             let mut imports = Vec::new();
             let mut requires = Vec::new();
@@ -205,7 +203,7 @@ pub fn module_dependencies(language: Language, source: &str, module: &str) -> Mo
                 dependencies: as_dependencies(imports.into_iter().map(|i| i.target).collect(), DependencyKind::Import)
                     .chain(as_dependencies(requires, DependencyKind::Require))
                     .collect(),
-                error: (!reader.issues.is_empty()).then(|| format!("there are {} places where a parenthesis or string is not closed", reader.issues.len())),
+                error: (forms.issues() > 0).then(|| format!("there are {} places where a parenthesis or string is not closed", forms.issues())),
             }
         }
         Language::Python => match parse(source, Mode::Module, "<module>") {
@@ -234,8 +232,7 @@ pub fn form_bindings(forms: &[Form], source: &str, module: &str) -> std::collect
 
 /// Reads Hy source and extracts tags, imports, and function definitions.
 fn hy_facts(source: &str, module: &str, reading: &TagReading) -> ModuleFacts {
-    let mut reader = Reader::new(source, 0, source.len());
-    let forms = reader.read_all();
+    let forms = super::shared_forms::read(source);
     let hy = HySource { src: source };
     let mut facts = ModuleFacts {
         language: Language::Hy,
@@ -247,7 +244,7 @@ fn hy_facts(source: &str, module: &str, reading: &TagReading) -> ModuleFacts {
         definitions: Vec::new(),
         classes: Vec::new(),
         bindings: std::collections::BTreeMap::new(),
-        errors: if reader.issues.is_empty() { Vec::new() } else { vec![format!("there are {} places where a parenthesis or string is not closed", reader.issues.len())] },
+        errors: if forms.issues() == 0 { Vec::new() } else { vec![format!("there are {} places where a parenthesis or string is not closed", forms.issues())] },
     };
     hy.definitions(&forms, reading, &mut facts);
     hy.definition_facts(&forms, false, reading, &mut facts.definitions);

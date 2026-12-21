@@ -206,6 +206,40 @@ fn blob_at(root: &Path, base: &str, rel: &str) -> Option<String> {
     git(root, &["cat-file", "blob", &format!("{base}:{rel}")]).ok().map(|out| String::from_utf8_lossy(&out).into_owned())
 }
 
+/// The contents at `base` of each of `rels` (None for a path the base does not have), asked of one `git cat-file --batch` instead of one git per file — a land can change a hundred files and each git costs its own
+/// process. None when the answer cannot be read as expected (the caller asks one file at a time instead).
+fn blobs_at(root: &Path, base: &str, rels: &[&str]) -> Option<Vec<Option<String>>> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("git").args(["cat-file", "--batch"]).current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let input: String = rels.iter().map(|rel| format!("{base}:{rel}\n")).collect();
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()).is_ok());
+    let mut out = Vec::new();
+    child.stdout.take()?.read_to_end(&mut out).ok()?;
+    let written = writer.join().ok()?;
+    if !child.wait().ok()?.success() || !written {
+        return None;
+    }
+    let mut at = 0;
+    let mut found = Vec::with_capacity(rels.len());
+    for _ in rels {
+        let line_end = at + out[at..].iter().position(|byte| *byte == b'\n')?;
+        let header = std::str::from_utf8(&out[at..line_end]).ok()?;
+        at = line_end + 1;
+        if header.ends_with(" missing") || header.ends_with(" ambiguous") {
+            found.push(None);
+            continue;
+        }
+        let mut fields = header.split(' ');
+        let (_oid, kind, size) = (fields.next()?, fields.next()?, fields.next()?.parse::<usize>().ok()?);
+        let body = out.get(at..at + size)?;
+        found.push((kind == "blob").then(|| String::from_utf8_lossy(body).into_owned()));
+        at += size + 1;
+    }
+    (at == out.len()).then_some(found)
+}
+
 /// The DOEFF126 hits of one one-file run of `source` as the file `rel` (the defks it needs are read from the working tree), or the reason the run cannot be trusted.
 fn hits_in(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs, callers: BaseCallers<'_>, rel: &str, source: &str) -> Result<Vec<BareCallHit>, String> {
     let (report, hits) = project::bare_call_hits(root, settings, named, callers, root.join(rel), source);
@@ -256,6 +290,8 @@ fn fresh_defks(root: &Path, files: &[(String, Option<String>)]) -> BTreeSet<Stri
 
 /// `gate`: the outcome of judging the changed files against the base's hits (what it read and the new hits, or why it cannot judge).
 pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs, base: &str, counts_path: &Path, paths: &[String]) -> Outcome {
+    // The changed files share what they read (the registry, the lists, the modules they import): read each once for the whole gate.
+    project::batch_memo::begin();
     if let Err(reason) = tree_rev(root) {
         return Outcome::Unjudgeable(reason);
     }
@@ -276,8 +312,12 @@ pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs,
         Err(reason) => return Outcome::Unjudgeable(reason),
     };
     let callers = BaseCallers { index: &counts.callers, changed: &changed };
-    let blobs: Vec<(String, Option<String>)> = files.iter().map(|file| (file.clone(), blob_at(root, &base, renamed.get(file).unwrap_or(file)))).collect();
-    let fresh = fresh_defks(root, &blobs);
+    let blobs: Vec<(String, Option<String>)> = crate::timing::timed("defk-calls.gate.blobs", || {
+        let rels: Vec<&str> = files.iter().map(|file| renamed.get(file).unwrap_or(file).as_str()).collect();
+        let found = blobs_at(root, &base, &rels).unwrap_or_else(|| rels.iter().map(|rel| blob_at(root, &base, rel)).collect());
+        files.iter().cloned().zip(found).collect()
+    });
+    let fresh = crate::timing::timed("defk-calls.gate.fresh", || fresh_defks(root, &blobs));
     let mut new_hits: Vec<Finding> = Vec::new();
     let mut base_hit_files = 0;
     let mut base_judged = 0;
@@ -306,7 +346,7 @@ pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs,
         new_hits.extend(new_among(tip.into_iter().map(|hit| (hit.finding, hit.callee)).collect(), &had, &fresh));
     }
     let reads = format!(
-        "gate reads — paths={} judged={} base_blobs={} base_judged={} base_hit_files={} fresh_defks={} base_defks={} renamed={} whole_walk=no",
+        "gate reads — paths={} judged={} base_blobs={} base_judged={} base_hit_files={} fresh_defks={} base_defks={} renamed={} whole_walk=no shared_reads_made={} shared_reads_kept={}",
         paths.len(),
         files.len(),
         blobs.iter().filter(|(_, blob)| blob.is_some()).count(),
@@ -314,7 +354,9 @@ pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs,
         base_hit_files,
         fresh.len(),
         counts.defks,
-        renamed.len()
+        renamed.len(),
+        project::batch_memo::counts().0,
+        project::batch_memo::counts().1
     );
     Outcome::Judged { reads, new: new_hits }
 }

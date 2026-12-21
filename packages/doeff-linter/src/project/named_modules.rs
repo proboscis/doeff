@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use doeff_indexer::hy_index::reader::{Node, Reader};
+use doeff_indexer::hy_index::reader::Node;
 
 use super::facts::hy_bindings;
 use super::hy_files::ModuleFiles;
@@ -24,8 +24,7 @@ fn is_hy(rel: &str) -> bool {
 
 /// Spellings of symbols in the source (no duplicates — all of calls, types, argument names, and binding names. Keywords are not included).
 fn symbols(source: &str) -> BTreeSet<String> {
-    let mut reader = Reader::new(source, 0, source.len());
-    let forms = reader.read_all();
+    let forms = super::shared_forms::read(source);
     let hy = Hy { src: source };
     let mut found = BTreeSet::new();
     let mut pending: Vec<&doeff_indexer::hy_index::reader::Form> = forms.iter().collect();

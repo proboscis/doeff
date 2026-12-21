@@ -21,6 +21,7 @@ use rustpython_ast::{Constant, Expr, Mod, Stmt};
 use rustpython_parser::{parse, Mode};
 
 use crate::path_dep_flag::PathDependencyDirs;
+use crate::project::batch_memo;
 use crate::utils::each_statement;
 
 /// The upper limit on the steps of tracing a re-export.
@@ -264,6 +265,8 @@ pub(crate) struct Origins<'a> {
     files: HashMap<PathBuf, Arc<Facts>>,
     /// (The dir of the file where the name was written, name) -> the resolved name.
     names: HashMap<(Option<PathBuf>, String), Option<String>>,
+    /// The part of the process-wide memo's key that the resolver itself decides (the project root and the starting dirs); reset when the dirs change.
+    memo_prefix: Option<String>,
 }
 
 impl<'a> Origins<'a> {
@@ -289,6 +292,7 @@ impl<'a> Origins<'a> {
             project_modules,
             files: HashMap::new(),
             names: HashMap::new(),
+            memo_prefix: None,
         }
     }
 
@@ -305,7 +309,11 @@ impl<'a> Origins<'a> {
         if let Some(hit) = self.names.get(&key) {
             return hit.clone();
         }
-        let found = name.rsplit_once('.').and_then(|(module, short)| self.walk(module, short, 0, from.as_deref()));
+        // The answer is decided by the name, the dir it was written in and the starting dirs, so a process that judges many files keeps it for all of them (`batch_memo`).
+        let (project_root, roots) = (&self.project_root, &self.roots);
+        let prefix = self.memo_prefix.get_or_insert_with(|| format!("origin\0{}\0{:?}", project_root.display(), roots));
+        let kept = format!("{prefix}\0{}\0{name}", key.0.as_ref().map_or_else(String::new, |dir| dir.display().to_string()));
+        let found = batch_memo::once(&kept, || name.rsplit_once('.').and_then(|(module, short)| self.walk(module, short, 0, from.as_deref())));
         self.names.insert(key, found.clone());
         found
     }
@@ -315,10 +323,14 @@ impl<'a> Origins<'a> {
         if let Some(rel) = self.project_modules.get(module) {
             return Some(self.project_root.join(rel));
         }
-        let parts: Vec<String> = dotted_parts(module).collect();
-        let bound = from.filter(|f| f.starts_with(&self.project_root)).map(|_| self.project_root.as_path());
-        let near = from.map(|f| import_roots_within(f, bound)).unwrap_or_default();
-        near.iter().chain(&self.roots).find_map(|root| lookup(root, &parts, SOURCE_FILES))
+        // A gate judges many files in one process, and the same module is looked up from each of them (`batch_memo`).
+        let key = format!("module-file\0{}\0{:?}\0{}\0{module}", self.project_root.display(), self.roots, from.and_then(Path::parent).map_or_else(String::new, |dir| dir.display().to_string()));
+        batch_memo::once(&key, || {
+            let parts: Vec<String> = dotted_parts(module).collect();
+            let bound = from.filter(|f| f.starts_with(&self.project_root)).map(|_| self.project_root.as_path());
+            let near = from.map(|f| import_roots_within(f, bound)).unwrap_or_default();
+            near.iter().chain(&self.roots).find_map(|root| lookup(root, &parts, SOURCE_FILES))
+        })
     }
 
     fn walk(&mut self, module: &str, name: &str, depth: usize, from: Option<&Path>) -> Option<String> {
@@ -373,19 +385,26 @@ impl<'a> Origins<'a> {
         let facts = if hy_file {
             let rel = file.strip_prefix(&self.project_root).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"));
             match rel.and_then(|rel| self.project_hy.get(&rel)) {
-                Some(index) => Facts::Hy(Arc::new(index.clone())),
-                None => Facts::Hy(Arc::new(hy_index::index_file(file.parent().unwrap_or(file), file))),
+                Some(index) => Arc::new(Facts::Hy(Arc::new(index.clone()))),
+                None => kept_by_contents(file, || Facts::Hy(Arc::new(hy_index::index_file(file.parent().unwrap_or(file), file)))),
             }
         } else {
-            std::fs::read_to_string(file)
-                .ok()
-                .and_then(|source| parse(&source, Mode::Module, &file.to_string_lossy()).ok())
-                .map_or(Facts::Unreadable, |ast| Facts::Python(PythonModule::of(&ast)))
+            kept_by_contents(file, || {
+                std::fs::read_to_string(file)
+                    .ok()
+                    .and_then(|source| parse(&source, Mode::Module, &file.to_string_lossy()).ok())
+                    .map_or(Facts::Unreadable, |ast| Facts::Python(PythonModule::of(&ast)))
+            })
         };
-        let facts = Arc::new(facts);
         self.files.insert(file.to_path_buf(), Arc::clone(&facts));
         facts
     }
+}
+
+/// The reading of the file `file` made by `read`, kept by the file's identity when the process judges many files (`batch_memo`), so a module every file's names lead to is parsed once.
+fn kept_by_contents(file: &Path, read: impl FnOnce() -> Facts) -> Arc<Facts> {
+    let Some(stamp) = batch_memo::is_on().then(|| batch_memo::stamp(file)).flatten() else { return Arc::new(read()) };
+    batch_memo::once(&format!("origin-facts\0{stamp}"), || Arc::new(read()))
 }
 
 /// Adds starting dirs after the derived ones (for the checks, for other locations the caller knows); a dir already there is not added twice.
@@ -395,6 +414,7 @@ impl Extend<PathBuf> for Origins<'_> {
         for dir in extra {
             if !self.roots.contains(&dir) {
                 self.roots.push(dir);
+                self.memo_prefix = None;
             }
         }
     }
@@ -419,7 +439,9 @@ fn absolute(module: &str, package: bool, hop: &Hop) -> Option<String> {
 /// The starting dirs the resolver derives from the project root's own files, in lookup order: each path dependency of `[tool.uv.sources]` (its `src` first)
 /// and the dirs of `.venv` (`uv_source_dirs`, `venv_dirs`).
 fn derived_dirs(root: &Path, named: &PathDependencyDirs) -> Vec<PathBuf> {
-    uv_source_dirs(root, named).into_iter().flat_map(|dir| [dir.join("src"), dir]).chain(venv_dirs(root)).collect()
+    batch_memo::once(&format!("derived-dirs\0{}\0{named:?}", root.display()), || {
+        uv_source_dirs(root, named).into_iter().flat_map(|dir| [dir.join("src"), dir]).chain(venv_dirs(root)).collect()
+    })
 }
 
 /// The starting dirs outside the project root that the resolver derives from root's files (absolute, existing, in lookup order). A run on a copy of the project placed

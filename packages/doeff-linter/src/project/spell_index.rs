@@ -19,7 +19,7 @@ use super::blob_spell::symbol_tails;
 use super::facts_cache::{self, Reach};
 use super::param_calls::definition_names_in;
 use super::spelling::Spelling;
-use super::{bulk_read, paths};
+use super::bulk_read;
 
 /// The files of a tree that spell each name a definition of the tree has (the `(defk` files are listed too, for the check that a repo defines a defk at all).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

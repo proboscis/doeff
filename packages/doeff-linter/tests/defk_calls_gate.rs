@@ -262,6 +262,62 @@ fn the_gate_judges_only_the_changed_files_and_reports_how_many_it_read() {
     assert!(log.contains("base_hit_files=0"), "{log}");
 }
 
+/// The number after `name=` in the gate's `reads` line.
+fn read_count(log: &str, name: &str) -> usize {
+    let at = log.find(&format!("{name}=")).unwrap_or_else(|| panic!("no {name} in the log: {log}")) + name.len() + 1;
+    log[at..].chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap()
+}
+
+/// A land that changes many files judges them in one process: what they all read (the registry, the lists, the modules they import) is read once for the whole gate, not once per file — the cost of the
+/// gate grows with the files' own text, not with the files times what they import. The count of shared reads says it (`shared_reads_kept` is the answers taken from an earlier read), and the verdict is the
+/// one each file gets judged alone.
+#[test]
+fn many_changed_files_that_import_the_same_module_read_it_once_and_judge_as_they_do_alone() {
+    let names: Vec<String> = (0..12).map(|n| format!("controllers/user_{n}.hy")).collect();
+    let mut files: Vec<(&str, &str)> = vec![("controllers/lib.hy", LIB)];
+    files.extend(names.iter().map(|name| (name.as_str(), USER_OK)));
+    let repo = repo(&files);
+    assert_eq!(code(&repo.count()), 0);
+    let edited = |n: usize| USER_OK.replace("record-text", &format!("record-text-{n}"));
+    for (n, name) in names.iter().enumerate() {
+        write(repo.root(), name, &edited(n));
+    }
+    let paths: Vec<&str> = names.iter().map(String::as_str).collect();
+    let passed = repo.gate(&paths);
+    assert_eq!(code(&passed), 0, "{}", describe(&passed));
+    let log = stderr(&passed);
+    // Every file after the first takes at least the registry, the lists and the imported module from what the first one read.
+    assert!(read_count(&log, "shared_reads_kept") >= names.len(), "the files did not share what they read: {log}");
+    // One of them calls the helper bare: the batch says 1 and names that file, and that file alone says the same.
+    let bad = &names[7];
+    write(repo.root(), bad, &USER_BAD.replace("record-text", "record-text-7"));
+    let rejected = repo.gate(&paths);
+    assert_eq!(code(&rejected), 1, "{}", describe(&rejected));
+    assert!(stdout(&rejected).contains(bad.as_str()) && !stdout(&rejected).contains("user_3.hy"), "{}", describe(&rejected));
+    let alone = repo.gate(&[bad.as_str()]);
+    assert_eq!(code(&alone), 1, "{}", describe(&alone));
+    let fine = repo.gate(&[names[3].as_str()]);
+    assert_eq!(code(&fine), 0, "{}", describe(&fine));
+}
+
+/// A file the change renamed and a file the change added are judged against the right base blob (the blobs of all changed files are asked of git in one call): the renamed file's hit is not new, the added file's is.
+#[test]
+fn the_base_blobs_of_renamed_added_and_edited_files_are_each_the_right_one() {
+    let repo = repo(&[("controllers/lib.hy", LIB), ("controllers/old_name.hy", USER_BAD), ("controllers/edited.hy", USER_OK)]);
+    assert_eq!(code(&repo.count()), 0);
+    git(repo.root(), &["mv", "controllers/old_name.hy", "controllers/new_name.hy"]);
+    write(repo.root(), "controllers/edited.hy", &USER_OK.replace("record-text", "record-text-edited"));
+    git(repo.root(), &["add", "-A"]);
+    let kept = repo.gate(&["controllers/new_name.hy", "controllers/edited.hy"]);
+    assert_eq!(code(&kept), 0, "a hit the base already had, carried through a rename, is not new: {}", describe(&kept));
+    // (Not the renamed file's text: git would pair the deleted file with either of two identical files.)
+    write(repo.root(), "controllers/added.hy", &USER_BAD.replace("record-text", "record-text-added"));
+    git(repo.root(), &["add", "-A"]);
+    let added = repo.gate(&["controllers/new_name.hy", "controllers/edited.hy", "controllers/added.hy"]);
+    assert_eq!(code(&added), 1, "{}", describe(&added));
+    assert!(stdout(&added).contains("added.hy") && !stdout(&added).contains("new_name.hy"), "{}", describe(&added));
+}
+
 /// A definition whose argument the caller passes a defk to, and that does not call the argument yet.
 const HOF_QUIET: &str = "(defk apply-pick [rows pick-of]\n  {:pre [(: rows object)] :post [(: % object)]}\n  rows)\n";
 /// The same definition after the change: it calls the argument bare.

@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use doeff_indexer::hy_index::reader::{Delim, Form, Node, Reader, StrKind};
+use doeff_indexer::hy_index::reader::{Delim, Form, Node, StrKind};
 
 use super::facts::{read_facts, ByteSpan, Language};
 use super::layers::TagReading;
@@ -205,8 +205,7 @@ pub fn failure_types_of_file(rel: &str, path: &Path, reading: &TagReading) -> Op
 /// The failure-type declarations of one source — the names of `(defrecord name "doc"? {… :failure True …} …)`, and
 /// the types in the lists of `(defeffect name "doc"? {… :failure [A B] :absent [C] …})` (resolved by scope to names including the module).
 pub fn failure_types_in(source: &str, scope: Scope<'_>) -> FailureTypes {
-    let mut reader = Reader::new(source, 0, source.len());
-    let forms = reader.read_all();
+    let forms = super::shared_forms::read(source);
     let hy = Hy { src: source };
     let mut names = BTreeSet::new();
     let mut effects: BTreeMap<String, EffectOutcomes> = BTreeMap::new();
@@ -245,8 +244,7 @@ pub fn failure_types_in(source: &str, scope: Scope<'_>) -> FailureTypes {
 
 /// Pick up all smells of one source. `shape_checks` is whether to apply DOEFF121 (only files in judgment layers). scope is for resolving the types of match arms.
 pub fn smells_in(source: &str, scope: Scope<'_>, failure: &dyn FailureLookup, shape_checks: bool) -> Vec<Smell> {
-    let mut reader = Reader::new(source, 0, source.len());
-    let forms = reader.read_all();
+    let forms = super::shared_forms::read(source);
     let hy = Hy { src: source };
     let mut found: Vec<Smell> = Vec::new();
     for (name, form) in hy.definitions(&forms.iter().collect::<Vec<_>>()) {

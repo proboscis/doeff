@@ -11,6 +11,8 @@ pub mod architecture;
 pub mod declaration_items;
 pub mod blob_chunks;
 pub mod blob_spell;
+pub mod batch_memo;
+pub mod shared_forms;
 pub mod bulk_read;
 pub mod dir_stamp;
 pub mod explain;
@@ -276,7 +278,9 @@ fn run_pairing(
         _ => spelled_callers::SpelledCallers::new(root, enabled, callers),
     };
     crate::timing::mark("before-registry");
-    let mut registry = crate::timing::timed("registry", || Registry::load(root, &settings.registry.dirs, &settings.registry.files));
+    let mut registry = crate::timing::timed("registry", || {
+        batch_memo::once(&format!("registry\0{}\0{:?}\0{:?}", root.display(), settings.registry.dirs, settings.registry.files), || Registry::load(root, &settings.registry.dirs, &settings.registry.files))
+    });
     if !settings.registry.config_files.is_empty() {
         let base = settings.config_dir.clone().unwrap_or_else(|| root.to_path_buf());
         let extra = Registry::load(&base, &[], &settings.registry.config_files);
@@ -984,8 +988,8 @@ fn run_pairing(
                     // (passed by callers in other files) — are built only when looked up, and only from files that contain the looked-up name literally (`SpelledFailures`, `SpelledCallers` —
                     // both the declaration and the caller must contain the spelling of the looked-up name). A class's frozen-ness is decided by whether a class of the same name exists anywhere in the repo, so it is built from the whole repo when looked up (`Deferred`).
                     let (named_files, named_py_files) = if enabled.contains(&ProjectRule::DefkCalledBare) {
-                        let hy = named_files_by_source_root(root, &file.rel, source, hy_files::by_module);
-                        (hy, named_python_files(root, &file.rel, source))
+                        let hy = crate::timing::timed("named-files", || named_files_by_source_root(root, &file.rel, source, hy_files::by_module));
+                        (hy, crate::timing::timed("named-py-files", || named_python_files(root, &file.rel, source)))
                     } else {
                         (Vec::new(), Vec::new())
                     };
@@ -1002,7 +1006,7 @@ fn run_pairing(
                         let files: Vec<(String, PathBuf)> = named_files.iter().chain(&named_py_files).cloned().collect();
                         program_fields_over(root, enabled, facts_cache::Reach::Named, &files)
                     });
-                    let dependency_defks = dependency_defks(root, settings, &indexes, named);
+                    let dependency_defks = crate::timing::timed("dependency-defks-new", || dependency_defks(root, settings, &indexes, named));
                     found.extend(crate::timing::timed("single.bare-calls", || judge_bare_calls(root, &file, source, definitions, enabled, &defks, &dependency_defks, &program_params, &program_fields)));
                     if enabled.contains(&ProjectRule::EffectsDisagreeWithInference) && !only_bare_calls {
                         found.extend(crate::timing::timed("single.effect-mismatches", || judge_effect_mismatches(&file, source, definitions, effect_world.as_ref())));
@@ -1158,7 +1162,15 @@ fn run_pairing(
     // The hits of the rules that were named and applied (lent) were used only for the judgment of 166 — findings of rules not in enable are not reported.
     drafts.retain(|draft| !lent.contains(&draft.rule));
     crate::timing::mark("before-labels");
-    let labels = crate::timing::timed("labels", || judged_labels(root, settings, &mut report.errors));
+    let labels = crate::timing::timed("labels", || {
+        let (labels, errors) = batch_memo::once(&format!("labels\0{}", root.display()), || {
+            let mut errors = Vec::new();
+            let labels = judged_labels(root, settings, &mut errors);
+            (labels, errors)
+        });
+        report.errors.extend(errors);
+        labels
+    });
     let (findings, dropped, bare_call_hits) = crate::timing::timed("finish", || finish(drafts, settings, &registry, &labels.false_positives));
     report.findings = findings;
     if let Some(summary) = report.semantic.as_mut() {
@@ -5677,7 +5689,9 @@ fn program_fields_for(root: &Path, enabled: &BTreeSet<ProjectRule>) -> bare_call
 
 /// The Python files of the modules a written file names (`named_modules::of_file` over a probe of .py files) — the single-file run reads the Python classes from only these.
 fn named_python_files(root: &Path, rel: &str, source: &str) -> Vec<(String, PathBuf)> {
-    named_files_by_source_root(root, rel, source, |dir| Arc::new(hy_files::ModuleFiles::new(dir, &["py"], doeff_indexer::hy_index::SKIPPED_DIRS)))
+    named_files_by_source_root(root, rel, source, |dir| {
+        batch_memo::once(&format!("py-module-files\0{}", dir.display()), || Arc::new(hy_files::ModuleFiles::new(dir, &["py"], doeff_indexer::hy_index::SKIPPED_DIRS)))
+    })
 }
 
 /// The files of the modules a written file names, looked up from the repo root and — when the file sits under a nested source root (`agent-env/cli` for
@@ -5703,6 +5717,15 @@ fn named_files_by_source_root(
 
 /// The body of `program_fields_for` — receives the files to collect and how to look up (the same as `defk_names_over`. A record's type is looked up by a name including the module).
 fn program_fields_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: facts_cache::Reach, files: &[(String, PathBuf)]) -> bare_calls::ProgramFields {
+    // A process that judges many files (`batch_memo`) builds the fields of one set of modules once, however many files name that set.
+    match batch_memo::stamps(files).filter(|_| reach == facts_cache::Reach::Named) {
+        Some(stamps) => batch_memo::once(&format!("program-fields-over\0{}\0{}\0{stamps}", root.display(), enabled.contains(&ProjectRule::DefkCalledBare)), || program_fields_built(root, enabled, reach, files)),
+        None => program_fields_built(root, enabled, reach, files),
+    }
+}
+
+/// The body of `program_fields_over`.
+fn program_fields_built(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: facts_cache::Reach, files: &[(String, PathBuf)]) -> bare_calls::ProgramFields {
     let mut all = bare_calls::ProgramFields::default();
     if !enabled.contains(&ProjectRule::DefkCalledBare) {
         return all;
@@ -5964,13 +5987,13 @@ fn judge_bare_calls(
     }
     let lines = LineIndex::new(source);
     let module = affected_tests::module_name(root, &file.rel);
-    let facts = read_facts(Language::Hy, source, &module, &definitions.tags);
+    let facts = crate::timing::timed("bare.read-facts", || read_facts(Language::Hy, source, &module, &definitions.tags));
     let scope = smells::Scope { module: &module, bindings: &facts.bindings };
     // The repo's defks plus those of path dependencies and `.venv` that this file's calls name (doeff_hy's `dump-json` …).
-    let defks = dependency_defks.over(source, scope, &file.rel, defks);
+    let defks = crate::timing::timed("bare.dependency-over", || dependency_defks.over(source, scope, &file.rel, defks));
     let defks: &bare_calls::DefkNames = &defks;
     // Bare calls placed in a record field whose declared type names Program or EffectBase are not counted.
-    let mut drafts: Vec<Draft> = bare_calls::bare_calls_with(source, scope, defks, program_fields)
+    let mut drafts: Vec<Draft> = crate::timing::timed("bare.calls-with", || bare_calls::bare_calls_with(source, scope, defks, program_fields))
         .into_iter()
         .map(|call| Draft {
             rule: ProjectRule::DefkCalledBare,
@@ -5985,7 +6008,7 @@ fn judge_bare_calls(
         })
         .collect();
     // Forms that call bare a function received as an argument — only when the caller passes a defk or fnk as that argument.
-    drafts.extend(param_calls::param_calls_in(source, scope, defks, program_params).into_iter().map(|call| Draft {
+    drafts.extend(crate::timing::timed("bare.param-calls", || param_calls::param_calls_in(source, scope, defks, program_params)).into_iter().map(|call| Draft {
         rule: ProjectRule::DefkCalledBare,
         layer: None,
         rel: file.rel.clone(),
@@ -6681,7 +6704,7 @@ fn stale_registry_drafts(root: &Path, settings: &ProjectSettings, enabled: &BTre
 }
 
 /// The list of human verdicts (false positives and true positives of semantic rules — key -> reason).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct JudgedLabels {
     false_positives: BTreeMap<String, String>,
     true_positives: BTreeMap<String, String>,
