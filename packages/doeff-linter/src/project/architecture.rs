@@ -953,6 +953,34 @@ pub struct Architecture {
 }
 
 impl Architecture {
+    /// Returns the reason sentences of the `:wraps` that are not in the catalog of real I/O handlers (empty when every one is), writing nothing.
+    pub fn wraps_outside_catalog(&self) -> Vec<String> {
+        let catalog = self.world_catalog();
+        self.world_handlers
+            .iter()
+            .flat_map(|h| h.wraps.iter().filter(|w| !catalog.handlers.contains_key(&w.target())).map(move |w| format!("{} :wraps {}", h.definition.spelling(), w.spelling())))
+            .map(|what| {
+                let absent = if catalog.absent.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (world_catalogs names files that do not exist: {} -- is the package's repo checked out next to this one, at a main that has the file?)", catalog.absent.join(", "))
+                };
+                format!("{}: {} is not in the catalog of real I/O handlers (doeff-linter data/world_handlers.json and the files of [tool.doeff-linter] world_catalogs) -- add it to the catalog of the package that defines it and name that file in world_catalogs, or remove it from :wraps{}", self.path.display(), what, absent)
+            })
+            .collect()
+    }
+
+    /// Returns the declaration without the `:wraps` that are not in the catalog of real I/O handlers.
+    pub fn without_wraps_outside_catalog(mut self) -> Architecture {
+        let mut handlers = std::mem::take(&mut self.world_handlers);
+        let catalog = self.world_catalog();
+        for handler in &mut handlers {
+            handler.wraps.retain(|w| catalog.handlers.contains_key(&w.target()));
+        }
+        self.world_handlers = handlers;
+        self
+    }
+
     /// The catalog of real I/O handlers this run matches the declaration against (the bundled catalog plus the repo's catalog files).
     pub fn world_catalog(&self) -> &super::world_catalog::WorldCatalog {
         match self.repo_catalog.as_deref() {

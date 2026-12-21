@@ -604,7 +604,7 @@ fn config_errors(problems: Vec<String>) -> String {
     format!("config errors:\n  {}", problems.join("\n  "))
 }
 
-/// Returns the architecture declaration read with its repo catalogs, or the `DeclarationError::Unreadable` problems when its files cannot be read, together with the reason sentences of the world catalogs that could not be read (the declaration then has no repo catalog); it writes nothing.
+/// Returns the declaration read with its repo catalogs and the reasons of the catalogs that could not be read, or `Unreadable` when its files cannot be read, writing nothing.
 fn read_declaration(reading: &DeclarationReading<'_>) -> Result<(project::architecture::Architecture, Vec<String>), DeclarationError> {
     let mut architecture = project::architecture::Architecture::load_all(reading.files, reading.root).map_err(DeclarationError::Unreadable)?;
     let mut catalog_problems = Vec::new();
@@ -618,9 +618,8 @@ fn read_declaration(reading: &DeclarationReading<'_>) -> Result<(project::archit
     Ok((architecture, catalog_problems))
 }
 
-/// Returns the settings built with the declaration's notices, and remembers a declaration at the repo root for the population query, which re-reads the same declaration with
-/// the declaration's dir as the root (when the way of reading is the same, what was read is passed so it is not read twice; a declaration split into files is remembered at the
-/// file of defarchitecture — the one the query finds; the layers it reads are all written there).
+/// Returns the `Resolved` of the settings with the declaration's notices, remembering a declaration at the repo root for the population query.
+/// The query re-reads the same declaration with the declaration's dir as the root, so what was read is passed when the way of reading is the same, to not read it twice.
 fn resolved_with(architecture: &project::architecture::Architecture, root: &Path, settings: ProjectSettings) -> Resolved {
     let remembered = (architecture.path.parent() == Some(root)).then(|| (architecture.path.clone(), std::sync::Arc::new(architecture.clone())));
     if let Some((path, declared)) = remembered {
@@ -629,8 +628,7 @@ fn resolved_with(architecture: &project::architecture::Architecture, root: &Path
     Resolved { settings, notices: architecture.notices.clone() }
 }
 
-/// Returns the settings built with the architecture declaration (`None` when the repo declares none), or the `DeclarationError` of a declaration that cannot be read, a world
-/// catalog that cannot be read, a `:wraps` outside the catalog or any config error; it remembers a declaration at the repo root for the population query.
+/// Returns the settings built with the architecture declaration (`None` without one) or the `DeclarationError` of any config error, remembering a declaration at the repo root for the population query.
 fn declared_settings(reading: DeclarationReading<'_>) -> Result<Option<Resolved>, DeclarationError> {
     if reading.files.is_empty() {
         return Ok(None);
@@ -643,17 +641,18 @@ fn declared_settings(reading: DeclarationReading<'_>) -> Result<Option<Resolved>
     Ok(Some(resolved_with(&architecture, reading.root, settings)))
 }
 
-/// Returns the settings built with the architecture declaration for `defk-calls` (`None` when the repo declares none), which judges no rule of the declaration: each world catalog
-/// that cannot be read and each `:wraps` outside the catalog is written to stderr and skipped; the `DeclarationError` is that of a declaration that cannot be read or any other config
-/// error; it remembers a declaration at the repo root for the population query.
+/// Returns the settings built with the architecture declaration for `defk-calls` (`None` without one) or the `DeclarationError` of an unreadable declaration or another config error, writing each skipped world-catalog check to stderr.
+/// The command judges no rule of the declaration, so a world catalog that cannot be read and a `:wraps` outside the catalog are skipped where the other commands stop on them.
 fn declared_settings_for_defk_calls(reading: DeclarationReading<'_>) -> Result<Option<Resolved>, DeclarationError> {
     if reading.files.is_empty() {
         return Ok(None);
     }
     let (architecture, catalog_problems) = read_declaration(&reading)?;
+    let wraps_outside = architecture.wraps_outside_catalog();
+    let architecture = architecture.without_wraps_outside_catalog();
+    let settings = reading.config.project_settings_with(Some(architecture.clone())).map_err(DeclarationError::Settings)?;
     skipped_for_defk_calls(&catalog_problems);
-    let (settings, outside) = reading.config.project_settings_skipping_wraps(architecture.clone()).map_err(DeclarationError::Settings)?;
-    skipped_for_defk_calls(&outside);
+    skipped_for_defk_calls(&wraps_outside);
     Ok(Some(resolved_with(&architecture, reading.root, settings)))
 }
 
