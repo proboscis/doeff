@@ -2,16 +2,22 @@
 
 use std::path::{Path, PathBuf};
 
-/// The dir named for each path dependency, keyed by the `path` that dependency declares. It is empty when none is named.
+/// What a run is told about the path dependencies it cannot find beside the tree. It is empty when it is told nothing.
 ///
-/// A monorepo's packages are declared as `../repo` and `../repo/packages/x`. Naming the dir of the first stands for the checkout of `../repo`, so the second is read from `<dir>/packages/x`.
+/// A dir is named for a path dependency, keyed by the `path` that dependency declares. A monorepo's packages are declared as `../repo` and `../repo/packages/x`.
+/// Naming the dir of the first stands for the checkout of `../repo`, so the second is read from `<dir>/packages/x`.
+/// A dependency can instead be said to be absent: it is left out of the index and no note is made for it.
 #[derive(Debug, Clone, Default)]
-pub struct PathDependencyDirs(Vec<(PathBuf, PathBuf)>);
+pub struct PathDependencyDirs {
+    dirs: Vec<(PathBuf, PathBuf)>,
+    absent: Vec<String>,
+}
 
 impl PathDependencyDirs {
-    /// Returns the named dirs of the `specs` (`NAME=DIR`, a relative DIR from `cwd`) for the path dependencies `declared` (package name, `path` as written), or the reason a spec cannot be used (malformed, NAME not declared, DIR not a dir).
-    pub fn parse(declared: &[(String, String)], cwd: &Path, specs: &[String]) -> Result<Self, String> {
+    /// Returns what `specs` (`NAME=DIR`, a relative DIR from `cwd`) and `absent` (`NAME`) tell about the path dependencies `declared` (package name, `path` as written), or the reason they cannot be used (malformed, NAME not declared, DIR not a dir, one NAME in both).
+    pub fn parse(declared: &[(String, String)], cwd: &Path, specs: &[String], absent: &[String]) -> Result<Self, String> {
         let mut named = Vec::new();
+        let mut said = Vec::new();
         for spec in specs {
             let (name, dir) = spec.split_once('=').filter(|(name, dir)| !name.is_empty() && !dir.is_empty()).ok_or_else(|| format!("--path-dep {spec} is not NAME=DIR"))?;
             let Some((_, declared_path)) = declared.iter().find(|(package, _)| package == name) else {
@@ -23,14 +29,33 @@ impl PathDependencyDirs {
                 return Err(format!("--path-dep {name}={}: the dir does not exist", dir.display()));
             }
             named.push((PathBuf::from(declared_path), dir));
+            said.push(name);
         }
-        Ok(Self(named))
+        for name in absent {
+            if !declared.iter().any(|(package, _)| package == name) {
+                return Err(format!("--absent-path-dep {name}: `{name}` is not a path dependency of [tool.uv.sources]"));
+            }
+            if said.contains(&name.as_str()) {
+                return Err(format!("--absent-path-dep {name}: `{name}` is also given a dir by --path-dep"));
+            }
+        }
+        Ok(Self { dirs: named, absent: absent.to_vec() })
+    }
+
+    /// Returns the path dependencies said to be absent, in the order they were given.
+    pub fn left_out(&self) -> &[String] {
+        &self.absent
+    }
+
+    /// Returns whether the path dependency `package` is said to be absent.
+    pub(crate) fn is_absent(&self, package: &str) -> bool {
+        self.absent.iter().any(|name| name == package)
     }
 
     /// Returns the dir to use for a path dependency declared with `path`: the dir named for the closest declared path that contains `path` (under it for a deeper one), or `None` when none contains it.
     pub(crate) fn dir_of(&self, path: &str) -> Option<PathBuf> {
         let path = Path::new(path);
-        self.0
+        self.dirs
             .iter()
             .filter_map(|(declared, dir)| path.strip_prefix(declared).ok().map(|rest| (declared.components().count(), dir.join(rest))))
             .max_by_key(|(depth, _)| *depth)

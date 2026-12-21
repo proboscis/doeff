@@ -413,3 +413,38 @@ fn a_path_dep_flag_stands_for_the_checkout_so_the_packages_under_it_are_read_fro
     assert_eq!(code(&rejected), 1, "the defk of the package under the named dir is found: {}", describe(&rejected));
     assert!(stdout(&rejected).contains("dump-json"), "{}", describe(&rejected));
 }
+
+/// A path dependency a gate's tree cannot be given at all (a private repo) is said to be absent with `--absent-path-dep NAME`: it is left out of the index, no note is made for it, and the name is written to stderr.
+/// An undeclared NAME and a NAME also given a dir by `--path-dep` are exit 2, and a missing dependency that is not said to be absent still stops the run.
+#[test]
+fn an_absent_path_dep_is_left_out_of_the_index_and_said_and_the_other_missing_one_still_stops_the_run() {
+    const TWO_SOURCES: &str = "[project]\nname = \"app\"\ndependencies = [\"lib\", \"gone\"]\n\n[tool.uv.sources]\nlib = { path = \"../missing-lib\", editable = true }\ngone = { path = \"../private/gone\", editable = true }\n\n[tool.doeff-linter]\nenable = [\"DOEFF126\"]\n\n[tool.doeff-linter.definitions]\npaths = [\"controllers\"]\n";
+    const BARE: &str = "(import lib._wire [dump-json])\n(defk record-text [value]\n  {:pre [(: value object)] :post [(: % str)]}\n  (dump-json value))\n";
+    const RUN_FIRST: &str = "(import lib._wire [dump-json])\n(defk record-text [value]\n  {:pre [(: value object)] :post [(: % str)]}\n  (<- text (dump-json value))\n  text)\n";
+    let repo = repo_with_config(TWO_SOURCES, &[("controllers/user.hy", RUN_FIRST)]);
+    let lib = repo.side.path().join("lib-checkout");
+    write(&lib, "src/lib/__init__.py", "");
+    write(&lib, "src/lib/_wire.hy", "(defk dump-json [value]\n  {:pre [(: value object)] :post [(: % str)]}\n  \"x\")\n");
+    let named = format!("lib={}", lib.display());
+    let counts = repo.counts();
+    let counts = counts.to_str().unwrap();
+
+    let only_the_dir = repo.linter(&["defk-calls", "count", "--out", counts, "--path-dep", &named]);
+    assert_eq!(code(&only_the_dir), 2, "the dependency that is not given and not said to be absent stops the run: {}", describe(&only_the_dir));
+    assert!(stderr(&only_the_dir).contains("`gone`"), "{}", describe(&only_the_dir));
+
+    let counted = repo.linter(&["defk-calls", "count", "--out", counts, "--path-dep", &named, "--absent-path-dep", "gone"]);
+    assert_eq!(code(&counted), 0, "{}", describe(&counted));
+    assert!(stderr(&counted).contains("left out of the index (--absent-path-dep) — `gone`"), "the left-out name is written: {}", describe(&counted));
+    write(repo.root(), "controllers/user.hy", BARE);
+    let rejected = repo.linter(&["defk-calls", "gate", "--base", &repo.base(), "--counts", counts, "--paths", "controllers/user.hy", "--path-dep", &named, "--absent-path-dep", "gone"]);
+    assert_eq!(code(&rejected), 1, "the defk of the dir that is given is still found: {}", describe(&rejected));
+    assert!(stderr(&rejected).contains("`gone`"), "{}", describe(&rejected));
+
+    let undeclared = repo.linter(&["defk-calls", "count", "--out", counts, "--path-dep", &named, "--absent-path-dep", "nope"]);
+    assert_eq!(code(&undeclared), 2, "{}", describe(&undeclared));
+    assert!(stderr(&undeclared).contains("`nope` is not a path dependency"), "{}", describe(&undeclared));
+    let both = repo.linter(&["defk-calls", "count", "--out", counts, "--path-dep", &named, "--absent-path-dep", "lib"]);
+    assert_eq!(code(&both), 2, "{}", describe(&both));
+    assert!(stderr(&both).contains("also given a dir by --path-dep"), "{}", describe(&both));
+}

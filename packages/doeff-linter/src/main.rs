@@ -821,6 +821,9 @@ struct DefkCallsCli {
     /// The dir to use for a path dependency of `[tool.uv.sources]` instead of the dir its `path` names, as NAME=DIR (may be repeated) — a merge gate's tree has no sibling checkouts. Without it a missing path dependency stops the run with exit 2
     #[arg(long = "path-dep", value_name = "NAME=DIR", global = true)]
     path_dep: Vec<String>,
+    /// A path dependency of `[tool.uv.sources]` to leave out of the index, as NAME (may be repeated) — one the gate's tree cannot be given at all. Its defks are not read, so a bare call of one of them is not found (each name is written to stderr)
+    #[arg(long = "absent-path-dep", value_name = "NAME", global = true)]
+    absent_path_dep: Vec<String>,
     #[command(subcommand)]
     command: DefkCallsCommand,
 }
@@ -856,10 +859,13 @@ fn run_defk_calls(argv: &[String]) -> ExitCode {
         Ok(setup) => setup,
         Err(reason) => return doeff_linter::defk_gate::Outcome::Unjudgeable(reason).finish().into(),
     };
-    let named = match std::env::current_dir().map_err(|error| format!("cannot read the current dir: {error}")).and_then(|cwd| doeff_linter::project::path_dependencies::named_dirs(&setup.root, &cwd, &cli.path_dep)) {
+    let named = match std::env::current_dir().map_err(|error| format!("cannot read the current dir: {error}")).and_then(|cwd| doeff_linter::project::path_dependencies::named_dirs(&setup.root, &cwd, &cli.path_dep, &cli.absent_path_dep)) {
         Ok(named) => named,
         Err(reason) => return doeff_linter::defk_gate::Outcome::Unjudgeable(reason).finish().into(),
     };
+    for name in named.left_out() {
+        eprintln!("doeff-linter defk-calls: left out of the index (--absent-path-dep) — `{name}`: its defks are not read, so a bare call of one of them is not found");
+    }
     let outcome = match &cli.command {
         DefkCallsCommand::Count { out: Some(out) } => doeff_linter::defk_gate::count_to(&setup.root, &named, out),
         DefkCallsCommand::Count { out: None } => doeff_linter::defk_gate::count(&setup.root, &named),

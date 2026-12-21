@@ -455,7 +455,7 @@ pub(crate) struct PathDependency {
 ///
 /// It is the one reader of that table. The resolver's starting dirs (`uv_source_dirs`) take the dirs; DOEFF126's note for a dependency missing beside the checkout
 /// (`project::path_dependencies`) takes the entries whose dir does not exist. So the two cannot read the table differently.
-/// Each entry's dir is the one `named` gives it, else the one its `path` names.
+/// Each entry's dir is the one `named` gives it, else the one its `path` names. The ones `named` says are absent are not entries.
 pub(crate) fn path_dependencies(root: &Path, named: &PathDependencyDirs) -> Vec<PathDependency> {
     let Ok(text) = std::fs::read_to_string(root.join("pyproject.toml")) else { return Vec::new() };
     let Ok(value) = text.parse::<toml::Table>() else { return Vec::new() };
@@ -464,6 +464,7 @@ pub(crate) fn path_dependencies(root: &Path, named: &PathDependencyDirs) -> Vec<
     };
     sources
         .iter()
+        .filter(|(package, _)| !named.is_absent(package))
         .filter_map(|(package, source)| {
             let path = source.get("path")?.as_str()?;
             let dir = named.dir_of(path).unwrap_or_else(|| root.join(path));

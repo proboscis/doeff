@@ -12,10 +12,10 @@ use std::path::Path;
 use crate::origins::{path_dependencies, PathDependency};
 use crate::path_dep_flag::PathDependencyDirs;
 
-/// Returns the dirs `specs` (`--path-dep NAME=DIR`) name for the path dependencies of `root`'s `[tool.uv.sources]` (read by `origins::path_dependencies`), or the reason a spec cannot be used.
-pub fn named_dirs(root: &Path, cwd: &Path, specs: &[String]) -> Result<PathDependencyDirs, String> {
+/// Returns what `specs` (`--path-dep NAME=DIR`) and `absent` (`--absent-path-dep NAME`) tell about the path dependencies of `root`'s `[tool.uv.sources]` (read by `origins::path_dependencies`), or the reason they cannot be used.
+pub fn named_dirs(root: &Path, cwd: &Path, specs: &[String], absent: &[String]) -> Result<PathDependencyDirs, String> {
     let declared: Vec<(String, String)> = sources(root, &PathDependencyDirs::default()).into_iter().map(|dependency| (dependency.package, dependency.path)).collect();
-    PathDependencyDirs::parse(&declared, cwd, specs)
+    PathDependencyDirs::parse(&declared, cwd, specs, absent)
 }
 
 /// The path dependencies of `root`, each in the dir `named` gives it. It is the one read both functions of this module go through, so the names a spec may use are the ones a note is judged on.
