@@ -154,6 +154,17 @@ impl Config {
     /// Builds the settings for the layer rules. If architecture.hy exists, layers and roles are copied from it, and TOML layers, roles, and services cannot be placed
     /// (to keep the declaration in one place).
     pub fn project_settings_with(&self, architecture: Option<Architecture>) -> Result<ProjectSettings, Vec<String>> {
+        self.project_settings_checked(architecture, None)
+    }
+
+    /// Returns the settings of `project_settings_with` plus the `:wraps` outside the catalog of real I/O handlers, which are handed back instead of stopping the build (for a command that judges no rule of the declaration).
+    pub fn project_settings_skipping_wraps(&self, architecture: Architecture) -> Result<(ProjectSettings, Vec<String>), Vec<String>> {
+        let mut outside = Vec::new();
+        let settings = self.project_settings_checked(Some(architecture), Some(&mut outside))?;
+        Ok((settings, outside))
+    }
+
+    fn project_settings_checked(&self, architecture: Option<Architecture>, mut skipped_wraps: Option<&mut Vec<String>>) -> Result<ProjectSettings, Vec<String>> {
         let mut settings = match &architecture {
             None => self.project_settings_toml()?,
             Some(arch) => {
@@ -196,7 +207,7 @@ impl Config {
                 .flat_map(|h| h.wraps.iter().filter(|w| !catalog.handlers.contains_key(&w.target())).map(move |w| format!("{} :wraps {}", h.definition.spelling(), w.spelling())))
                 .collect();
             if !outside.is_empty() {
-                return Err(outside
+                let problems: Vec<String> = outside
                     .into_iter()
                     .map(|what| {
                     let absent = if catalog.absent.is_empty() {
@@ -206,7 +217,11 @@ impl Config {
                     };
                     format!("{}: {} is not in the catalog of real I/O handlers (doeff-linter data/world_handlers.json and the files of [tool.doeff-linter] world_catalogs) -- add it to the catalog of the package that defines it and name that file in world_catalogs, or remove it from :wraps{}", arch.path.display(), what, absent)
                 })
-                    .collect());
+                    .collect();
+                match skipped_wraps.as_deref_mut() {
+                    Some(skipped) => skipped.extend(problems),
+                    None => return Err(problems),
+                }
             }
         }
         // In a repo that wrote an allowlist, where raw side effects are allowed = the modules of the allowlist's definitions (judged even without the TOML raw_side_effects section).

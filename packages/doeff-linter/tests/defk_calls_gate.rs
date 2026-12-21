@@ -277,8 +277,9 @@ const ARCHITECTURE_OUTSIDE_THE_CATALOG: &str = r#"
 /// Count and gate go on past a :wraps outside the catalog (said on stderr), which stops the whole run.
 #[test]
 fn an_architecture_declaration_error_does_not_stop_count_or_gate_but_a_broken_config_does() {
-    let config = format!("{CONFIG}world_catalogs = [\"../doeff-agent-tools/doeff-linter/world_handlers.json\"]\n");
-    let repo = repo_with_config(&config, &[("architecture.hy", ARCHITECTURE_OUTSIDE_THE_CATALOG), ("controllers/lib.hy", LIB), ("controllers/user.hy", USER_OK)]);
+    // The config's laws name layers the declaration owns, so the declaration has to be read for the config to be valid at all.
+    let config = "[project]\nname = \"app\"\ndependencies = []\n\n[tool.doeff-linter]\nenable = [\"DOEFF126\"]\nworld_catalogs = [\"../doeff-agent-tools/doeff-linter/world_handlers.json\"]\n\n[tool.doeff-linter.definitions]\npaths = [\"controllers\"]\n\n[[tool.doeff-linter.laws]]\nname = \"core-law\"\nadr = \"ADR-TEST\"\nrules = [\"DOEFF130\"]\nlayers = [\"core\"]\nstatement = \"core stays pure\"\n";
+    let repo = repo_with_config(config, &[("architecture.hy", ARCHITECTURE_OUTSIDE_THE_CATALOG), ("controllers/lib.hy", LIB), ("controllers/user.hy", USER_OK)]);
     // The whole-run command still stops on it (the declaration's checks are its job there).
     let whole = repo.linter(&["--no-log"]);
     assert_eq!(code(&whole), 2, "{}", describe(&whole));

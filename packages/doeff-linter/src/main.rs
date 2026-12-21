@@ -487,7 +487,7 @@ fn prepare(args: &Args) -> Result<Setup, String> {
 enum Strictness {
     /// Every config error stops the run (exit 2).
     Whole,
-    /// Errors of the architecture declaration's checks are said on stderr and skipped; every other config error still stops the run.
+    /// The world-catalog checks of the architecture declaration (a catalog file that is not checked out, a `:wraps` outside the catalog) are said on stderr and skipped; every other config error still stops the run.
     DefkCalls,
 }
 
@@ -605,22 +605,32 @@ fn config_errors(problems: Vec<String>) -> String {
 }
 
 /// Returns the settings built with the architecture declaration (`None` when the repo declares none) or the `DeclarationError` that kept it out, with a declaration at
-/// the repo root remembered for the population query once its settings are built.
-fn declared_settings(reading: DeclarationReading<'_>) -> Result<Option<Resolved>, DeclarationError> {
+/// the repo root remembered for the population query once its settings are built. With `skip_checks`, a world catalog that cannot be read and a `:wraps` outside the
+/// catalog are written to stderr and the declaration is still used (its layers and roles are what the config's laws name).
+fn declared_settings(reading: DeclarationReading<'_>, skip_checks: bool) -> Result<Option<Resolved>, DeclarationError> {
     if reading.files.is_empty() {
         return Ok(None);
     }
     let mut architecture = project::architecture::Architecture::load_all(reading.files, reading.root).map_err(DeclarationError::Unreadable)?;
     if !reading.world_catalogs.is_empty() {
-        let catalog = project::world_catalog::WorldCatalog::with_repo_catalogs(reading.world_catalogs).map_err(DeclarationError::Settings)?;
-        architecture.repo_catalog = Some(std::sync::Arc::new(catalog));
+        match project::world_catalog::WorldCatalog::with_repo_catalogs(reading.world_catalogs) {
+            Ok(catalog) => architecture.repo_catalog = Some(std::sync::Arc::new(catalog)),
+            Err(problems) if skip_checks => skipped_for_defk_calls(&problems),
+            Err(problems) => return Err(DeclarationError::Settings(problems)),
+        }
     }
     architecture.import_roots = reading.import_roots;
     let notices = architecture.notices.clone();
     // The population query (`population_of`) re-reads the same declaration with the declaration's dir as the root. When the way of reading is the same, pass what was read so it is not read twice.
     // (A declaration split into files is remembered at the file of defarchitecture — the one the query finds; the layers it reads are all written there.)
     let remembered = (architecture.path.parent() == Some(reading.root)).then(|| (architecture.path.clone(), std::sync::Arc::new(architecture.clone())));
-    let settings = reading.config.project_settings_with(Some(architecture)).map_err(DeclarationError::Settings)?;
+    let settings = if skip_checks {
+        let (settings, outside) = reading.config.project_settings_skipping_wraps(architecture).map_err(DeclarationError::Settings)?;
+        skipped_for_defk_calls(&outside);
+        settings
+    } else {
+        reading.config.project_settings_with(Some(architecture)).map_err(DeclarationError::Settings)?
+    };
     if let Some((path, declared)) = remembered {
         doeff_linter::population::remember_declaration(&path, declared);
     }
@@ -630,27 +640,29 @@ fn declared_settings(reading: DeclarationReading<'_>) -> Result<Option<Resolved>
 /// Returns the settings of `Strictness::Whole` — built with the architecture declaration, or the `plain` settings of the config alone when the repo declares none — or
 /// an `Err` reason sentence for any error of the config or the declaration (exit code 2).
 fn settings_whole(plain: Result<ProjectSettings, String>, reading: DeclarationReading<'_>) -> Result<Resolved, String> {
-    match declared_settings(reading).map_err(DeclarationError::into_reason)? {
+    match declared_settings(reading, false).map_err(DeclarationError::into_reason)? {
         Some(resolved) => Ok(resolved),
         None => Ok(Resolved { settings: plain?, notices: Vec::new() }),
     }
 }
 
-/// Returns the settings of `Strictness::DefkCalls` — built with the architecture declaration, or the `plain` settings of the config alone with each declaration error
-/// written to stderr — or an `Err` reason sentence for an error of the config alone (exit code 2).
+/// Returns the settings of `Strictness::DefkCalls` — built with the architecture declaration (each check of the world catalog written to stderr and skipped), or the `plain` settings
+/// of the config alone when the declaration cannot be built and the config alone is sound (each of its errors written to stderr) or the repo declares none — or an `Err` reason sentence for every other error (exit code 2).
 fn settings_for_defk_calls(plain: Result<ProjectSettings, String>, reading: DeclarationReading<'_>) -> Result<Resolved, String> {
-    let plain = plain?;
-    match declared_settings(reading) {
+    match declared_settings(reading, true) {
         Ok(Some(resolved)) => Ok(resolved),
-        Ok(None) => Ok(Resolved { settings: plain, notices: Vec::new() }),
-        Err(error) => {
-            skipped_for_defk_calls(error.problems());
-            Ok(Resolved { settings: plain, notices: Vec::new() })
-        }
+        Ok(None) => Ok(Resolved { settings: plain?, notices: Vec::new() }),
+        Err(error) => match plain {
+            Ok(settings) => {
+                skipped_for_defk_calls(error.problems());
+                Ok(Resolved { settings, notices: Vec::new() })
+            }
+            Err(_) => Err(error.into_reason()),
+        },
     }
 }
 
-/// Says on stderr which architecture-declaration errors `defk-calls` went on without (it never hides them from the other commands, which stop on them).
+/// Says on stderr which world-catalog checks of the architecture declaration `defk-calls` went on without (it never hides them from the other commands, which stop on them).
 fn skipped_for_defk_calls(problems: &[String]) {
     for problem in problems {
         eprintln!("doeff-linter defk-calls: not judged here, DOEFF126 does not read the architecture declaration — {problem}");
