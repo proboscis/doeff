@@ -351,7 +351,7 @@ impl CommitHookOptions {
             cli_enable: cli_enable.to_vec(),
             cli_disable: cli_disable.to_vec(),
             timeout: resolve_timeout(section, cli_timeout),
-            import_roots: crate::origins::dependency_roots(&root),
+            import_roots: crate::origins::dependency_roots(&root, &crate::path_dep_flag::PathDependencyDirs::default()),
             config: config.map(|(_, path)| path),
             root,
             linter,

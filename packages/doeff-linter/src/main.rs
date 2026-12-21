@@ -856,8 +856,7 @@ fn run_defk_calls(argv: &[String]) -> ExitCode {
         Ok(setup) => setup,
         Err(reason) => return doeff_linter::defk_gate::Outcome::Unjudgeable(reason).finish().into(),
     };
-    let declared = doeff_linter::project::path_dependencies::declared_names(&setup.root);
-    let named = match std::env::current_dir().map_err(|error| format!("cannot read the current dir: {error}")).and_then(|cwd| doeff_linter::path_dep_flag::PathDependencyDirs::parse(&declared, &cwd, &cli.path_dep)) {
+    let named = match std::env::current_dir().map_err(|error| format!("cannot read the current dir: {error}")).and_then(|cwd| doeff_linter::project::path_dependencies::named_dirs(&setup.root, &cwd, &cli.path_dep)) {
         Ok(named) => named,
         Err(reason) => return doeff_linter::defk_gate::Outcome::Unjudgeable(reason).finish().into(),
     };

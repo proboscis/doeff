@@ -267,13 +267,8 @@ pub(crate) struct Origins<'a> {
 }
 
 impl<'a> Origins<'a> {
-    /// The resolver that looks up the project root `root`'s modules and the sources of path dependencies outside it.
-    pub(crate) fn new(root: &Path, project_hy: &'a HashMap<String, HyFileIndex>) -> Self {
-        Self::with_path_dependencies(root, project_hy, &PathDependencyDirs::default())
-    }
-
-    /// The resolver starting at the dirs of `root`'s files, with the path dependencies in `named` taken from their named dirs.
-    pub(crate) fn with_path_dependencies(root: &Path, project_hy: &'a HashMap<String, HyFileIndex>, named: &PathDependencyDirs) -> Self {
+    /// The resolver that looks up the project root `root`'s modules and the sources of path dependencies outside it (the ones in `named` from their named dirs).
+    pub(crate) fn new(root: &Path, project_hy: &'a HashMap<String, HyFileIndex>, named: &PathDependencyDirs) -> Self {
         let mut roots: Vec<PathBuf> = Vec::new();
         let mut push = |dir: PathBuf| {
             let dir = dir.canonicalize().unwrap_or(dir);
@@ -431,12 +426,8 @@ fn derived_dirs(root: &Path, named: &PathDependencyDirs) -> Vec<PathBuf> {
 /// elsewhere (the commit hook's HEAD tree under the fact cache) cannot derive them: the relative paths of `[tool.uv.sources]` (`../doeff/packages/…`) do not reach the package's
 /// repo from there, and the copy has no `.venv`. So the hook reads them from the checkout and passes them to that run as `--import-root` (without them a name defined in
 /// a path dependency does not resolve on the HEAD side only, and its hits look new on the tip).
-pub(crate) fn dependency_roots(root: &Path) -> Vec<PathBuf> {
-    dependency_roots_with(root, &PathDependencyDirs::default())
-}
-
-/// The dirs outside the project root of `dependency_roots`, with the path dependencies in `named` taken from their named dirs.
-pub(crate) fn dependency_roots_with(root: &Path, named: &PathDependencyDirs) -> Vec<PathBuf> {
+/// The path dependencies in `named` are taken from their named dirs.
+pub(crate) fn dependency_roots(root: &Path, named: &PathDependencyDirs) -> Vec<PathBuf> {
     let inside = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut out: Vec<PathBuf> = Vec::new();
     for dir in derived_dirs(root, named) {
@@ -450,7 +441,7 @@ pub(crate) fn dependency_roots_with(root: &Path, named: &PathDependencyDirs) -> 
 
 /// The dir of a path dependency in `[tool.uv.sources]` of `pyproject.toml` (a path relative to root is from root), read by `path_dependencies`.
 fn uv_source_dirs(root: &Path, named: &PathDependencyDirs) -> Vec<PathBuf> {
-    path_dependencies_with(root, named).into_iter().map(|dependency| dependency.dir).collect()
+    path_dependencies(root, named).into_iter().map(|dependency| dependency.dir).collect()
 }
 
 /// A path dependency read from `[tool.uv.sources]` (the package key, the `path` as written, the dir that path names from the project root).
@@ -464,12 +455,8 @@ pub(crate) struct PathDependency {
 ///
 /// It is the one reader of that table. The resolver's starting dirs (`uv_source_dirs`) take the dirs; DOEFF126's note for a dependency missing beside the checkout
 /// (`project::path_dependencies`) takes the entries whose dir does not exist. So the two cannot read the table differently.
-pub(crate) fn path_dependencies(root: &Path) -> Vec<PathDependency> {
-    path_dependencies_with(root, &PathDependencyDirs::default())
-}
-
-/// The entries of `path_dependencies`, each with the dir `named` gives it instead of the dir its `path` names.
-pub(crate) fn path_dependencies_with(root: &Path, named: &PathDependencyDirs) -> Vec<PathDependency> {
+/// Each entry's dir is the one `named` gives it, else the one its `path` names.
+pub(crate) fn path_dependencies(root: &Path, named: &PathDependencyDirs) -> Vec<PathDependency> {
     let Ok(text) = std::fs::read_to_string(root.join("pyproject.toml")) else { return Vec::new() };
     let Ok(value) = text.parse::<toml::Table>() else { return Vec::new() };
     let Some(sources) = value.get("tool").and_then(|t| t.get("uv")).and_then(|u| u.get("sources")).and_then(|s| s.as_table()) else {
@@ -535,7 +522,7 @@ mod tests {
             ("pkg/_shared/model.hy", "(defeffect Op [name])\n"),
         ]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty);
+        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("pkg.Op").as_deref(), Some("pkg._shared.model.Op"));
         assert_eq!(origins.origin("pkg._shared.model.Op").as_deref(), Some("pkg._shared.model.Op"));
     }
@@ -551,7 +538,7 @@ mod tests {
             ("pkg/_model.py", "class Op:\n    pass\n"),
         ]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty);
+        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("pkg.Op").as_deref(), Some("pkg._model.Op"));
     }
 
@@ -559,7 +546,7 @@ mod tests {
     fn a_relative_reexport_climbs_from_the_package() {
         let dir = tree(&[("pkg/__init__.py", "from .sub.model import Op\n"), ("pkg/sub/model.py", "Op = object()\n")]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty);
+        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("pkg.Op").as_deref(), Some("pkg.sub.model.Op"));
     }
 
@@ -571,7 +558,7 @@ mod tests {
             ("lib/src/lib/_effects.py", "class Op:\n    pass\n"),
         ]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(&dir.path().join("project"), &empty);
+        let mut origins = Origins::new(&dir.path().join("project"), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("lib.Op").as_deref(), Some("lib._effects.Op"));
     }
 
@@ -585,7 +572,7 @@ mod tests {
             ("pkg/_new.hy", "(defeffect Op [name])\n"),
         ]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty);
+        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("pkg.old.Op").as_deref(), Some("pkg._new.Op"));
     }
 
@@ -593,7 +580,7 @@ mod tests {
     fn a_package_under_a_nested_import_root_is_found_from_the_file_that_names_it() {
         let dir = tree(&[("tool/cli/app/__init__.py", ""), ("tool/cli/app/model.py", "class Op:\n    pass\n")]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty);
+        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("app.model.Op"), None);
         assert_eq!(origins.origin_from("app.model.Op", Some("tool/cli/app/user.hy")).as_deref(), Some("app.model.Op"));
     }
@@ -602,7 +589,7 @@ mod tests {
     fn a_name_that_cannot_be_traced_is_none_not_its_spelling() {
         let dir = tree(&[("pkg/__init__.py", "")]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty);
+        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("pkg.Missing"), None);
         assert_eq!(origins.origin("nowhere.Op"), None);
     }

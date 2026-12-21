@@ -3991,7 +3991,7 @@ fn judge_business_fakes(
     let counterexamples = table(&decl.counterexamples, registry::Absent::Unreadable);
     let unserved = table(&decl.unserved, registry::Absent::Empty);
     // A clause's effect and a table row's effect are both matched by the canonical name of their defining origin (a table row stays in the spelling as written — notices are given with the key as written).
-    let mut origins = crate::origins::Origins::new(root, hy);
+    let mut origins = crate::origins::Origins::new(root, hy, &PathDependencyDirs::default());
     origins.extend(architecture.import_roots.iter().cloned());
     let mut names = EffectNames::new(origins);
     let (external, external_written) = names.table(&external, decl.external_effects.as_deref(), &mut problems);
@@ -5996,9 +5996,9 @@ fn judge_bare_calls(
 /// The resolver of outside defks for DOEFF126 — the same `origins::Origins` (and `architecture.import_roots`, the commit hook's `--import-root`) the effect rules use, with the path dependencies in `named` taken from their named dirs.
 fn dependency_defks<'a>(root: &Path, settings: &ProjectSettings, hy: &'a HashMap<String, HyFileIndex>, named: &PathDependencyDirs) -> bare_calls::DependencyDefks<'a> {
     let roots = settings.architecture.as_ref().map(|architecture| architecture.import_roots.clone()).unwrap_or_default();
-    let mut outside = crate::origins::dependency_roots_with(root, named);
+    let mut outside = crate::origins::dependency_roots(root, named);
     outside.extend(roots.iter().filter(|dir| !outside.contains(dir)).cloned().collect::<Vec<_>>());
-    let mut origins = crate::origins::Origins::with_path_dependencies(root, hy, named);
+    let mut origins = crate::origins::Origins::new(root, hy, named);
     origins.extend(roots);
     bare_calls::DependencyDefks::new(origins, outside)
 }

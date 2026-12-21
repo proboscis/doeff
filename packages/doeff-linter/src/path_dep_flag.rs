@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// The dir named for each path dependency (package name -> dir) to use instead of the dir its `path` names; empty when none is named.
+/// The dir named for each path dependency (package name -> dir) to use instead of the dir its `path` names. It is empty when none is named.
 #[derive(Debug, Clone, Default)]
 pub struct PathDependencyDirs(BTreeMap<String, PathBuf>);
 
