@@ -290,6 +290,7 @@ fn item(toks: &Toks<'_>, lines: &Lines, place: &ItemAt<'_>, owner: Option<&str>)
         body,
         owner: owner.map(str::to_string),
         implements: None,
+        forwards: None,
         text: toks.source.get(start_byte..toks.tokens[end.min(toks.tokens.len() - 1)].end).unwrap_or("").to_string(),
     }
 }

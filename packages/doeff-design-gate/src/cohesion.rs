@@ -24,6 +24,9 @@
 //!   it was;
 //! - a changed module the base's declaration places in a `:types-only` layer has no `module-islands` finding: its k_mod* stays a fact of `after` and
 //!   `before` (src/cohesion/types_only.rs — v1.md 5.6 item 6, DOEFF221);
+//! - a Hy or Python function that only calls an attribute of an imported module no .py or .hy of the repo holds, passing its own parameters as they are, and a
+//!   value bound to such an attribute as it is, are no islands of a `module-islands` finding: the islands made of them alone are left out of the count the
+//!   finding and its comparison with the base read, and stay in `after`, `before` and `island_shift` (src/cohesion/foreign_forwarders.rs — a body moved to Rust);
 //! - a changed path a git link holds after the change (a symlink, mode 120000, or a submodule, 160000 — src/git.rs) has no source: it is not parsed, and
 //!   its entry carries `link` (`symlink` | `submodule`) with the measure of an empty module as `after`, nothing touched and no finding — the file a symlink
 //!   points at is measured under its own path when the change has it. A link at the base is no base;
@@ -44,9 +47,11 @@ use serde::Serialize;
 use crate::git::{BaseTree, ChangedTree, FileRead, LinkKind, ReadSource};
 use evidence::{Ask, Evidence, Reading, Scope};
 use crate::moves::{moved_paths, Moved};
+use foreign_forwarders::RepoModules;
 
 mod base_rules;
 mod evidence;
+mod foreign_forwarders;
 mod meso;
 mod types_only;
 
@@ -250,7 +255,7 @@ fn kind_name(kind: EntityKind) -> &'static str {
 
 /// The findings of a module's measures, keyed by the entity they are on, each with the count it reads (the k of `split-function`, `split-type` and
 /// `module-islands`; None for the other kinds, which are compared whole).
-fn findings(m: &ModuleCohesion) -> Vec<(Finding, Option<usize>)> {
+fn findings(m: &ModuleCohesion, left_out: &BTreeSet<String>) -> Vec<(Finding, Option<usize>)> {
     let mut out = Vec::new();
     let at = |kind: EntityKind, name: &str| format!("{}:{}", kind_name(kind), name);
     for f in m.functions.iter().filter(|f| f.folded_into.is_none()) {
@@ -273,9 +278,10 @@ fn findings(m: &ModuleCohesion) -> Vec<(Finding, Option<usize>)> {
         };
         out.push((Finding { entity: at(spec.entity, &spec.name), kind, detail: spec.detail.clone().unwrap_or_default() }, None));
     }
-    if m.module.k_mod_star >= 2 {
-        let finding = Finding { entity: at(EntityKind::Module, &m.path), kind: "module-islands", detail: format!("k_mod*={}", m.module.k_mod_star) };
-        out.push((finding, Some(m.module.k_mod_star)));
+    let k_mod_star = foreign_forwarders::counted_islands(m.module.k_mod_star, &m.module.islands, left_out);
+    if k_mod_star >= 2 {
+        let finding = Finding { entity: at(EntityKind::Module, &m.path), kind: "module-islands", detail: format!("k_mod*={}", k_mod_star) };
+        out.push((finding, Some(k_mod_star)));
     }
     out
 }
@@ -311,9 +317,9 @@ fn unmeasured(rel: &str, measure: Measure) -> ChangedEntry {
 }
 
 /// The entry of the changed path `change` given the moves `moved` of the comparison (a path the change removed is gone).
-fn entry_of(change: &Change, moved: &BTreeMap<String, Moved>, reading: &Reading) -> ChangedEntry {
+fn entry_of(change: &Change, moved: &BTreeMap<String, Moved>, reading: &Reading, repo: &RepoModules) -> ChangedEntry {
     match &change.now {
-        After::Present(now) => changed_entry(&change.rel, base_state(change, moved), now, reading),
+        After::Present(now) => changed_entry(&change.rel, base_state(change, moved), now, reading, repo),
         After::Linked(link) => linked_entry(&change.rel, *link),
         After::Gone => unmeasured(&change.rel, Measure::Gone {}),
     }
@@ -328,7 +334,7 @@ fn linked_entry(rel: &str, link: LinkKind) -> ChangedEntry {
 }
 
 /// The entry of the changed path `rel` from what it is at the base and its text `now` after the change.
-fn changed_entry(rel: &str, base: BaseState, now: &str, reading: &Reading) -> ChangedEntry {
+fn changed_entry(rel: &str, base: BaseState, now: &str, reading: &Reading, repo: &RepoModules) -> ChangedEntry {
     let was = match base {
         BaseState::Existing(text) => Some(text),
         BaseState::Moved(_) | BaseState::Absent => None,
@@ -350,7 +356,8 @@ fn changed_entry(rel: &str, base: BaseState, now: &str, reading: &Reading) -> Ch
     if was != Some(now) {
         touched.insert(format!("module:{}", rel));
     }
-    let old = before_measures.as_ref().map(findings).unwrap_or_default();
+    let (left_out_now, left_out_was) = (repo.left_out(&after_ir), before.as_ref().map(|ir| repo.left_out(ir)).unwrap_or_default());
+    let old = before_measures.as_ref().map(|m| findings(m, &left_out_was)).unwrap_or_default();
     // What the base defined, for the operations and the moved components: a moved file's base is its own body (the same blob), no base defines nothing.
     let shape = |ir: &ModuleIr, islands: &[Vec<String>]| BaseShape {
         effects: ir.effects.iter().map(|e| e.name.clone()).collect(),
@@ -362,11 +369,11 @@ fn changed_entry(rel: &str, base: BaseState, now: &str, reading: &Reading) -> Ch
         (_, Some(ir), Some(m)) => Some(shape(ir, &m.module.islands)),
         _ => None,
     };
-    let new: Vec<(Finding, Option<usize>)> = findings(&after).into_iter().filter(|(f, k)| touched.contains(&f.entity) && added(&old, f, *k)).collect();
+    let new: Vec<(Finding, Option<usize>)> = findings(&after, &left_out_now).into_iter().filter(|(f, k)| touched.contains(&f.entity) && added(&old, f, *k)).collect();
     let origin = match (base, before_measures) {
         (BaseState::Moved(moved), _) => {
             // A move holds only for the same blob, so the old body read under the new path is `after` itself.
-            let had = findings(&after);
+            let had = findings(&after, &left_out_now);
             let existing = new.iter().filter(|(f, k)| !added(&had, f, *k)).map(|(f, _)| f.clone()).collect();
             BaseOrigin::Moved { moved_from: MovedFrom { path: moved.from.clone(), oid: moved.oid.clone(), existing } }
         }
@@ -514,7 +521,8 @@ fn run(repo: PathBuf, mode: Mode) -> Result<ExitCode, String> {
             eprintln!("doeff-design-gate cohesion: {} moved of {} added", moved.len(), absent.len());
             // The evidence names its module variable from the settings at the base and reads the tree after the change at a commit.
             let reading = Reading::of(evidence, &tree, &now)?;
-            let mut modules: Vec<ChangedEntry> = changes.iter().map(|change| entry_of(change, &moved, &reading)).collect();
+            let repo = RepoModules::new(&tree, &changes);
+            let mut modules: Vec<ChangedEntry> = changes.iter().map(|change| entry_of(change, &moved, &reading, &repo)).collect();
             types_only::keep_types_only_islands_as_facts(&tree, &changes, &mut modules);
             let evidences: Vec<(&str, &Evidence)> = modules.iter().filter_map(|entry| entry.evidence.as_ref().map(|evidence| (entry.path.as_str(), evidence))).collect();
             let scope = reading.scope_of(&evidences)?.map(|(scope, stats)| {

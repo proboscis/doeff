@@ -13,6 +13,7 @@
 
 pub(crate) mod callable;
 mod format_captures;
+mod forward;
 mod function;
 pub(crate) mod graph;
 mod hy;
@@ -32,7 +33,7 @@ mod types;
 use serde::Serialize;
 
 pub use function::{CarrierBranch, FunctionCohesion, ModeKind, ModeParam};
-pub use ir::{EffectDecl, EntityKind, Language, MesoFacts, ModuleIr, Visibility};
+pub use ir::{EffectDecl, EntityKind, Forward, Language, MesoFacts, ModuleIr, Visibility};
 pub use meso::{measure_meso, MesoCohesion, ModuleBoundaryDepth, SplitImpl};
 pub use module::{BagHub, ModuleGraph};
 pub use responsibility::{ResponsibilitySpec, SpecProblem};
