@@ -307,8 +307,8 @@ impl<'a> Origins<'a> {
         if let Some(hit) = self.names.get(&key) {
             return hit.clone();
         }
-        let shared = self.search.key("origin", &format!("{}\0{name}", dir.as_ref().map_or_else(String::new, |dir| dir.display().to_string())));
-        let found = self.search.reads().once(&shared, || self.resolve(name, from.as_deref()));
+        let shared = self.search.keyed("origin", &format!("{}\0{name}", dir.as_ref().map_or_else(String::new, |dir| dir.display().to_string())));
+        let found = shared.once(|| self.resolve(name, from.as_deref()));
         self.names.insert(key, found.clone());
         found
     }
@@ -323,8 +323,8 @@ impl<'a> Origins<'a> {
         if let Some(rel) = self.project_modules.get(module) {
             return Some(self.search.project_root.join(rel));
         }
-        let key = self.search.key("module-file", &format!("{}\0{module}", from.and_then(Path::parent).map_or_else(String::new, |dir| dir.display().to_string())));
-        self.search.reads().once(&key, || {
+        let shared = self.search.keyed("module-file", &format!("{}\0{module}", from.and_then(Path::parent).map_or_else(String::new, |dir| dir.display().to_string())));
+        shared.once(|| {
             let parts: Vec<String> = dotted_parts(module).collect();
             let bound = from.filter(|f| f.starts_with(&self.search.project_root)).map(|_| self.search.project_root.as_path());
             let near = from.map(|f| import_roots_within(f, bound)).unwrap_or_default();
@@ -401,9 +401,9 @@ impl<'a> Origins<'a> {
 
     /// The reading of `file` made by `read`, kept in the gate's memo by the file's identity when there is one, so a module every file's names lead to is parsed once.
     fn kept_by_contents(&self, file: &Path, read: impl FnOnce() -> Facts) -> Arc<Facts> {
-        match (self.search.reads(), file_stamp::stamp(file)) {
-            (Reads::Shared(memo), Some(stamp)) => memo.once(&self.search.key("origin-facts", &stamp), || Arc::new(read())),
-            _ => Arc::new(read()),
+        match file_stamp::stamp(file) {
+            Some(stamp) => self.search.keyed("origin-facts", &stamp).once(|| Arc::new(read())),
+            None => Arc::new(read()),
         }
     }
 }
