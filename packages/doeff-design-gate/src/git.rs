@@ -1,17 +1,18 @@
 //! The base commit and what is read at it, and the tree after the change (the work tree, the staged index, or a commit). The gate reads the declaration, the ledgers,
 //! and the approvals only at the base, so a change cannot loosen what judges it.
 //!
-//! A judgment starts one git process whatever the number of paths: one `git cat-file --batch` that resolves the base and `--head`, reads every file at the base and
-//! in the index or the commit after the change, and lists the dirs a declaration glob names from their tree objects (a process per file spent most of the gate's
-//! seconds on a land of a few hundred files, and `rev-parse` with an `ls-tree -r` of the whole base spent 230 ms of a 400 ms run on a repo of 28,806
-//! paths). Each object is read once: a second read of the same name is answered from memory. Only `cohesion --include-meso` lists the whole
-//! base (`paths`, one `ls-tree`). A comparison of two commits reads, for a move (`moves`), the entries of each dir a path was added to once at each side
-//! through the same batch (`CommitTree::listing`).
+//! The number of git processes a judgment starts does not grow with the number of paths: one `git cat-file --batch` that resolves the base and `--head`, reads every
+//! file at the base and in the index or the commit after the change, and lists the dirs a declaration glob names from their tree objects — plus, for `--index`,
+//! one `git ls-files -s -z` to read the index modes, since `cat-file` reads only objects and the index stores modes outside any tree object (`--head` starts
+//! only `["cat-file"]`; `--index` starts `["cat-file", "ls-files"]`). (A process per file spent most of the gate's seconds on a land of a few hundred files, and
+//! `rev-parse` with an `ls-tree -r` of the whole base spent 230 ms of a 400 ms run on a repo of 28,806 paths.) Each object is read once: a second read of the
+//! same name is answered from memory. Only `cohesion --include-meso` lists the whole base (`paths`, one `ls-tree`). A comparison of two commits reads, for a move
+//! (`moves`), the entries of each dir a path was added to once at each side through the same batch (`CommitTree::listing`).
 //!
 //! A path is read by its git mode, not only by its object: a symlink (mode 120000 — its blob is the path it points at) and a submodule (160000 — a commit
 //! of another repo) hold no source, so every reader is given `FileRead::Link` for them, never their blob as a file's text (a symlink `x.py` was parsed as
 //! Python and failed every land that added one). A commit's mode is read from the tree of the path's dir (one tree read
-//! per dir, kept), the index's from one `git ls-files -s`, the work tree's from the path's own metadata.
+//! per dir, kept), the index's from that one `git ls-files -s -z`, the work tree's from the path's own metadata.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;

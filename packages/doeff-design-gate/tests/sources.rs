@@ -4,7 +4,8 @@
 //!   * `--head <commit>` judges that commit, not the work tree or HEAD.
 //!   * `--index` with `--head`, a `--head` that is not a commit, a `GIT_INDEX_FILE` that names no file, a dir outside a repo, and no git cannot be judged (2, the
 //!     reason on stderr); a path the index or the commit lacks is absent, never read from the work tree.
-//!   * 265 changed paths are judged in under a second from the index and from a commit, with one git process (`cat-file --batch`) and each object asked once.
+//!   * 265 changed paths are judged in under a second from the index and from a commit; the git processes started do not depend on the path count (`--head`:
+//!     `["cat-file"]`; `--index`: `["cat-file", "ls-files"]`, since `cat-file` cannot read index entry modes), and each object is asked once.
 //!   * A declaration a glob names is found under the dir before the `*`; a change that touches no module and no ledger reads no ledger; `--timings` writes the
 //!     stages on stderr.
 
@@ -213,7 +214,7 @@ fn one_judgment_starts_one_git_and_reads_each_object_once_over_265_paths() {
     git(root, &["add", "-A"]);
     git(root, &["commit", "-q", "-m", "touch"]);
     let paths: Vec<&str> = files.iter().map(|(r, _)| r.as_str()).collect();
-    for extra in [&["--index"][..], &["--head", "HEAD"][..]] {
+    for (extra, expected_git) in [(&["--index"][..], &["cat-file", "ls-files"][..]), (&["--head", "HEAD"][..], &["cat-file"][..])] {
         let logs = tempfile::TempDir::new().unwrap();
         let bin = counting_git(logs.path());
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
@@ -223,8 +224,16 @@ fn one_judgment_starts_one_git_and_reads_each_object_once_over_265_paths() {
         let asked = std::fs::read_to_string(logs.path().join("asked")).unwrap();
         let names: Vec<&str> = asked.lines().collect();
         let distinct: std::collections::BTreeSet<&str> = names.iter().copied().collect();
-        eprintln!("doeff-design-gate {:?} over {} paths: {} git processes ({}), {} objects asked", extra, paths.len(), started.lines().count(), started.split_whitespace().collect::<Vec<_>>().join(" "), names.len());
-        assert_eq!(started.lines().collect::<Vec<_>>(), ["cat-file"], "{:?} started more than the one cat-file", extra);
+        eprintln!(
+            "doeff-design-gate {:?} over {} paths: {} git processes ({}), {} objects asked ({} distinct)",
+            extra,
+            paths.len(),
+            started.lines().count(),
+            started.split_whitespace().collect::<Vec<_>>().join(" "),
+            names.len(),
+            distinct.len()
+        );
+        assert_eq!(started.lines().collect::<Vec<_>>(), expected_git, "{:?} started unexpected git processes", extra);
         assert_eq!(names.len(), distinct.len(), "{:?} asked an object twice", extra);
     }
 }
