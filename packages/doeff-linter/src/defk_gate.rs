@@ -261,7 +261,7 @@ fn fresh_defks(root: &Path, files: &[(String, Option<String>)]) -> BTreeSet<Stri
     fresh
 }
 
-/// What judging one changed file gave: its new hits, and whether its base blob was judged and had a hit (for the gate's reads line).
+/// One changed file's judgment: its new hits, with two flags on its base blob (judged, had a hit) that the gate's reads line counts.
 struct FileJudged {
     new: Vec<Finding>,
     base_judged: bool,
