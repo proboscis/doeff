@@ -8,6 +8,8 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 
+use super::forward::Forward;
+
 /// The language a module is written in (decided by the file's extension).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -192,16 +194,6 @@ pub struct Def {
     pub text: String,
     /// Set when the definition does nothing but name an attribute of an imported module (Python and Hy only — see `Forward`).
     pub forwards: Option<Forward>,
-}
-
-/// What a definition that only hands on an attribute of an imported module forwards to: a function whose whole body is one call `alias.attr(…)` that passes
-/// its own parameters as they are (nothing computed, no branch, no literal), or a value bound to `alias.attr` as it is (`X: TypeAlias = alias.attr`,
-/// `(val X alias.attr)`). The reader sees only the import line, so the module is left as `modules` — the dotted names it may be (`from a import b` may be
-/// the module `a.b` or a name of the module `a`) — and whether it is a module of the repo is the gate's to decide: it reads the repo's files.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Forward {
-    pub modules: Vec<String>,
-    pub attr: String,
 }
 
 /// The trait an `impl Trait for T` block implements: its last name (`Formatter` for `serde_json::ser::Formatter`) and where it is defined.

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use doeff_indexer::hy_index::reader::{Delim, Form, Node, Reader};
 
-use super::forward::{self, Imports};
+use super::forward::{self, HyImports};
 use super::hy_effects::{effect_decls, effect_joins, effect_of, failure_record, join_effects, listing};
 use super::hy_expr::{head, is_carrier_source, live, normal, reads, text, Mentions, Reads};
 use super::ir::{Access, Branch, Def, DefaultValue, EntityKind, FunctionBody, Language, MesoFacts, ModuleIr, Param, Unit, UnitKind, Visibility};
@@ -35,7 +35,7 @@ pub(crate) fn read(rel: &str, source: &str, base: Option<&str>) -> Result<Module
     };
     let mut ir = ModuleIr { rel: rel.to_string(), language: Language::Hy, doc, defs: Vec::new(), types: Vec::new(), effects: Vec::new(), meso: MesoFacts::default() };
     let (mut sites, mut failures) = (Vec::new(), Vec::new());
-    let imports = forward::hy_imports(source, &forms);
+    let imports = HyImports::read(source, &forms);
     for form in &forms {
         if let Some(def) = top_level(source, &lines, form, &imports) {
             ir.defs.push(def);
@@ -86,7 +86,7 @@ fn comment_above(source: &str, start: usize) -> Option<String> {
     (!block.is_empty()).then(|| block.join(" "))
 }
 
-fn top_level(source: &str, lines: &Lines, form: &Form, imports: &Imports) -> Option<Def> {
+fn top_level(source: &str, lines: &Lines, form: &Form, imports: &HyImports) -> Option<Def> {
     let (head_name, items) = head(source, form)?;
     let kind = if FUNCTION_HEADS.contains(&head_name) {
         EntityKind::Function

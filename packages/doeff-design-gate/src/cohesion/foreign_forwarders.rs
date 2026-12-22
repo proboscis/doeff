@@ -1,8 +1,9 @@
-//! The definitions that only hand on an attribute of a module of another language are not counted as islands of `module-islands` (the same as the
-//! modules of a types-only layer, src/cohesion/types_only.rs): a Hy or Python function whose whole body is one call `alias.attr(…)` passing its own parameters
-//! as they are, and a value bound to `alias.attr` as it is, where `alias` is an import of a module no .py or .hy of the repo holds (a PyO3 bridge, a native
-//! extension). When a body moves into such a module, the calls that joined the entities of the old body go with it and each entry left in the file stands alone;
-//! the module they moved to is measured by its own language's reading, and counting its entries here again would measure one body twice.
+//! The Hy and Python definitions that only hand on an attribute of a module of another language are left out of the islands a `module-islands` finding counts.
+//!
+//! Such a definition is a function whose whole body is one call `alias.attr(…)` passing its own parameters as they are, or a value bound to `alias.attr` as it
+//! is, where `alias` is an import of a module no .py or .hy of the repo holds (a PyO3 bridge, a native extension). When a body moves into such a module, the
+//! calls that joined the entities of the old body go with it, each entry left in the file stands alone, and the module they moved to is measured by its own
+//! language's reading, so counting the entries here again would measure one body twice (the modules of a types-only layer are left out the same way, src/cohesion/types_only.rs).
 //!
 //! What stays: `after.module.k_mod_star`, `before.k_mod_star` and `island_shift` carry every island, the forwarding ones too — only the count a `module-islands`
 //! finding reads (and the base's it is compared with) leaves out an island whose every definition is such a forward. A forward to a module of the repo (a .py or
@@ -15,8 +16,9 @@
 //! import.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
+use doeff_linter::project::entity_cohesion::ir::Def;
 use doeff_linter::project::entity_cohesion::ModuleIr;
 
 use super::Change;
@@ -27,22 +29,23 @@ pub(super) struct RepoModules<'a> {
     tree: &'a BaseTree,
     /// The paths the change holds after it (a path it removes is still taken as there: more findings, never fewer).
     changed: Vec<String>,
-    names: OnceCell<Option<HashSet<String>>>,
+    names: OnceCell<Result<HashSet<String>, String>>,
 }
 
 impl<'a> RepoModules<'a> {
+    /// Holds the repo's modules of the base `tree` and of the paths `changes` leave in place, to be listed when a forward asks for them.
     pub(super) fn new(tree: &'a BaseTree, changes: &[Change]) -> RepoModules<'a> {
         RepoModules { tree, changed: changes.iter().filter(|c| c.now.text().is_some()).map(|c| c.rel.clone()).collect(), names: OnceCell::new() }
     }
 
-    fn names(&self) -> &Option<HashSet<String>> {
-        self.names.get_or_init(|| match self.tree.paths() {
-            Ok(paths) => Some(paths.iter().chain(&self.changed).flat_map(|path| module_names(path)).collect()),
-            Err(reason) => {
-                eprintln!("doeff-design-gate cohesion: the modules of the repo are unknown, no forward is left out of the islands — {}", reason);
-                None
-            }
-        })
+    /// The dotted names the repo's .py and .hy files may be imported by (the reason when the base's tree cannot be listed).
+    fn names(&self) -> &Result<HashSet<String>, String> {
+        self.names.get_or_init(|| self.tree.paths().map(|paths| paths.iter().chain(&self.changed).flat_map(|path| module_names(path)).collect()))
+    }
+
+    /// Why the base's tree could not be listed, when a forward asked for it and it could not (then every module counts as the repo's).
+    pub(super) fn unlisted(&self) -> Option<&String> {
+        self.names.get().and_then(|names| names.as_ref().err())
     }
 
     /// Whether the module named `dotted` is one the repo holds as a .py or .hy (a tree that cannot be listed holds every module).
@@ -50,16 +53,26 @@ impl<'a> RepoModules<'a> {
         self.names().as_ref().map_or(true, |names| names.contains(dotted))
     }
 
-    /// The names of the definitions of `ir` that only forward to a module the repo does not hold as a .py or .hy.
-    pub(super) fn left_out(&self, ir: &ModuleIr) -> BTreeSet<String> {
-        ir.defs
-            .iter()
-            .filter(|def| def.owner.is_none())
-            .filter_map(|def| def.forwards.as_ref().map(|forward| (def, forward)))
-            .filter(|(_, forward)| !forward.modules.iter().any(|module| self.holds(module)))
-            .map(|(def, _)| def.name.clone())
-            .collect()
+    /// Whether `def` only forwards to a module the repo does not hold as a .py or .hy.
+    fn forwards_abroad(&self, def: &Def) -> bool {
+        def.owner.is_none() && def.forwards.as_ref().is_some_and(|forward| !forward.modules.iter().any(|module| self.holds(module)))
     }
+
+    /// The names of the definitions of `ir` that are forwards abroad.
+    fn abroad<'d>(&self, ir: &'d ModuleIr) -> HashSet<&'d str> {
+        ir.defs.iter().filter(|def| self.forwards_abroad(def)).map(|def| def.name.as_str()).collect()
+    }
+
+    /// The number of islands behind k_mod* that a `module-islands` finding of a module read as `ir` whose islands are `islands` counts: those with a definition that is not
+    /// a forward abroad (with no such forward, all of them: `k_mod_star`).
+    pub(super) fn counted_islands(&self, ir: &ModuleIr, islands: &[Vec<String>]) -> usize {
+        islands_outside(islands, &self.abroad(ir))
+    }
+}
+
+/// The number of `islands` that hold a definition not named in `abroad`.
+fn islands_outside(islands: &[Vec<String>], abroad: &HashSet<&str>) -> usize {
+    islands.iter().filter(|island| !island.iter().all(|name| abroad.contains(name.as_str()))).count()
 }
 
 /// The dotted names a .py or .hy path may be imported by: each tail of its directories and its stem (`a/b/c.py` → `a.b.c`, `b.c`, `c`; `a/b/__init__.py` →
@@ -69,13 +82,4 @@ fn module_names(path: &str) -> Vec<String> {
     let stem = stem.strip_suffix("/__init__").unwrap_or(stem);
     let parts: Vec<&str> = stem.split('/').filter(|p| !p.is_empty()).collect();
     (0..parts.len()).map(|from| parts[from..].join(".")).collect()
-}
-
-/// The number of islands behind k_mod* that a `module-islands` finding counts: those with a definition that is not left out. With nothing left out it is
-/// `m.module.k_mod_star` itself.
-pub(super) fn counted_islands(k_mod_star: usize, islands: &[Vec<String>], left_out: &BTreeSet<String>) -> usize {
-    if left_out.is_empty() {
-        return k_mod_star;
-    }
-    islands.iter().filter(|island| !island.iter().all(|name| left_out.contains(name))).count()
 }
