@@ -385,3 +385,18 @@ def test_coverage_names_the_functions_its_analysis_read(make_package) -> None:
     assert pickle.loads(pickle.dumps(answer)).read_functions == answer.read_functions
     # A check of effects that are not a Program's names no functions: its answer is a Coverage alone.
     assert not hasattr(check_coverage([_effect(pkg, "Pong")], []), "read_functions")
+
+
+def test_a_clause_answers_its_emits_read_only_after_an_effect_reached_it(make_package) -> None:
+    # Clause.emits_read() is what a census of the functions read asks: it never reads a body itself.
+    pkg = make_package({"effects.py": EFFECTS_PY, "far.py": FAR_PY, "handlers.py": HANDLERS_PY})
+    handler = analyze_handler(f"{pkg}.handlers:two_clauses")
+    ping = next(clause for clause in handler.clauses if clause.handles.__name__ == "Ping")
+    pong = next(clause for clause in handler.clauses if clause.handles.__name__ == "Pong")
+    assert ping.emits_read() is None
+    assert pong.emits_read() is None
+
+    check_coverage([_effect(pkg, "Ping")], [handler])
+
+    assert ping.emits_read() is ping.emits
+    assert pong.emits_read() is None  # no Pong arrived, so its body is still unread

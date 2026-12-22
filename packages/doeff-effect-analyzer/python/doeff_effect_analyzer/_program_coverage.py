@@ -86,6 +86,6 @@ def _programs_held(program: ProgramEffects) -> Iterator[ProgramEffects]:
             if handler.performs is not None:
                 yield handler.performs
             for clause in handler.clauses:
-                emits = clause.__dict__.get("_emits")
-                if isinstance(emits, ProgramEffects):
+                emits = clause.emits_read()
+                if emits is not None:
                     yield emits

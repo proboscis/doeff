@@ -204,6 +204,12 @@ class _ClauseEmits:
     ) -> None:
         clause.__dict__[self._held] = value
 
+    def read_already(self, clause: "Clause") -> "ProgramEffects | None":
+        """The emits of ``clause`` when an effect has reached it already, None while none has
+        (this does not read them; ``__get__`` does)."""
+        held = clause.__dict__[self._held]
+        return held if isinstance(held, ProgramEffects) else None
+
 
 @dataclass(frozen=True)
 class ClassTest:
@@ -293,6 +299,12 @@ class Clause:
         than the class (a field, a call) may let the effect in: the clause is then taken to answer
         it, as it is for a clause without a guard."""
         return self.passes is not None and self.passes.holds_for(arrived) is True
+
+    def emits_read(self) -> "ProgramEffects | None":
+        """What the clause performs when an effect has reached it already, None while none has (a
+        census of what an analysis read reads this; asking ``emits`` would read the body)."""
+        emits: _ClauseEmits = vars(Clause)["emits"]
+        return emits.read_already(self)
 
     def performed_before_guard(self) -> "ProgramEffects":
         """What the clause performs before its guard, read the first time it is asked for and kept
