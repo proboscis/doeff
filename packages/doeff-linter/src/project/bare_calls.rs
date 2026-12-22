@@ -257,17 +257,10 @@ pub fn defk_names_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: fact
     }
     // A file's defk names are decided by that file's contents alone, so only changed files are re-read (even a single-file run on every save
     // needs the names of the whole repo — #1025).
-    let build = || {
-        facts_cache::per_file_in_with(reads, reach, root, "defk-names", "", files, |rel, path| {
-            let source = std::fs::read_to_string(path).ok()?;
-            source.contains("(defk").then(|| defk_names_in(&source, &super::affected_tests::module_name(root, rel)))
-        })
-    };
-    // A gate that judges many files builds the names of one set of modules once, however many files name that set.
-    let found: Vec<DefkNames> = match (reads, file_stamp::stamps(files).filter(|_| reach == facts_cache::Reach::Named)) {
-        (Reads::Shared(memo), Some(stamps)) => memo.once(&format!("defk-names-over\0{}\0{stamps}", root.display()), build),
-        _ => build(),
-    };
+    let found: Vec<DefkNames> = facts_cache::per_file_in_with(reads, reach, root, "defk-names", "", files, |rel, path| {
+        let source = std::fs::read_to_string(path).ok()?;
+        source.contains("(defk").then(|| defk_names_in(&source, &super::affected_tests::module_name(root, rel)))
+    });
     for names in found {
         all.extend(names);
     }

@@ -23,7 +23,7 @@ use std::thread::JoinHandle;
 use rayon::prelude::*;
 
 use super::bare_calls::{defk_names_in, defk_names_over, DefkNames};
-use super::batch_memo::{BatchMemo, Reads};
+use super::batch_memo::Reads;
 use super::blob_spell::{self, Seen};
 use super::facts_cache::Reach;
 use super::affected_tests::module_name;
@@ -41,8 +41,6 @@ pub struct BaseCallers<'a> {
     pub index: &'a SpellIndex,
     /// The Hy files (paths from the root) that differ between the base and the tip tree, including the ones the tip no longer has.
     pub changed: &'a BTreeSet<String>,
-    /// What the files of the gate share as they are judged one after the other.
-    pub memo: &'a BatchMemo,
 }
 
 /// Where the callers of a definition are looked up: by reading the repo's Hy files (the editor and the commit hook), or from the base's index and the changed files (the gate).
@@ -59,6 +57,8 @@ pub struct SpelledCallers<'a> {
     /// The number of files analyzed because the text matched (for tests).
     analyzed: AtomicUsize,
     lookup: Lookup<'a>,
+    /// What this run shares with the other files a gate judges (nothing outside a gate).
+    reads: Reads<'a>,
 }
 
 /// How the callers are looked up.
@@ -146,20 +146,20 @@ impl BaseCallers<'_> {
 }
 
 impl<'a> SpelledCallers<'a> {
-    pub fn new(root: &'a Path, enabled: &'a BTreeSet<ProjectRule>, callers: CallerSource<'a>) -> Self {
+    pub fn new(root: &'a Path, enabled: &'a BTreeSet<ProjectRule>, callers: CallerSource<'a>, reads: Reads<'a>) -> Self {
         let lookup = match callers {
             CallerSource::Repo => Lookup::Repo(Mutex::new(None)),
             CallerSource::Base(base) => Lookup::Base(base),
         };
-        SpelledCallers { root, enabled, analyzed: AtomicUsize::new(0), lookup }
+        SpelledCallers { root, enabled, analyzed: AtomicUsize::new(0), lookup, reads }
     }
 
     /// If the written file (`rel`, `source`) has a definition that calls its own argument bare, start reading the repo right now on a separate thread, using that callee's name.
     /// Pulling a caller's facts happens in a run after the defk names, the registry, and the effect world are built. In a cold working tree each of those waits on disk, so overlap them from the start.
     /// The callees are decided by the estimate with an empty set of defks (`asked_callees` — it includes every callee actually pulled). If the callee being pulled does not fit, the read is redone when pulling.
     /// A lookup from the base's index reads no repo, so it starts nothing.
-    pub fn started(root: &'a Path, enabled: &'a BTreeSet<ProjectRule>, rel: &str, source: &str, source_of: CallerSource<'a>) -> Self {
-        let callers = Self::new(root, enabled, source_of);
+    pub fn started(root: &'a Path, enabled: &'a BTreeSet<ProjectRule>, rel: &str, source: &str, source_of: CallerSource<'a>, reads: Reads<'a>) -> Self {
+        let callers = Self::new(root, enabled, source_of, reads);
         let Lookup::Repo(started) = &callers.lookup else { return callers };
         if !enabled.contains(&ProjectRule::DefkCalledBare) {
             return callers;
@@ -213,11 +213,7 @@ impl<'a> SpelledCallers<'a> {
         let known = hy_files::by_module(self.root);
         let modules: BTreeSet<String> = symbols.iter().filter_map(|symbol| symbol.rsplit_once('.')).map(|(module, _)| module.to_string()).collect();
         let files = named_modules::files_of(&known, &modules, None);
-        let reads = match &self.lookup {
-            Lookup::Base(base) => Reads::Shared(base.memo),
-            Lookup::Repo(_) => Reads::Alone,
-        };
-        defk_names_over(self.root, self.enabled, Reach::Named, &files, reads)
+        defk_names_over(self.root, self.enabled, Reach::Named, &files, self.reads)
     }
 }
 
@@ -327,7 +323,7 @@ mod tests {
     /// Facts built only from files that contain the callee's name in their text — what a single-file run uses (in the same order as the callees).
     fn named(root: &std::path::Path, callees: &[String]) -> (Vec<Vec<PassedProgram>>, usize) {
         let enabled = enabled();
-        let callers = SpelledCallers::new(root, &enabled, CallerSource::Repo);
+        let callers = SpelledCallers::new(root, &enabled, CallerSource::Repo, Reads::Alone);
         let facts = callers.passed_to_all(callees);
         (facts, callers.analyzed())
     }
@@ -453,7 +449,7 @@ mod tests {
     fn from_index(root: &Path, index: &SpellIndex, changed: &[&str], callees: &[String]) -> Vec<Vec<PassedProgram>> {
         let enabled = enabled();
         let changed: BTreeSet<String> = changed.iter().map(|rel| rel.to_string()).collect();
-        SpelledCallers::new(root, &enabled, CallerSource::Base(BaseCallers { index, changed: &changed, memo: &BatchMemo::default() })).passed_to_all(callees)
+        SpelledCallers::new(root, &enabled, CallerSource::Base(BaseCallers { index, changed: &changed }), Reads::Alone).passed_to_all(callees)
     }
 
     /// The callers named by the base's index give the facts, and in the order, that reading the repo gives — for the base tree itself, and for a tip whose change edits a caller, deletes one, and adds one.
@@ -490,7 +486,7 @@ mod tests {
         let whole = whole(dir.path());
         let enabled = enabled();
         // Definitions in hof.hy with bare calls: rows-by-text (`setv`), _private-fn, check?. safe-one is the right-hand side of `<-`, so it is not a bare call.
-        let callers = SpelledCallers::started(dir.path(), &enabled, "app/hof.hy", HOF, CallerSource::Repo);
+        let callers = SpelledCallers::started(dir.path(), &enabled, "app/hof.hy", HOF, CallerSource::Repo, Reads::Alone);
         assert!(callers.early_read_pending(), "the read was not started early");
         let fits = ["app.hof.rows_by_text".to_string(), "app.hof._private_fn".to_string()];
         let facts = callers.passed_to_all(&fits);
@@ -499,7 +495,7 @@ mod tests {
         }
         assert!(!callers.early_read_pending(), "the awaited read remains");
         // A callee not in the estimate (safe-one) cannot use the early read, so it re-reads — the answer is the same.
-        let again = SpelledCallers::started(dir.path(), &enabled, "app/hof.hy", HOF, CallerSource::Repo);
+        let again = SpelledCallers::started(dir.path(), &enabled, "app/hof.hy", HOF, CallerSource::Repo, Reads::Alone);
         let unfit = ["app.hof.safe_one".to_string()];
         assert_eq!(again.passed_to_all(&unfit)[0].as_slice(), whole.of(&unfit[0]));
         assert_eq!(whole.of(&unfit[0]).len(), 1, "not enough test material");
@@ -510,10 +506,10 @@ mod tests {
     fn nothing_is_read_early_when_the_written_file_calls_no_parameter_bare() {
         let dir = repo(&sample());
         let enabled = enabled();
-        let callers = SpelledCallers::started(dir.path(), &enabled, "app/other.hy", "(defk unrelated [x] x)\n", CallerSource::Repo);
+        let callers = SpelledCallers::started(dir.path(), &enabled, "app/other.hy", "(defk unrelated [x] x)\n", CallerSource::Repo, Reads::Alone);
         assert!(!callers.early_read_pending());
         let off = BTreeSet::new();
-        assert!(!SpelledCallers::started(dir.path(), &off, "app/hof.hy", HOF, CallerSource::Repo).early_read_pending());
+        assert!(!SpelledCallers::started(dir.path(), &off, "app/hof.hy", HOF, CallerSource::Repo, Reads::Alone).early_read_pending());
     }
 
     /// The estimate (with an empty set of defks) includes every callee pulled with the actual set.

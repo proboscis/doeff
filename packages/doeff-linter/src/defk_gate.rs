@@ -26,7 +26,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::commit_hook::{git, git_toplevel};
 use crate::project::batch_memo::{BatchMemo, Reads};
-use crate::project::shared_forms;
 use crate::project::rule::ProjectRule;
 use crate::path_dep_flag::PathDependencyDirs;
 use crate::project::settings::ProjectSettings;
@@ -204,17 +203,18 @@ fn diff_since(root: &Path, base: &str) -> Result<Diff, String> {
     Ok(Diff { renamed, changed })
 }
 
-/// The file's contents at the base (None when the base has no such file).
-fn blob_at(repo: &GitRepo, base: &str, rel: &str) -> Option<String> {
+/// The file's contents at the base: None when the base has no such file, and the reason as Err when the base's blob cannot be read (a file that cannot be read is not one that is not there).
+fn blob_at(repo: &GitRepo, base: &str, rel: &str) -> Result<Option<String>, String> {
     match repo.read_blob(&format!("{base}:{rel}")) {
-        FileRead::Present(text) => Some(text),
-        FileRead::Absent | FileRead::Unreadable(_) => None,
+        FileRead::Present(text) => Ok(Some(text)),
+        FileRead::Absent => Ok(None),
+        FileRead::Unreadable(reason) => Err(format!("{base}:{rel} cannot be read: {reason}")),
     }
 }
 
 /// The DOEFF126 hits of one one-file run of `source` as the file `rel` (the defks it needs are read from the working tree), or the reason the run cannot be trusted.
-fn hits_in(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs, callers: BaseCallers<'_>, rel: &str, source: &str) -> Result<Vec<BareCallHit>, String> {
-    let (report, hits) = project::bare_call_hits(root, settings, named, callers, root.join(rel), source);
+fn hits_in(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs, callers: BaseCallers<'_>, reads: Reads<'_>, rel: &str, source: &str) -> Result<Vec<BareCallHit>, String> {
+    let (report, hits) = project::bare_call_hits(root, settings, named, callers, reads, root.join(rel), source);
     trusted(&report, root).map(|()| hits)
 }
 
@@ -262,9 +262,8 @@ fn fresh_defks(root: &Path, files: &[(String, Option<String>)]) -> BTreeSet<Stri
 
 /// `gate`: the outcome of judging the changed files against the base's hits (what it read and the new hits, or why it cannot judge).
 pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs, base: &str, counts_path: &Path, paths: &[String]) -> Outcome {
-    // The changed files share what they read (the registry, the lists, the modules they import): read each once for the whole gate, and let go of it when the gate is done.
+    // The changed files share what they read (the registry, the lists, the modules they import): each is read once for the whole gate, and let go when the gate is done.
     let memo = BatchMemo::default();
-    let _parses = shared_forms::Session::begin();
     if let Err(reason) = tree_rev(root) {
         return Outcome::Unjudgeable(reason);
     }
@@ -284,11 +283,15 @@ pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs,
         Ok(diff) => diff,
         Err(reason) => return Outcome::Unjudgeable(reason),
     };
-    let callers = BaseCallers { index: &counts.callers, changed: &changed, memo: &memo };
-    let blobs: Vec<(String, Option<String>)> = crate::timing::timed("defk-calls.gate.blobs", || {
+    let callers = BaseCallers { index: &counts.callers, changed: &changed };
+    let reads = Reads::Shared(&memo);
+    let blobs: Vec<(String, Option<String>)> = match crate::timing::timed("defk-calls.gate.blobs", || {
         let repo = GitRepo::new(root.to_path_buf());
-        files.iter().map(|file| (file.clone(), blob_at(&repo, &base, renamed.get(file).unwrap_or(file)))).collect()
-    });
+        files.iter().map(|file| blob_at(&repo, &base, renamed.get(file).unwrap_or(file)).map(|blob| (file.clone(), blob))).collect::<Result<Vec<_>, String>>()
+    }) {
+        Ok(blobs) => blobs,
+        Err(reason) => return Outcome::Unjudgeable(reason),
+    };
     let fresh = crate::timing::timed("defk-calls.gate.fresh", || fresh_defks(root, &blobs));
     let mut new_hits: Vec<Finding> = Vec::new();
     let mut base_hit_files = 0;
@@ -298,7 +301,7 @@ pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs,
             Ok(source) => source,
             Err(error) => return Outcome::Unjudgeable(format!("cannot read {file}: {error}")),
         };
-        let tip = match crate::timing::timed("defk-calls.gate.file", || hits_in(root, settings, named, callers, file, &source)) {
+        let tip = match crate::timing::timed("defk-calls.gate.file", || hits_in(root, settings, named, callers, reads, file, &source)) {
             Ok(tip) => tip,
             Err(reason) => return Outcome::Unjudgeable(format!("{file} cannot be judged: {reason}")),
         };
@@ -309,7 +312,7 @@ pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs,
         base_judged += usize::from(blob.is_some());
         let had: Vec<BareCallee> = match blob {
             None => Vec::new(),
-            Some(blob) => match crate::timing::timed("defk-calls.gate.base", || hits_in(root, settings, named, callers, file, blob)) {
+            Some(blob) => match crate::timing::timed("defk-calls.gate.base", || hits_in(root, settings, named, callers, reads, file, blob)) {
                 Ok(hits) => hits.into_iter().map(|hit| hit.callee).collect(),
                 Err(reason) => return Outcome::Unjudgeable(format!("the base of {file} cannot be judged: {reason}")),
             },

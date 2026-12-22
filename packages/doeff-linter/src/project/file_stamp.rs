@@ -1,12 +1,27 @@
-//! The identity of a file for a memo key: its path, size and modification time, so a file written after it was read is read again.
+//! The identity of a file, as the facts cache on disk and the gate's memo both see it: its size and modification time, so a file written after it was read is read again.
 
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use serde::{Deserialize, Serialize};
+
+/// The quick-check identity of one file (size, mtime ns).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stamp {
+    len: u64,
+    mtime_ns: u128,
+}
 
 /// The identity of the file at `path` (None when it cannot be read).
-pub fn stamp(path: &Path) -> Option<String> {
+pub fn stamp_of(path: &Path) -> Option<Stamp> {
     let meta = std::fs::metadata(path).ok()?;
-    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-    Some(format!("{}\0{}\0{}", path.display(), meta.len(), modified.as_nanos()))
+    let mtime_ns = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+    Some(Stamp { len: meta.len(), mtime_ns })
+}
+
+/// The identity of the file at `path` as a memo key's text, with the path (None when it cannot be read).
+pub fn stamp(path: &Path) -> Option<String> {
+    stamp_of(path).map(|Stamp { len, mtime_ns }| format!("{}\0{len}\0{mtime_ns}", path.display()))
 }
 
 /// The identities of all of `files` together, as the key of something built from the files as a whole (None when one of them cannot be read).

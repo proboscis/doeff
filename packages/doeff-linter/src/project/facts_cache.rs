@@ -50,13 +50,12 @@ use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
 
 mod store;
 mod sweep;
 
 use super::batch_memo::Reads;
-use super::file_stamp;
+use super::file_stamp::{self, stamp_of, Stamp};
 use store::{object_key, read_object, write_object, Format, LeakGuard, ObjectKey, OBJECTS_DIR};
 use sweep::{note_object_bytes, tend_roots};
 
@@ -84,19 +83,6 @@ fn shard_of(rel: &str) -> usize {
 fn shard_path(file: &Path, n: usize) -> PathBuf {
     let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("facts");
     file.with_file_name(format!("{name}.d")).join(format!("{n:02}"))
-}
-
-/// The quick-check key of one file (size, mtime ns).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct Stamp {
-    len: u64,
-    mtime_ns: u128,
-}
-
-fn stamp_of(path: &Path) -> Option<Stamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    let mtime_ns = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
-    Some(Stamp { len: meta.len(), mtime_ns })
 }
 
 /// One row of the per-root table.
@@ -491,7 +477,7 @@ where
     per_file_in_with(Reads::Alone, reach, root, kind, key, files, compute)
 }
 
-/// `per_file_in` for a gate that judges many files: with shared `reads` a module that many files import is built once.
+/// `per_file_in` for a gate that judges many files: with shared `reads` the facts of one set of named files are built once however many files name that set.
 pub fn per_file_in_with<T, F>(reads: Reads<'_>, reach: Reach, root: &Path, kind: &str, key: &str, files: &[(String, PathBuf)], compute: F) -> Vec<T>
 where
     T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
@@ -499,7 +485,13 @@ where
 {
     match reach {
         Reach::Whole => per_file_keyed(root, kind, key, files, compute),
-        Reach::Named => per_file_named_at(reads, place(root, kind, Format::Json).as_ref(), &format!("{}/{key}", identity(kind)), files, compute, no_bind, Format::Json),
+        Reach::Named => {
+            let build = || per_file_named_at(reads, place(root, kind, Format::Json).as_ref(), &format!("{}/{key}", identity(kind)), files, compute, no_bind, Format::Json);
+            match (reads, file_stamp::stamps(files)) {
+                (Reads::Shared(memo), Some(stamps)) => memo.once(&format!("named-facts\0{}\0{kind}\0{key}\0{stamps}", root.display()), build),
+                _ => build(),
+            }
+        }
     }
 }
 
