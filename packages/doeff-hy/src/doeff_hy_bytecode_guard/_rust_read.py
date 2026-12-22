@@ -155,10 +155,10 @@ def uninstall() -> None:
 
 
 def _verified_hy() -> bool:
-    """Answer whether the loaded Hy is the version whose reading the Rust rows were verified against."""
+    """Answer whether the loaded Hy is one of the versions whose reading the Rust rows were verified against."""
     import hy
 
-    return hy.__version__ == _tree_rebuild.VERIFIED_HY_VERSION
+    return hy.__version__ in _tree_rebuild.VERIFIED_HY_VERSIONS
 
 
 @dataclasses.dataclass(frozen=True)
@@ -281,7 +281,7 @@ class _Native:
 
 
 def _native_reading() -> "_Native | _Unavailable":
-    """Answer the Rust extension with the plain reader, or the unavailable reading when Hy is not the verified version or the optional wheel is missing or incompatible."""
+    """Answer the Rust extension with the plain reader, or the unavailable reading when Hy is not a verified version or the optional wheel is missing or incompatible."""
     if not _verified_hy():
         return _Unavailable()
     try:

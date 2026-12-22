@@ -615,7 +615,7 @@ tests = [
     "packages/doeff-hy/tests/test_bytecode_guard.py",  # 42.1 s (30 tests, load about 1.6, excluding slot wait — measured 2026-10-12; previously 28 tests in 23.2 s, the 2 added take 4 s)
     "packages/doeff-effect-analyzer/tests/python/test_result_cache.py::test_a_changed_macro_of_a_read_hy_module_analyzes_again",  # 1.9 s (2 tests)
     "packages/doeff-effect-analyzer/tests/python/test_result_cache.py::test_a_changed_reader_macro_of_a_read_hy_module_analyzes_again",
-    # The one-walk rebuild after macro expansion is installed only with the Hy version it was checked against (VERIFIED_HY_VERSION = the uv.lock version):
+    # The one-walk rebuild after macro expansion is installed only with the Hy versions it was checked against (VERIFIED_HY_VERSIONS = both ends of the declared range):
     # a Hy change names the constant, and the same file compares the one walk's answers and compiled code with the new Hy's own rebuild.
     "packages/doeff-hy/tests/test_tree_rebuild.py",  # 2.4 s (30 tests, 2 skipped)
 ]

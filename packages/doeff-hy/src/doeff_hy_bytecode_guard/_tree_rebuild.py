@@ -52,8 +52,8 @@ reader is passed), and for a legal symbol it answers a new plain ``Symbol`` of t
 process (:data:`_legal_symbol_texts`) builds that new ``Symbol`` directly; any other text, ``from_parser`` aside, and a subclass go to Hy's
 own ``__new__``, so their answers and errors are unchanged.
 
-It is only installed when the running Hy is the version this was checked against (:data:`VERIFIED_HY_VERSION` -- the
-version of doeff's uv.lock and doeff-hy's upper bound on Hy; packages/doeff-hy/tests/test_tree_rebuild.py checks the three agree).
+It is only installed when the running Hy is one of the versions this was checked against (:data:`VERIFIED_HY_VERSIONS` -- both ends of
+the range of Hy doeff-hy declares, the upper one being the version of doeff's uv.lock; packages/doeff-hy/tests/test_tree_rebuild.py checks they agree).
 With another Hy it leaves Hy's code in place and says why once with a :class:`HyTreeRebuildWarning`.
 
 The entry points are those of the bytecode guard (the startup .pth, ``import doeff_hy``, the pool children of the preparation
@@ -80,9 +80,10 @@ if TYPE_CHECKING:
 
         def __call__(_, self: Sequence, other: Object, recursive: bool = True) -> Sequence: ...  # noqa: N805  # pyright: ignore[reportSelfClsParameterName] -- named as the method it stands for
 
-#: The Hy version whose ``hy/models.py`` this one-walk copy was checked against (the one place this version is written here --
-#: the check reads doeff's uv.lock and doeff-hy's upper bound and names this constant when Hy is raised).
-VERIFIED_HY_VERSION = "1.3.1"
+#: The Hy versions this one-walk copy and the Rust read (:mod:`doeff_hy_bytecode_guard._rust_read`) were checked against (the one place
+#: they are written here -- the check reads doeff's uv.lock and both ends of doeff-hy's declared range and names this constant when either
+#: moves). 1.3.0 and 1.3.1 have the same ``hy/models.py``, ``hy/macros.py`` and ``hy/reader/``.
+VERIFIED_HY_VERSIONS = ("1.3.0", "1.3.1")
 
 #: Names of the Hy 1.3.1 sequence types whose ``as_model`` wrapper builds a node of the same type from ``as_model`` of each child
 #: and keeps the extra fields (``recwrap(T)`` -- and FString's wrapper, which passes brackets and is_tstring), and which inherit
@@ -207,7 +208,7 @@ def install_if_hy_loaded() -> None:
 def install() -> bool:
     """Put the tree-rebuild workaround in place -- :func:`one_walk_replace` as ``hy.models.Sequence.replace`` and the copy skips
     (:func:`macro_argument`, :func:`expansion_result`, :func:`form_positions`, :func:`symbol_from_text`) -- only once however often it is called (True when the one
-    walk is in place). With a Hy other than :data:`VERIFIED_HY_VERSION`, Hy's code stays and a :class:`HyTreeRebuildWarning` names both
+    walk is in place). With a Hy outside :data:`VERIFIED_HY_VERSIONS`, Hy's code stays and a :class:`HyTreeRebuildWarning` names both
     versions."""
     if installed():
         _state[0] = _skip_copies()  # an earlier install may have come while hy.macros or the reader was still loading its imports
@@ -234,11 +235,11 @@ _ON_HY_LOADED: "dict[type[_InstallState], Callable[[], None]]" = {
 
 def _put_in_place() -> bool:
     """Apply the tree-rebuild workaround -- the one walk as ``Sequence.replace`` and the copy skips (left to the next entry while their
-    module is still loading) -- or, with a Hy other than the verified one, warn and answer False."""
+    module is still loading) -- or, with a Hy outside the verified ones, warn and answer False."""
     import hy.models
 
     running = hy.__version__  # set on the first line of hy/__init__.py (readable even while Hy is still loading its core)
-    if running != VERIFIED_HY_VERSION:
+    if running not in VERIFIED_HY_VERSIONS:
         _warn_unverified(running)
         _state[0] = _SETTLED
         return False
@@ -313,8 +314,8 @@ def _warn_unverified(running: str) -> None:
     warnings.warn(
         HyTreeRebuildWarning(
             f"doeff-hy left Hy's own tree rebuild after macro expansion in place (slower): the running Hy is {running}, "
-            f"and the one-walk rebuild was checked against Hy {VERIFIED_HY_VERSION} "
-            "(doeff_hy_bytecode_guard._tree_rebuild.VERIFIED_HY_VERSION -- check it against the new hy/models.py and raise it with uv.lock)"
+            f"and the one-walk rebuild was checked against Hy {', '.join(VERIFIED_HY_VERSIONS)} "
+            "(doeff_hy_bytecode_guard._tree_rebuild.VERIFIED_HY_VERSIONS -- check the rebuild against this hy/models.py and add the version)"
         ),
         stacklevel=3,
     )

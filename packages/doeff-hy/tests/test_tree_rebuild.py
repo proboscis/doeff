@@ -395,8 +395,8 @@ def test_uninstall_puts_hys_own_replace_back() -> None:
 
 def test_another_hy_version_keeps_hys_code_and_says_why(monkeypatch: pytest.MonkeyPatch) -> None:
     tree_rebuild.uninstall()
-    monkeypatch.setattr(tree_rebuild, "VERIFIED_HY_VERSION", "0.0.0-not-this-hy")
-    with pytest.warns(tree_rebuild.HyTreeRebuildWarning, match=r"running Hy is 1\.3\.1.*checked against Hy 0\.0\.0-not-this-hy"):
+    monkeypatch.setattr(tree_rebuild, "VERIFIED_HY_VERSIONS", ("0.0.0-not-this-hy",))
+    with pytest.warns(tree_rebuild.HyTreeRebuildWarning, match=rf"running Hy is {re.escape(hy.__version__)}.*checked against Hy 0\.0\.0-not-this-hy"):
         assert not tree_rebuild.install()
     assert not tree_rebuild.installed()
     assert vars(models.Sequence)["replace"] is tree_rebuild.original_replace()
@@ -407,7 +407,8 @@ def test_another_hy_version_keeps_hys_code_and_says_why(monkeypatch: pytest.Monk
 
 
 def test_the_verified_version_is_the_locked_hy_and_doeff_hys_upper_bound() -> None:
-    """VERIFIED_HY_VERSION, doeff's uv.lock and doeff-hy's upper bound (ADR-DOE-HY-008 R6) agree -- when Hy is raised, this names the constant to check again."""
+    """doeff-hy's upper bound is doeff's uv.lock version (ADR-DOE-HY-008 R6) and both ends of its declared range are in VERIFIED_HY_VERSIONS --
+    when Hy is raised or the lower bound moves, this names the constant to check again."""
     import tomllib
 
     locked = _locked_hy_version()
@@ -415,11 +416,15 @@ def test_the_verified_version_is_the_locked_hy_and_doeff_hys_upper_bound() -> No
     hy_rows = [row for row in requirements if row.replace(" ", "").startswith("hy>") or row.replace(" ", "").startswith("hy<")]
     assert hy_rows
     assert all(f"<={locked}" in row for row in hy_rows), hy_rows
-    assert locked == tree_rebuild.VERIFIED_HY_VERSION, (
-        f"uv.lock pins Hy {locked} but doeff_hy_bytecode_guard._tree_rebuild.VERIFIED_HY_VERSION is {tree_rebuild.VERIFIED_HY_VERSION} -- "
-        "check one_walk_replace against the new hy/models.py (Sequence.replace, as_model, the wrappers) and raise the constant"
+    floors = [floor for row in hy_rows for floor in re.findall(r">=\s*([0-9][0-9.]*)", row)]
+    assert len(floors) == len(hy_rows), hy_rows
+    unverified = {*floors, locked} - set(tree_rebuild.VERIFIED_HY_VERSIONS)
+    assert not unverified, (
+        f"doeff-hy declares {hy_rows} but doeff_hy_bytecode_guard._tree_rebuild.VERIFIED_HY_VERSIONS is {tree_rebuild.VERIFIED_HY_VERSIONS}, "
+        f"without {sorted(unverified)} -- check one_walk_replace against that hy/models.py (Sequence.replace, as_model, the wrappers) and the "
+        "Rust read against that hy/reader, and add the version to the constant"
     )
-    assert hy.__version__ == locked
+    assert hy.__version__ in tree_rebuild.VERIFIED_HY_VERSIONS
 
 
 # ---------------------------------------------------------------------------

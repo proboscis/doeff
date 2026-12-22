@@ -87,8 +87,8 @@ class _RustReadGuardModule(Protocol):
 
 def _require_rust_reader() -> _RustReaderModule:
     """Import ``doeff_hy_reader`` or skip cleanly when the optional extension is absent."""
-    if hy.__version__ != tree_rebuild.VERIFIED_HY_VERSION:
-        pytest.skip("the optimized importer is disabled at the supported Hy floor")
+    if hy.__version__ not in tree_rebuild.VERIFIED_HY_VERSIONS:
+        pytest.skip("the optimized importer is disabled with an unverified Hy")
     return pytest.importorskip("doeff_hy_reader")
 
 
@@ -644,10 +644,19 @@ def test_fallback_missing_extension(monkeypatch: pytest.MonkeyPatch) -> None:
     assert got == expected
 
 
-def test_fallback_version_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Hy version mismatch vs ``_tree_rebuild.VERIFIED_HY_VERSION`` falls back dynamically and counts ``version``."""
+def test_the_running_hy_reads_without_a_fallback() -> None:
+    """The Hy the suite runs with (the locked one, or the declared floor in ``make test-hy-floor``) is verified: a plain read counts no fallback."""
+    assert hy.__version__ in tree_rebuild.VERIFIED_HY_VERSIONS
     with _rust_read_installed() as rust_read:
-        monkeypatch.setattr(tree_rebuild, "VERIFIED_HY_VERSION", "0.0.0-not-this-hy")
+        before = dict(rust_read.fallback_counts())
+        _read_with_importer("(defn f [x] (+ x 1))", filename="<verified>")
+        assert dict(rust_read.fallback_counts()) == before
+
+
+def test_fallback_version_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hy version mismatch vs ``_tree_rebuild.VERIFIED_HY_VERSIONS`` falls back dynamically and counts ``version``."""
+    with _rust_read_installed() as rust_read:
+        monkeypatch.setattr(tree_rebuild, "VERIFIED_HY_VERSIONS", ("0.0.0-not-this-hy",))
         before = dict(rust_read.fallback_counts())
         got = _read_with_importer("(+ 1 2)", filename="<version>")
         after = dict(rust_read.fallback_counts())
@@ -934,8 +943,8 @@ def test_defk_bakes_without_parsing_the_source_file(
 def _bake_calls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, modules: tuple[tuple[str, str], ...]
 ) -> dict[tuple[str | None, str], int]:
-    if hy.__version__ != tree_rebuild.VERIFIED_HY_VERSION:
-        pytest.skip("the supported Hy floor always uses the Python reader")
+    if hy.__version__ not in tree_rebuild.VERIFIED_HY_VERSIONS:
+        pytest.skip("an unverified Hy always uses the Python reader")
     importlib.import_module("doeff_hy")
     calls: dict[tuple[str | None, str], int] = {}
     orig_parse = HyReader.parse
