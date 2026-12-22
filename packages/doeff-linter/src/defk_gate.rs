@@ -20,10 +20,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use doeff_complexity::git::{FileRead, GitRepo};
 use doeff_indexer::hy_index::HY_EXTENSIONS;
 use serde::{Deserialize, Serialize};
 
 use crate::commit_hook::{git, git_toplevel};
+use std::sync::Arc;
+
+use crate::project::batch_memo::BatchMemo;
 use crate::project::rule::ProjectRule;
 use crate::path_dep_flag::PathDependencyDirs;
 use crate::project::settings::ProjectSettings;
@@ -122,7 +126,7 @@ fn counts_of(root: &Path, named: &PathDependencyDirs) -> Result<Counts, String> 
         return Err(format!("the base tree cannot be judged: {note}"));
     }
     let files: Vec<(String, std::path::PathBuf)> = project::hy_files::collect(root).into_iter().filter_map(|path| project::relative_path(root, &path).map(|rel| (rel, path))).collect();
-    let defks = crate::timing::timed("defk-calls.count", || bare_calls::defk_names_over(root, &rules(), facts_cache::Reach::Whole, &files)).len();
+    let defks = crate::timing::timed("defk-calls.count", || bare_calls::defk_names_over(root, &rules(), facts_cache::Reach::Whole, &files, None)).len();
     let callers = crate::timing::timed("defk-calls.count.callers", || SpellIndex::build(root, &files));
     Ok(Counts { format: FORMAT, rev, linter: crate::INPUT_KEY.to_string(), defks, callers })
 }
@@ -202,42 +206,11 @@ fn diff_since(root: &Path, base: &str) -> Result<Diff, String> {
 }
 
 /// The file's contents at the base (None when the base has no such file).
-fn blob_at(root: &Path, base: &str, rel: &str) -> Option<String> {
-    git(root, &["cat-file", "blob", &format!("{base}:{rel}")]).ok().map(|out| String::from_utf8_lossy(&out).into_owned())
-}
-
-/// The contents at `base` of each of `rels` (None for a path the base does not have), asked of one `git cat-file --batch` instead of one git per file — a land can change a hundred files and each git costs its own
-/// process. None when the answer cannot be read as expected (the caller asks one file at a time instead).
-fn blobs_at(root: &Path, base: &str, rels: &[&str]) -> Option<Vec<Option<String>>> {
-    use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("git").args(["cat-file", "--batch"]).current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    let mut stdin = child.stdin.take()?;
-    let input: String = rels.iter().map(|rel| format!("{base}:{rel}\n")).collect();
-    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()).is_ok());
-    let mut out = Vec::new();
-    child.stdout.take()?.read_to_end(&mut out).ok()?;
-    let written = writer.join().ok()?;
-    if !child.wait().ok()?.success() || !written {
-        return None;
+fn blob_at(repo: &GitRepo, base: &str, rel: &str) -> Option<String> {
+    match repo.read_blob(&format!("{base}:{rel}")) {
+        FileRead::Present(text) => Some(text),
+        FileRead::Absent | FileRead::Unreadable(_) => None,
     }
-    let mut at = 0;
-    let mut found = Vec::with_capacity(rels.len());
-    for _ in rels {
-        let line_end = at + out[at..].iter().position(|byte| *byte == b'\n')?;
-        let header = std::str::from_utf8(&out[at..line_end]).ok()?;
-        at = line_end + 1;
-        if header.ends_with(" missing") || header.ends_with(" ambiguous") {
-            found.push(None);
-            continue;
-        }
-        let mut fields = header.split(' ');
-        let (_oid, kind, size) = (fields.next()?, fields.next()?, fields.next()?.parse::<usize>().ok()?);
-        let body = out.get(at..at + size)?;
-        found.push((kind == "blob").then(|| String::from_utf8_lossy(body).into_owned()));
-        at += size + 1;
-    }
-    (at == out.len()).then_some(found)
 }
 
 /// The DOEFF126 hits of one one-file run of `source` as the file `rel` (the defks it needs are read from the working tree), or the reason the run cannot be trusted.
@@ -290,8 +263,9 @@ fn fresh_defks(root: &Path, files: &[(String, Option<String>)]) -> BTreeSet<Stri
 
 /// `gate`: the outcome of judging the changed files against the base's hits (what it read and the new hits, or why it cannot judge).
 pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs, base: &str, counts_path: &Path, paths: &[String]) -> Outcome {
-    // The changed files share what they read (the registry, the lists, the modules they import): read each once for the whole gate.
-    project::batch_memo::begin();
+    // The changed files share what they read (the registry, the lists, the modules they import): read each once for the whole gate, and let go of it when the gate is done.
+    let memo = Arc::new(BatchMemo::default());
+    let _scope = BatchMemo::enter(&memo);
     if let Err(reason) = tree_rev(root) {
         return Outcome::Unjudgeable(reason);
     }
@@ -311,11 +285,10 @@ pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs,
         Ok(diff) => diff,
         Err(reason) => return Outcome::Unjudgeable(reason),
     };
-    let callers = BaseCallers { index: &counts.callers, changed: &changed };
+    let callers = BaseCallers { index: &counts.callers, changed: &changed, memo: &memo };
     let blobs: Vec<(String, Option<String>)> = crate::timing::timed("defk-calls.gate.blobs", || {
-        let rels: Vec<&str> = files.iter().map(|file| renamed.get(file).unwrap_or(file).as_str()).collect();
-        let found = blobs_at(root, &base, &rels).unwrap_or_else(|| rels.iter().map(|rel| blob_at(root, &base, rel)).collect());
-        files.iter().cloned().zip(found).collect()
+        let repo = GitRepo::new(root.to_path_buf());
+        files.iter().map(|file| (file.clone(), blob_at(&repo, &base, renamed.get(file).unwrap_or(file)))).collect()
     });
     let fresh = crate::timing::timed("defk-calls.gate.fresh", || fresh_defks(root, &blobs));
     let mut new_hits: Vec<Finding> = Vec::new();
@@ -355,8 +328,8 @@ pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs,
         fresh.len(),
         counts.defks,
         renamed.len(),
-        project::batch_memo::counts().0,
-        project::batch_memo::counts().1
+        memo.counts().0,
+        memo.counts().1
     );
     Outcome::Judged { reads, new: new_hits }
 }

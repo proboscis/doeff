@@ -21,7 +21,7 @@ use rustpython_ast::{Constant, Expr, Mod, Stmt};
 use rustpython_parser::{parse, Mode};
 
 use crate::path_dep_flag::PathDependencyDirs;
-use crate::project::batch_memo;
+use crate::project::batch_memo::{self, BatchMemo};
 use crate::utils::each_statement;
 
 /// The upper limit on the steps of tracing a re-export.
@@ -253,11 +253,28 @@ enum Facts {
     Unreadable,
 }
 
-/// Resolves a name of an effect and the like (full name `<module>.<name>`) to the canonical name of its definition. Resolved once per name and per file within one judgment.
-pub(crate) struct Origins<'a> {
+/// Where modules are looked up: the project root and the starting dirs, and — when a gate shares what its files read — the gate's memo with the part of every key that the root and the dirs decide.
+struct SearchRoots<'a> {
     project_root: PathBuf,
     /// The starting dirs for looking up an absolute module (nearest first).
-    roots: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+    /// The memo and the key prefix (the root and the dirs as they are); set by `Origins::with_memo` once the dirs are final.
+    shared: Option<(&'a BatchMemo, String)>,
+}
+
+impl SearchRoots<'_> {
+    /// `make()`, kept in the gate's memo under `kind` and `name` when there is one.
+    fn once<T: Clone + Send + Sync + 'static>(&self, kind: &str, name: &str, make: impl FnOnce() -> T) -> T {
+        match &self.shared {
+            Some((memo, prefix)) => memo.once(&format!("{kind}\0{prefix}\0{name}"), make),
+            None => make(),
+        }
+    }
+}
+
+/// Resolves a name of an effect and the like (full name `<module>.<name>`) to the canonical name of its definition. Resolved once per name and per file within one judgment.
+pub(crate) struct Origins<'a> {
+    search: SearchRoots<'a>,
     /// The index of the project's Hy files (path from root -> index) — used without re-reading.
     project_hy: &'a HashMap<String, HyFileIndex>,
     /// The modules of the project's Hy files (index name — `-` in a dir becomes `_`) -> path from root.
@@ -265,8 +282,6 @@ pub(crate) struct Origins<'a> {
     files: HashMap<PathBuf, Arc<Facts>>,
     /// (The dir of the file where the name was written, name) -> the resolved name.
     names: HashMap<(Option<PathBuf>, String), Option<String>>,
-    /// The part of the process-wide memo's key that the resolver itself decides (the project root and the starting dirs); reset when the dirs change.
-    memo_prefix: Option<String>,
 }
 
 impl<'a> Origins<'a> {
@@ -286,14 +301,22 @@ impl<'a> Origins<'a> {
         }
         let project_modules = project_hy.iter().map(|(rel, index)| (index.module.clone(), rel.clone())).collect();
         Self {
-            project_root: root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
-            roots,
+            search: SearchRoots { project_root: root.canonicalize().unwrap_or_else(|_| root.to_path_buf()), dirs: roots, shared: None },
             project_hy,
             project_modules,
             files: HashMap::new(),
             names: HashMap::new(),
-            memo_prefix: None,
         }
+    }
+
+    /// The resolver sharing its reads with the rest of a gate's files through `memo` — only when it looks nothing up in a file's own index (`project_hy` empty), because a name's answer then depends on the
+    /// starting dirs and the dir it was written in alone. Call it after the last `extend`: more dirs drop the sharing.
+    pub(crate) fn with_memo(mut self, memo: &'a BatchMemo) -> Self {
+        if self.project_hy.is_empty() {
+            let prefix = format!("{}\0{:?}", self.search.project_root.display(), self.search.dirs);
+            self.search.shared = Some((memo, prefix));
+        }
+        self
     }
 
     /// The canonical name of the definition of the full name `name` (the defining module + name). None when the module's file is not found, or the name's definition is not found and no traceable re-export exists.
@@ -304,32 +327,38 @@ impl<'a> Origins<'a> {
 
     /// The same as `origin` — also looks up the import starting dirs above the file where the name was written (path from the project root) (packages in nested dirs).
     pub(crate) fn origin_from(&mut self, name: &str, written_in: Option<&str>) -> Option<String> {
-        let from = written_in.map(|rel| self.project_root.join(rel));
-        let key = (from.as_ref().and_then(|f| f.parent().map(Path::to_path_buf)), name.to_string());
+        let from = written_in.map(|rel| self.search.project_root.join(rel));
+        let dir = from.as_ref().and_then(|f| f.parent().map(Path::to_path_buf));
+        let key = (dir.clone(), name.to_string());
         if let Some(hit) = self.names.get(&key) {
             return hit.clone();
         }
-        // The answer is decided by the name, the dir it was written in and the starting dirs, so a process that judges many files keeps it for all of them (`batch_memo`).
-        let (project_root, roots) = (&self.project_root, &self.roots);
-        let prefix = self.memo_prefix.get_or_insert_with(|| format!("origin\0{}\0{:?}", project_root.display(), roots));
-        let kept = format!("{prefix}\0{}\0{name}", key.0.as_ref().map_or_else(String::new, |dir| dir.display().to_string()));
-        let found = batch_memo::once(&kept, || name.rsplit_once('.').and_then(|(module, short)| self.walk(module, short, 0, from.as_deref())));
+        let shared = format!("{}\0{name}", dir.as_ref().map_or_else(String::new, |dir| dir.display().to_string()));
+        let memo_key = self.search.shared.as_ref().map(|(memo, prefix)| (*memo, format!("origin\0{prefix}\0{shared}")));
+        let found = match memo_key {
+            Some((memo, key)) => memo.once(&key, || self.resolve(name, from.as_deref())),
+            None => self.resolve(name, from.as_deref()),
+        };
         self.names.insert(key, found.clone());
         found
+    }
+
+    /// The canonical name of `name` (the walk of `origin_from`, without the answers kept).
+    fn resolve(&mut self, name: &str, from: Option<&Path>) -> Option<String> {
+        name.rsplit_once('.').and_then(|(module, short)| self.walk(module, short, 0, from))
     }
 
     /// The module's file — looked up in the order of the project's Hy module (index name), the starting dirs above the file where the name was written, and the starting dirs of the project and path dependencies.
     fn module_file(&self, module: &str, from: Option<&Path>) -> Option<PathBuf> {
         if let Some(rel) = self.project_modules.get(module) {
-            return Some(self.project_root.join(rel));
+            return Some(self.search.project_root.join(rel));
         }
-        // A gate judges many files in one process, and the same module is looked up from each of them (`batch_memo`).
-        let key = format!("module-file\0{}\0{:?}\0{}\0{module}", self.project_root.display(), self.roots, from.and_then(Path::parent).map_or_else(String::new, |dir| dir.display().to_string()));
-        batch_memo::once(&key, || {
+        let name = format!("{}\0{module}", from.and_then(Path::parent).map_or_else(String::new, |dir| dir.display().to_string()));
+        self.search.once("module-file", &name, || {
             let parts: Vec<String> = dotted_parts(module).collect();
-            let bound = from.filter(|f| f.starts_with(&self.project_root)).map(|_| self.project_root.as_path());
+            let bound = from.filter(|f| f.starts_with(&self.search.project_root)).map(|_| self.search.project_root.as_path());
             let near = from.map(|f| import_roots_within(f, bound)).unwrap_or_default();
-            near.iter().chain(&self.roots).find_map(|root| lookup(root, &parts, SOURCE_FILES))
+            near.iter().chain(&self.search.dirs).find_map(|root| lookup(root, &parts, SOURCE_FILES))
         })
     }
 
@@ -383,13 +412,13 @@ impl<'a> Origins<'a> {
         }
         let hy_file = file.extension().is_some_and(|ext| ext == "hy");
         let facts = if hy_file {
-            let rel = file.strip_prefix(&self.project_root).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"));
+            let rel = file.strip_prefix(&self.search.project_root).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"));
             match rel.and_then(|rel| self.project_hy.get(&rel)) {
                 Some(index) => Arc::new(Facts::Hy(Arc::new(index.clone()))),
-                None => kept_by_contents(file, || Facts::Hy(Arc::new(hy_index::index_file(file.parent().unwrap_or(file), file)))),
+                None => self.kept_by_contents(file, || Facts::Hy(Arc::new(hy_index::index_file(file.parent().unwrap_or(file), file)))),
             }
         } else {
-            kept_by_contents(file, || {
+            self.kept_by_contents(file, || {
                 std::fs::read_to_string(file)
                     .ok()
                     .and_then(|source| parse(&source, Mode::Module, &file.to_string_lossy()).ok())
@@ -399,12 +428,14 @@ impl<'a> Origins<'a> {
         self.files.insert(file.to_path_buf(), Arc::clone(&facts));
         facts
     }
-}
 
-/// The reading of the file `file` made by `read`, kept by the file's identity when the process judges many files (`batch_memo`), so a module every file's names lead to is parsed once.
-fn kept_by_contents(file: &Path, read: impl FnOnce() -> Facts) -> Arc<Facts> {
-    let Some(stamp) = batch_memo::is_on().then(|| batch_memo::stamp(file)).flatten() else { return Arc::new(read()) };
-    batch_memo::once(&format!("origin-facts\0{stamp}"), || Arc::new(read()))
+    /// The reading of `file` made by `read`, kept in the gate's memo by the file's identity when there is one, so a module every file's names lead to is parsed once.
+    fn kept_by_contents(&self, file: &Path, read: impl FnOnce() -> Facts) -> Arc<Facts> {
+        match batch_memo::stamp(file) {
+            Some(stamp) => self.search.once("origin-facts", &stamp, || Arc::new(read())),
+            None => Arc::new(read()),
+        }
+    }
 }
 
 /// Adds starting dirs after the derived ones (for the checks, for other locations the caller knows); a dir already there is not added twice.
@@ -412,9 +443,9 @@ impl Extend<PathBuf> for Origins<'_> {
     /// Appends each dir of `extra` to the end of the resolver's starting dirs, skipping one already among them.
     fn extend<I: IntoIterator<Item = PathBuf>>(&mut self, extra: I) {
         for dir in extra {
-            if !self.roots.contains(&dir) {
-                self.roots.push(dir);
-                self.memo_prefix = None;
+            if !self.search.dirs.contains(&dir) {
+                self.search.dirs.push(dir);
+                self.search.shared = None;
             }
         }
     }
@@ -439,9 +470,7 @@ fn absolute(module: &str, package: bool, hop: &Hop) -> Option<String> {
 /// The starting dirs the resolver derives from the project root's own files, in lookup order: each path dependency of `[tool.uv.sources]` (its `src` first)
 /// and the dirs of `.venv` (`uv_source_dirs`, `venv_dirs`).
 fn derived_dirs(root: &Path, named: &PathDependencyDirs) -> Vec<PathBuf> {
-    batch_memo::once(&format!("derived-dirs\0{}\0{named:?}", root.display()), || {
-        uv_source_dirs(root, named).into_iter().flat_map(|dir| [dir.join("src"), dir]).chain(venv_dirs(root)).collect()
-    })
+    uv_source_dirs(root, named).into_iter().flat_map(|dir| [dir.join("src"), dir]).chain(venv_dirs(root)).collect()
 }
 
 /// The starting dirs outside the project root that the resolver derives from root's files (absolute, existing, in lookup order). A run on a copy of the project placed

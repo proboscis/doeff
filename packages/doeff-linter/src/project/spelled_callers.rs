@@ -23,6 +23,7 @@ use std::thread::JoinHandle;
 use rayon::prelude::*;
 
 use super::bare_calls::{defk_names_in, defk_names_over, DefkNames};
+use super::batch_memo::BatchMemo;
 use super::blob_spell::{self, Seen};
 use super::facts_cache::Reach;
 use super::affected_tests::module_name;
@@ -40,6 +41,8 @@ pub struct BaseCallers<'a> {
     pub index: &'a SpellIndex,
     /// The Hy files (paths from the root) that differ between the base and the tip tree, including the ones the tip no longer has.
     pub changed: &'a BTreeSet<String>,
+    /// What the files of the gate share as they are judged one after the other.
+    pub memo: &'a BatchMemo,
 }
 
 /// Where the callers of a definition are looked up: by reading the repo's Hy files (the editor and the commit hook), or from the base's index and the changed files (the gate).
@@ -210,7 +213,11 @@ impl<'a> SpelledCallers<'a> {
         let known = hy_files::by_module(self.root);
         let modules: BTreeSet<String> = symbols.iter().filter_map(|symbol| symbol.rsplit_once('.')).map(|(module, _)| module.to_string()).collect();
         let files = named_modules::files_of(&known, &modules, None);
-        defk_names_over(self.root, self.enabled, Reach::Named, &files)
+        let memo = match &self.lookup {
+            Lookup::Base(base) => Some(base.memo),
+            Lookup::Repo(_) => None,
+        };
+        defk_names_over(self.root, self.enabled, Reach::Named, &files, memo)
     }
 }
 
@@ -446,7 +453,7 @@ mod tests {
     fn from_index(root: &Path, index: &SpellIndex, changed: &[&str], callees: &[String]) -> Vec<Vec<PassedProgram>> {
         let enabled = enabled();
         let changed: BTreeSet<String> = changed.iter().map(|rel| rel.to_string()).collect();
-        SpelledCallers::new(root, &enabled, CallerSource::Base(BaseCallers { index, changed: &changed })).passed_to_all(callees)
+        SpelledCallers::new(root, &enabled, CallerSource::Base(BaseCallers { index, changed: &changed, memo: &BatchMemo::default() })).passed_to_all(callees)
     }
 
     /// The callers named by the base's index give the facts, and in the order, that reading the repo gives — for the base tree itself, and for a tip whose change edits a caller, deletes one, and adds one.

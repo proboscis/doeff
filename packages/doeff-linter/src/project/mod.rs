@@ -261,6 +261,11 @@ fn run_pairing(
     callers: spelled_callers::CallerSource<'_>,
 ) -> (ProjectReport, Vec<BareCallHit>) {
     crate::timing::mark("run-with-start");
+    // The gate's files are judged one after the other and share what they read (`BatchMemo`); every other run reads for itself.
+    let memo: Option<&batch_memo::BatchMemo> = match &callers {
+        spelled_callers::CallerSource::Base(base) => Some(base.memo),
+        spelled_callers::CallerSource::Repo => None,
+    };
     let semantic_files: Vec<(LayerFile, Option<String>)>;
     let plain_files: Vec<(SourceFile, Option<String>)>;
     // hy-index files (with evidence of raw side effects) — DOEFF119, and DOEFF204, which asks only about classes DOEFF119 emits nothing for, read the same thing.
@@ -279,7 +284,11 @@ fn run_pairing(
     };
     crate::timing::mark("before-registry");
     let mut registry = crate::timing::timed("registry", || {
-        batch_memo::once(&format!("registry\0{}\0{:?}\0{:?}", root.display(), settings.registry.dirs, settings.registry.files), || Registry::load(root, &settings.registry.dirs, &settings.registry.files))
+        let load = || Registry::load(root, &settings.registry.dirs, &settings.registry.files);
+        match memo {
+            Some(memo) => memo.once(&format!("registry\0{}\0{:?}\0{:?}", root.display(), settings.registry.dirs, settings.registry.files), load),
+            None => load(),
+        }
     });
     if !settings.registry.config_files.is_empty() {
         let base = settings.config_dir.clone().unwrap_or_else(|| root.to_path_buf());
@@ -781,7 +790,7 @@ fn run_pairing(
                     }
                     let program_params = crate::timing::timed("program-params", || program_params_for(root, enabled, &defks));
                     let program_fields = crate::timing::timed("program-fields", || program_fields_for(root, enabled));
-                    let dependency_defks = dependency_defks(root, settings, hy, named);
+                    let dependency_defks = dependency_defks(root, settings, hy, named, None);
                     // The range walked (under the root plus the settings' include — also test dirs outside the root).
                     let files: Vec<SourceFile> = crate::timing::timed("walk-definition-files", || hy_files::walked(root, &settings.include)
                         .into_iter()
@@ -989,7 +998,7 @@ fn run_pairing(
                     // both the declaration and the caller must contain the spelling of the looked-up name). A class's frozen-ness is decided by whether a class of the same name exists anywhere in the repo, so it is built from the whole repo when looked up (`Deferred`).
                     let (named_files, named_py_files) = if enabled.contains(&ProjectRule::DefkCalledBare) {
                         let hy = crate::timing::timed("named-files", || named_files_by_source_root(root, &file.rel, source, hy_files::by_module));
-                        (hy, crate::timing::timed("named-py-files", || named_python_files(root, &file.rel, source)))
+                        (hy, crate::timing::timed("named-py-files", || named_python_files(root, &file.rel, source, memo)))
                     } else {
                         (Vec::new(), Vec::new())
                     };
@@ -998,15 +1007,15 @@ fn run_pairing(
                         found.extend(crate::timing::timed("single.smells", || judge_smells(&file, source, settings, definitions, enabled, &failure)));
                         found.extend(crate::timing::timed("single.stale-branches", || judge_stale_branches(&file, source, definitions, enabled, &failure)));
                     }
-                    let mut defks = crate::timing::timed("defk-names", || bare_calls::defk_names_over(root, enabled, facts_cache::Reach::Named, &named_files));
+                    let mut defks = crate::timing::timed("defk-names", || bare_calls::defk_names_over(root, enabled, facts_cache::Reach::Named, &named_files, memo));
                     if enabled.contains(&ProjectRule::DefkCalledBare) {
                         report.notes.extend(path_dependencies::missing_notes(root, named));
                     }
                     let program_fields = crate::timing::timed("program-fields", || {
                         let files: Vec<(String, PathBuf)> = named_files.iter().chain(&named_py_files).cloned().collect();
-                        program_fields_over(root, enabled, facts_cache::Reach::Named, &files)
+                        program_fields_over(root, enabled, facts_cache::Reach::Named, &files, memo)
                     });
-                    let dependency_defks = crate::timing::timed("dependency-defks-new", || dependency_defks(root, settings, &indexes, named));
+                    let dependency_defks = crate::timing::timed("dependency-defks-new", || dependency_defks(root, settings, &indexes, named, memo));
                     found.extend(crate::timing::timed("single.bare-calls", || judge_bare_calls(root, &file, source, definitions, enabled, &defks, &dependency_defks, &program_params, &program_fields)));
                     if enabled.contains(&ProjectRule::EffectsDisagreeWithInference) && !only_bare_calls {
                         found.extend(crate::timing::timed("single.effect-mismatches", || judge_effect_mismatches(&file, source, definitions, effect_world.as_ref())));
@@ -1163,11 +1172,15 @@ fn run_pairing(
     drafts.retain(|draft| !lent.contains(&draft.rule));
     crate::timing::mark("before-labels");
     let labels = crate::timing::timed("labels", || {
-        let (labels, errors) = batch_memo::once(&format!("labels\0{}", root.display()), || {
+        let load = || {
             let mut errors = Vec::new();
             let labels = judged_labels(root, settings, &mut errors);
             (labels, errors)
-        });
+        };
+        let (labels, errors) = match memo {
+            Some(memo) => memo.once(&format!("labels\0{}\0{:?}", root.display(), settings.semantic.as_ref().map(|semantic| (&semantic.false_positives, &semantic.true_positives))), load),
+            None => load(),
+        };
         report.errors.extend(errors);
         labels
     });
@@ -5667,7 +5680,7 @@ fn is_judged_file(rel: &str, source: &str, settings: &ProjectSettings) -> bool {
 /// Collects the set of defks for DOEFF126 from the repo's Hy files (only when the rule is enabled — otherwise empty). Reads only files that contain the spelling `(defk`, and
 /// makes the top-level defk names into names including the module. Unreadable files are skipped.
 fn defk_names_for(root: &Path, enabled: &BTreeSet<ProjectRule>) -> bare_calls::DefkNames {
-    bare_calls::defk_names_over(root, enabled, facts_cache::Reach::Whole, &hy_rel_files(root))
+    bare_calls::defk_names_over(root, enabled, facts_cache::Reach::Whole, &hy_rel_files(root), None)
 }
 
 /// The repo's Hy files (path from the root and absolute path — in walk order).
@@ -5684,13 +5697,17 @@ fn program_fields_for(root: &Path, enabled: &BTreeSet<ProjectRule>) -> bare_call
     }
     let mut files = hy_rel_files(root);
     files.extend(handler_arguments::walk(root, &["py"]));
-    program_fields_over(root, enabled, facts_cache::Reach::Whole, &files)
+    program_fields_over(root, enabled, facts_cache::Reach::Whole, &files, None)
 }
 
 /// The Python files of the modules a written file names (`named_modules::of_file` over a probe of .py files) — the single-file run reads the Python classes from only these.
-fn named_python_files(root: &Path, rel: &str, source: &str) -> Vec<(String, PathBuf)> {
+fn named_python_files(root: &Path, rel: &str, source: &str, memo: Option<&batch_memo::BatchMemo>) -> Vec<(String, PathBuf)> {
     named_files_by_source_root(root, rel, source, |dir| {
-        batch_memo::once(&format!("py-module-files\0{}", dir.display()), || Arc::new(hy_files::ModuleFiles::new(dir, &["py"], doeff_indexer::hy_index::SKIPPED_DIRS)))
+        let probe = || Arc::new(hy_files::ModuleFiles::new(dir, &["py"], doeff_indexer::hy_index::SKIPPED_DIRS));
+        match memo {
+            Some(memo) => memo.once(&format!("py-module-files\0{}", dir.display()), probe),
+            None => probe(),
+        }
     })
 }
 
@@ -5716,13 +5733,13 @@ fn named_files_by_source_root(
 }
 
 /// The body of `program_fields_for` — receives the files to collect and how to look up (the same as `defk_names_over`. A record's type is looked up by a name including the module).
-fn program_fields_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: facts_cache::Reach, files: &[(String, PathBuf)]) -> bare_calls::ProgramFields {
+fn program_fields_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: facts_cache::Reach, files: &[(String, PathBuf)], memo: Option<&batch_memo::BatchMemo>) -> bare_calls::ProgramFields {
     let mut all = bare_calls::ProgramFields::default();
     if !enabled.contains(&ProjectRule::DefkCalledBare) {
         return all;
     }
     let build = || {
-        facts_cache::per_file_in(reach, root, "program-fields", "", files, |rel, path| {
+        facts_cache::per_file_in_with(memo, reach, root, "program-fields", "", files, |rel, path| {
             let source = std::fs::read_to_string(path).ok()?;
             if rel.ends_with(".py") {
                 return Some(bare_calls::py_value_classes_in(&source, &affected_tests::module_name(root, rel))).filter(|f| !f.is_empty());
@@ -5734,10 +5751,10 @@ fn program_fields_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: fact
                 .filter(|f| !f.is_empty())
         })
     };
-    // A process that judges many files (`batch_memo`) builds the fields of one set of modules once, however many files name that set.
-    let found: Vec<bare_calls::ProgramFields> = match batch_memo::stamps(files).filter(|_| reach == facts_cache::Reach::Named) {
-        Some(stamps) => batch_memo::once(&format!("program-fields-over\0{}\0{stamps}", root.display()), build),
-        None => build(),
+    // A gate that judges many files builds the fields of one set of modules once, however many files name that set.
+    let found: Vec<bare_calls::ProgramFields> = match (memo, batch_memo::stamps(files).filter(|_| reach == facts_cache::Reach::Named)) {
+        (Some(memo), Some(stamps)) => memo.once(&format!("program-fields-over\0{}\0{stamps}", root.display()), build),
+        _ => build(),
     };
     for (rel, _) in files {
         all.insert_module(affected_tests::module_name(root, rel));
@@ -6024,13 +6041,17 @@ fn judge_bare_calls(
 }
 
 /// The resolver of outside defks for DOEFF126 — the same `origins::Origins` (and `architecture.import_roots`, the commit hook's `--import-root`) the effect rules use, with the path dependencies in `named` taken from their named dirs.
-fn dependency_defks<'a>(root: &Path, settings: &ProjectSettings, hy: &'a HashMap<String, HyFileIndex>, named: &PathDependencyDirs) -> bare_calls::DependencyDefks<'a> {
+fn dependency_defks<'a>(root: &Path, settings: &ProjectSettings, hy: &'a HashMap<String, HyFileIndex>, named: &PathDependencyDirs, memo: Option<&'a batch_memo::BatchMemo>) -> bare_calls::DependencyDefks<'a> {
     let roots = settings.architecture.as_ref().map(|architecture| architecture.import_roots.clone()).unwrap_or_default();
     let mut outside = crate::origins::dependency_roots(root, named);
     outside.extend(roots.iter().filter(|dir| !outside.contains(dir)).cloned().collect::<Vec<_>>());
     let mut origins = crate::origins::Origins::new(root, hy, named);
     origins.extend(roots);
-    bare_calls::DependencyDefks::new(origins, outside)
+    let origins = match memo {
+        Some(memo) => origins.with_memo(memo),
+        None => origins,
+    };
+    bare_calls::DependencyDefks::new(origins, outside, memo)
 }
 
 /// Material for the second form of DOEFF126 — among all calls in the repo, those that pass a defk or fnk as an argument (only when the rule is enabled).
