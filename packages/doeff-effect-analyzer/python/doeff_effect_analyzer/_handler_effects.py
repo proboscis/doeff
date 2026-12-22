@@ -1263,10 +1263,12 @@ def check_coverage(
 
 
 def _functions_read(program: ProgramEffects) -> frozenset[str]:
-    """The names of the functions read to answer ``program``: its target, the ``via`` of its
-    effects, carried Programs and installs, and the same inside the Programs those hold, the
-    programs of the handlers it installs and the clauses already read (``pass_through`` reads a
-    clause only when an effect reaches it, so a clause never reached is not read here either)."""
+    """The names of the functions read to answer ``program``, as a frozen set.
+
+    That is its target and the ``via`` of its effects, carried Programs and installs, followed
+    through every Program those hold, the programs of the handlers it installs and the clauses
+    already read (``pass_through`` reads a clause only when an effect reaches it, so a clause
+    never reached is not read here either)."""
     names: set[str] = set()
     seen: set[int] = set()
     pending: list[ProgramEffects | None] = [program]
