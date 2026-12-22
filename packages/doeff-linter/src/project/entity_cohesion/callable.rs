@@ -19,6 +19,7 @@ pub(crate) fn callable_fields(source: &str, shapes: &[RecordShape]) -> Vec<BTree
     shapes.iter().map(|shape| of_shape(&tokens, shape)).collect()
 }
 
+/// The names of the fields of one shape that hold a callable.
 fn of_shape(tokens: &[Token], shape: &RecordShape) -> BTreeSet<String> {
     let Some(name_at) = tokens.iter().position(|t| t.end == shape.end && t.start >= shape.start) else { return BTreeSet::new() };
     let params = struct_params(tokens, name_at);
@@ -29,6 +30,7 @@ fn of_shape(tokens: &[Token], shape: &RecordShape) -> BTreeSet<String> {
     shape.fields.iter().filter(|f| f.type_text.as_deref().is_some_and(|t| callable_type(t, &bounded))).map(|f| f.name.clone()).collect()
 }
 
+/// The word of the token at `i` (None when it is not an identifier).
 fn ident(tokens: &[Token], i: usize) -> Option<&str> {
     match tokens.get(i).map(|t| &t.kind) {
         Some(TokenKind::Ident(name)) => Some(name.as_str()),
@@ -36,6 +38,7 @@ fn ident(tokens: &[Token], i: usize) -> Option<&str> {
     }
 }
 
+/// Whether the token at `i` is the punctuation `c`.
 fn punct(tokens: &[Token], i: usize, c: char) -> bool {
     matches!(tokens.get(i).map(|t| &t.kind), Some(TokenKind::Punct(p)) if *p == c)
 }
@@ -129,9 +132,10 @@ fn fn_bounded_header(tokens: &[Token], name_at: usize) -> BTreeSet<String> {
     out
 }
 
-/// The struct parameters an `impl` at `at` of the struct `name` bounds by a `Fn` trait: the impl's arguments for the struct (`for Alone<N, D, T, P, W>`) are
-/// matched to the struct's parameters by position, and an argument that is a parameter of the impl bounded by `Fn` in its generics or `where` makes the
-/// struct's parameter at that place callable.
+/// The struct parameters an `impl` at `at` of the struct `name` bounds by a `Fn` trait.
+///
+/// The impl's arguments for the struct (`for Alone<N, D, T, P, W>`) are matched to the struct's parameters by position. An argument that is a parameter of
+/// the impl bounded by `Fn` in its generics or `where` makes the struct's parameter at that place callable.
 fn fn_bounded_by_impl(tokens: &[Token], at: usize, name: &str, params: &[Option<String>]) -> BTreeSet<String> {
     let mut bounded = BTreeSet::new();
     let mut j = at + 1;
