@@ -54,7 +54,7 @@ use std::sync::{Mutex, OnceLock};
 mod store;
 mod sweep;
 
-use super::batch_memo::Reads;
+use super::batch_memo::{MemoKey, Reads};
 use super::file_stamp::{self, stamp_of, Stamp};
 use store::{object_key, read_object, write_object, Format, LeakGuard, ObjectKey, OBJECTS_DIR};
 use sweep::{note_object_bytes, tend_roots};
@@ -487,9 +487,9 @@ where
         Reach::Whole => per_file_keyed(root, kind, key, files, compute),
         Reach::Named => {
             let build = || per_file_named_at(reads, place(root, kind, Format::Json).as_ref(), &format!("{}/{key}", identity(kind)), files, compute, no_bind, Format::Json);
-            match (reads, file_stamp::stamps(files)) {
-                (Reads::Shared(memo), Some(stamps)) => memo.once(&format!("named-facts\0{}\0{kind}\0{key}\0{stamps}", root.display()), build),
-                _ => build(),
+            match file_stamp::stamps(files) {
+                Some(stamps) => reads.once(|| MemoKey::NamedFacts { root: root.to_path_buf(), kind: kind.to_string(), key: key.to_string(), files: stamps }, build),
+                None => build(),
             }
         }
     }
@@ -543,9 +543,9 @@ where
 
 /// `make()`, kept by the file's identity when the reads are shared, so a module that many of the files a gate judges import is parsed once.
 fn remembered<R: Clone + Send + Sync + 'static>(reads: Reads<'_>, identity: &str, rel: &str, path: &Path, make: impl FnOnce() -> R) -> R {
-    match (reads, file_stamp::stamp(path)) {
-        (Reads::Shared(memo), Some(stamp)) => memo.once(&format!("fact\0{identity}\0{rel}\0{stamp}"), make),
-        _ => make(),
+    match file_stamp::stamp_of(path) {
+        Some(stamp) => reads.once(|| MemoKey::FileFact { identity: identity.to_string(), rel: rel.to_string(), file: path.to_path_buf(), stamp }, make),
+        None => make(),
     }
 }
 

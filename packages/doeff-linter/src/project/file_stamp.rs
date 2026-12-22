@@ -6,7 +6,7 @@ use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 
 /// The quick-check identity of one file (size, mtime ns).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Stamp {
     len: u64,
     mtime_ns: u128,
@@ -19,14 +19,9 @@ pub fn stamp_of(path: &Path) -> Option<Stamp> {
     Some(Stamp { len: meta.len(), mtime_ns })
 }
 
-/// The identity of the file at `path` as a memo key's text, with the path (None when it cannot be read).
-pub fn stamp(path: &Path) -> Option<String> {
-    stamp_of(path).map(|Stamp { len, mtime_ns }| format!("{}\0{len}\0{mtime_ns}", path.display()))
-}
-
 /// The identities of all of `files` together, as the key of something built from the files as a whole (None when one of them cannot be read).
-pub fn stamps(files: &[(String, PathBuf)]) -> Option<String> {
-    files.iter().map(|(rel, path)| stamp(path).map(|stamp| format!("{rel}\0{stamp}"))).collect::<Option<Vec<String>>>().map(|all| all.join("\u{1}"))
+pub fn stamps(files: &[(String, PathBuf)]) -> Option<Vec<(String, PathBuf, Stamp)>> {
+    files.iter().map(|(rel, path)| stamp_of(path).map(|stamp| (rel.clone(), path.clone(), stamp))).collect()
 }
 
 #[cfg(test)]
@@ -38,10 +33,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.hy");
         std::fs::write(&path, "(defk a [] 1)").unwrap();
-        let before = stamp(&path).unwrap();
+        let before = stamp_of(&path).unwrap();
         std::fs::write(&path, "(defk a [] 12)").unwrap();
-        assert_ne!(stamp(&path).unwrap(), before);
-        assert!(stamp(&dir.path().join("missing.hy")).is_none());
+        assert_ne!(stamp_of(&path).unwrap(), before);
+        assert!(stamp_of(&dir.path().join("missing.hy")).is_none());
         assert!(stamps(&[("a.hy".to_string(), path)]).is_some());
     }
 }

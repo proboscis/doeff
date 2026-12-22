@@ -2,7 +2,8 @@
 
 use std::path::PathBuf;
 
-use crate::project::batch_memo::Reads;
+use crate::project::batch_memo::{BatchMemo, MemoKey, Reads};
+use crate::project::file_stamp::Stamp;
 
 /// The project root with the starting dirs nearest first, whose lookups are shared as the reads say.
 pub(crate) struct SearchRoots<'a> {
@@ -11,10 +12,20 @@ pub(crate) struct SearchRoots<'a> {
     reads: Reads<'a>,
 }
 
+/// What one lookup of the resolver is about, besides the root and the dirs.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum SearchLookup {
+    /// The canonical name of `name` written in a file of the dir `from`.
+    Origin { from: Option<PathBuf>, name: String },
+    /// The file of `module` looked up from the file's dir `from`.
+    ModuleFile { from: Option<PathBuf>, module: String },
+    /// The reading of `file` as it was when read.
+    OriginFacts { file: PathBuf, stamp: Stamp },
+}
+
 /// One lookup of these roots: made once for the gate's files when the reads are shared.
 pub(crate) struct Keyed<'a> {
-    reads: Reads<'a>,
-    key: String,
+    shared: Option<(&'a BatchMemo, MemoKey)>,
 }
 
 impl<'a> SearchRoots<'a> {
@@ -30,19 +41,22 @@ impl<'a> SearchRoots<'a> {
         }
     }
 
-    /// The lookup of `kind` for `name`, keyed by the root and the dirs as they are now. It borrows nothing from these roots.
-    pub(crate) fn keyed(&self, kind: &str, name: &str) -> Keyed<'a> {
-        let key = match self.reads {
-            Reads::Alone => String::new(),
-            Reads::Shared(_) => format!("{kind}\0{}\0{:?}\0{name}", self.project_root.display(), self.dirs),
+    /// The lookup `lookup` makes, keyed by the root and the dirs as they are now (built only when the reads are shared). It borrows nothing from these roots.
+    pub(crate) fn keyed(&self, lookup: impl FnOnce() -> SearchLookup) -> Keyed<'a> {
+        let shared = match self.reads {
+            Reads::Alone => None,
+            Reads::Shared(memo) => Some((memo, MemoKey::Search { project_root: self.project_root.clone(), dirs: self.dirs.clone(), lookup: lookup() })),
         };
-        Keyed { reads: self.reads, key }
+        Keyed { shared }
     }
 }
 
 impl Keyed<'_> {
     /// The value `make()` makes, kept for the gate's other files when the reads are shared.
     pub(crate) fn once<T: Clone + Send + Sync + 'static>(&self, make: impl FnOnce() -> T) -> T {
-        self.reads.once(&self.key, make)
+        match &self.shared {
+            Some((memo, key)) => memo.once(key.clone(), make),
+            None => make(),
+        }
     }
 }

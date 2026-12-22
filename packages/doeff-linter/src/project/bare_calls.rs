@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use doeff_indexer::hy_index::reader::{Delim, Form, Node, Prefix, Reader, StrKind};
 
 use super::facts::ByteSpan;
-use super::batch_memo::Reads;
+use super::batch_memo::{MemoKey, Reads};
 use super::file_stamp;
 use super::facts_cache;
 use super::names::hy_mangle;
@@ -276,8 +276,6 @@ pub struct DependencyDefks<'a> {
     /// The import starting dirs outside the project (`origins::dependency_roots` and the commit hook's `--import-root`) — where a defining Hy file is looked up.
     outside_roots: Vec<PathBuf>,
         reads: Reads<'a>,
-    /// `outside_roots` as text, the part of every shared key that says which dirs a file is looked up in.
-    roots_key: String,
     /// Defining file outside the project -> its top-level defks (named by the defining module).
     files: std::sync::Mutex<BTreeMap<PathBuf, std::sync::Arc<DefkNames>>>,
 }
@@ -285,8 +283,7 @@ pub struct DependencyDefks<'a> {
 impl<'a> DependencyDefks<'a> {
     /// An empty lookup that resolves call heads with `origins` and finds defining Hy files under `outside_roots`. With shared `reads` each file is looked up and read once for all the files a gate judges.
     pub fn new(origins: crate::origins::Origins<'a>, outside_roots: Vec<PathBuf>, reads: Reads<'a>) -> Self {
-        let roots_key = format!("{outside_roots:?}");
-        DependencyDefks { origins: std::sync::Mutex::new(origins), outside_roots, reads, roots_key, files: std::sync::Mutex::new(BTreeMap::new()) }
+        DependencyDefks { origins: std::sync::Mutex::new(origins), outside_roots, reads, files: std::sync::Mutex::new(BTreeMap::new()) }
     }
 
     /// `defks` plus the outside defks named by the call heads of `source` (written in the file `rel`), under the spelling's module-qualified name — the name `bare_calls_with`
@@ -318,7 +315,7 @@ impl<'a> DependencyDefks<'a> {
             let parts: Vec<String> = crate::origins::dotted_parts(&module).collect();
             self.outside_roots.iter().find_map(|root| crate::origins::lookup(root, &parts, &hy_files))
         };
-        let file = self.reads.once(&format!("outside-file\0{}\0{module}", self.roots_key), find)?;
+        let file = self.reads.once(|| MemoKey::OutsideFile { roots: self.outside_roots.clone(), module: module.clone() }, find)?;
         let names = {
             let mut files = self.files.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             std::sync::Arc::clone(files.entry(file.clone()).or_insert_with(|| {
@@ -326,9 +323,9 @@ impl<'a> DependencyDefks<'a> {
                     let source = std::fs::read_to_string(&file).unwrap_or_default();
                     std::sync::Arc::new(if source.contains("(defk") { defk_names_in(&source, &module) } else { DefkNames::default() })
                 };
-                match (self.reads, file_stamp::stamp(&file)) {
-                    (Reads::Shared(memo), Some(stamp)) => memo.once(&format!("outside-defks\0{stamp}\0{module}"), read),
-                    _ => read(),
+                match file_stamp::stamp_of(&file) {
+                    Some(stamp) => self.reads.once(|| MemoKey::OutsideDefks { file: file.clone(), stamp, module: module.clone() }, read),
+                    None => read(),
                 }
             }))
         };

@@ -23,7 +23,7 @@ use rustpython_parser::{parse, Mode};
 use crate::path_dep_flag::PathDependencyDirs;
 use crate::project::batch_memo::Reads;
 use crate::project::file_stamp;
-use crate::search_roots::SearchRoots;
+use crate::search_roots::{SearchLookup, SearchRoots};
 use crate::utils::each_statement;
 
 /// The upper limit on the steps of tracing a re-export.
@@ -307,7 +307,7 @@ impl<'a> Origins<'a> {
         if let Some(hit) = self.names.get(&key) {
             return hit.clone();
         }
-        let shared = self.search.keyed("origin", &format!("{}\0{name}", dir.as_ref().map_or_else(String::new, |dir| dir.display().to_string())));
+        let shared = self.search.keyed(|| SearchLookup::Origin { from: dir.clone(), name: name.to_string() });
         let found = shared.once(|| self.resolve(name, from.as_deref()));
         self.names.insert(key, found.clone());
         found
@@ -323,7 +323,7 @@ impl<'a> Origins<'a> {
         if let Some(rel) = self.project_modules.get(module) {
             return Some(self.search.project_root.join(rel));
         }
-        let shared = self.search.keyed("module-file", &format!("{}\0{module}", from.and_then(Path::parent).map_or_else(String::new, |dir| dir.display().to_string())));
+        let shared = self.search.keyed(|| SearchLookup::ModuleFile { from: from.and_then(Path::parent).map(Path::to_path_buf), module: module.to_string() });
         shared.once(|| {
             let parts: Vec<String> = dotted_parts(module).collect();
             let bound = from.filter(|f| f.starts_with(&self.search.project_root)).map(|_| self.search.project_root.as_path());
@@ -401,8 +401,8 @@ impl<'a> Origins<'a> {
 
     /// The reading of `file` made by `read`, kept in the gate's memo by the file's identity when there is one, so a module every file's names lead to is parsed once.
     fn kept_by_contents(&self, file: &Path, read: impl FnOnce() -> Facts) -> Arc<Facts> {
-        match file_stamp::stamp(file) {
-            Some(stamp) => self.search.keyed("origin-facts", &stamp).once(|| Arc::new(read())),
+        match file_stamp::stamp_of(file) {
+            Some(stamp) => self.search.keyed(|| SearchLookup::OriginFacts { file: file.to_path_buf(), stamp }).once(|| Arc::new(read())),
             None => Arc::new(read()),
         }
     }

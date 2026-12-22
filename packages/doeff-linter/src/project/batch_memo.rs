@@ -7,14 +7,39 @@
 //! The memo takes the tree to stay as it is while it lives, which holds for a gate since it only reads. A fact of one file is keyed by the file's identity (`file_stamp`), so a file written meanwhile is read again.
 //! What the memo keeps by a name (the registry, the judgment lists, the dirs a module is looked up in) is a read of the tree as the gate found it.
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
-/// What the memo holds: the values kept by key, with the number of values made and of answers taken from them.
+use super::file_stamp::Stamp;
+use crate::search_roots::SearchLookup;
+
+/// What a read of a gate is about: one variant for each kind of read the gate shares, holding what decides its answer.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum MemoKey {
+    /// The registry loaded from the settings' dirs and files.
+    Registry { root: PathBuf, dirs: Vec<String>, files: Vec<String> },
+    /// The judgment lists of the semantic rules (None when the settings have no semantic section).
+    Labels { root: PathBuf, lists: Option<(Vec<String>, Vec<String>)> },
+    /// The Python files under a source root.
+    PyModuleFiles(PathBuf),
+    /// The Hy file that defines a module, looked up in the dirs outside the project.
+    OutsideFile { roots: Vec<PathBuf>, module: String },
+    /// The defks of an outside file as it was when read.
+    OutsideDefks { file: PathBuf, stamp: Stamp, module: String },
+    /// A lookup of the module resolver, which the project root and its starting dirs decide.
+    Search { project_root: PathBuf, dirs: Vec<PathBuf>, lookup: SearchLookup },
+    /// The facts of a set of named files as they were when read.
+    NamedFacts { root: PathBuf, kind: String, key: String, files: Vec<(String, PathBuf, Stamp)> },
+    /// The fact of one file as it was when read.
+    FileFact { identity: String, rel: String, file: PathBuf, stamp: Stamp },
+}
+
+/// What the memo holds: the values kept by key and by their type, with the number of values made and of answers taken from them.
 #[derive(Default)]
 struct Held {
-    values: HashMap<String, Box<dyn Any + Send + Sync>>,
+    values: HashMap<MemoKey, HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
     made: usize,
     kept: usize,
 }
@@ -26,26 +51,26 @@ pub struct BatchMemo {
 }
 
 impl BatchMemo {
-    /// The value kept under `key`, counted as an answer taken from what was kept (None when nothing of that type is kept under it).
-    fn recall<T: Clone + 'static>(&self, key: &str) -> Option<T> {
+    /// The value of type `T` kept under `key`, counted as an answer taken from what was kept (None when there is none).
+    fn recall<T: Clone + 'static>(&self, key: &MemoKey) -> Option<T> {
         let mut held = self.held.lock().ok()?;
-        let found = held.values.get(key).and_then(|value| value.downcast_ref::<T>().cloned());
+        let found = held.values.get(key).and_then(|by_type| by_type.get(&TypeId::of::<T>())).and_then(|value| value.downcast_ref::<T>().cloned());
         held.kept += usize::from(found.is_some());
         found
     }
 
     /// Keeps `value` under `key` with one more value counted as made.
-    fn remember<T: Clone + Send + Sync + 'static>(&self, key: &str, value: T) -> T {
+    fn remember<T: Clone + Send + Sync + 'static>(&self, key: MemoKey, value: T) -> T {
         if let Ok(mut held) = self.held.lock() {
             held.made += 1;
-            held.values.insert(key.to_string(), Box::new(value.clone()));
+            held.values.entry(key).or_default().insert(TypeId::of::<T>(), Box::new(value.clone()));
         }
         value
     }
 
-    /// The value kept under `key`, else `make()` kept and returned (the lock is not held while `make` runs, so two threads that both miss both make it — the value is the same).
-    pub fn once<T: Clone + Send + Sync + 'static>(&self, key: &str, make: impl FnOnce() -> T) -> T {
-        match self.recall(key) {
+    /// The value of type `T` kept under `key`, else `make()` kept and returned (the lock is not held while `make` runs, so two threads that both miss both make it — the value is the same).
+    pub fn once<T: Clone + Send + Sync + 'static>(&self, key: MemoKey, make: impl FnOnce() -> T) -> T {
+        match self.recall(&key) {
             Some(value) => value,
             None => self.remember(key, make()),
         }
@@ -70,11 +95,11 @@ pub enum Reads<'a> {
 }
 
 impl Reads<'_> {
-    /// The value `make()` makes — kept for the other files of the gate when the reads are shared.
-    pub fn once<T: Clone + Send + Sync + 'static>(&self, key: &str, make: impl FnOnce() -> T) -> T {
+    /// The value `make()` makes — kept for the other files of the gate when the reads are shared (the key is made only then).
+    pub fn once<T: Clone + Send + Sync + 'static>(&self, key: impl FnOnce() -> MemoKey, make: impl FnOnce() -> T) -> T {
         match self {
             Reads::Alone => make(),
-            Reads::Shared(memo) => memo.once(key, make),
+            Reads::Shared(memo) => memo.once(key(), make),
         }
     }
 }
@@ -83,19 +108,31 @@ impl Reads<'_> {
 mod tests {
     use super::*;
 
+    fn key() -> MemoKey {
+        MemoKey::PyModuleFiles(PathBuf::from("a"))
+    }
+
     #[test]
     fn a_value_is_made_once_per_memo_and_alone_it_is_made_each_time() {
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let make = || calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let memo = BatchMemo::default();
-        let first = Reads::Shared(&memo).once("key", make);
-        let second = Reads::Shared(&memo).once("key", make);
+        let first = Reads::Shared(&memo).once(key, make);
+        let second = Reads::Shared(&memo).once(key, make);
         assert_eq!(first, second);
         assert_eq!((calls.load(std::sync::atomic::Ordering::Relaxed), memo.made(), memo.kept()), (1, 1, 1));
         // Another memo keeps nothing of the first, and `Alone` keeps nothing.
-        Reads::Shared(&BatchMemo::default()).once("key", make);
-        Reads::Alone.once("key", make);
-        Reads::Alone.once("key", make);
+        Reads::Shared(&BatchMemo::default()).once(key, make);
+        Reads::Alone.once(key, make);
+        Reads::Alone.once(key, make);
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn two_types_made_under_one_key_are_kept_apart() {
+        let memo = BatchMemo::default();
+        assert_eq!(memo.once(key(), || 7_usize), 7);
+        assert_eq!(memo.once(key(), || "seven".to_string()), "seven");
+        assert_eq!((memo.once(key(), || 0_usize), memo.made(), memo.kept()), (7, 2, 1));
     }
 }

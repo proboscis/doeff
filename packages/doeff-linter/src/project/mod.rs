@@ -283,7 +283,7 @@ fn run_pairing(
     crate::timing::mark("before-registry");
     let mut registry = crate::timing::timed("registry", || {
         let load = || Registry::load(root, &settings.registry.dirs, &settings.registry.files);
-        reads.once(&format!("registry\0{}\0{:?}\0{:?}", root.display(), settings.registry.dirs, settings.registry.files), load)
+        reads.once(|| batch_memo::MemoKey::Registry { root: root.to_path_buf(), dirs: settings.registry.dirs.clone(), files: settings.registry.files.clone() }, load)
     });
     if !settings.registry.config_files.is_empty() {
         let base = settings.config_dir.clone().unwrap_or_else(|| root.to_path_buf());
@@ -1172,7 +1172,7 @@ fn run_pairing(
             let labels = judged_labels(root, settings, &mut errors);
             (labels, errors)
         };
-        let (labels, errors) = reads.once(&format!("labels\0{}\0{:?}", root.display(), settings.semantic.as_ref().map(|semantic| (&semantic.false_positives, &semantic.true_positives))), load);
+        let (labels, errors) = reads.once(|| batch_memo::MemoKey::Labels { root: root.to_path_buf(), lists: settings.semantic.as_ref().map(|semantic| (semantic.false_positives.clone(), semantic.true_positives.clone())) }, load);
         report.errors.extend(errors);
         labels
     });
@@ -5696,7 +5696,7 @@ fn program_fields_for(root: &Path, enabled: &BTreeSet<ProjectRule>) -> bare_call
 fn named_python_files(root: &Path, rel: &str, source: &str, reads: batch_memo::Reads<'_>) -> Vec<(String, PathBuf)> {
     named_files_by_source_root(root, rel, source, |dir| {
         let probe = || Arc::new(hy_files::ModuleFiles::new(dir, &["py"], doeff_indexer::hy_index::SKIPPED_DIRS));
-        reads.once(&format!("py-module-files\0{}", dir.display()), probe)
+        reads.once(|| batch_memo::MemoKey::PyModuleFiles(dir.to_path_buf()), probe)
     })
 }
 
