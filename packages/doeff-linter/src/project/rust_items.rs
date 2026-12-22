@@ -99,7 +99,7 @@ fn push_fn(sig: &syn::Signature, block: &syn::Block, impl_type: Option<String>, 
 }
 
 /// The name of the type an `impl` block is for: the last segment of its path, seen through `&`, `&mut` and parentheses.
-fn impl_type_name(ty: &syn::Type) -> Option<String> {
+pub(crate) fn impl_type_name(ty: &syn::Type) -> Option<String> {
     match ty {
         syn::Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
         syn::Type::Reference(r) => impl_type_name(&r.elem),

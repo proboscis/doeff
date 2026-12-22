@@ -142,19 +142,17 @@ fn methods_of<'a>(shape: &RecordShape, field_names: &BTreeSet<&'a str>, function
         .collect()
 }
 
-/// The records and structs of a .hy or .rs file with the functions of each and (Rust) the fields that hold a callable, as the EntityCohesionIR's type
-/// granularity reads them (one reading with DOEFF217).
+/// The records and structs of a .hy or .rs file with the functions of each, as the EntityCohesionIR's type granularity reads them (one reading with DOEFF217).
 pub(crate) fn type_shapes(rel: &str, source: &str) -> Result<Vec<TypeShape>, String> {
     let shapes = shapes_of(rel, source)?;
     let (functions, scopes) = read_module(rel, source, &shapes)?;
     let lines = |at: usize| source[..at.min(source.len())].matches('\n').count() + 1;
-    let callable = if rel.ends_with(".rs") { callable_fields(source, &shapes) } else { vec![BTreeSet::new(); shapes.len()] };
+    let callable = if rel.ends_with(".rs") { callable_fields(source)? } else { Default::default() };
     Ok(shapes
         .iter()
         .zip(&scopes)
-        .zip(callable)
-        .filter(|((s, _), _)| s.kind != ShapeKind::Enum)
-        .map(|((shape, scope), callable)| {
+        .filter(|(s, _)| s.kind != ShapeKind::Enum)
+        .map(|(shape, scope)| {
             let own = in_scope(&functions, *scope);
             let fields: Vec<String> = shape.fields.iter().map(|f| normal(&f.name)).collect();
             let field_names: BTreeSet<&str> = fields.iter().map(String::as_str).collect();
@@ -162,7 +160,7 @@ pub(crate) fn type_shapes(rel: &str, source: &str) -> Result<Vec<TypeShape>, Str
                 .into_iter()
                 .map(|m| Method { name: m.name.to_string(), fields: m.fields.iter().map(|f| f.to_string()).collect(), calls: m.calls.clone() })
                 .collect();
-            let callable = callable.iter().map(|f| normal(f)).collect();
+            let callable = callable.get(&shape.name).into_iter().flatten().map(|f| normal(f)).collect();
             TypeShape { name: shape.name.clone(), line: lines(shape.start), fields: fields.clone(), methods, callable }
         })
         .collect())
