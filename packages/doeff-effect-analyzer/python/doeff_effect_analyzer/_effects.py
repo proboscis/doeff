@@ -1,8 +1,8 @@
 """The analysis as effects, and the handler that answers them (ADR-DOE-API-001 R24).
 
 A Program asks what a Program, a handler or an env does with the effects ``AnalyzeProgram`` /
-``AnalyzeHandler`` / ``AnalyzeEnv`` / ``CheckCoverage``, and ``effect_analysis()`` makes the handler
-that answers them by reading the sources (nothing is run)::
+``AnalyzeHandler`` / ``AnalyzeEnv`` / ``CheckCoverage`` / ``CheckProgramCoverage``, and
+``effect_analysis()`` makes the handler that answers them by reading the sources (nothing is run)::
 
     report = yield AnalyzeProgram("pkg.jobs:job", bindings={"foundation": production_foundation})
     coverage = yield CheckCoverage(report, fold=FoldCarried(declared=True))
@@ -22,13 +22,9 @@ from typing import assert_never
 
 from doeff import EffectBase, K, Transfer, TransferThrow, handler
 from doeff.program import ProgramHandler
-from doeff_effect_analyzer._handler_effects import (
-    Coverage,
-    analyze_env,
-    analyze_handler,
-    check_coverage,
-)
+from doeff_effect_analyzer._handler_effects import Coverage, analyze_env, analyze_handler
 from doeff_effect_analyzer._port_builders import PortBuilder, table_digest, table_for
+from doeff_effect_analyzer._program_coverage import ProgramCoverage, check_program_coverage
 from doeff_effect_analyzer._program_effects import (
     Declaration,
     HandlerEffects,
@@ -151,6 +147,18 @@ class CheckCoverage(EffectBase[Coverage]):
         object.__setattr__(self, "supplied", supplied)
 
 
+@dataclass(frozen=True)
+class CheckProgramCoverage(EffectBase[ProgramCoverage]):
+    """The ``Coverage`` a ``CheckCoverage`` answers held with the names of the functions its analysis
+    read: ``yield CheckProgramCoverage(CheckCoverage(job))`` → ``ProgramCoverage``.
+
+    ``check`` = the ``CheckCoverage`` asked (its Program, env, fold and supplied declarations); the
+    result cache keeps one answer for both effects, so a census of the functions a closure check
+    covers reads the answer the check left."""
+
+    check: CheckCoverage
+
+
 def _coverage_target(
     program: ProgramEffects | AnalyzeProgram | Callable[..., object] | str,
     bindings: Mapping[str, object] | None,
@@ -182,12 +190,14 @@ _REFUSALS = (TypeError, ValueError, ImportError, AttributeError)
 
 def effect_analysis(*, result_cache: bool = False) -> ProgramHandler:
     """The handler that answers ``AnalyzeProgram`` / ``AnalyzeHandler`` / ``AnalyzeEnv`` /
-    ``CheckCoverage`` from the sources (nothing is run; Hy is macro-expanded first).  A target that
-    cannot be analyzed is thrown back where the effect was performed.
+    ``CheckCoverage`` / ``CheckProgramCoverage`` from the sources (nothing is run; Hy is
+    macro-expanded first).  A target that cannot be analyzed is thrown back where the effect was
+    performed.
 
-    ``result_cache=True`` keeps the answer of a ``CheckCoverage`` of a Program function read here
-    (no ``env``; the function and its binding values found again by their import names — the key
-    also names the fold and the supplied declarations) on disk, reused while every module file it
+    ``result_cache=True`` keeps the answer of a ``CheckCoverage`` / ``CheckProgramCoverage`` of a
+    Program function read here (one ``ProgramCoverage`` for both; no ``env``; the function and its
+    binding values found again by their import names — the key also names the fold and the
+    supplied declarations) on disk, reused while every module file it
     depends on has the same content (``DOEFF_EFFECT_ANALYZER_RESULT_CACHE=off`` turns it off).  When
     it is not, the analysis restores each function read whose module files are unchanged from the
     read summaries the analyses before it kept (``_read_summaries`` —
@@ -201,7 +211,8 @@ def effect_analysis(*, result_cache: bool = False) -> ProgramHandler:
     # clauses, this one included (a closure check of a Program that installs it reads it).
     @handler
     def answer_effect_analysis(
-        effect: AnalyzeProgram | AnalyzeHandler | AnalyzeEnv | CheckCoverage, k: K
+        effect: AnalyzeProgram | AnalyzeHandler | AnalyzeEnv | CheckCoverage | CheckProgramCoverage,
+        k: K,
     ):
         answer: object
         try:
@@ -213,7 +224,9 @@ def effect_analysis(*, result_cache: bool = False) -> ProgramHandler:
                 case AnalyzeEnv(builder=builder, bindings=bindings):
                     answer = tuple(analyze_env(builder, bindings=bindings))
                 case CheckCoverage():
-                    answer = _coverage(effect, result_cache=result_cache)
+                    answer = _program_coverage(effect, result_cache=result_cache).coverage
+                case CheckProgramCoverage(check=check):
+                    answer = _program_coverage(check, result_cache=result_cache)
                 case _:
                     assert_never(effect)
         except _REFUSALS as refused:
@@ -223,11 +236,14 @@ def effect_analysis(*, result_cache: bool = False) -> ProgramHandler:
     return answer_effect_analysis
 
 
-def _coverage(effect: CheckCoverage, *, result_cache: bool) -> Coverage:
-    """The coverage of the Program ``effect`` checks, by its kind (read before / read here)."""
+def _program_coverage(effect: CheckCoverage, *, result_cache: bool) -> ProgramCoverage:
+    """The ``ProgramCoverage`` of the Program ``effect`` checks, by its kind (read before / read
+    here)."""
     match effect.program:
         case ProgramEffects() as report:
-            return check_coverage(report, effect.env, include=effect.fold, supplied=effect.supplied)
+            return check_program_coverage(
+                report, effect.env, include=effect.fold, supplied=effect.supplied
+            )
         case AnalyzeProgram() as asked:
             return _coverage_read_here(asked, effect, result_cache=result_cache)
         case _:
@@ -236,17 +252,19 @@ def _coverage(effect: CheckCoverage, *, result_cache: bool) -> Coverage:
 
 def _coverage_read_here(
     asked: AnalyzeProgram, effect: CheckCoverage, *, result_cache: bool
-) -> Coverage:
-    """The coverage of the Program ``asked`` names, read here with its port-builders table (the one
-    found for it when left out) — from the result cache when asked for (``asked``'s target and
-    bindings named by their import names)."""
+) -> ProgramCoverage:
+    """The ``ProgramCoverage`` of the Program ``asked`` names, read here with its port-builders
+    table (the one found for it when left out) — from the result cache when asked for (``asked``'s
+    target and bindings named by their import names)."""
     target = resolve_target(asked.target) if isinstance(asked.target, str) else asked.target
     table = _table_of(target) if asked.port_builders is None else asked.port_builders
 
-    def compute() -> Coverage:
+    def compute() -> ProgramCoverage:
         """Read the Program and run its effects through the env."""
         report = analyze_program(asked.target, bindings=asked.bindings, port_builders=table)
-        return check_coverage(report, effect.env, include=effect.fold, supplied=effect.supplied)
+        return check_program_coverage(
+            report, effect.env, include=effect.fold, supplied=effect.supplied
+        )
 
     if not result_cache or effect.env:
         return compute()

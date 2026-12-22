@@ -23,8 +23,10 @@ from doeff_effect_analyzer import (
     AnalyzeHandler,
     AnalyzeProgram,
     CheckCoverage,
+    CheckProgramCoverage,
     Coverage,
     FoldCarried,
+    ProgramCoverage,
     ProgramEffects,
     effect_analysis,
 )
@@ -42,11 +44,13 @@ ROOT_NAMES = {
     "AnalyzeProgram",
     "Basis",
     "CheckCoverage",
+    "CheckProgramCoverage",
     "Coverage",
     "ExactDeclaration",
     "FoldCarried",
     "Gap",
     "HandlerEffects",
+    "ProgramCoverage",
     "ProgramEffects",
     "PortBuilder",
     "SuppliedDeclaration",
@@ -183,7 +187,9 @@ def test_bindings_for_a_program_read_before_are_refused(
 def test_the_analyzer_reads_its_own_handler() -> None:
     read = answered(AnalyzeHandler(effect_analysis))
     assert read.known, read.unresolved
-    assert read.handled == frozenset({AnalyzeProgram, AnalyzeHandler, AnalyzeEnv, CheckCoverage})
+    assert read.handled == frozenset(
+        {AnalyzeProgram, AnalyzeHandler, AnalyzeEnv, CheckCoverage, CheckProgramCoverage}
+    )
 
 
 @pytest.fixture
@@ -219,6 +225,27 @@ def test_a_kept_coverage_answer_is_read_again_while_the_program_is_the_same(
     answered(CheckCoverage(functools.partial(jobs.job)), result_cache=True)
     answered(CheckCoverage(functools.partial(jobs.job)), result_cache=True)
     assert reads.call_count == 4  # a partial has no name to key it on
+
+
+def test_a_program_coverage_is_the_coverage_answer_with_the_functions_read(
+    cache_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    make_package: Callable[[Mapping[str, str]], str],
+) -> None:
+    pkg = make_package({"jobs.py": JOB})
+    reads = counting_reads(monkeypatch)
+    jobs = importlib.import_module(f"{pkg}.jobs")
+    asked = CheckCoverage(jobs.job, fold=FoldCarried(declared=True))
+    coverage = answered(asked, result_cache=True)
+    program_coverage = answered(CheckProgramCoverage(asked), result_cache=True)
+    assert reads.call_count == 1  # both effects read the one answer the result cache keeps
+    assert isinstance(program_coverage, ProgramCoverage)
+    assert program_coverage.coverage == coverage
+    assert any(name.endswith("job") for name in program_coverage.read_functions)
+    assert any(name.endswith("child") for name in program_coverage.read_functions)
+    report = answered(AnalyzeProgram(jobs.job))
+    read_before = answered(CheckProgramCoverage(CheckCoverage(report, fold=asked.fold)))
+    assert read_before == program_coverage  # a Program read before answers the same
 
 
 def test_a_changed_program_is_analyzed_again(

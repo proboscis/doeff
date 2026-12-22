@@ -160,12 +160,6 @@ class Coverage:
     gaps: tuple[Gap, ...]
     unknown_handlers: tuple[str, ...]
     unresolved: tuple[Unresolved, ...] = ()
-    # The functions the analysis read on the way to this answer (``_functions_read`` — the Program,
-    # every function an effect, a carried Program or an install was reached through, the handlers'
-    # own programs and the clauses an effect reached). Empty when the answer was not for a
-    # ``ProgramEffects``. A census of which functions a closure check covers reads this, so it asks
-    # the same (cached) answer as the check does instead of following the calls again.
-    read_functions: frozenset[str] = frozenset()
 
     @property
     def complete(self) -> bool:
@@ -1255,40 +1249,5 @@ def check_coverage(
         key=lambda gap: (gap.effect.__name__, gap.origin),
     )
     return Coverage(
-        gaps=tuple(gaps),
-        unknown_handlers=out.unknown_handlers,
-        unresolved=out.unresolved,
-        read_functions=_functions_read(effects) if isinstance(effects, ProgramEffects) else frozenset(),
+        gaps=tuple(gaps), unknown_handlers=out.unknown_handlers, unresolved=out.unresolved
     )
-
-
-def _functions_read(program: ProgramEffects) -> frozenset[str]:
-    """The names of the functions read to answer ``program``, as a frozen set.
-
-    That is its target and the ``via`` of its effects, carried Programs and installs, followed
-    through every Program those hold, the programs of the handlers it installs and the clauses
-    already read (``pass_through`` reads a clause only when an effect reaches it, so a clause
-    never reached is not read here either)."""
-    names: set[str] = set()
-    seen: set[int] = set()
-    pending: list[ProgramEffects | None] = [program]
-    while pending:
-        current = pending.pop()
-        if current is None or id(current) in seen:
-            continue
-        seen.add(id(current))
-        names.add(str(current.target))
-        for use in current.effects:
-            names.update(use.via)
-        for carried in current.carried:
-            names.update(carried.via)
-            pending.append(carried.program)
-        for handled in current.handled:
-            names.update(handled.via)
-            pending.append(handled.program)
-            for handler in handled.handlers:
-                pending.append(handler.performs)
-                for clause in handler.clauses:
-                    emits = clause.__dict__.get("_emits")
-                    pending.append(emits if isinstance(emits, ProgramEffects) else None)
-    return frozenset(names)

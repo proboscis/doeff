@@ -3328,6 +3328,13 @@
   },
   {
    "package": "doeff-effect-analyzer",
+   "module": "doeff_effect_analyzer.program_coverage",
+   "name": "ProgramCoverage",
+   "group": "Allowed — effect answer type",
+   "basis": "ADR-DOE-API-001 R2"
+  },
+  {
+   "package": "doeff-effect-analyzer",
    "module": "doeff_effect_analyzer.program_effects",
    "name": "Basis",
    "group": "Allowed — effect answer type",

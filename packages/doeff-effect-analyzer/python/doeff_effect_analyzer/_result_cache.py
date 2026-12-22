@@ -116,7 +116,8 @@ T = TypeVar("T")
 #     standard module as the Python version; the following stops at them.
 # v6: a RECORD is digested without its rows outside the site directory (``../`` — console scripts,
 #     data; their shebang holds the venv's path), so the same wheels in another venv name the same entry.
-# v7: ``Coverage`` holds the functions its analysis read (``read_functions``); a v6 entry has none.
+# v7: the answer kept is a ``ProgramCoverage`` (the ``Coverage`` and the functions its analysis read —
+#     ``CheckCoverage`` and ``CheckProgramCoverage`` share it); a v6 entry is a ``Coverage``.
 # Entries of an older shape have another key and are never read (nothing deletes them).
 _FORMAT = "v7"
 
