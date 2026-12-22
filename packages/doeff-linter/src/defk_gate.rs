@@ -22,6 +22,7 @@ use std::path::Path;
 
 use doeff_complexity::git::{FileRead, GitRepo};
 use doeff_indexer::hy_index::HY_EXTENSIONS;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::commit_hook::{git, git_toplevel};
@@ -260,6 +261,43 @@ fn fresh_defks(root: &Path, files: &[(String, Option<String>)]) -> BTreeSet<Stri
     fresh
 }
 
+/// What judging one changed file gave: its new hits, and whether its base blob was judged and had a hit (for the gate's reads line).
+struct FileJudged {
+    new: Vec<Finding>,
+    base_judged: bool,
+    base_had_hits: bool,
+}
+
+/// Judges one changed file against its base blob (`blob`: None when the base has no such file), or the reason it cannot be judged.
+#[allow(clippy::too_many_arguments)]
+fn judged_file(
+    root: &Path,
+    settings: &ProjectSettings,
+    named: &PathDependencyDirs,
+    callers: BaseCallers<'_>,
+    reads: Reads<'_>,
+    file: &str,
+    blob: Option<&str>,
+    fresh: &BTreeSet<String>,
+) -> Result<FileJudged, String> {
+    let source = std::fs::read_to_string(root.join(file)).map_err(|error| format!("cannot read {file}: {error}"))?;
+    let tip = crate::timing::timed("defk-calls.gate.file", || hits_in(root, settings, named, callers, reads, file, &source)).map_err(|reason| format!("{file} cannot be judged: {reason}"))?;
+    // A file with no hit at the tip has nothing that can be new: its base blob is not judged (the usual case, and half of the gate's cost).
+    if tip.is_empty() {
+        return Ok(FileJudged { new: Vec::new(), base_judged: false, base_had_hits: false });
+    }
+    let had: Vec<BareCallee> = match blob {
+        None => Vec::new(),
+        Some(blob) => crate::timing::timed("defk-calls.gate.base", || hits_in(root, settings, named, callers, reads, file, blob))
+            .map_err(|reason| format!("the base of {file} cannot be judged: {reason}"))?
+            .into_iter()
+            .map(|hit| hit.callee)
+            .collect(),
+    };
+    let base_had_hits = !had.is_empty();
+    Ok(FileJudged { new: new_among(tip.into_iter().map(|hit| (hit.finding, hit.callee)).collect(), &had, fresh), base_judged: blob.is_some(), base_had_hits })
+}
+
 /// `gate`: the outcome of judging the changed files against the base's hits (what it read and the new hits, or why it cannot judge).
 pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs, base: &str, counts_path: &Path, paths: &[String]) -> Outcome {
     // The changed files share what they read (the registry, the lists, the modules they import): each is read once for the whole gate, and let go when the gate is done.
@@ -293,32 +331,26 @@ pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs,
         Err(reason) => return Outcome::Unjudgeable(reason),
     };
     let fresh = crate::timing::timed("defk-calls.gate.fresh", || fresh_defks(root, &blobs));
+    let judge = |(file, blob): &(String, Option<String>)| judged_file(root, settings, named, callers, reads, file, blob.as_deref(), &fresh);
+    // The first file is judged alone so the reads most files share (the registry, the lists, the modules a package's files all import) are made once and kept; the rest are judged
+    // on every core. A gate of many files is otherwise one serial process that keeps running alone after the land gate's other linters are done (L27790: 75 files, the gate's wall
+    // ran past 5 seconds with its CPU less than half the wall). The memo is shared: two threads that miss the same read both make it, the value is the same.
+    let judged: Vec<Result<FileJudged, String>> = match blobs.split_first() {
+        None => Vec::new(),
+        Some((first, rest)) => std::iter::once(judge(first)).chain(rest.par_iter().map(judge).collect::<Vec<_>>()).collect(),
+    };
     let mut new_hits: Vec<Finding> = Vec::new();
     let mut base_hit_files = 0;
     let mut base_judged = 0;
-    for (file, blob) in &blobs {
-        let source = match std::fs::read_to_string(root.join(file)) {
-            Ok(source) => source,
-            Err(error) => return Outcome::Unjudgeable(format!("cannot read {file}: {error}")),
+    for one in judged {
+        // The files are judged in their sorted order, so the first that cannot be judged is the one a serial gate would have stopped at.
+        let one = match one {
+            Ok(one) => one,
+            Err(reason) => return Outcome::Unjudgeable(reason),
         };
-        let tip = match crate::timing::timed("defk-calls.gate.file", || hits_in(root, settings, named, callers, reads, file, &source)) {
-            Ok(tip) => tip,
-            Err(reason) => return Outcome::Unjudgeable(format!("{file} cannot be judged: {reason}")),
-        };
-        // A file with no hit at the tip has nothing that can be new: its base blob is not judged (the usual case, and half of the gate's cost).
-        if tip.is_empty() {
-            continue;
-        }
-        base_judged += usize::from(blob.is_some());
-        let had: Vec<BareCallee> = match blob {
-            None => Vec::new(),
-            Some(blob) => match crate::timing::timed("defk-calls.gate.base", || hits_in(root, settings, named, callers, reads, file, blob)) {
-                Ok(hits) => hits.into_iter().map(|hit| hit.callee).collect(),
-                Err(reason) => return Outcome::Unjudgeable(format!("the base of {file} cannot be judged: {reason}")),
-            },
-        };
-        base_hit_files += usize::from(!had.is_empty());
-        new_hits.extend(new_among(tip.into_iter().map(|hit| (hit.finding, hit.callee)).collect(), &had, &fresh));
+        base_judged += usize::from(one.base_judged);
+        base_hit_files += usize::from(one.base_had_hits);
+        new_hits.extend(one.new);
     }
     let reads = format!(
         "gate reads — paths={} judged={} base_blobs={} base_judged={} base_hit_files={} fresh_defks={} base_defks={} renamed={} whole_walk=no shared_reads_made={} shared_reads_kept={}",

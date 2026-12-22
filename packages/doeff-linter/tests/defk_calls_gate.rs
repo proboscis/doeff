@@ -170,6 +170,21 @@ fn a_defk_a_new_file_defines_and_uses_bare_in_the_same_file_is_exit_1() {
 }
 
 #[test]
+fn the_hits_of_many_changed_files_judged_in_parallel_are_said_in_the_sorted_order_of_the_files() {
+    let repo = repo(&[("controllers/lib.hy", LIB)]);
+    assert_eq!(code(&repo.count()), 0);
+    let names: Vec<String> = (0..12).map(|index| format!("controllers/solo_{index:02}.hy")).collect();
+    for name in &names {
+        write(repo.root(), name, "(defk inner [x]\n  {:pre [(: x object)] :post [(: % str)]}\n  \"x\")\n(defk outer [x]\n  {:pre [(: x object)] :post [(: % str)]}\n  (inner x))\n");
+    }
+    let given: Vec<&str> = names.iter().rev().map(String::as_str).collect();
+    let rejected = repo.gate(&given);
+    assert_eq!(code(&rejected), 1, "{}", describe(&rejected));
+    let said: Vec<String> = stdout(&rejected).lines().filter(|line| line.contains("DOEFF126")).map(|line| line.split(':').next().unwrap_or_default().to_string()).collect();
+    assert_eq!(said, names, "{}", describe(&rejected));
+}
+
+#[test]
 fn a_defn_the_change_turns_into_a_defk_makes_the_bare_call_of_a_changed_caller_new() {
     // At the base `helper` is a plain function, so the caller's last line is fine; the change makes it a defk and touches the caller (a comment), so the same line is now a bare call.
     let plain = "(defn helper [x] \"x\")\n";
