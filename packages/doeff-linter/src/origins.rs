@@ -268,8 +268,9 @@ pub(crate) struct Origins<'a> {
 }
 
 impl<'a> Origins<'a> {
-    /// The resolver that looks up the project root `root`'s modules and the sources of path dependencies outside it (the ones in `named` from their named dirs).
-    pub(crate) fn new(root: &Path, project_hy: &'a HashMap<String, HyFileIndex>, named: &PathDependencyDirs) -> Self {
+    /// The resolver that looks up the project root `root`'s modules and the sources of path dependencies outside it (the ones in `named` from their named dirs). Its lookups are shared as `reads` says, but only when it looks
+    /// nothing up in a file's own index (`project_hy` empty), since a name's answer then depends on the starting dirs and the dir it was written in alone.
+    pub(crate) fn new(root: &Path, project_hy: &'a HashMap<String, HyFileIndex>, named: &PathDependencyDirs, reads: Reads<'a>) -> Self {
         let mut roots: Vec<PathBuf> = Vec::new();
         let mut push = |dir: PathBuf| {
             let dir = dir.canonicalize().unwrap_or(dir);
@@ -284,21 +285,12 @@ impl<'a> Origins<'a> {
         }
         let project_modules = project_hy.iter().map(|(rel, index)| (index.module.clone(), rel.clone())).collect();
         Self {
-            search: SearchRoots::new(root.canonicalize().unwrap_or_else(|_| root.to_path_buf()), roots),
+            search: SearchRoots::new(root.canonicalize().unwrap_or_else(|_| root.to_path_buf()), roots, if project_hy.is_empty() { reads } else { Reads::Alone }),
             project_hy,
             project_modules,
             files: HashMap::new(),
             names: HashMap::new(),
         }
-    }
-
-    /// The resolver sharing its lookups with the rest of a gate's files as `reads` says — only when it looks nothing up in a file's own index (`project_hy` empty), since a name's answer then depends on the
-    /// starting dirs and the dir it was written in alone. Call it after the last `extend`: more dirs end the sharing.
-    pub(crate) fn sharing(mut self, reads: Reads<'a>) -> Self {
-        if self.project_hy.is_empty() {
-            self.search = self.search.sharing(reads);
-        }
-        self
     }
 
     /// The canonical name of the definition of the full name `name` (the defining module + name). None when the module's file is not found, or the name's definition is not found and no traceable re-export exists.
@@ -549,7 +541,7 @@ mod tests {
             ("pkg/_shared/model.hy", "(defeffect Op [name])\n"),
         ]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
+        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default(), Reads::Alone);
         assert_eq!(origins.origin("pkg.Op").as_deref(), Some("pkg._shared.model.Op"));
         assert_eq!(origins.origin("pkg._shared.model.Op").as_deref(), Some("pkg._shared.model.Op"));
     }
@@ -565,7 +557,7 @@ mod tests {
             ("pkg/_model.py", "class Op:\n    pass\n"),
         ]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
+        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default(), Reads::Alone);
         assert_eq!(origins.origin("pkg.Op").as_deref(), Some("pkg._model.Op"));
     }
 
@@ -573,7 +565,7 @@ mod tests {
     fn a_relative_reexport_climbs_from_the_package() {
         let dir = tree(&[("pkg/__init__.py", "from .sub.model import Op\n"), ("pkg/sub/model.py", "Op = object()\n")]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
+        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default(), Reads::Alone);
         assert_eq!(origins.origin("pkg.Op").as_deref(), Some("pkg.sub.model.Op"));
     }
 
@@ -585,7 +577,7 @@ mod tests {
             ("lib/src/lib/_effects.py", "class Op:\n    pass\n"),
         ]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(&dir.path().join("project"), &empty, &PathDependencyDirs::default());
+        let mut origins = Origins::new(&dir.path().join("project"), &empty, &PathDependencyDirs::default(), Reads::Alone);
         assert_eq!(origins.origin("lib.Op").as_deref(), Some("lib._effects.Op"));
     }
 
@@ -599,7 +591,7 @@ mod tests {
             ("pkg/_new.hy", "(defeffect Op [name])\n"),
         ]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
+        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default(), Reads::Alone);
         assert_eq!(origins.origin("pkg.old.Op").as_deref(), Some("pkg._new.Op"));
     }
 
@@ -607,7 +599,7 @@ mod tests {
     fn a_package_under_a_nested_import_root_is_found_from_the_file_that_names_it() {
         let dir = tree(&[("tool/cli/app/__init__.py", ""), ("tool/cli/app/model.py", "class Op:\n    pass\n")]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
+        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default(), Reads::Alone);
         assert_eq!(origins.origin("app.model.Op"), None);
         assert_eq!(origins.origin_from("app.model.Op", Some("tool/cli/app/user.hy")).as_deref(), Some("app.model.Op"));
     }
@@ -616,7 +608,7 @@ mod tests {
     fn a_name_that_cannot_be_traced_is_none_not_its_spelling() {
         let dir = tree(&[("pkg/__init__.py", "")]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
+        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default(), Reads::Alone);
         assert_eq!(origins.origin("pkg.Missing"), None);
         assert_eq!(origins.origin("nowhere.Op"), None);
     }

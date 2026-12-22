@@ -1,36 +1,35 @@
 //! The dirs a module is looked up from, with what a gate's files share of that lookup.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::project::batch_memo::Reads;
 
-/// The project root with the starting dirs, nearest first, and how the lookups made from them are shared.
+/// The project root with the starting dirs nearest first, and with how the lookups made from them are shared.
 pub(crate) struct SearchRoots<'a> {
     pub(crate) project_root: PathBuf,
     pub(crate) dirs: Vec<PathBuf>,
     reads: Reads<'a>,
-    /// The part of every shared key that the root and the dirs decide (empty unless the reads are shared).
+    /// The part of every shared key that the root and the dirs decide.
     prefix: String,
 }
 
+/// The part of a shared key that the root and the dirs decide.
+fn prefix_of(project_root: &Path, dirs: &[PathBuf]) -> String {
+    format!("{}\0{:?}", project_root.display(), dirs)
+}
+
 impl<'a> SearchRoots<'a> {
-    /// The roots `dirs` of the project at `project_root`, with nothing shared.
-    pub(crate) fn new(project_root: PathBuf, dirs: Vec<PathBuf>) -> Self {
-        SearchRoots { project_root, dirs, reads: Reads::Alone, prefix: String::new() }
+    /// The roots `dirs` of the project at `project_root`, their lookups shared as `reads` says.
+    pub(crate) fn new(project_root: PathBuf, dirs: Vec<PathBuf>, reads: Reads<'a>) -> Self {
+        let prefix = prefix_of(&project_root, &dirs);
+        SearchRoots { project_root, dirs, reads, prefix }
     }
 
-    /// The same roots with their lookups shared as `reads` says, keyed by the dirs as they are now.
-    pub(crate) fn sharing(mut self, reads: Reads<'a>) -> Self {
-        self.prefix = format!("{}\0{:?}", self.project_root.display(), self.dirs);
-        self.reads = reads;
-        self
-    }
-
-    /// Adds `dir` after the dirs there are (a dir already there is not added twice); more dirs end the sharing, since the keys were made from the dirs before.
+    /// Adds `dir` after the dirs there are (a dir already there is not added twice), and keys the shared lookups by the dirs as they are now.
     pub(crate) fn add(&mut self, dir: PathBuf) {
         if !self.dirs.contains(&dir) {
             self.dirs.push(dir);
-            self.reads = Reads::Alone;
+            self.prefix = prefix_of(&self.project_root, &self.dirs);
         }
     }
 

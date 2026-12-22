@@ -2,14 +2,14 @@
 
 use std::path::{Path, PathBuf};
 
-/// The identity of the file at `path`; None when it cannot be read.
+/// The identity of the file at `path` (None when it cannot be read).
 pub fn stamp(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
     Some(format!("{}\0{}\0{}", path.display(), meta.len(), modified.as_nanos()))
 }
 
-/// The identities of all of `files` together (the key of something built from the files as a whole); None when one of them cannot be read.
+/// The identities of all of `files` together, as the key of something built from the files as a whole (None when one of them cannot be read).
 pub fn stamps(files: &[(String, PathBuf)]) -> Option<String> {
     files.iter().map(|(rel, path)| stamp(path).map(|stamp| format!("{rel}\0{stamp}"))).collect::<Option<Vec<String>>>().map(|all| all.join("\u{1}"))
 }

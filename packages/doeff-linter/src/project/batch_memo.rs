@@ -9,32 +9,36 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+
+/// What the memo holds: the values kept by key, with the number of values made and of answers taken from them.
+#[derive(Default)]
+struct Held {
+    values: HashMap<String, Box<dyn Any + Send + Sync>>,
+    made: usize,
+    kept: usize,
+}
 
 /// The reads one gate shares between the files it judges.
 #[derive(Default)]
 pub struct BatchMemo {
-    table: Mutex<HashMap<String, Box<dyn Any + Send + Sync>>>,
-    made: AtomicUsize,
-    kept: AtomicUsize,
+    held: Mutex<Held>,
 }
 
 impl BatchMemo {
-    /// The value kept under `key`, counted as an answer taken from what was kept; None when nothing is kept under it (or what is kept is another type).
+    /// The value kept under `key`, counted as an answer taken from what was kept (None when nothing of that type is kept under it).
     fn recall<T: Clone + 'static>(&self, key: &str) -> Option<T> {
-        let found = self.table.lock().ok().and_then(|held| held.get(key).and_then(|value| value.downcast_ref::<T>().cloned()));
-        if found.is_some() {
-            self.kept.fetch_add(1, Ordering::Relaxed);
-        }
+        let mut held = self.held.lock().ok()?;
+        let found = held.values.get(key).and_then(|value| value.downcast_ref::<T>().cloned());
+        held.kept += usize::from(found.is_some());
         found
     }
 
-    /// Keeps `value` under `key` and counts it as made; returns it.
+    /// Keeps `value` under `key` with one more value counted as made.
     fn remember<T: Clone + Send + Sync + 'static>(&self, key: &str, value: T) -> T {
-        self.made.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut held) = self.table.lock() {
-            held.insert(key.to_string(), Box::new(value.clone()));
+        if let Ok(mut held) = self.held.lock() {
+            held.made += 1;
+            held.values.insert(key.to_string(), Box::new(value.clone()));
         }
         value
     }
@@ -49,12 +53,12 @@ impl BatchMemo {
 
     /// How many values the memo made.
     pub fn made(&self) -> usize {
-        self.made.load(Ordering::Relaxed)
+        self.held.lock().map_or(0, |held| held.made)
     }
 
     /// How many answers the memo took from what it kept.
     pub fn kept(&self) -> usize {
-        self.kept.load(Ordering::Relaxed)
+        self.held.lock().map_or(0, |held| held.kept)
     }
 }
 
@@ -81,17 +85,17 @@ mod tests {
 
     #[test]
     fn a_value_is_made_once_per_memo_and_alone_it_is_made_each_time() {
-        let calls = AtomicUsize::new(0);
-        let make = || calls.fetch_add(1, Ordering::Relaxed);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let make = || calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let memo = BatchMemo::default();
         let first = Reads::Shared(&memo).once("key", make);
         let second = Reads::Shared(&memo).once("key", make);
         assert_eq!(first, second);
-        assert_eq!((calls.load(Ordering::Relaxed), memo.made(), memo.kept()), (1, 1, 1));
+        assert_eq!((calls.load(std::sync::atomic::Ordering::Relaxed), memo.made(), memo.kept()), (1, 1, 1));
         // Another memo keeps nothing of the first, and `Alone` keeps nothing.
         Reads::Shared(&BatchMemo::default()).once("key", make);
         Reads::Alone.once("key", make);
         Reads::Alone.once("key", make);
-        assert_eq!(calls.load(Ordering::Relaxed), 4);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 4);
     }
 }
