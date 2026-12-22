@@ -158,6 +158,30 @@ fn doeff217_refuses_an_lcom4_rise() {
     assert_eq!(code, 0, "{}", outcome);
 }
 
+/// Removes only JSON object lines whose sole key is `otel_span` (emitted with a fresh trace id and timestamps per call), leaving every other stderr byte intact.
+fn without_otel_span(stderr: &str) -> String {
+    stderr
+        .split_inclusive('\n')
+        .filter(|line| {
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            !serde_json::from_str::<Value>(trimmed)
+                .ok()
+                .and_then(|value| value.as_object().map(|map| map.len() == 1 && map.contains_key("otel_span")))
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+#[test]
+fn without_otel_span_keeps_every_other_stderr_line() {
+    let span = "{\"otel_span\":{\"trace_id\":\"abc\",\"span_id\":\"def\"}}\n";
+    let other_json = "{\"other\":1,\"otel_span\":2}\n";
+    let warning = "warning: otel_span text in a plain line\n";
+    let stderr = format!("{}{}{}", warning, span, other_json);
+    assert_eq!(without_otel_span(&stderr), format!("{}{}", warning, other_json));
+    assert_ne!(without_otel_span(&format!("diff\n{}", span)), without_otel_span(span));
+}
+
 #[test]
 fn on_a_declared_base_the_flag_adds_only_declaration_present() {
     let dir = repo(&[("pyproject.toml", "[tool.doeff-linter]\nenable = [\"DOEFF212\"]\n"), ("architecture.hy", DECLARATION), ("app/core/kept.hy", KEPT)]);
@@ -173,7 +197,11 @@ fn on_a_declared_base_the_flag_adds_only_declaration_present() {
     assert_eq!((&flagged["verdict"], &flagged["hits"], &flagged["facts"]), (&plain["verdict"], &plain["hits"], &plain["facts"]));
     assert!(rules(&flagged).contains(&"DOEFF212".to_string()), "{}", flagged);
     let (text_plain, text_flagged) = (gate(root, &[], &["app/core/kept.hy"]), gate(root, &["--undeclared"], &["app/core/kept.hy"]));
-    assert_eq!(text_plain, text_flagged, "the text outcome of a declared base does not change");
+    assert_eq!(
+        (text_plain.0, text_plain.1, without_otel_span(&text_plain.2)),
+        (text_flagged.0, text_flagged.1, without_otel_span(&text_flagged.2)),
+        "the text outcome of a declared base does not change"
+    );
 }
 
 fn gate_env(root: &Path, flags: &[&str], env: &[(&str, &Path)], paths: &[&str]) -> (i32, String) {
