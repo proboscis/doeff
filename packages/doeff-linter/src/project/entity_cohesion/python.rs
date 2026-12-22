@@ -245,7 +245,7 @@ fn class_def(stmt: &Stmt, class: &rustpython_ast::StmtClassDef, line: usize, sou
         })
         .collect();
     if !is_enum {
-        ir.types.push(TypeShape { name: name.clone(), line, fields, methods: shape_methods });
+        ir.types.push(TypeShape { name: name.clone(), line, fields, methods: shape_methods, callable: BTreeSet::new() });
     }
     ir.defs.push(Def {
         private: name.starts_with('_'),

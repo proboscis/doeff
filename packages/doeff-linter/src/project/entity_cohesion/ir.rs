@@ -224,6 +224,8 @@ pub struct TypeShape {
     pub line: usize,
     pub fields: Vec<String>,
     pub methods: Vec<Method>,
+    /// The fields that hold a callable (Rust — `callable`; empty for Python and Hy): k_type* reads a method that touches only these as touching no field.
+    pub callable: BTreeSet<String>,
 }
 
 /// The reading of one module.

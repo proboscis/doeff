@@ -11,6 +11,7 @@
 //!
 //! `analyze` reads and measures one file; the gate (doeff-design-gate) compares the measures at the base and after the change for the changed paths.
 
+pub(crate) mod callable;
 mod format_captures;
 mod function;
 pub(crate) mod graph;

@@ -2,7 +2,8 @@
 //!
 //! A hub method is one that joins the type's groups only by touching (almost) everything: it touches every field of a type of 3 or more fields, or it is an
 //! articulation point of the method graph and touches at least half of the fields (a constructor, a `to_dict`, a `replace` of every field). LCOM4 counts it
-//! as the glue and reports 1; k_type* drops it and counts what remains, so one all-field method does not fake cohesion.
+//! as the glue and reports 1; k_type* drops it and counts what remains, so one all-field method does not fake cohesion. k_type* also reads a method that
+//! touches only fields holding a callable (`callable`) as touching no field: calling the function a field holds is not a use of the type's data.
 
 use std::collections::BTreeSet;
 
@@ -22,7 +23,8 @@ pub struct TypeCohesion {
     /// The share of method pairs that touch a common field (1.0 with fewer than 2 methods), to 3 decimals.
     pub tcc: f64,
     pub hub_methods: Vec<String>,
-    /// The number of groups left when the hub methods are removed (always `star_groups.len()`).
+    /// The number of groups left when the hub methods are removed and the methods that only call a callable field are read as touching no field (always
+    /// `star_groups.len()`).
     pub k_type_star: usize,
     /// The groups left when the hub methods are removed, each the sorted names of its methods (`groups` when there is no hub).
     pub star_groups: Vec<Vec<String>>,
@@ -77,17 +79,26 @@ fn hubs(shape: &TypeShape, methods: &[MethodRef<'_>]) -> BTreeSet<usize> {
         .collect()
 }
 
+/// The methods as k_type* reads them: a method whose fields all hold a callable (it only calls the function a field holds — a record of functions, a
+/// trait's adapter over closures) touches no field, since a call through a field says nothing about how the type's data clusters. A method that also touches
+/// a data field keeps all of its fields, so the data fields count as before.
+fn data_refs<'a>(shape: &TypeShape, methods: &[MethodRef<'a>]) -> Vec<MethodRef<'a>> {
+    let delegates = |m: &MethodRef<'_>| m.fields.iter().all(|f| shape.callable.contains(*f));
+    methods.iter().map(|m| MethodRef { name: m.name, fields: if delegates(m) { BTreeSet::new() } else { m.fields.clone() }, calls: m.calls }).collect()
+}
+
 pub(super) fn type_cohesion(shape: &TypeShape) -> TypeCohesion {
     let methods = refs(shape);
     let groups = lcom4_groups(&methods);
-    let hub = hubs(shape, &methods);
-    let rest: Vec<MethodRef<'_>> = methods
+    let data = data_refs(shape, &methods);
+    let hub = hubs(shape, &data);
+    let rest: Vec<MethodRef<'_>> = data
         .iter()
         .enumerate()
         .filter(|(i, _)| !hub.contains(i))
         .map(|(_, m)| MethodRef { name: m.name, fields: m.fields.clone(), calls: m.calls })
         .collect();
-    let star_groups = if hub.is_empty() { groups.clone() } else { lcom4_groups(&rest) };
+    let star_groups = if hub.is_empty() && shape.callable.is_empty() { groups.clone() } else { lcom4_groups(&rest) };
     let mut hub_methods: Vec<String> = hub.iter().map(|&i| methods[i].name.to_string()).collect();
     hub_methods.sort();
     hub_methods.dedup();
@@ -124,6 +135,7 @@ mod tests {
                 method("outlook", &["outlooks", "asked_outlooks"]),
                 method("pace", &["paces"]),
             ],
+            callable: BTreeSet::new(),
         };
         let t = type_cohesion(&shape);
         assert_eq!(t.lcom4, 1, "{:?}", t);
@@ -139,6 +151,7 @@ mod tests {
             line: 1,
             fields: vec!["a".to_string(), "b".to_string()],
             methods: vec![method("a", &["a"]), method("b", &["b"])],
+            callable: BTreeSet::new(),
         };
         let t = type_cohesion(&shape);
         assert!(t.hub_methods.is_empty());
