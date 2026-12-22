@@ -20,6 +20,7 @@ pub mod logging;
 pub mod models;
 pub mod noqa;
 pub(crate) mod origins;
+pub(crate) mod search_roots;
 pub mod path_dep_flag;
 pub mod population;
 pub mod position;

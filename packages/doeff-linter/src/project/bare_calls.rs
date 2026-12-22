@@ -41,7 +41,8 @@ use std::path::{Path, PathBuf};
 use doeff_indexer::hy_index::reader::{Delim, Form, Node, Prefix, Reader, StrKind};
 
 use super::facts::ByteSpan;
-use super::batch_memo::BatchMemo;
+use super::batch_memo::Reads;
+use super::file_stamp;
 use super::facts_cache;
 use super::names::hy_mangle;
 use super::rule::ProjectRule;
@@ -249,7 +250,7 @@ fn type_arms(hy: &Hy<'_>, scope: Scope<'_>, ty: &Form) -> Option<Vec<String>> {
 /// The set of defks in the repo's Hy files — takes the files to collect (`files`) and the lookup method (`reach`) (empty if the rule is disabled). Reads only files that contain the spelling `(defk`, and makes the names of top-level defks
 /// names including the module. A single-file run passes only the module files that the written file names (the set of defks is looked up by names including the module, and the names looked up are those obtained by resolving the written file's
 /// symbols — the answer is the same with only those modules' files).
-pub fn defk_names_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: facts_cache::Reach, files: &[(String, PathBuf)], memo: Option<&BatchMemo>) -> DefkNames {
+pub fn defk_names_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: facts_cache::Reach, files: &[(String, PathBuf)], reads: Reads<'_>) -> DefkNames {
     let mut all = DefkNames::default();
     if !enabled.contains(&ProjectRule::DefkCalledBare) {
         return all;
@@ -257,14 +258,14 @@ pub fn defk_names_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: fact
     // A file's defk names are decided by that file's contents alone, so only changed files are re-read (even a single-file run on every save
     // needs the names of the whole repo — #1025).
     let build = || {
-        facts_cache::per_file_in_with(memo, reach, root, "defk-names", "", files, |rel, path| {
+        facts_cache::per_file_in_with(reads, reach, root, "defk-names", "", files, |rel, path| {
             let source = std::fs::read_to_string(path).ok()?;
             source.contains("(defk").then(|| defk_names_in(&source, &super::affected_tests::module_name(root, rel)))
         })
     };
     // A gate that judges many files builds the names of one set of modules once, however many files name that set.
-    let found: Vec<DefkNames> = match (memo, super::batch_memo::stamps(files).filter(|_| reach == facts_cache::Reach::Named)) {
-        (Some(memo), Some(stamps)) => memo.once(&format!("defk-names-over\0{}\0{stamps}", root.display()), build),
+    let found: Vec<DefkNames> = match (reads, file_stamp::stamps(files).filter(|_| reach == facts_cache::Reach::Named)) {
+        (Reads::Shared(memo), Some(stamps)) => memo.once(&format!("defk-names-over\0{}\0{stamps}", root.display()), build),
         _ => build(),
     };
     for names in found {
@@ -281,17 +282,18 @@ pub struct DependencyDefks<'a> {
     origins: std::sync::Mutex<crate::origins::Origins<'a>>,
     /// The import starting dirs outside the project (`origins::dependency_roots` and the commit hook's `--import-root`) — where a defining Hy file is looked up.
     outside_roots: Vec<PathBuf>,
-    /// The gate's memo with `outside_roots` as text (the part of every key that says which dirs a file is looked up in), when a gate is judging.
-    shared: Option<(&'a BatchMemo, String)>,
+        reads: Reads<'a>,
+    /// `outside_roots` as text, the part of every shared key that says which dirs a file is looked up in.
+    roots_key: String,
     /// Defining file outside the project -> its top-level defks (named by the defining module).
     files: std::sync::Mutex<BTreeMap<PathBuf, std::sync::Arc<DefkNames>>>,
 }
 
 impl<'a> DependencyDefks<'a> {
-    /// An empty lookup that resolves call heads with `origins` and finds defining Hy files under `outside_roots` (no outside file read yet); with a `memo` the files are looked up and read once for all the files a gate judges.
-    pub fn new(origins: crate::origins::Origins<'a>, outside_roots: Vec<PathBuf>, memo: Option<&'a BatchMemo>) -> Self {
-        let shared = memo.map(|memo| (memo, format!("{outside_roots:?}")));
-        DependencyDefks { origins: std::sync::Mutex::new(origins), outside_roots, shared, files: std::sync::Mutex::new(BTreeMap::new()) }
+    /// An empty lookup that resolves call heads with `origins` and finds defining Hy files under `outside_roots`. With shared `reads` each file is looked up and read once for all the files a gate judges.
+    pub fn new(origins: crate::origins::Origins<'a>, outside_roots: Vec<PathBuf>, reads: Reads<'a>) -> Self {
+        let roots_key = format!("{outside_roots:?}");
+        DependencyDefks { origins: std::sync::Mutex::new(origins), outside_roots, reads, roots_key, files: std::sync::Mutex::new(BTreeMap::new()) }
     }
 
     /// `defks` plus the outside defks named by the call heads of `source` (written in the file `rel`), under the spelling's module-qualified name — the name `bare_calls_with`
@@ -323,10 +325,7 @@ impl<'a> DependencyDefks<'a> {
             let parts: Vec<String> = crate::origins::dotted_parts(&module).collect();
             self.outside_roots.iter().find_map(|root| crate::origins::lookup(root, &parts, &hy_files))
         };
-        let file = match &self.shared {
-            Some((memo, roots)) => memo.once(&format!("outside-file\0{roots}\0{module}"), find),
-            None => find(),
-        }?;
+        let file = self.reads.once(&format!("outside-file\0{}\0{module}", self.roots_key), find)?;
         let names = {
             let mut files = self.files.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             std::sync::Arc::clone(files.entry(file.clone()).or_insert_with(|| {
@@ -334,8 +333,8 @@ impl<'a> DependencyDefks<'a> {
                     let source = std::fs::read_to_string(&file).unwrap_or_default();
                     std::sync::Arc::new(if source.contains("(defk") { defk_names_in(&source, &module) } else { DefkNames::default() })
                 };
-                match (&self.shared, super::batch_memo::stamp(&file)) {
-                    (Some((memo, _)), Some(stamp)) => memo.once(&format!("outside-defks\0{stamp}\0{module}"), read),
+                match (self.reads, file_stamp::stamp(&file)) {
+                    (Reads::Shared(memo), Some(stamp)) => memo.once(&format!("outside-defks\0{stamp}\0{module}"), read),
                     _ => read(),
                 }
             }))

@@ -21,7 +21,9 @@ use rustpython_ast::{Constant, Expr, Mod, Stmt};
 use rustpython_parser::{parse, Mode};
 
 use crate::path_dep_flag::PathDependencyDirs;
-use crate::project::batch_memo::{self, BatchMemo};
+use crate::project::batch_memo::Reads;
+use crate::project::file_stamp;
+use crate::search_roots::SearchRoots;
 use crate::utils::each_statement;
 
 /// The upper limit on the steps of tracing a re-export.
@@ -253,25 +255,6 @@ enum Facts {
     Unreadable,
 }
 
-/// Where modules are looked up: the project root and the starting dirs, and — when a gate shares what its files read — the gate's memo with the part of every key that the root and the dirs decide.
-struct SearchRoots<'a> {
-    project_root: PathBuf,
-    /// The starting dirs for looking up an absolute module (nearest first).
-    dirs: Vec<PathBuf>,
-    /// The memo and the key prefix (the root and the dirs as they are); set by `Origins::with_memo` once the dirs are final.
-    shared: Option<(&'a BatchMemo, String)>,
-}
-
-impl SearchRoots<'_> {
-    /// `make()`, kept in the gate's memo under `kind` and `name` when there is one.
-    fn once<T: Clone + Send + Sync + 'static>(&self, kind: &str, name: &str, make: impl FnOnce() -> T) -> T {
-        match &self.shared {
-            Some((memo, prefix)) => memo.once(&format!("{kind}\0{prefix}\0{name}"), make),
-            None => make(),
-        }
-    }
-}
-
 /// Resolves a name of an effect and the like (full name `<module>.<name>`) to the canonical name of its definition. Resolved once per name and per file within one judgment.
 pub(crate) struct Origins<'a> {
     search: SearchRoots<'a>,
@@ -301,7 +284,7 @@ impl<'a> Origins<'a> {
         }
         let project_modules = project_hy.iter().map(|(rel, index)| (index.module.clone(), rel.clone())).collect();
         Self {
-            search: SearchRoots { project_root: root.canonicalize().unwrap_or_else(|_| root.to_path_buf()), dirs: roots, shared: None },
+            search: SearchRoots::new(root.canonicalize().unwrap_or_else(|_| root.to_path_buf()), roots),
             project_hy,
             project_modules,
             files: HashMap::new(),
@@ -309,12 +292,11 @@ impl<'a> Origins<'a> {
         }
     }
 
-    /// The resolver sharing its reads with the rest of a gate's files through `memo` — only when it looks nothing up in a file's own index (`project_hy` empty), because a name's answer then depends on the
-    /// starting dirs and the dir it was written in alone. Call it after the last `extend`: more dirs drop the sharing.
-    pub(crate) fn with_memo(mut self, memo: &'a BatchMemo) -> Self {
+    /// The resolver sharing its lookups with the rest of a gate's files as `reads` says — only when it looks nothing up in a file's own index (`project_hy` empty), since a name's answer then depends on the
+    /// starting dirs and the dir it was written in alone. Call it after the last `extend`: more dirs end the sharing.
+    pub(crate) fn sharing(mut self, reads: Reads<'a>) -> Self {
         if self.project_hy.is_empty() {
-            let prefix = format!("{}\0{:?}", self.search.project_root.display(), self.search.dirs);
-            self.search.shared = Some((memo, prefix));
+            self.search = self.search.sharing(reads);
         }
         self
     }
@@ -333,12 +315,8 @@ impl<'a> Origins<'a> {
         if let Some(hit) = self.names.get(&key) {
             return hit.clone();
         }
-        let shared = format!("{}\0{name}", dir.as_ref().map_or_else(String::new, |dir| dir.display().to_string()));
-        let memo_key = self.search.shared.as_ref().map(|(memo, prefix)| (*memo, format!("origin\0{prefix}\0{shared}")));
-        let found = match memo_key {
-            Some((memo, key)) => memo.once(&key, || self.resolve(name, from.as_deref())),
-            None => self.resolve(name, from.as_deref()),
-        };
+        let shared = self.search.key("origin", &format!("{}\0{name}", dir.as_ref().map_or_else(String::new, |dir| dir.display().to_string())));
+        let found = self.search.reads().once(&shared, || self.resolve(name, from.as_deref()));
         self.names.insert(key, found.clone());
         found
     }
@@ -353,8 +331,8 @@ impl<'a> Origins<'a> {
         if let Some(rel) = self.project_modules.get(module) {
             return Some(self.search.project_root.join(rel));
         }
-        let name = format!("{}\0{module}", from.and_then(Path::parent).map_or_else(String::new, |dir| dir.display().to_string()));
-        self.search.once("module-file", &name, || {
+        let key = self.search.key("module-file", &format!("{}\0{module}", from.and_then(Path::parent).map_or_else(String::new, |dir| dir.display().to_string())));
+        self.search.reads().once(&key, || {
             let parts: Vec<String> = dotted_parts(module).collect();
             let bound = from.filter(|f| f.starts_with(&self.search.project_root)).map(|_| self.search.project_root.as_path());
             let near = from.map(|f| import_roots_within(f, bound)).unwrap_or_default();
@@ -431,9 +409,9 @@ impl<'a> Origins<'a> {
 
     /// The reading of `file` made by `read`, kept in the gate's memo by the file's identity when there is one, so a module every file's names lead to is parsed once.
     fn kept_by_contents(&self, file: &Path, read: impl FnOnce() -> Facts) -> Arc<Facts> {
-        match batch_memo::stamp(file) {
-            Some(stamp) => self.search.once("origin-facts", &stamp, || Arc::new(read())),
-            None => Arc::new(read()),
+        match (self.search.reads(), file_stamp::stamp(file)) {
+            (Reads::Shared(memo), Some(stamp)) => memo.once(&self.search.key("origin-facts", &stamp), || Arc::new(read())),
+            _ => Arc::new(read()),
         }
     }
 }
@@ -443,10 +421,7 @@ impl Extend<PathBuf> for Origins<'_> {
     /// Appends each dir of `extra` to the end of the resolver's starting dirs, skipping one already among them.
     fn extend<I: IntoIterator<Item = PathBuf>>(&mut self, extra: I) {
         for dir in extra {
-            if !self.search.dirs.contains(&dir) {
-                self.search.dirs.push(dir);
-                self.search.shared = None;
-            }
+            self.search.add(dir);
         }
     }
 }

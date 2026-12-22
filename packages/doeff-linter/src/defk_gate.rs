@@ -25,9 +25,8 @@ use doeff_indexer::hy_index::HY_EXTENSIONS;
 use serde::{Deserialize, Serialize};
 
 use crate::commit_hook::{git, git_toplevel};
-use std::sync::Arc;
-
-use crate::project::batch_memo::BatchMemo;
+use crate::project::batch_memo::{BatchMemo, Reads};
+use crate::project::shared_forms;
 use crate::project::rule::ProjectRule;
 use crate::path_dep_flag::PathDependencyDirs;
 use crate::project::settings::ProjectSettings;
@@ -126,7 +125,7 @@ fn counts_of(root: &Path, named: &PathDependencyDirs) -> Result<Counts, String> 
         return Err(format!("the base tree cannot be judged: {note}"));
     }
     let files: Vec<(String, std::path::PathBuf)> = project::hy_files::collect(root).into_iter().filter_map(|path| project::relative_path(root, &path).map(|rel| (rel, path))).collect();
-    let defks = crate::timing::timed("defk-calls.count", || bare_calls::defk_names_over(root, &rules(), facts_cache::Reach::Whole, &files, None)).len();
+    let defks = crate::timing::timed("defk-calls.count", || bare_calls::defk_names_over(root, &rules(), facts_cache::Reach::Whole, &files, Reads::Alone)).len();
     let callers = crate::timing::timed("defk-calls.count.callers", || SpellIndex::build(root, &files));
     Ok(Counts { format: FORMAT, rev, linter: crate::INPUT_KEY.to_string(), defks, callers })
 }
@@ -264,8 +263,8 @@ fn fresh_defks(root: &Path, files: &[(String, Option<String>)]) -> BTreeSet<Stri
 /// `gate`: the outcome of judging the changed files against the base's hits (what it read and the new hits, or why it cannot judge).
 pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs, base: &str, counts_path: &Path, paths: &[String]) -> Outcome {
     // The changed files share what they read (the registry, the lists, the modules they import): read each once for the whole gate, and let go of it when the gate is done.
-    let memo = Arc::new(BatchMemo::default());
-    let _scope = BatchMemo::enter(&memo);
+    let memo = BatchMemo::default();
+    let _parses = shared_forms::Session::begin();
     if let Err(reason) = tree_rev(root) {
         return Outcome::Unjudgeable(reason);
     }
@@ -328,8 +327,8 @@ pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs,
         fresh.len(),
         counts.defks,
         renamed.len(),
-        memo.counts().0,
-        memo.counts().1
+        memo.made(),
+        memo.kept()
     );
     Outcome::Judged { reads, new: new_hits }
 }

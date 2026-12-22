@@ -23,7 +23,7 @@ use std::thread::JoinHandle;
 use rayon::prelude::*;
 
 use super::bare_calls::{defk_names_in, defk_names_over, DefkNames};
-use super::batch_memo::BatchMemo;
+use super::batch_memo::{BatchMemo, Reads};
 use super::blob_spell::{self, Seen};
 use super::facts_cache::Reach;
 use super::affected_tests::module_name;
@@ -213,11 +213,11 @@ impl<'a> SpelledCallers<'a> {
         let known = hy_files::by_module(self.root);
         let modules: BTreeSet<String> = symbols.iter().filter_map(|symbol| symbol.rsplit_once('.')).map(|(module, _)| module.to_string()).collect();
         let files = named_modules::files_of(&known, &modules, None);
-        let memo = match &self.lookup {
-            Lookup::Base(base) => Some(base.memo),
-            Lookup::Repo(_) => None,
+        let reads = match &self.lookup {
+            Lookup::Base(base) => Reads::Shared(base.memo),
+            Lookup::Repo(_) => Reads::Alone,
         };
-        defk_names_over(self.root, self.enabled, Reach::Named, &files, memo)
+        defk_names_over(self.root, self.enabled, Reach::Named, &files, reads)
     }
 }
 

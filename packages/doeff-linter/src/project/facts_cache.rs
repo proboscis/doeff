@@ -55,7 +55,8 @@ use std::time::UNIX_EPOCH;
 mod store;
 mod sweep;
 
-use super::batch_memo::{self, BatchMemo};
+use super::batch_memo::Reads;
+use super::file_stamp;
 use store::{object_key, read_object, write_object, Format, LeakGuard, ObjectKey, OBJECTS_DIR};
 use sweep::{note_object_bytes, tend_roots};
 
@@ -406,7 +407,7 @@ where
     T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
     F: Fn(&str, &Path) -> Option<T> + Sync,
 {
-    per_file_named_at(None, place(root, kind, Format::Compact).as_ref(), &format!("{}/{key}", identity(kind)), files, compute, no_bind, Format::Compact)
+    per_file_named_at(Reads::Alone, place(root, kind, Format::Compact).as_ref(), &format!("{}/{key}", identity(kind)), files, compute, no_bind, Format::Compact)
 }
 
 /// Depending on `reach`, look up compact keyed facts with `per_file_compact_keyed` (whole) or `per_file_compact_named_keyed` (named).
@@ -487,18 +488,18 @@ where
     T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
     F: Fn(&str, &Path) -> Option<T> + Sync,
 {
-    per_file_in_with(None, reach, root, kind, key, files, compute)
+    per_file_in_with(Reads::Alone, reach, root, kind, key, files, compute)
 }
 
-/// `per_file_in` for a gate that judges many files: the facts of a named file are also kept in `memo`, so a module many files import is built once.
-pub fn per_file_in_with<T, F>(memo: Option<&BatchMemo>, reach: Reach, root: &Path, kind: &str, key: &str, files: &[(String, PathBuf)], compute: F) -> Vec<T>
+/// `per_file_in` for a gate that judges many files: with shared `reads` a module that many files import is built once.
+pub fn per_file_in_with<T, F>(reads: Reads<'_>, reach: Reach, root: &Path, kind: &str, key: &str, files: &[(String, PathBuf)], compute: F) -> Vec<T>
 where
     T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
     F: Fn(&str, &Path) -> Option<T> + Sync,
 {
     match reach {
         Reach::Whole => per_file_keyed(root, kind, key, files, compute),
-        Reach::Named => per_file_named_at(memo, place(root, kind, Format::Json).as_ref(), &format!("{}/{key}", identity(kind)), files, compute, no_bind, Format::Json),
+        Reach::Named => per_file_named_at(reads, place(root, kind, Format::Json).as_ref(), &format!("{}/{key}", identity(kind)), files, compute, no_bind, Format::Json),
     }
 }
 
@@ -511,7 +512,7 @@ where
     T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
     F: Fn(&str, &Path) -> Option<T> + Sync,
 {
-    per_file_named_at(None, place(root, kind, Format::Json).as_ref(), &format!("{}/{key}", identity(kind)), files, compute, no_bind, Format::Json)
+    per_file_named_at(Reads::Alone, place(root, kind, Format::Json).as_ref(), &format!("{}/{key}", identity(kind)), files, compute, no_bind, Format::Json)
 }
 
 /// The binary form of `per_file_named`, for kinds that hold the root's absolute path (the same promise as `per_file_compact_bound`: `compute` returns a fact without a path, and
@@ -522,7 +523,7 @@ where
     F: Fn(&str, &Path) -> Option<T> + Sync,
     B: Fn(&mut T, &str, &Path) + Sync,
 {
-    per_file_named_at(None, place(root, kind, Format::Compact).as_ref(), &format!("{}/", identity(kind)), files, compute, bind, Format::Compact)
+    per_file_named_at(Reads::Alone, place(root, kind, Format::Compact).as_ref(), &format!("{}/", identity(kind)), files, compute, bind, Format::Compact)
 }
 
 /// Looks up one file's fact by the hash of its contents (the half of `resolve` that does not use table rows). If the store has it, reads it; otherwise builds it with `compute` and stores it.
@@ -548,15 +549,16 @@ where
     (value, written, false)
 }
 
-/// `make()`, kept in `memo` (when there is one) by the file's identity, so a module that many of the files a gate judges import is parsed once.
-fn remembered<R: Clone + Send + Sync + 'static>(memo: Option<&BatchMemo>, identity: &str, rel: &str, path: &Path, make: impl FnOnce() -> R) -> R {
-    let Some(memo) = memo else { return make() };
-    let Some(stamp) = batch_memo::stamp(path) else { return make() };
-    memo.once(&format!("fact\0{identity}\0{rel}\0{stamp}"), make)
+/// `make()`, kept by the file's identity when the reads are shared, so a module that many of the files a gate judges import is parsed once.
+fn remembered<R: Clone + Send + Sync + 'static>(reads: Reads<'_>, identity: &str, rel: &str, path: &Path, make: impl FnOnce() -> R) -> R {
+    match (reads, file_stamp::stamp(path)) {
+        (Reads::Shared(memo), Some(stamp)) => memo.once(&format!("fact\0{identity}\0{rel}\0{stamp}"), make),
+        _ => make(),
+    }
 }
 
 /// The body of `per_file_named`: takes the cache's store, marker, and form (store None = do not use the cache).
-fn per_file_named_at<T, F, B>(memo: Option<&BatchMemo>, place: Option<&Place>, identity: &str, files: &[(String, PathBuf)], compute: F, bind: B, format: Format) -> Vec<T>
+fn per_file_named_at<T, F, B>(reads: Reads<'_>, place: Option<&Place>, identity: &str, files: &[(String, PathBuf)], compute: F, bind: B, format: Format) -> Vec<T>
 where
     T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
     F: Fn(&str, &Path) -> Option<T> + Sync,
@@ -572,10 +574,10 @@ where
     let Some(place) = place else {
         crate::timing::count(&format!("facts-cache.{kind}"), "hits", 0);
         crate::timing::count(&format!("facts-cache.{kind}"), "misses", files.len());
-        return files.par_iter().filter_map(|(rel, path)| bound(rel, path, remembered(memo, identity, rel, path, || compute(rel, path)))).collect();
+        return files.par_iter().filter_map(|(rel, path)| bound(rel, path, remembered(reads, identity, rel, path, || compute(rel, path)))).collect();
     };
     let resolved: Vec<(Option<T>, u64, bool)> = crate::timing::timed("facts-cache.named", || {
-        files.par_iter().map(|(rel, path)| remembered(memo, identity, rel, path, || resolve_by_content(place, identity, rel, path, &compute, format))).collect()
+        files.par_iter().map(|(rel, path)| remembered(reads, identity, rel, path, || resolve_by_content(place, identity, rel, path, &compute, format))).collect()
     });
     let hits = resolved.iter().filter(|(_, _, hit)| *hit).count();
     crate::timing::count(&format!("facts-cache.{kind}"), "hits", hits);
