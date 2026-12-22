@@ -338,3 +338,45 @@ def test_an_analysis_answers_and_reads_the_same_after_other_analyses_in_the_proc
     assert job_alone == (([], ()), {f"{job_first}.mutual"})
     assert job_after_warm == (([], ()), {f"{warm_first}.mutual"})
     assert warm_alone[0] == warm_after_job[0]
+
+
+# What a census of covered functions reads (Coverage.read_functions): the functions reached and the clause an effect reached,
+# not a function nothing calls nor a clause no effect reached.
+READS_PY = """\
+from doeff import do
+from doeff.program import with_handlers
+
+from {pkg}.effects import Ping
+from {pkg}.handlers import two_clauses
+
+
+@do
+def middle():
+    yield Ping()
+
+
+@do
+def outer():
+    return (yield with_handlers([two_clauses], middle()))
+
+
+@do
+def never_called():
+    yield Ping()
+"""
+
+
+def test_coverage_names_the_functions_its_analysis_read(make_package) -> None:
+    pkg = make_package({"effects.py": EFFECTS_PY, "far.py": FAR_PY, "handlers.py": HANDLERS_PY, "reads.py": READS_PY})
+
+    coverage = check_coverage(analyze_program(f"{pkg}.reads:outer"), [])
+
+    def read(name: str) -> bool:
+        return any(read_name.endswith(name) for read_name in coverage.read_functions)
+
+    assert read("outer") and read("middle")
+    assert read("far_away")  # read in the Ping clause, which Ping reached
+    assert not read("never_called")
+    assert [gap.effect.__name__ for gap in coverage.gaps] == ["Far"]
+    assert pickle.loads(pickle.dumps(coverage)).read_functions == coverage.read_functions
+    assert check_coverage([_effect(pkg, "Pong")], []).read_functions == frozenset()
