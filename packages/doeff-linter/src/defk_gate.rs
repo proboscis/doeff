@@ -203,7 +203,7 @@ fn diff_since(root: &Path, base: &str) -> Result<Diff, String> {
     Ok(Diff { renamed, changed })
 }
 
-/// The file's contents at the base: None when the base has no such file, and the reason as Err when the base's blob cannot be read (a file that cannot be read is not one that is not there).
+/// The file's contents at the base: None when the base has no such file (Err with the reason when the blob cannot be read, which is not the same as being absent).
 fn blob_at(repo: &GitRepo, base: &str, rel: &str) -> Result<Option<String>, String> {
     match repo.read_blob(&format!("{base}:{rel}")) {
         FileRead::Present(text) => Ok(Some(text)),
