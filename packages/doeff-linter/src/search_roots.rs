@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use crate::project::batch_memo::Reads;
 
-/// The project root with the starting dirs nearest first, and how the lookups made from them are shared.
+/// The project root with the starting dirs nearest first, whose lookups are shared as the reads say.
 pub(crate) struct SearchRoots<'a> {
     pub(crate) project_root: PathBuf,
     pub(crate) dirs: Vec<PathBuf>,
