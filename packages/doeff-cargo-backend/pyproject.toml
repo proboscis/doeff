@@ -14,7 +14,8 @@ license = {text = "MIT"}
 authors = [
     {name = "Proboscis", email = "3684241+proboscis@users.noreply.github.com"}
 ]
-dependencies = ["maturin>=1.9.3,<2"]
+# Pinned to one version because tools/doeff_cargo_backend.py includes maturin's version in the wheel key; bump together with the Rust packages so rust-wheels.yml publishes the new keys.
+dependencies = ["maturin==1.16.0"]
 
 [tool.hatch.build.targets.wheel]
 bypass-selection = true

@@ -11,7 +11,10 @@ remote lookup got 404 and they had to build doeff-vm themselves (or stopped wher
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
+import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -19,6 +22,10 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO / ".github" / "workflows" / "rust-wheels.yml"
+BUILD_ADR = REPO / "docs" / "adr" / "defadr_doeff_build_001_one_rust_wheel_entry.hy"
+CARGO_BACKEND_PACKAGE = "packages/doeff-cargo-backend"
+_MATURIN_EXACT_RE = re.compile(r"^maturin==[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?$")
+_REQ_NAME_RE = re.compile(r"^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)")
 
 
 def _release_tool():
@@ -69,13 +76,57 @@ def test_mismatched_abi_stops_before_uploading(monkeypatch: pytest.MonkeyPatch, 
     assert "not cp314" in str(stopped.value.code), stopped.value.code
 
 
+def _compiler_backends() -> set[str]:
+    """Build-backend module names listed in COMPILERS of ADR-DOE-BUILD-001 (backends that delegate to doeff_cargo_backend)."""
+    match = re.search(r"\(val\s+COMPILERS\s+#\{([^}]*)\}\)", BUILD_ADR.read_text(encoding="utf-8"))
+    assert match is not None, f"COMPILERS set not found in {BUILD_ADR}"
+    paths = re.findall(r'"([^"]+)"', match.group(1))
+    assert paths, f"COMPILERS set is empty in {BUILD_ADR}"
+    return {Path(p).stem for p in paths}
+
+
 def _cargo_backend_packages() -> list[str]:
-    """Package dirs whose pyproject builds through doeff_cargo_backend (the backend that looks the wheel up in the store)."""
+    """Package dirs whose pyproject builds through doeff_cargo_backend directly or via a COMPILERS backend."""
+    backends = {"doeff_cargo_backend", *_compiler_backends()}
     return sorted(
         f"packages/{pyproject.parent.name}"
         for pyproject in (REPO / "packages").glob("*/pyproject.toml")
-        if 'build-backend = "doeff_cargo_backend"' in pyproject.read_text(encoding="utf-8")
+        if tomllib.loads(pyproject.read_text(encoding="utf-8")).get("build-system", {}).get("build-backend") in backends
     )
+
+
+@dataclass(frozen=True)
+class _MaturinPinCheck:
+    pin: str | None
+    error: str | None
+
+
+def _source_maturin_check(source: str, specs: list[str]) -> _MaturinPinCheck:
+    """Check one source's requirement list; return the exact pin or the error message."""
+    matches = [
+        re.sub(r"\s+", "", cleaned)
+        for spec in specs
+        if (cleaned := spec.strip())
+        and (name_match := _REQ_NAME_RE.match(cleaned)) is not None
+        and name_match.group(1).lower() == "maturin"
+    ]
+    if len(matches) == 0:
+        return _MaturinPinCheck(pin=None, error=f"{source}: missing maturin specifier")
+    if len(matches) > 1:
+        return _MaturinPinCheck(pin=None, error=f"{source}: multiple maturin specifiers: {matches}")
+    if not _MATURIN_EXACT_RE.fullmatch(matches[0]):
+        return _MaturinPinCheck(pin=None, error=f"{source}: maturin must be pinned with == (got {matches[0]!r})")
+    return _MaturinPinCheck(pin=matches[0], error=None)
+
+
+def _maturin_pin_errors(specs_by_source: dict[str, list[str]]) -> list[str]:
+    """Return errors when any source lacks maturin, repeats it, uses a non-exact specifier, or disagrees on the version."""
+    checked = {source: _source_maturin_check(source, specs) for source, specs in sorted(specs_by_source.items())}
+    errors = [result.error for result in checked.values() if result.error is not None]
+    pinned = {source: result.pin for source, result in checked.items() if result.pin is not None}
+    if len(set(pinned.values())) > 1:
+        return [*errors, f"maturin pin mismatch across packages: {pinned}"]
+    return errors
 
 
 def test_workflow_uploads_every_cargo_backend_package() -> None:
@@ -88,5 +139,47 @@ def test_workflow_uploads_every_cargo_backend_package() -> None:
     built = run.split()
     packages = _cargo_backend_packages()
     assert "packages/doeff-watch" in packages, packages
+    assert "packages/doeff-indexer" in packages, packages
     assert [p for p in packages if p not in built] == [], run
     assert [p for p in packages if f"{p}/**" not in paths] == [], paths
+
+
+def test_all_cargo_backend_packages_pin_one_maturin_version() -> None:
+    # Failure case (2026-12-22): a new maturin release changed every wheel key while packages used ranges (>=1.9.3,<2 etc.),
+    # causing small workers to run out of memory compiling wheels missing from rust-wheels.
+    packages = _cargo_backend_packages()
+    assert "packages/doeff-indexer" in packages, packages
+    assert len(packages) == 7, packages
+    package_specs = {
+        f"{pkg}:build-system.requires": list(
+            tomllib.loads((REPO / pkg / "pyproject.toml").read_text(encoding="utf-8")).get("build-system", {}).get("requires", [])
+        )
+        for pkg in packages
+    }
+    backend_data = tomllib.loads((REPO / CARGO_BACKEND_PACKAGE / "pyproject.toml").read_text(encoding="utf-8"))
+    specs_by_source = {
+        **package_specs,
+        f"{CARGO_BACKEND_PACKAGE}:project.dependencies": list(backend_data.get("project", {}).get("dependencies", [])),
+    }
+    assert len(specs_by_source) == 8, specs_by_source
+    assert _maturin_pin_errors(specs_by_source) == []
+
+
+@pytest.mark.parametrize(
+    ("specs_by_source", "expected"),
+    [
+        ({"packages/a:build-system.requires": ["maturin>=1.9.3,<2"], "packages/b:project.dependencies": ["maturin==1.16.0"]}, "pinned with =="),
+        ({"packages/a:build-system.requires": ["maturin~=1.16.0"], "packages/b:project.dependencies": ["maturin==1.16.0"]}, "pinned with =="),
+        ({"packages/a:build-system.requires": ["maturin==1.16.*"], "packages/b:project.dependencies": ["maturin==1.16.0"]}, "pinned with =="),
+        ({"packages/a:build-system.requires": ["maturin==1.15.0"], "packages/b:project.dependencies": ["maturin==1.16.0"]}, "mismatch"),
+        ({"packages/a:build-system.requires": ["hatchling"], "packages/b:project.dependencies": ["maturin==1.16.0"]}, "missing maturin"),
+        ({"packages/a:build-system.requires": ["maturin==1.16.0", "maturin>=1.0"], "packages/b:project.dependencies": ["maturin==1.16.0"]}, "multiple maturin"),
+        ({"packages/a:build-system.requires": ["maturin==1.16.0"], "packages/b:project.dependencies": ["maturin==1.16.0"]}, None),
+    ],
+)
+def test_maturin_pin_check_rejects_range_mismatch_and_missing(specs_by_source: dict[str, list[str]], expected: str | None) -> None:
+    errors = _maturin_pin_errors(specs_by_source)
+    if expected is None:
+        assert errors == []
+    else:
+        assert any(expected in err for err in errors), errors
