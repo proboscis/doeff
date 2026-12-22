@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use doeff_linter::project::entity_cohesion::{self, measure_meso, EntityKind, MesoCohesion, ModuleIr};
+use doeff_linter::project::entity_cohesion::{self, measure_meso, EntityKind, MesoCohesion, ModuleBoundaryDepth, ModuleIr};
 
 use super::{Change, Finding};
 use crate::git::{BaseTree, FileRead};
@@ -91,11 +91,23 @@ fn compare(was: &MesoCohesion, now: &MesoCohesion, changed: &BTreeMap<&str, &Cha
         if old.is_some_and(|o| o.effective_depth <= b.effective_depth) {
             continue;
         }
-        let from = old.map_or_else(|| "new".to_string(), |o| format!("{:.1}", o.effective_depth));
-        let detail = format!("effective_depth {} → {:.1} (exposed_items={}, subtree_impl_lines={})", from, b.effective_depth, b.exposed_items, b.subtree_impl_lines);
+        let detail = depth_detail(old, b);
         out.push((b.path.clone(), Finding { entity: format!("module:{}", b.path), kind: "meso-depth-degraded", detail }));
     }
     out
+}
+
+/// The detail of a `meso-depth-degraded` finding: the base and the changed module side by side, each as `depth (exposed_items=…, subtree_impl_lines=…)`.
+/// The depths get the fewest decimals (1 to 6) at which the two read differently, so a drop is never shown as `7.2 → 7.2`.
+fn depth_detail(old: Option<&ModuleBoundaryDepth>, now: &ModuleBoundaryDepth) -> String {
+    let Some(o) = old else {
+        return format!("effective_depth new → {:.1} (exposed_items={}, subtree_impl_lines={})", now.effective_depth, now.exposed_items, now.subtree_impl_lines);
+    };
+    let places = (1..=6usize).find(|p| format!("{:.*}", p, o.effective_depth) != format!("{:.*}", p, now.effective_depth)).unwrap_or(6);
+    format!(
+        "effective_depth {:.*} (exposed_items={}, subtree_impl_lines={}) → {:.*} (exposed_items={}, subtree_impl_lines={})",
+        places, o.effective_depth, o.exposed_items, o.subtree_impl_lines, places, now.effective_depth, now.exposed_items, now.subtree_impl_lines
+    )
 }
 
 /// The `src` dir a non-test `.rs` path is under (`packages/a/src/x/y.rs` → `packages/a/src`; None for a test file or a path under no `src/`).
@@ -119,4 +131,26 @@ fn is_test(rel: &str) -> bool {
     let file = parts.next().unwrap_or(rel);
     let name = file.strip_suffix(".rs").unwrap_or(file);
     matches!(name, "tests" | "test") || name.ends_with("_tests") || name.ends_with("_test") || parts.any(|dir| dir == "tests")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn boundary(exposed_items: usize, subtree_impl_lines: usize) -> ModuleBoundaryDepth {
+        ModuleBoundaryDepth { path: "p.rs".into(), exposed_items, subtree_impl_lines, effective_depth: subtree_impl_lines as f64 / exposed_items as f64 }
+    }
+
+    #[test]
+    fn a_drop_that_one_decimal_hides_is_shown_with_both_sides_values() {
+        // 7.2 and 7.2 at one decimal (7.2469 → 7.1728; two decimals tell them apart).
+        let detail = depth_detail(Some(&boundary(81, 587)), &boundary(81, 581));
+        assert_eq!(detail, "effective_depth 7.25 (exposed_items=81, subtree_impl_lines=587) → 7.17 (exposed_items=81, subtree_impl_lines=581)");
+    }
+
+    #[test]
+    fn a_visible_drop_keeps_one_decimal_and_a_new_module_has_no_base() {
+        assert_eq!(depth_detail(Some(&boundary(10, 200)), &boundary(10, 100)), "effective_depth 20.0 (exposed_items=10, subtree_impl_lines=200) → 10.0 (exposed_items=10, subtree_impl_lines=100)");
+        assert_eq!(depth_detail(None, &boundary(10, 100)), "effective_depth new → 10.0 (exposed_items=10, subtree_impl_lines=100)");
+    }
 }
