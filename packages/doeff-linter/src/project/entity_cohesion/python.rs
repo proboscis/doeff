@@ -8,7 +8,6 @@ use std::collections::BTreeSet;
 use rustpython_ast::{Constant, Expr, Mod, Ranged, Stmt};
 use rustpython_parser::{parse, Mode};
 
-use super::forward::{self, PyImports};
 use super::ir::{Access, Def, DefaultValue, EntityKind, FunctionBody, Language, MesoFacts, Method, ModuleIr, Param, TypeShape, Unit, UnitKind, Visibility};
 use super::lines::Lines;
 use super::python_expr::{is_carrier_source, reads, Mentions, Reads};
@@ -19,16 +18,15 @@ pub(crate) fn read(rel: &str, source: &str) -> Result<ModuleIr, String> {
     let Mod::Module(module) = parsed else { return Err("not a module".to_string()) };
     let lines = Lines::new(source);
     let mut ir = ModuleIr { rel: rel.to_string(), language: Language::Python, doc: docstring(&module.body), defs: Vec::new(), types: Vec::new(), effects: Vec::new(), meso: MesoFacts::default() };
-    let imports = PyImports::read(&module.body);
     for stmt in &module.body {
-        top_level(stmt, source, &lines, &mut ir, &imports);
+        top_level(stmt, source, &lines, &mut ir);
     }
     Ok(ir)
 }
 
-fn top_level(stmt: &Stmt, source: &str, lines: &Lines, ir: &mut ModuleIr, imports: &PyImports) {
+fn top_level(stmt: &Stmt, source: &str, lines: &Lines, ir: &mut ModuleIr) {
     let before = ir.defs.len();
-    read_top_level(stmt, source, lines, ir, imports);
+    read_top_level(stmt, source, lines, ir);
     let text = stmt_text(source, stmt);
     for def in ir.defs[before..].iter_mut().filter(|d| d.text.is_empty()) {
         def.text = text.to_string();
@@ -40,26 +38,21 @@ fn stmt_text<'a>(source: &'a str, stmt: &Stmt) -> &'a str {
     source.get(range.start().to_usize()..range.end().to_usize()).unwrap_or("")
 }
 
-fn read_top_level(stmt: &Stmt, source: &str, lines: &Lines, ir: &mut ModuleIr, imports: &PyImports) {
+fn read_top_level(stmt: &Stmt, source: &str, lines: &Lines, ir: &mut ModuleIr) {
     let line = lines.line(stmt.range().start().to_usize());
     match stmt {
         Stmt::FunctionDef(_) | Stmt::AsyncFunctionDef(_) => {
             if let Some(syntax) = FnSyntax::of(stmt, source) {
-                let mut def = function(&syntax, line, source, lines, None);
-                // An `async def` awaits what it forwards to and a decorator does something of its own: neither only hands it on.
-                if matches!(stmt, Stmt::FunctionDef(_)) && syntax.decorators.is_empty() {
-                    def.forwards = forward::py_function(syntax.args, syntax.body, imports);
-                }
-                ir.defs.push(def);
+                ir.defs.push(function(&syntax, line, source, lines, None));
             }
         }
         Stmt::ClassDef(class) => class_def(stmt, class, line, source, lines, ir),
         Stmt::Assign(s) => {
             for target in &s.targets {
-                value_defs(target, Some(&s.value), None, line, ir, imports);
+                value_defs(target, Some(&s.value), None, line, ir);
             }
         }
-        Stmt::AnnAssign(s) => value_defs(&s.target, s.value.as_deref(), Some(&s.annotation), line, ir, imports),
+        Stmt::AnnAssign(s) => value_defs(&s.target, s.value.as_deref(), Some(&s.annotation), line, ir),
         Stmt::If(s) if is_main_guard(&s.test) => {
             let mut mentions = Mentions::default();
             mentions.stmts(&s.body);
@@ -76,7 +69,6 @@ fn read_top_level(stmt: &Stmt, source: &str, lines: &Lines, ir: &mut ModuleIr, i
                 body,
                 owner: None,
                 implements: None,
-                forwards: None,
                 text: String::new(),
             });
         }
@@ -90,7 +82,7 @@ fn is_main_guard(test: &Expr) -> bool {
         && matches!(compare.comparators.first(), Some(Expr::Constant(c)) if matches!(&c.value, Constant::Str(s) if s == "__main__"))
 }
 
-fn value_defs(target: &Expr, value: Option<&Expr>, annotation: Option<&Expr>, line: usize, ir: &mut ModuleIr, imports: &PyImports) {
+fn value_defs(target: &Expr, value: Option<&Expr>, annotation: Option<&Expr>, line: usize, ir: &mut ModuleIr) {
     let names: Vec<String> = match target {
         Expr::Name(name) => vec![name.id.to_string()],
         Expr::Tuple(tuple) => tuple.elts.iter().filter_map(|e| if let Expr::Name(n) = e { Some(n.id.to_string()) } else { None }).collect(),
@@ -98,11 +90,6 @@ fn value_defs(target: &Expr, value: Option<&Expr>, annotation: Option<&Expr>, li
     };
     let mut mentions = Mentions::default();
     value.iter().chain(annotation.iter()).for_each(|e| mentions.expr(e));
-    // A name bound to `alias.attr` as it is (one name on the left: a tuple unpacks it, which is more than naming it).
-    let forwards = match target {
-        Expr::Name(_) => value.and_then(|v| forward::py_attribute(v, imports, &[])),
-        _ => None,
-    };
     for name in names.into_iter().filter(|n| n != "__all__") {
         ir.defs.push(Def {
             private: name.starts_with('_'),
@@ -116,7 +103,6 @@ fn value_defs(target: &Expr, value: Option<&Expr>, annotation: Option<&Expr>, li
             body: None,
             owner: None,
             implements: None,
-            forwards: forwards.clone(),
             text: String::new(),
         });
     }
@@ -184,7 +170,6 @@ fn function(syntax: &FnSyntax<'_>, line: usize, source: &str, lines: &Lines, own
         body: Some(body_of(&params, returns.map(|r| expr_text(source, r)), body, lines)),
         owner: owner.map(str::to_string),
         implements: None,
-        forwards: None,
         text: syntax.text.to_string(),
     }
 }
@@ -274,7 +259,6 @@ fn class_def(stmt: &Stmt, class: &rustpython_ast::StmtClassDef, line: usize, sou
         body: None,
         owner: None,
         implements: None,
-        forwards: None,
         text: String::new(),
     });
     ir.defs.extend(methods);

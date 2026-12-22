@@ -9,13 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use doeff_indexer::hy_index::reader::{Delim, Form, Node, Reader};
 
-use super::forward::{self, HyImports};
 use super::hy_effects::{effect_decls, effect_joins, effect_of, failure_record, join_effects, listing};
 use super::hy_expr::{head, is_carrier_source, live, normal, reads, text, Mentions, Reads};
 use super::ir::{Access, Branch, Def, DefaultValue, EntityKind, FunctionBody, Language, MesoFacts, ModuleIr, Param, Unit, UnitKind, Visibility};
 use super::lines::Lines;
 
-const FUNCTION_HEADS: &[&str] = &["defn", "defn/a", "defk", "deff", "defp", "defh", "defhandler"];
+pub(super) const FUNCTION_HEADS: &[&str] = &["defn", "defn/a", "defk", "deff", "defp", "defh", "defhandler"];
 const TYPE_HEADS: &[&str] = &["defrecord", "defclass", "defdataclass", "defeffect"];
 const VALUE_HEADS: &[&str] = &["val", "var", "setv"];
 
@@ -35,9 +34,8 @@ pub(crate) fn read(rel: &str, source: &str, base: Option<&str>) -> Result<Module
     };
     let mut ir = ModuleIr { rel: rel.to_string(), language: Language::Hy, doc, defs: Vec::new(), types: Vec::new(), effects: Vec::new(), meso: MesoFacts::default() };
     let (mut sites, mut failures) = (Vec::new(), Vec::new());
-    let imports = HyImports::read(source, &forms);
     for form in &forms {
-        if let Some(def) = top_level(source, &lines, form, &imports) {
+        if let Some(def) = top_level(source, &lines, form) {
             ir.defs.push(def);
         }
         sites.extend(effect_of(source, form));
@@ -86,7 +84,7 @@ fn comment_above(source: &str, start: usize) -> Option<String> {
     (!block.is_empty()).then(|| block.join(" "))
 }
 
-fn top_level(source: &str, lines: &Lines, form: &Form, imports: &HyImports) -> Option<Def> {
+fn top_level(source: &str, lines: &Lines, form: &Form) -> Option<Def> {
     let (head_name, items) = head(source, form)?;
     let kind = if FUNCTION_HEADS.contains(&head_name) {
         EntityKind::Function
@@ -118,11 +116,6 @@ fn top_level(source: &str, lines: &Lines, form: &Form, imports: &HyImports) -> O
         _ => None,
     };
     let body = (kind == EntityKind::Function).then(|| function_body(source, lines, rest, returns));
-    let forwards = match (&body, kind) {
-        (Some(body), EntityKind::Function) => forward::hy_function(source, &rest[body_start(rest)..], &body.params, imports),
-        (_, EntityKind::Value) if head_name == "val" => forward::hy_value(source, rest, imports),
-        _ => None,
-    };
     Some(Def {
         name: normal(name),
         kind,
@@ -135,7 +128,6 @@ fn top_level(source: &str, lines: &Lines, form: &Form, imports: &HyImports) -> O
         body,
         owner: None,
         implements: None,
-        forwards,
         text: text(source, form).to_string(),
     })
 }
@@ -161,7 +153,7 @@ fn function_doc(source: &str, rest: &[&Form]) -> Option<String> {
 }
 
 /// The index in `rest` (the forms after the name) of the first body form: past the parameters, the contract map, and the docstring.
-fn body_start(rest: &[&Form]) -> usize {
+pub(super) fn body_start(rest: &[&Form]) -> usize {
     let mut i = usize::from(rest.first().is_some_and(|f| matches!(f.node, Node::Seq { delim: Delim::Bracket, .. })));
     if rest.get(i).is_some_and(|f| f.is_brace()) {
         i += 1;
@@ -184,7 +176,7 @@ fn function_body(source: &str, lines: &Lines, rest: &[&Form], returns: Option<St
     reader.out
 }
 
-fn param_list(source: &str, items: &[Form]) -> Vec<Param> {
+pub(super) fn param_list(source: &str, items: &[Form]) -> Vec<Param> {
     let mut out = Vec::new();
     for item in live(items) {
         let (name, annotation, default) = match &item.node {

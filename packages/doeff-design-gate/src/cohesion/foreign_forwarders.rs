@@ -16,10 +16,9 @@
 //! import.
 
 use std::cell::OnceCell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
-use doeff_linter::project::entity_cohesion::ir::Def;
-use doeff_linter::project::entity_cohesion::ModuleIr;
+use doeff_linter::project::entity_cohesion::Forward;
 
 use super::Change;
 use crate::git::BaseTree;
@@ -53,20 +52,15 @@ impl<'a> RepoModules<'a> {
         self.names().as_ref().map_or(true, |names| names.contains(dotted))
     }
 
-    /// Whether `def` only forwards to a module the repo does not hold as a .py or .hy.
-    fn forwards_abroad(&self, def: &Def) -> bool {
-        def.owner.is_none() && def.forwards.as_ref().is_some_and(|forward| !forward.modules.iter().any(|module| self.holds(module)))
+    /// The names among `forwards` that forward to a module the repo does not hold as a .py or .hy.
+    fn abroad<'f>(&self, forwards: &'f BTreeMap<String, Forward>) -> HashSet<&'f str> {
+        forwards.iter().filter(|(_, forward)| !forward.modules.iter().any(|module| self.holds(module))).map(|(name, _)| name.as_str()).collect()
     }
 
-    /// The names of the definitions of `ir` that are forwards abroad.
-    fn abroad<'d>(&self, ir: &'d ModuleIr) -> HashSet<&'d str> {
-        ir.defs.iter().filter(|def| self.forwards_abroad(def)).map(|def| def.name.as_str()).collect()
-    }
-
-    /// The number of islands behind k_mod* that a `module-islands` finding of a module read as `ir` whose islands are `islands` counts: those with a definition that is not
-    /// a forward abroad (with no such forward, all of them: `k_mod_star`).
-    pub(super) fn counted_islands(&self, ir: &ModuleIr, islands: &[Vec<String>]) -> usize {
-        islands_outside(islands, &self.abroad(ir))
+    /// The number of islands behind k_mod* that a `module-islands` finding of a module with these `islands` and `forwards` counts: those with a definition that
+    /// is not a forward abroad (with no such forward, all of them: `k_mod_star`).
+    pub(super) fn counted_islands(&self, forwards: &BTreeMap<String, Forward>, islands: &[Vec<String>]) -> usize {
+        islands_outside(islands, &self.abroad(forwards))
     }
 }
 

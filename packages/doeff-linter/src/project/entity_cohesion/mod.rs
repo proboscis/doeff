@@ -33,7 +33,7 @@ mod types;
 use serde::Serialize;
 
 pub use function::{CarrierBranch, FunctionCohesion, ModeKind, ModeParam};
-pub use forward::Forward;
+pub use forward::{forwards, Forward};
 pub use ir::{EffectDecl, EntityKind, Language, MesoFacts, ModuleIr, Visibility};
 pub use meso::{measure_meso, MesoCohesion, ModuleBoundaryDepth, SplitImpl};
 pub use module::{BagHub, ModuleGraph};

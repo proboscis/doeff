@@ -8,8 +8,6 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 
-use super::forward::Forward;
-
 /// The language a module is written in (decided by the file's extension).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -192,8 +190,6 @@ pub struct Def {
     pub implements: Option<TraitImpl>,
     /// The definition's source text (the gate compares it with the base to know which entities the change touched).
     pub text: String,
-    /// Set when the definition does nothing but name an attribute of an imported module (Python and Hy only — see `Forward`).
-    pub forwards: Option<Forward>,
 }
 
 /// The trait an `impl Trait for T` block implements: its last name (`Formatter` for `serde_json::ser::Formatter`) and where it is defined.

@@ -262,3 +262,38 @@ fn a_python_value_that_names_an_attribute_of_a_foreign_module_is_a_fact_only() {
     );
     assert!(islands_found(&changed("ctl/room_rules.py", PY_BASE, &own, &[])), "the union is counted");
 }
+
+#[test]
+fn a_decorated_def_and_a_name_two_imports_bind_to_different_modules_are_still_islands() {
+    let forwarding = hy_forwarding(BRIDGE_IMPORT);
+    let decorated = spoiled(&forwarding, &[("(defk room-plan", "(defk [cached] room-plan"), ("(defk cli-room-ahead", "(defk [cached] cli-room-ahead"), ("(defk stop-order", "(defk [cached] stop-order")]);
+    let entry = changed(HY_PATH, HY_BASE, &decorated, &[]);
+    assert!(islands_found(&entry), "a decorator does something of its own: {} {}", entry["after"]["module"]["islands"], entry["new_findings"]);
+
+    let rebound = hy_forwarding("(import agora_derived_rebuild :as bridge)\n(import agora_other_rebuild :as bridge)");
+    let entry = changed(HY_PATH, HY_BASE, &rebound, &[]);
+    assert!(islands_found(&entry), "the alias is two modules, so no def forwards to one: {}", entry["new_findings"]);
+
+    let same_twice = hy_forwarding("(import agora_derived_rebuild :as bridge)\n(import agora_derived_rebuild :as bridge)");
+    assert!(!islands_found(&changed(HY_PATH, HY_BASE, &same_twice, &[])), "the same module twice is still one module");
+
+    let py_rebound = py_forwarding("import agora_derived_rebuild as bridge\nimport agora_other_rebuild as bridge");
+    assert!(islands_found(&changed("ctl/room_rules.py", PY_BASE, &py_rebound, &[])), "{}", "a Python alias bound to two modules forwards to neither");
+}
+
+#[test]
+fn an_unpacked_argument_is_passed_on_and_an_unpacked_call_is_not() {
+    let unpacking = r#"(require doeff-hy.macros [defk])
+(import agora_derived_rebuild :as bridge)
+(defk room-plan [#* held]
+  (bridge.room-plan #* held))
+(defk cli-room-ahead [#** limit]
+  (bridge.cli-room-ahead #** limit))
+(defk stop-order [held]
+  (bridge.stop-order held))
+(defk warm-key [held]
+  (bridge.warm-key held))
+"#;
+    let entry = changed(HY_PATH, HY_BASE, unpacking, &[]);
+    assert!(!islands_found(&entry), "{}", entry["new_findings"]);
+}

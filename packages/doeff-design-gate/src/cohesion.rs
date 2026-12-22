@@ -332,6 +332,12 @@ fn linked_entry(rel: &str, link: LinkKind) -> ChangedEntry {
     }
 }
 
+/// The number of islands of the module `rel` with the text `text`, measured as `m`, that a `module-islands` finding counts (the forwards abroad are left out; a text
+/// that does not parse has none).
+fn counted_islands(repo: &RepoModules, rel: &str, text: &str, m: &ModuleCohesion) -> usize {
+    repo.counted_islands(&entity_cohesion::forwards(rel, text).unwrap_or_default(), &m.module.islands)
+}
+
 /// The entry of the changed path `rel` from what it is at the base and its text `now` after the change.
 fn changed_entry(rel: &str, base: BaseState, now: &str, reading: &Reading, repo: &RepoModules) -> ChangedEntry {
     let was = match base {
@@ -355,9 +361,9 @@ fn changed_entry(rel: &str, base: BaseState, now: &str, reading: &Reading, repo:
     if was != Some(now) {
         touched.insert(format!("module:{}", rel));
     }
-    let counted_now = repo.counted_islands(&after_ir, &after.module.islands);
-    let old = match (&before, &before_measures) {
-        (Some(ir), Some(m)) => findings(m, repo.counted_islands(ir, &m.module.islands)),
+    let counted_now = counted_islands(repo, rel, now, &after);
+    let old = match (was, &before_measures) {
+        (Some(text), Some(m)) => findings(m, counted_islands(repo, rel, text, m)),
         _ => Vec::new(),
     };
     // What the base defined, for the operations and the moved components: a moved file's base is its own body (the same blob), no base defines nothing.
