@@ -16,17 +16,16 @@ mod module_files;
 mod python_module;
 mod starting_dirs;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use doeff_indexer::hy_index::reader::{Form, Node};
 use doeff_indexer::hy_index::{self, HyFileIndex};
 use rustpython_parser::{parse, Mode};
 
 use crate::path_dep_flag::PathDependencyDirs;
 use crate::project::batch_memo::Reads;
-use crate::project::{file_stamp, shared_forms, smells};
+use crate::project::file_stamp;
 use crate::search_roots::{DirList, SearchLookup, SearchRoots};
 
 use module_files::SOURCE_FILES;
@@ -38,26 +37,6 @@ pub(crate) use starting_dirs::{dependency_roots, path_dependencies, PathDependen
 
 /// The upper limit on the steps of tracing a re-export.
 pub(crate) const MAX_REEXPORT_DEPTH: usize = 8;
-
-/// Every symbol (mangled) written inside an `(import …)` of `source`, at any depth: a superset of the names the file binds by importing.
-fn spelled_in_imports(source: &str) -> HashSet<String> {
-    let (forms, _) = shared_forms::read(source);
-    let mut names = HashSet::new();
-    let mut pending: Vec<(&Form, bool)> = forms.iter().map(|form| (form, false)).collect();
-    while let Some((form, in_import)) = pending.pop() {
-        let text = &source[form.span.start..form.span.end];
-        if in_import && matches!(form.node, Node::Symbol) {
-            names.insert(hy_index::mangle(text));
-        }
-        let Node::Seq { items, .. } = &form.node else {
-            pending.extend(smells::children(form).into_iter().map(|child| (child, in_import)));
-            continue;
-        };
-        let import = items.first().is_some_and(|head| matches!(head.node, Node::Symbol) && &source[head.span.start..head.span.end] == "import");
-        pending.extend(items.iter().map(|item| (item, in_import || import)));
-    }
-    names
-}
 
 /// The reading of one module file.
 enum Facts {
@@ -74,8 +53,6 @@ pub(crate) struct Origins<'a> {
     /// The modules of the project's Hy files (index name — `-` in a dir becomes `_`) -> path from root.
     project_modules: HashMap<String, String>,
     files: HashMap<PathBuf, Arc<Facts>>,
-    /// Hy file -> the names its import forms spell.
-    imported: HashMap<PathBuf, Arc<HashSet<String>>>,
     /// (The dir of the file where the name was written, name) -> the resolved name.
     names: HashMap<(Option<PathBuf>, String), Option<String>>,
 }
@@ -95,7 +72,6 @@ impl<'a> Origins<'a> {
             project_hy,
             project_modules,
             files: HashMap::new(),
-            imported: HashMap::new(),
             names: HashMap::new(),
         }
     }
@@ -120,30 +96,10 @@ impl<'a> Origins<'a> {
         found
     }
 
-    /// Resolves `name` written in `written_in` like `origin_from`, returning None when the name's module is a Hy file of the project none of whose imports spells the name (such a name ends in that file or nowhere).
-    /// Most calls are of such names, whose answer needs only the file's import forms, not the index of its definitions.
-    pub(crate) fn origin_beyond_project(&mut self, name: &str, written_in: &str) -> Option<String> {
-        let (module, short) = name.rsplit_once('.')?;
+    /// The file of `module` as named from `written_in` when it is a Hy file of the project, else None.
+    pub(crate) fn project_hy_file(&self, module: &str, written_in: &str) -> Option<PathBuf> {
         let file = self.module_file(module, Some(&self.search.project_root.join(written_in)))?;
-        let in_project = file.starts_with(&self.search.project_root) && file.extension().is_some_and(|ext| ext == "hy");
-        if in_project && !self.imported_names(&file).contains(&hy_index::mangle(short)) {
-            return None;
-        }
-        self.origin_from(name, Some(written_in))
-    }
-
-    /// The names (mangled) that the import forms of the Hy file `file` spell.
-    fn imported_names(&mut self, file: &Path) -> Arc<HashSet<String>> {
-        if let Some(hit) = self.imported.get(file) {
-            return Arc::clone(hit);
-        }
-        let read = || Arc::new(std::fs::read_to_string(file).map(|source| spelled_in_imports(&source)).unwrap_or_default());
-        let names = match file_stamp::stamp_of(file) {
-            Some(stamp) => self.search.keyed(|| SearchLookup::ImportedNames { file: file.to_path_buf(), stamp }).once(read),
-            None => read(),
-        };
-        self.imported.insert(file.to_path_buf(), Arc::clone(&names));
-        names
+        (file.starts_with(&self.search.project_root) && file.extension().is_some_and(|ext| ext == "hy")).then_some(file)
     }
 
     /// The canonical name of `name` (the walk of `origin_from`, without the answers kept).
@@ -351,20 +307,5 @@ mod tests {
         let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("pkg.Missing"), None);
         assert_eq!(origins.origin("nowhere.Op"), None);
-    }
-
-    #[test]
-    fn a_name_is_asked_beyond_the_project_only_when_the_module_imports_it() {
-        let dir = tree(&[
-            ("app/pyproject.toml", "[tool.uv.sources]\nlib = { path = \"../lib\" }\n"),
-            ("app/pkg/entry.hy", "(import lib.wire [dump-json :as dump])\n(defn own [] 1)\n(defn late [] (import lib.wire [read-json]) (read-json))\n"),
-            ("lib/lib/wire.hy", "(defk dump-json [v] v)\n(defk read-json [v] v)\n"),
-        ]);
-        let empty = HashMap::new();
-        let mut origins = Origins::new(&dir.path().join("app"), &empty, &PathDependencyDirs::default());
-        for (name, beyond) in [("pkg.entry.dump", Some("lib.wire.dump_json")), ("pkg.entry.read_json", Some("lib.wire.read_json")), ("lib.wire.dump_json", Some("lib.wire.dump_json")), ("pkg.entry.own", None)] {
-            assert_eq!(origins.origin_beyond_project(name, "pkg/caller.hy").as_deref(), beyond, "{name}");
-        }
-        assert_eq!(origins.origin_from("pkg.entry.own", Some("pkg/caller.hy")).as_deref(), Some("pkg.entry.own"));
     }
 }

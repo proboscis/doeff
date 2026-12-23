@@ -65,8 +65,6 @@ pub enum SearchLookup {
     Origin { from: Option<PathBuf>, name: String },
     /// The file of `module` looked up from the file's dir `from`.
     ModuleFile { from: Option<PathBuf>, module: String },
-    /// The names the import forms of `file` spell, as it was when read.
-    ImportedNames { file: PathBuf, stamp: Stamp },
     /// The import starting dirs above the files of `dir`.
     NearRoots { dir: Option<PathBuf> },
     /// The reading of `file` as it was when read.

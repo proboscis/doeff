@@ -279,12 +279,54 @@ pub struct DependencyDefks<'a> {
         reads: Reads<'a>,
     /// Defining file outside the project -> its top-level defks (named by the defining module).
     files: std::sync::Mutex<BTreeMap<PathBuf, std::sync::Arc<DefkNames>>>,
+    imported: HyImportedNames<'a>,
+}
+
+/// The names the import forms of the project's Hy files spell, read once per file.
+struct HyImportedNames<'a> {
+    reads: Reads<'a>,
+    files: std::sync::Mutex<BTreeMap<PathBuf, std::sync::Arc<BTreeSet<String>>>>,
+}
+
+impl HyImportedNames<'_> {
+    /// The names (mangled) that the import forms of the Hy file `file` spell, empty when it cannot be read.
+    fn of(&self, file: &Path) -> std::sync::Arc<BTreeSet<String>> {
+        let mut files = self.files.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::sync::Arc::clone(files.entry(file.to_path_buf()).or_insert_with(|| {
+            let read = || std::sync::Arc::new(std::fs::read_to_string(file).map(|source| spelled_in_imports(&source)).unwrap_or_default());
+            match file_stamp::stamp_of(file) {
+                Some(stamp) => self.reads.once(|| MemoKey::ImportedNames { file: file.to_path_buf(), stamp }, read),
+                None => read(),
+            }
+        }))
+    }
+}
+
+/// Every symbol (mangled) written inside an `(import …)` of `source`, at any depth: a superset of the names the file binds by importing.
+fn spelled_in_imports(source: &str) -> BTreeSet<String> {
+    let (forms, _) = super::shared_forms::read(source);
+    let mut names = BTreeSet::new();
+    let mut pending: Vec<(&Form, bool)> = forms.iter().map(|form| (form, false)).collect();
+    while let Some((form, in_import)) = pending.pop() {
+        let text = &source[form.span.start..form.span.end];
+        if in_import && matches!(form.node, Node::Symbol) {
+            names.insert(doeff_indexer::hy_index::mangle(text));
+        }
+        let Node::Seq { items, .. } = &form.node else {
+            pending.extend(children(form).into_iter().map(|child| (child, in_import)));
+            continue;
+        };
+        let import = items.first().is_some_and(|head| matches!(head.node, Node::Symbol) && &source[head.span.start..head.span.end] == "import");
+        pending.extend(items.iter().map(|item| (item, in_import || import)));
+    }
+    names
 }
 
 impl<'a> DependencyDefks<'a> {
     /// An empty lookup that resolves call heads with `origins` and finds defining Hy files under `outside_roots`. With shared `reads` each file is looked up and read once for all the files a gate judges.
     pub fn new(origins: crate::origins::Origins<'a>, outside_roots: DirList, reads: Reads<'a>) -> Self {
-        DependencyDefks { origins: std::sync::Mutex::new(origins), outside_roots, reads, files: std::sync::Mutex::new(BTreeMap::new()) }
+        let imported = HyImportedNames { reads, files: std::sync::Mutex::new(BTreeMap::new()) };
+        DependencyDefks { origins: std::sync::Mutex::new(origins), outside_roots, reads, files: std::sync::Mutex::new(BTreeMap::new()), imported }
     }
 
     /// `defks` plus the outside defks named by the call heads of `source` (written in the file `rel`), under the spelling's module-qualified name — the name `bare_calls_with`
@@ -307,9 +349,20 @@ impl<'a> DependencyDefks<'a> {
         std::borrow::Cow::Owned(all)
     }
 
+    /// Resolves `name` written in `written_in` to its canonical name, returning None when the name's module is a Hy file of the project none of whose imports spells the name (such a name ends in that file or nowhere).
+    /// Most calls are of such names, whose answer needs only the file's import forms, not the index of its definitions.
+    fn origin_beyond_project(&self, name: &str, written_in: &str) -> Option<String> {
+        let (module, short) = name.rsplit_once('.')?;
+        let mut origins = self.origins.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if origins.project_hy_file(module, written_in).is_some_and(|file| !self.imported.of(&file).contains(&doeff_indexer::hy_index::mangle(short))) {
+            return None;
+        }
+        origins.origin_from(name, Some(written_in))
+    }
+
     /// The one-name set holding `qualified` (with the `:pre` types of the defk it names) when it resolves to a defk in a Hy file outside the project, else None.
     fn outside_defk(&self, qualified: &str, rel: &str) -> Option<DefkNames> {
-        let canonical = self.origins.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).origin_beyond_project(qualified, rel)?;
+        let canonical = self.origin_beyond_project(qualified, rel)?;
         let module = canonical.rsplit_once('.').map(|(module, _)| module.to_string())?;
         let hy_files = [crate::origins::ModuleFile::Module("hy"), crate::origins::ModuleFile::Package("hy")];
         let find = || {
@@ -1488,5 +1541,25 @@ Either: TypeAlias = int | Program
             bare_calls_with(source, Scope { module: "m", bindings: &bindings }, &defks, &fields).iter().map(|c| c.detail()).collect();
         assert!(got.is_empty(), "{:?}", got);
     }
-}
 
+    #[test]
+    fn a_name_is_asked_beyond_the_project_only_when_the_module_imports_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, text) in [
+            ("app/pyproject.toml", "[tool.uv.sources]\nlib = { path = \"../lib\" }\n"),
+            ("app/pkg/entry.hy", "(import lib.wire [dump-json :as dump])\n(defn own [] 1)\n(defn late [] (import lib.wire [read-json]) (read-json))\n"),
+            ("lib/lib/wire.hy", "(defk dump-json [v] v)\n(defk read-json [v] v)\n"),
+        ] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let empty = std::collections::HashMap::new();
+        let origins = crate::origins::Origins::new(&dir.path().join("app"), &empty, &crate::path_dep_flag::PathDependencyDirs::default());
+        let defks = DependencyDefks::new(origins, Vec::new().into(), Reads::Alone);
+        for (name, beyond) in [("pkg.entry.dump", Some("lib.wire.dump_json")), ("pkg.entry.read_json", Some("lib.wire.read_json")), ("lib.wire.dump_json", Some("lib.wire.dump_json")), ("pkg.entry.own", None)] {
+            assert_eq!(defks.origin_beyond_project(name, "pkg/caller.hy").as_deref(), beyond, "{name}");
+        }
+        assert_eq!(defks.origins.lock().unwrap().origin_from("pkg.entry.own", Some("pkg/caller.hy")).as_deref(), Some("pkg.entry.own"));
+    }
+}
