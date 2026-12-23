@@ -1,6 +1,7 @@
 //! The reading of one Python module: the names it defines, the names it re-exports and the steps those re-exports lead to.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use rustpython_ast::{Constant, Expr, Mod, Stmt};
 
@@ -57,6 +58,7 @@ pub(crate) fn python_bindings(body: &[Stmt]) -> HashMap<String, Binding> {
     bindings
 }
 
+/// Binds `name` to `binding`, leaving it `Binding::Ambiguous` when the name was already bound to something else.
 fn bind(bindings: &mut HashMap<String, Binding>, name: String, binding: Binding) {
     match bindings.get(&name) {
         Some(existing) if *existing != binding => {
@@ -94,6 +96,7 @@ pub(crate) fn lazy_exports(body: &[Stmt]) -> HashMap<String, String> {
     out
 }
 
+/// The text of `expr` when it is a string literal, else None.
 fn string(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Constant(constant) => match &constant.value {
@@ -114,6 +117,7 @@ pub(crate) fn reexport_hop(bindings: &HashMap<String, Binding>, lazy: &HashMap<S
     }
 }
 
+/// The non-empty parts of the dotted module name `dotted`, in order.
 pub(crate) fn dotted_parts(dotted: &str) -> impl Iterator<Item = String> + '_ {
     dotted.split('.').filter(|part| !part.is_empty()).map(str::to_string)
 }
@@ -172,13 +176,13 @@ fn name_of(expr: &Expr) -> Option<String> {
     }
 }
 
-/// Converts a relative import (level steps) to an absolute module, from the module that wrote it (for a package's `__init__`, the package itself).
-pub(super) fn absolute(module: &str, package: bool, hop: &Hop) -> Option<String> {
+/// Converts a relative import (level steps) to an absolute module, from the module `module` that the file `written_in` holds (for a package's `__init__`, the package itself).
+pub(super) fn absolute(module: &str, written_in: &Path, hop: &Hop) -> Option<String> {
     if hop.level == 0 {
         return Some(hop.module.clone());
     }
     let mut base: Vec<String> = dotted_parts(module).collect();
-    if !package {
+    if written_in.file_stem().is_none_or(|stem| stem != "__init__") {
         base.pop()?;
     }
     for _ in 1..hop.level {

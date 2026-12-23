@@ -34,7 +34,7 @@ use python_module::{absolute, PythonModule};
 
 pub(crate) use module_files::{lookup, ModuleFile, PYTHON_FILES};
 pub(crate) use python_module::{dotted_parts, lazy_exports, python_bindings, reexport_hop, Binding, Hop};
-pub(crate) use starting_dirs::{dependency_roots, path_dependencies, PathDependency, StartingDirs};
+pub(crate) use starting_dirs::{dependency_roots, path_dependencies, PathDependency, RootBound, StartingDirs};
 
 /// The upper limit on the steps of tracing a re-export.
 pub(crate) const MAX_REEXPORT_DEPTH: usize = 8;
@@ -167,7 +167,7 @@ impl<'a> Origins<'a> {
 
     /// The import starting dirs above `written_in` (`StartingDirs::above`, up to the project root for a file inside it), the same for every file of its dir.
     fn near_roots(&self, written_in: &Path) -> DirList {
-        let bound = written_in.starts_with(&self.search.project_root).then_some(self.search.project_root.as_path());
+        let bound = if written_in.starts_with(&self.search.project_root) { RootBound::Root(&self.search.project_root) } else { RootBound::GitDir };
         self.search.keyed(|| SearchLookup::NearRoots { dir: written_in.parent().map(Path::to_path_buf) }).once(|| StartingDirs::above(written_in, bound).into())
     }
 
@@ -177,7 +177,6 @@ impl<'a> Origins<'a> {
         }
         let file = self.module_file(module, from)?;
         let facts = self.facts(&file);
-        let package = file.file_stem().is_some_and(|stem| stem == "__init__");
         let next = match facts.as_ref() {
             Facts::Python(python) => {
                 if python.defined.contains(name) {
@@ -188,7 +187,7 @@ impl<'a> Origins<'a> {
                     None => {
                         let stars = python.stars.clone();
                         return stars.iter().find_map(|star| {
-                            let target = absolute(module, package, star)?;
+                            let target = absolute(module, &file, star)?;
                             self.walk(&target, name, depth + 1, Some(&file))
                         });
                     }
@@ -211,7 +210,7 @@ impl<'a> Origins<'a> {
             }
             Facts::Unreadable => return None,
         };
-        let target = absolute(module, package, &next)?;
+        let target = absolute(module, &file, &next)?;
         self.walk(&target, &next.name, depth + 1, Some(&file))
     }
 

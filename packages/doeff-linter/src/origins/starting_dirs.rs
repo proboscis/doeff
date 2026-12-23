@@ -6,6 +6,15 @@ use std::path::{Path, PathBuf};
 use crate::path_dep_flag::PathDependencyDirs;
 use crate::search_roots::DirList;
 
+/// Where the walk up from a file stops (`StartingDirs::above`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RootBound<'a> {
+    /// At this dir (the repo root the file is inside).
+    Root(&'a Path),
+    /// At the first dir that has `.git`.
+    GitDir,
+}
+
 /// Where a project's modules are looked up from, derived from the project's own files: it is the same for every file of the project, so a gate derives it once.
 #[derive(Debug, Clone)]
 pub(crate) struct StartingDirs {
@@ -17,9 +26,9 @@ pub(crate) struct StartingDirs {
 }
 
 impl StartingDirs {
-    /// Among the dirs above the file being read, those that do not have `__init__.py` (dirs that become import starting points — a package dir is not a starting point), and its `src`
-    /// (nearest first). Up to `bound` (the repo root), or if absent, up to a dir that has `.git`.
-    pub(crate) fn above(from: &Path, bound: Option<&Path>) -> Vec<PathBuf> {
+    /// The dirs above the file `from` that become import starting points (those without `__init__.py`, each followed by its `src`), nearest first, up to `bound`.
+    /// A package dir is not a starting point.
+    pub(crate) fn above(from: &Path, bound: RootBound<'_>) -> Vec<PathBuf> {
         let mut roots = Vec::new();
         let mut dir = from.parent();
         while let Some(current) = dir {
@@ -31,8 +40,8 @@ impl StartingDirs {
                 }
             }
             let at_root = match bound {
-                Some(root) => current == root,
-                None => current.join(".git").exists(),
+                RootBound::Root(root) => current == root,
+                RootBound::GitDir => current.join(".git").exists(),
             };
             if at_root {
                 break;
@@ -108,7 +117,7 @@ pub(crate) fn path_dependencies(root: &Path, named: &PathDependencyDirs) -> Vec<
         .collect()
 }
 
-/// The dirs of `.venv`'s site-packages, and the dirs listed by the `.pth` files there (lines starting with `import` and comments are not read).
+/// The dirs of `.venv`'s site-packages with the dirs that the `.pth` files there list (lines starting with `import` are not read, nor are comments).
 fn venv_dirs(root: &Path) -> Vec<PathBuf> {
     let Ok(libs) = std::fs::read_dir(root.join(".venv").join("lib")) else { return Vec::new() };
     let mut out = Vec::new();
