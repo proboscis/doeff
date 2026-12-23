@@ -3,9 +3,10 @@
 //! sets the base's layer tests watch (`<watched>`, a TOML the repo owns, passed as it is). The ledgers are opened by the same reads the judgment uses
 //! (`crate::base_tables`), so the review is given what the change will be judged by.
 //!
-//! `base_rules` is one of four cases, each its own variant so a reader cannot take a missing part for an empty one: `declared` (both read), `over-limit`
-//! (the shapes or the watched file are larger than the bound — nothing is cut silently), `undeclared` (the base declares no `:design-evidence`) and
-//! `unreadable` (a ledger at the base cannot be read or parsed). All four are written with exit 0: the reason travels in the JSON, where the caller reads it.
+//! `base_rules` is one of three cases, each its own variant so a reader cannot take a missing part for an empty one: `declared` (both read), `undeclared`
+//! (the base declares no `:design-evidence`) and `unreadable` (a ledger at the base cannot be read or parsed). In `declared`, the shapes and the watched file
+//! have a bound each and are each a value or `over-limit` with the reason: a side larger than its bound is not cut silently and does not take the other side
+//! with it. All are written with exit 0: the reason travels in the JSON, where the caller reads it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,10 +28,24 @@ pub(super) const MAX_WATCHED_BYTES: usize = 65_536;
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) enum BaseRules {
-    Declared { shapes: Vec<ShapeRules>, watched: Watched },
-    OverLimit(String),
+    Declared { shapes: Shapes, watched: Watched },
     Undeclared(String),
     Unreadable(String),
+}
+
+/// The types of the shapes ledger in the dirs of the changed paths (written as the plain list), or why they are not given.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(super) enum Shapes {
+    Listed(Vec<ShapeRules>),
+    Missing(MissingShapes),
+}
+
+/// Why the types are not given.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum MissingShapes {
+    OverLimit(String),
 }
 
 /// One type of the shapes ledger: `site` = its ledger key (`<rel>::<Type>`), `approved` = the fields the base's approvals let it grow (sorted).
@@ -40,12 +55,13 @@ pub(super) struct ShapeRules {
     approved: Vec<String>,
 }
 
-/// The watched file at the base: its text as it is, or why the base has none.
+/// The watched file at the base: its text as it is, why the base has none, or why it is not given.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) enum Watched {
     Present(String),
     Absent(String),
+    OverLimit(String),
 }
 
 /// The dir of a path from the repo root ("" for a file at the root).
@@ -67,24 +83,17 @@ pub(super) fn base_rules(base: &BaseTree, watched: &str, paths: &[String]) -> Ba
     let dirs: BTreeSet<&str> = paths.iter().map(|rel| dir_of(rel)).collect();
     let sites: Vec<&str> = shapes.lines().map(|(key, _)| key).filter(|key| key.split_once("::").is_some_and(|(rel, _)| dirs.contains(dir_of(rel)))).collect();
     let watched = match base.read(watched) {
+        FileRead::Present(text) if text.len() > MAX_WATCHED_BYTES => {
+            Watched::OverLimit(format!("the watched file is {} bytes (at most {})", text.len(), MAX_WATCHED_BYTES))
+        }
         FileRead::Present(text) => Watched::Present(text),
         FileRead::Absent => Watched::Absent(format!("{} is not at the base", watched)),
         FileRead::Unreadable(why) => return BaseRules::Unreadable(format!("{} at the base cannot be read: {}", watched, why)),
         FileRead::Link(kind) => return BaseRules::Unreadable(format!("{} at the base is a {:?}, not a file", watched, kind)),
     };
-    let watched_bytes = match &watched {
-        Watched::Present(text) => text.len(),
-        Watched::Absent(_) => 0,
-    };
-    let over: Vec<String> = [
-        (sites.len() > MAX_BASE_SHAPES).then(|| format!("{} types in the dirs of the changed paths (at most {})", sites.len(), MAX_BASE_SHAPES)),
-        (watched_bytes > MAX_WATCHED_BYTES).then(|| format!("the watched file is {} bytes (at most {})", watched_bytes, MAX_WATCHED_BYTES)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if !over.is_empty() {
-        return BaseRules::OverLimit(over.join("; "));
+    if sites.len() > MAX_BASE_SHAPES {
+        let why = format!("{} types in the dirs of the changed paths (at most {})", sites.len(), MAX_BASE_SHAPES);
+        return BaseRules::Declared { shapes: Shapes::Missing(MissingShapes::OverLimit(why)), watched };
     }
     let mut approved: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for a in approvals.raw.approval.iter().filter(|a| a.ledger == ApprovalLedger::Fields && a.problem(approvals.pattern.as_ref()).is_none()) {
@@ -97,5 +106,5 @@ pub(super) fn base_rules(base: &BaseTree, watched: &str, paths: &[String]) -> Ba
             approved: approved.get(site).into_iter().flatten().map(|field| field.to_string()).collect(),
         })
         .collect();
-    BaseRules::Declared { shapes, watched }
+    BaseRules::Declared { shapes: Shapes::Listed(shapes), watched }
 }
