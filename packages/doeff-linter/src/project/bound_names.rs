@@ -7,7 +7,7 @@
 //! The derivation happens when architecture.hy is read (names_bound_in in architecture.rs); this file holds only the pure parts: reading bindings and deriving.
 //! (It does not depend on architecture — DOEFF148's judge confined_spellings.rs reads architecture's groups, so putting it here would make a dependency cycle.)
 
-use doeff_indexer::hy_index::reader::{Delim, Form, Node, Reader, StrKind};
+use doeff_indexer::hy_index::reader::{Delim, Form, Node, StrKind};
 
 use super::names::hy_mangle;
 use super::spelling_scope::code_text;
@@ -44,13 +44,12 @@ pub struct BoundName {
 /// outside that function). Comments are dropped before reading. None if parentheses or strings are not closed.
 pub fn bindings_of(rel: &str, source: &str) -> Option<Vec<Binding>> {
     let code = code_text(rel, source);
-    let mut reader = Reader::new(&code, 0, code.len());
-    let forms = reader.read_all();
-    if !reader.issues.is_empty() {
+    let (forms, issues) = super::shared_forms::read(&code);
+    if issues > 0 {
         return None;
     }
     let mut out = Vec::new();
-    for form in &forms {
+    for form in forms.iter() {
         if let Some(binding) = constant_of(rel, &code, form) {
             out.push(binding);
         }

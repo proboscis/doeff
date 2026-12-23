@@ -7,7 +7,8 @@
 
 use std::path::Path;
 
-use doeff_indexer::hy_index::reader::{ReadIssue, Reader};
+use doeff_indexer::hy_index::reader::ReadIssue;
+use doeff_indexer::hy_index::source_forms;
 
 use super::explain::Explanation;
 use super::rule::ProjectRule;
@@ -27,9 +28,7 @@ fn describe(issue: &ReadIssue) -> (usize, &'static str) {
 
 /// Reads one Hy file and returns one DOEFF128 violation if any part is unreadable (positioned at the first unreadable place).
 pub fn finding(rel: &str, path: &Path, source: &str) -> Option<Finding> {
-    let mut reader = Reader::new(source, 0, source.len());
-    reader.read_all();
-    let mut issues: Vec<(usize, &'static str)> = reader.issues.iter().map(describe).collect();
+    let mut issues: Vec<(usize, &'static str)> = source_forms::read(source).issues.iter().map(describe).collect();
     issues.sort_by_key(|(at, _)| *at);
     let (first, what) = *issues.first()?;
     let lines = LineIndex::new(source);

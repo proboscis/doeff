@@ -21,14 +21,19 @@ mod change;
 mod counts;
 mod judge;
 mod outcome;
+mod reads_note;
 mod tree;
 
 use std::path::Path;
+use std::sync::Arc;
 
 use change::Change;
 use counts::BaseCounts;
 use judge::FileJudge;
 use outcome::PREFIX;
+use reads_note::{JudgedBy, ReadsSince};
+
+use doeff_indexer::hy_index::source_forms::KeptForms;
 
 use crate::gate_share::{self, Asked, Role, Said, Scope};
 use crate::path_dep_flag::PathDependencyDirs;
@@ -46,6 +51,8 @@ struct GateWork<'a> {
     counts: BaseCounts,
     /// The changed files share what they read (the registry, the lists, the modules they import): each is read once for the whole gate, and let go when the gate is done.
     memo: BatchMemo,
+    /// The questions asked of one source share its parse, in this run and in those of the guests.
+    forms: Arc<KeptForms>,
 }
 
 impl<'a> GateWork<'a> {
@@ -53,16 +60,17 @@ impl<'a> GateWork<'a> {
     fn new(root: &'a Path, settings: &'a ProjectSettings, base: &str, paths: &[String]) -> Result<Self, String> {
         let change = Change::since(root, base, paths)?;
         let counts = BaseCounts::of(change.base.clone());
-        Ok(Self { settings, change, counts, memo: BatchMemo::default() })
+        Ok(Self { settings, change, counts, memo: BatchMemo::default(), forms: KeptForms::open() })
     }
 
     /// The outcome of judging the changed files against the base's hits with the path dependencies `named` and the counts file at `counts_path` (what it read and the new hits, or why it cannot judge).
-    fn judge(&self, named: &PathDependencyDirs, counts_path: &Path) -> Outcome {
-        self.judged(named, counts_path).unwrap_or_else(Outcome::Unjudgeable)
+    fn judge(&self, named: &PathDependencyDirs, counts_path: &Path, by: JudgedBy) -> Outcome {
+        self.judged(named, counts_path, by).unwrap_or_else(Outcome::Unjudgeable)
     }
 
     /// The outcome of a judgment that could be made, or the reason it could not.
-    fn judged(&self, named: &PathDependencyDirs, counts_path: &Path) -> Result<Outcome, String> {
+    fn judged(&self, named: &PathDependencyDirs, counts_path: &Path, by: JudgedBy) -> Result<Outcome, String> {
+        let since = ReadsSince::now(&self.forms);
         let counts = self.counts.at(counts_path)?;
         if self.change.files.is_empty() {
             return Ok(Outcome::Passed(vec![format!("{PREFIX}nothing to judge — none of the {} given path(s) is a changed .hy file that still exists", self.change.given)]));
@@ -84,12 +92,12 @@ impl<'a> GateWork<'a> {
             self.memo.made(),
             self.memo.kept()
         );
-        Ok(Outcome::Judged { reads, new: judged.into_iter().flat_map(|one| one.new).collect() })
+        Ok(Outcome::Judged { reads, note: since.note(by), new: judged.into_iter().flat_map(|one| one.new).collect() })
     }
 
     /// What a gate started beside this one says: its judgment made from the reads kept here, with a line on stderr that tells so.
     fn said_to_guest(&self, asked: &Asked) -> Said {
-        let mut said = self.judge(&asked.named, &asked.counts).said();
+        let mut said = self.judge(&asked.named, &asked.counts, JudgedBy::GateBeside(std::process::id())).said();
         said.err.push_str(&format!("{PREFIX}judged by the gate run {} started beside this one, with the reads it had made\n", std::process::id()));
         said
     }
@@ -107,7 +115,7 @@ pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs,
         Ok(work) => work,
         Err(reason) => return Outcome::Unjudgeable(reason).finish(),
     };
-    let outcome = work.judge(named, counts_path);
+    let outcome = work.judge(named, counts_path, JudgedBy::Itself);
     // A run that judged no file has no reads to share, nor a cost to tell a guest's by.
     let host = host.filter(|_| matches!(outcome, Outcome::Judged { .. }));
     let code = outcome.finish();

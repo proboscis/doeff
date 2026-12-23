@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use doeff_indexer::hy_index::reader::{Form, Node, Reader};
+use doeff_indexer::hy_index::reader::{Form, Node};
 
 use super::names::hy_mangle;
 
@@ -33,9 +33,9 @@ pub struct SourceReach {
 
 /// Read one source (the top level and the insides of `do`, `eval-and-compile`, `eval-when-compile` are seen as top level).
 pub fn read_source(src: &str) -> SourceReach {
-    let forms = Reader::new(src, 0, src.len()).read_all();
+    let (forms, _) = super::shared_forms::read(src);
     let mut reach = SourceReach::default();
-    for form in &forms {
+    for form in forms.iter() {
         top_level(src, form, &mut reach);
     }
     reach

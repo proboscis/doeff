@@ -6,7 +6,7 @@
 //! The reading is aligned with agora-controllers' `scripts/module_tags.hy` (`read-modules`, `hy-definitions`, `hy-imports`, `py-imports`) so that it gives
 //! the same result (so the registry keys line up).
 
-use doeff_indexer::hy_index::reader::{Delim, Form, Node, Reader, StrKind};
+use doeff_indexer::hy_index::reader::{Delim, Form, Node, StrKind};
 use rustpython_ast::{Constant, Expr, Mod, Stmt};
 use rustpython_parser::{parse, Mode};
 
@@ -956,8 +956,7 @@ pub fn name_occurrences(language: Language, source: &str, names: &[&str]) -> Vec
     let mut found = Vec::new();
     match language {
         Language::Hy => {
-            let mut reader = Reader::new(source, 0, source.len());
-            for form in &reader.read_all() {
+            for form in super::shared_forms::read(source).0.iter() {
                 hy_name_occurrences(source, form, names, &mut found);
             }
         }

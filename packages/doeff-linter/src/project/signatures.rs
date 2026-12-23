@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
-use doeff_indexer::hy_index::reader::{Delim, Form, Node, Reader};
+use doeff_indexer::hy_index::reader::{Delim, Form, Node};
 use serde::{Deserialize, Serialize};
 
 use crate::position::{LineIndex, Range};
@@ -898,7 +898,7 @@ pub(super) fn definition_shape<'f>(hy: &Hy, form: &'f Form) -> Option<Definition
 
 /// Collects the material of the table from one file.
 fn file_facts(root: &Path, rel: &str, source: &str) -> FileFacts {
-    let forms = Reader::new(source, 0, source.len()).read_all();
+    let (forms, _) = super::shared_forms::read(source);
     let module = module_of(rel);
     let bindings = form_bindings(&forms, source, &module);
     let reader = FileReader {
@@ -1261,7 +1261,7 @@ impl EffectMismatch {
 /// Judges the mismatch between a defk's `:effects` declaration and inference for one file (the table is the one built by `World::build` — in a single-file run
 /// the one with this file's same contents as the overlay).
 pub fn effect_mismatches(world: &World, rel: &str, source: &str) -> Vec<EffectMismatch> {
-    let forms = Reader::new(source, 0, source.len()).read_all();
+    let (forms, _) = super::shared_forms::read(source);
     let module = module_of(rel);
     let bindings = form_bindings(&forms, source, &module);
     let reader = FileReader {
@@ -1381,7 +1381,7 @@ impl TranslationIntent {
 /// fired calls down to `max_depth` levels (past imported defks too — reading only the definition's body would let intents through via imported functions).
 /// Per handler and per intent, emits the first fired call in body order. Beyond a call that cannot be traced (a function outside the repo, a deff, a method) is not counted.
 pub fn translation_intents(world: &World, rel: &str, source: &str, is_intent: &dyn Fn(&str) -> bool, max_depth: usize) -> Vec<TranslationIntent> {
-    let forms = Reader::new(source, 0, source.len()).read_all();
+    let (forms, _) = super::shared_forms::read(source);
     let module = module_of(rel);
     let bindings = form_bindings(&forms, source, &module);
     let reader = FileReader {
@@ -1531,7 +1531,7 @@ pub fn lower_layer_uses(
     is_handler: &dyn Fn(&str) -> bool,
     max_depth: usize,
 ) -> Vec<LowerLayerUse> {
-    let forms = Reader::new(source, 0, source.len()).read_all();
+    let (forms, _) = super::shared_forms::read(source);
     let module = module_of(rel);
     let bindings = form_bindings(&forms, source, &module);
     let reader = FileReader {
@@ -1640,7 +1640,7 @@ pub(super) fn read_file<T>(
     source: &str,
     then: impl FnOnce(&FileReader, &[Form], FileHeads) -> T,
 ) -> T {
-    let forms = Reader::new(source, 0, source.len()).read_all();
+    let (forms, _) = super::shared_forms::read(source);
     let module = module_of(rel);
     let bindings = form_bindings(&forms, source, &module);
     let reader = FileReader {

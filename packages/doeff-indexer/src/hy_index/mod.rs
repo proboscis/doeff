@@ -15,6 +15,7 @@ mod raw;
 pub mod raw_catalog;
 /// The Hy reader (form tree). Public so doeff-linter can read the `:tags` dictionary and import expressions with the same reader.
 pub mod reader;
+pub mod source_forms;
 
 #[cfg(test)]
 mod tests;

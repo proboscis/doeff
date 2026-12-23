@@ -3051,9 +3051,9 @@ struct FileMarks {
 
 impl FileMarks {
     fn read(source: &str) -> FileMarks {
-        use doeff_indexer::hy_index::reader::{Delim, Form, Node, Reader};
+        use doeff_indexer::hy_index::reader::{Delim, Form, Node};
         let text = |form: &Form| source.get(form.span.start..form.span.end).unwrap_or("").to_string();
-        let forms = Reader::new(source, 0, source.len()).read_all();
+        let (forms, _) = shared_forms::read(source);
         let module = forms
             .iter()
             .filter_map(|form| match form.paren_items() {
@@ -3641,14 +3641,14 @@ fn judge_contract_tests(root: &Path, architecture: &architecture::Architecture, 
 /// both symbols with resolvable names: the fully qualified name of the key -> the list of fully qualified names of the value (DOEFF133). Interpreter name constants are strings and do not name an assembly —
 /// the assembly that runs is looked up by conftest from this table, so the table's pairs are read as edges from a name constant to an assembly.
 fn interpreter_table(root: &Path, rel: &str, file: &HyFileIndex) -> HashMap<String, Vec<String>> {
-    use doeff_indexer::hy_index::reader::{Delim, Form, Node, Reader};
+    use doeff_indexer::hy_index::reader::{Delim, Form, Node};
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     let Ok(source) = std::fs::read_to_string(root.join(rel)) else { return out };
     let text = |form: &Form| source.get(form.span.start..form.span.end).unwrap_or("").to_string();
     let target_of = |symbol: &str| {
         file.references.iter().filter(|r| !r.member && (r.name == symbol || r.mangled == symbol)).find_map(|r| r.target.clone())
     };
-    let forms = Reader::new(&source, 0, source.len()).read_all();
+    let (forms, _) = shared_forms::read(&source);
     let mut stack: Vec<&Form> = forms.iter().collect();
     while let Some(form) = stack.pop() {
         let Node::Seq { delim, items } = &form.node else { continue };
@@ -3679,14 +3679,14 @@ fn spelled_handlers(
     node_of: &HashMap<&str, usize>,
     subroots: &[(String, String)],
 ) -> HashMap<String, Vec<usize>> {
-    use doeff_indexer::hy_index::reader::{Form, Node, Reader, StrKind};
+    use doeff_indexer::hy_index::reader::{Form, Node, StrKind};
     let mut out: HashMap<String, Vec<usize>> = HashMap::new();
     for rel in &graph.rels {
         let Ok(source) = std::fs::read_to_string(root.join(rel.as_str())) else { continue };
         let definitions = &hy[*rel].definitions;
         let first = graph.base[rel.as_str()];
         let starts: Vec<usize> = std::iter::once(0).chain(source.match_indices('\n').map(|(at, _)| at + 1)).collect();
-        let forms = Reader::new(&source, 0, source.len()).read_all();
+        let (forms, _) = shared_forms::read(&source);
         let mut stack: Vec<&Form> = forms.iter().collect();
         while let Some(form) = stack.pop() {
             let body = match &form.node {

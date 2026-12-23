@@ -14,6 +14,7 @@ use super::model::{
 };
 use super::position::LineIndex;
 use super::reader::{matching_brace, Delim, Form, Node, Prefix, ReadIssue, Reader, Span, StrKind};
+use super::source_forms;
 
 /// Hy special forms and core macros — reserved words when placed at the head (not counted as references).
 const HY_KEYWORDS: &[&str] = &[
@@ -95,12 +96,12 @@ pub struct FileAnalysis {
 
 /// Reads the whole source and returns definitions, imports, references and the places that could not be read.
 pub fn analyze(src: &str) -> FileAnalysis {
-    let mut reader = Reader::new(src, 0, src.len());
-    let forms = reader.read_all();
+    let read = source_forms::read(src);
+    let forms = &read.forms;
     let lines = LineIndex::new(src);
-    let errors = reader.issues.iter().map(|issue| describe_issue(&lines, issue)).collect();
+    let errors = read.issues.iter().map(|issue| describe_issue(&lines, issue)).collect();
     let mut keywords: HashSet<&'static str> = HY_KEYWORDS.iter().chain(DOEFF_KEYWORDS).copied().collect();
-    let required = RequiredNames::collect(&forms, src);
+    let required = RequiredNames::collect(forms, src);
     for name in DOEFF_REQUIRED_KEYWORDS {
         if required.contains(name) {
             keywords.insert(name);
@@ -119,10 +120,10 @@ pub fn analyze(src: &str) -> FileAnalysis {
         inspecting: 0,
         declared_names: HashSet::new(),
     };
-    for form in &forms {
+    for form in forms.iter() {
         analyzer.visit_top(form);
     }
-    for form in &forms {
+    for form in forms.iter() {
         analyzer.walk(form, Quoting::None);
     }
     FileAnalysis {
