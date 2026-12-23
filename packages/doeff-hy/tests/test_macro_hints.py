@@ -359,6 +359,21 @@ def test_macros_on_one_line_are_listed_in_the_order_they_are_read() -> None:
     assert "(require doeff-hy.macros [val defk check])" in message
 
 
+def test_the_reported_line_is_the_lowest_of_many_reads_in_several_functions() -> None:
+    # The module's own code is read before the functions in it, so the lowest line is not the first one read.
+    source = "def f():\n    return val(check)\n" + "check(1)\nval(2)\n" * 50
+    ((line, message),) = _hints_of(source, "check", "val")
+    assert line == 2
+    assert "(require doeff-hy.macros [check val])" in message
+
+
+def test_macros_imported_on_several_lines_are_reported_at_the_first_of_them() -> None:
+    source = "import os\nfrom doeff_hy.macros import check\nfrom doeff_hy.macros import val\n"
+    ((line, message),) = _hints_of(source)
+    assert line == 2
+    assert "(require doeff-hy.macros [check val])" in message
+
+
 def test_an_imported_macro_is_reported_beside_correct_imports(rendered: list[CodeType]) -> None:
     source = "from helpers import val\nfrom doeff_hy.macros import other\nfrom doeff_hy.macros import check\n"
     ((line, message),) = _hints_of(source)

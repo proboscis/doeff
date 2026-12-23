@@ -33,7 +33,6 @@ import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import cache
-from itertools import islice
 from types import CodeType
 
 from doeff_hy_bytecode_guard._records import MacroRecord
@@ -246,10 +245,23 @@ def _argument(ops: bytes, args: bytes, at: int) -> int:
     return argument
 
 
-def _line(code: CodeType, use: _NameUse) -> int:
-    """Return the line of the instruction (line 1 for an instruction without a position)."""
-    line = next(islice(code.co_positions(), use.at, None))[0]
-    return 1 if line is None else line
+def _located(code: CodeType, uses: Iterable[_NameUse]) -> Iterator[tuple[int, _NameUse]]:
+    """Yield each of ``uses``, which are in code order, with its line (line 1 for an instruction without a position).
+
+    The position table is decoded from its start, so all the uses of one code object are located in a single pass that ends at the last of them.
+    """
+    positions = enumerate(code.co_positions())
+    for use in uses:
+        line = next(position[0] for at, position in positions if at == use.at)
+        yield 1 if line is None else line, use
+
+
+def _first_lines(reads: Iterable[tuple[int, str]]) -> dict[str, int]:
+    """Map each name to the lowest line it is read on, keeping the names in the order of their first read."""
+    lines: dict[str, int] = {}
+    for line, name in reads:
+        lines[name] = min(line, lines.get(name, line))
+    return lines
 
 
 def _has_star_import(code: CodeType) -> bool:
@@ -261,16 +273,18 @@ def _forgotten_requires(
     code: CodeType, candidates: frozenset[str], table: MacroTable
 ) -> Iterator[Hint]:
     """Turn the candidate names that the module's code reads without binding into warnings, each with a require line (per provider)."""
-    units = tuple(_units(code))
-    uses = [(unit, use) for unit in units for use in _name_uses(unit, candidates, _READS)]
-    if not uses:
+    found = [(unit, _name_uses(unit, candidates, _READS)) for unit in _units(code)]
+    read = frozenset(use.name for _, uses in found for use in uses)
+    if not read:
         return  # a candidate in co_names is only an attribute (``rules.check``) or only bound
-    read = frozenset(use.name for _, use in uses)
-    bound = frozenset(use.name for unit in units for use in _name_uses(unit, read, _BINDS))
+    bound = frozenset(use.name for unit, _ in found for use in _name_uses(unit, read, _BINDS))
     if read <= bound or _has_star_import(code):
         return  # for a module where it is unknown what gets brought in, we cannot say there is no binding
-    reads = [(_line(unit, use), use.name) for unit, use in uses if use.name not in bound]
-    first_line = {name: min(line for line, other in reads if other == name) for _, name in reads}
+    first_line = _first_lines(
+        (line, use.name)
+        for unit, uses in found
+        for line, use in _located(unit, (use for use in uses if use.name not in bound))
+    )
     macros = [table.first_home[name] for name in sorted(first_line, key=first_line.__getitem__)]
     lines = [
         f"(require {home} [{' '.join(macro.spelling for macro in macros if macro.home == home)}])"
@@ -288,10 +302,10 @@ def _forgotten_requires(
 
 @dataclass(frozen=True)
 class _ImportedMacro:
-    """One ``from provider import macro``: the provider's Python name, the line where it was used, and the macro."""
+    """One macro taken by a ``from provider import macro`` instruction, with the provider's Python name."""
 
     source: str
-    line: int
+    use: _NameUse
     macro: MacroName
 
 
@@ -306,7 +320,7 @@ def _macro_imports(
             continue
         macro = importable.get(source, {}).get(use.name)
         if macro is not None:
-            yield _ImportedMacro(source, _line(code, use), macro)
+            yield _ImportedMacro(source, use, macro)
 
 
 def _imported_macros(
@@ -314,12 +328,13 @@ def _imported_macros(
 ) -> Iterator[Hint]:
     """Turn the mistake of importing a macro into a warning with a require line, per provider."""
     imports = tuple(_macro_imports(code, importable))
+    lines = {use: line for line, use in _located(code, (item.use for item in imports))}
     for source in dict.fromkeys(item.source for item in imports):
         mine = [item for item in imports if item.source == source]
         home = mine[0].macro.home
         names = " ".join(item.macro.spelling for item in mine)
         yield Hint(
-            min(item.line for item in mine),
+            min(lines[item.use] for item in mine),
             f"Require, do not import: (require {home} [{names}]). "
             f"{_listed(item.macro.spelling for item in mine)} "
             f"{'is a macro' if len(mine) == 1 else 'are macros'} of {source}, and import cannot "
