@@ -109,12 +109,11 @@ def _notice_site(named: "Program[object]", source: str) -> str:
 def spawn_held(
     program: "Program[_T]", source: str, *, named: "Program[object]"
 ) -> "EffectGenerator[HeldTask[_T | None]]":
-    """Spawn ``program`` held back until its spawner claims it, under the spawn site of ``named`` in the wrapper
-    ``source``, and answer the task with its claim (a ``Spawn`` that raises releases the claim and raises on).
+    """Answer the task spawned for ``program`` with the claim that holds it back (``HeldTask``) under the spawn site of
+    ``named`` in the wrapper ``source`` (a ``Spawn`` that raises releases the claim before the error goes on).
 
-    The scheduler drops the answer of a ``Spawn`` (the
-    task's handle) when the spawner is cancelled before it resumes, and the tasks made here wait for
-    what only a cancel ends (``AwaitBrokerBack``): a task begun at once would wait on with nobody able to stop it
+    The scheduler drops the answer of a ``Spawn`` (the task's handle) when the spawner is cancelled before it
+    resumes, while the tasks made here wait for what only a cancel ends (``AwaitBrokerBack``): a task begun at once would wait on with nobody able to stop it
     (the spawner's stop never learned it). So the spawner keeps the handle first and ``let_begin`` lets the task
     begin; a spawner cancelled in the ``Spawn`` releases the claim in its own stop, and the task ends unbegun.
 
