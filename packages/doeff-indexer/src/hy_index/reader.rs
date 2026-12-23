@@ -184,6 +184,9 @@ impl<'a> Reader<'a> {
 
     /// Reads all top-level forms up to the end of the range.
     pub fn read_all(&mut self) -> Vec<Form> {
+        if self.pos == 0 && self.end == self.src.len() {
+            super::source_forms::count_parse();
+        }
         let mut forms = Vec::new();
         if self.src[self.pos..self.end].starts_with("#!") {
             self.skip_line_comment();

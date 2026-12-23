@@ -1,15 +1,17 @@
 //! The one place a Hy source is parsed into its top-level forms, with the number of places the reader could not close.
 
-use doeff_indexer::hy_index::reader::{Form, Reader};
+use std::sync::Arc;
+
+use doeff_indexer::hy_index::reader::Form;
+use doeff_indexer::hy_index::source_forms;
 
 /// The top-level forms of a source with the number of places the reader could not close (a parenthesis or a string).
-pub type Parsed = (Vec<Form>, usize);
+pub type Parsed = (Arc<Vec<Form>>, usize);
 
 /// The top-level forms of `source` with the number of places the reader could not close.
 pub fn read(source: &str) -> Parsed {
-    let mut reader = Reader::new(source, 0, source.len());
-    let forms = reader.read_all();
-    (forms, reader.issues.len())
+    let read = source_forms::read(source);
+    (read.forms, read.issues.len())
 }
 
 #[cfg(test)]

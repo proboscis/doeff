@@ -85,6 +85,13 @@ impl Repo {
         args.extend_from_slice(paths);
         self.linter(&args)
     }
+    /// `gate` with the fact cache off, as the land gate runs it: every file it needs is read from its text.
+    fn gate_uncached(&self, paths: &[&str]) -> Output {
+        let (base, counts) = (self.base(), self.counts());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_doeff-linter"));
+        command.args(["defk-calls", "gate", "--base", &base, "--counts", counts.to_str().unwrap(), "--paths"]).args(paths);
+        command.env("DOEFF_LINTER_NO_CACHE", "1").current_dir(self.root()).output().unwrap()
+    }
     /// `gate` against the counts `count` wrote for the base.
     fn gate(&self, paths: &[&str]) -> Output {
         self.gate_with(&self.base(), &self.counts(), paths)
@@ -283,6 +290,11 @@ fn read_count(log: &str, name: &str) -> usize {
     log[at..].chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap()
 }
 
+/// The line of a gate's stderr that the land gate's log keeps.
+fn kept_line(log: &str) -> &str {
+    log.lines().find(|line| line.starts_with("charter-gate-note: defk-calls reads ")).unwrap_or_else(|| panic!("no line for the land gate's log: {log}"))
+}
+
 /// A land that changes many files judges them in one process: what they all read (the registry, the lists, the modules they import) is read once for the whole gate, not once per file — the cost of the
 /// gate grows with the files' own text, not with the files times what they import. The count of shared reads says it (`shared_reads_kept` is the answers taken from an earlier read), and the verdict is the
 /// one each file gets judged alone.
@@ -313,6 +325,36 @@ fn many_changed_files_that_import_the_same_module_read_it_once_and_judge_as_they
     assert_eq!(code(&alone), 1, "{}", describe(&alone));
     let fine = repo.gate(&[names[3].as_str()]);
     assert_eq!(code(&fine), 0, "{}", describe(&fine));
+}
+
+/// Many questions are asked of one source, and each used to parse it again (L28234: 300 sources, 1001 parses). A gate parses each source it reads once, however many files ask for it, and says so in the
+/// one line the land gate's log keeps. `parsed` counts every whole text the process parsed, so a reader that goes around the kept forms makes it larger than `files` and fails here.
+#[test]
+fn a_gate_parses_each_source_once_and_its_log_line_says_so() {
+    let names: Vec<String> = (0..6).map(|n| format!("controllers/user_{n}.hy")).collect();
+    let mut files: Vec<(&str, &str)> = vec![("controllers/lib.hy", LIB)];
+    files.extend(names.iter().map(|name| (name.as_str(), USER_BAD)));
+    let repo = repo(&files);
+    assert_eq!(code(&repo.count()), 0);
+    // Each has its own text, one hit the base had and one that is new, so the base blobs are judged too.
+    let edited = |n: usize| format!("{}(defk second-{n} [x]\n  {{:pre [(: x object)] :post [(: % str)]}}\n  (helper x))\n", USER_BAD.replace("padding", &format!("padding {n}")));
+    for (n, name) in names.iter().enumerate() {
+        write(repo.root(), name, &edited(n));
+    }
+    let paths: Vec<&str> = names.iter().map(String::as_str).collect();
+    let rejected = repo.gate_uncached(&paths);
+    assert_eq!((code(&rejected), stdout(&rejected).matches("DOEFF126").count()), (1, names.len()), "{}", describe(&rejected));
+    let log = stderr(&rejected);
+    let note = kept_line(&log);
+    let (read, parsed, asked) = (read_count(note, "files"), read_count(note, "parsed"), read_count(note, "asked"));
+    // The six tips, the module they import and the one text their bases share.
+    assert!(read >= names.len() + 2, "{note}");
+    assert!(parsed <= read, "a source was parsed twice: {note}");
+    assert!(asked > read, "nothing was asked twice, so the test shows nothing: {note}");
+    assert!(note.contains("fact_cache=off") && note.ends_with("judged_by=itself"), "{note}");
+    // The cached run gives the same verdict.
+    let cached = repo.gate(&paths);
+    assert_eq!((code(&cached), stdout(&cached)), (code(&rejected), stdout(&rejected)), "{}", describe(&cached));
 }
 
 /// A file the change renamed and a file the change added are judged against the right base blob (the blobs of all changed files are asked of git in one call): the renamed file's hit is not new, the added file's is.
@@ -587,7 +629,11 @@ fn two_gates_started_side_by_side_answer_as_they_do_alone_and_one_judges_for_bot
             let out = child.wait_with_output().unwrap();
             let expected = &alone[usize::from(told == given)];
             assert_eq!((code(&out), stdout(&out)), (code(expected), stdout(expected)), "{}", describe(&out));
-            shared += usize::from(stderr(&out).contains("judged by the gate run"));
+            let log = stderr(&out);
+            let note = kept_line(&log);
+            assert!(read_count(note, "parsed") <= read_count(note, "files"), "a source was parsed twice: {note}");
+            assert_eq!(log.contains("judged by the gate run"), log.contains("judged_by=the-gate-beside-"), "{log}");
+            shared += usize::from(log.contains("judged by the gate run"));
         }
         if shared >= 2 {
             return;

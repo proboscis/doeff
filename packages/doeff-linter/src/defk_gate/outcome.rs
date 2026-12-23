@@ -13,8 +13,8 @@ pub(super) const PREFIX: &str = "doeff-linter defk-calls: ";
 pub enum Outcome {
     /// Exit 0. The lines are printed on stdout (nothing to say = empty).
     Passed(Vec<String>),
-    /// Exit 0 when `new` is empty, else 1. `reads` (what the gate read) is printed on stderr, each new hit with its hint on stdout and their count on stderr.
-    Judged { reads: String, new: Vec<Finding> },
+    /// Exit 0 when `new` is empty, else 1. `reads` (what the gate read) and `note` (how often it parsed, in the form the land gate keeps) are printed on stderr, each new hit with its hint on stdout and their count on stderr.
+    Judged { reads: String, note: String, new: Vec<Finding> },
     /// Exit 2. The reason, printed on stderr.
     Unjudgeable(String),
 }
@@ -29,11 +29,11 @@ impl Outcome {
     pub(super) fn said(self) -> Said {
         match self {
             Outcome::Passed(lines) => Said { code: 0, out: lines.iter().map(|line| format!("{line}\n")).collect(), err: String::new() },
-            Outcome::Judged { reads, new } if new.is_empty() => Said { code: 0, out: String::new(), err: format!("{PREFIX}{reads}\n") },
-            Outcome::Judged { reads, new } => Said {
+            Outcome::Judged { reads, note, new } if new.is_empty() => Said { code: 0, out: String::new(), err: format!("{PREFIX}{reads}\n{note}\n") },
+            Outcome::Judged { reads, note, new } => Said {
                 code: 1,
                 out: new.iter().map(|finding| format!("{}:{}: DOEFF126 {}\n  {}\n", finding.rel, finding.range.start.line + 1, finding.message, finding.hint)).collect(),
-                err: format!("{PREFIX}{reads}\n{PREFIX}{} new bare call(s) of a defk — the change is refused\n", new.len()),
+                err: format!("{PREFIX}{reads}\n{note}\n{PREFIX}{} new bare call(s) of a defk — the change is refused\n", new.len()),
             },
             Outcome::Unjudgeable(reason) => Said { code: 2, out: String::new(), err: format!("{PREFIX}cannot judge — {reason}\n") },
         }
