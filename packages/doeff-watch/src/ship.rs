@@ -243,6 +243,30 @@ fn logs_body(resource: &[(String, String)], batch: &[QueuedLine], dropped: u64, 
     out.into_bytes()
 }
 
+/// How one exchange with the collector failed.
+#[derive(Debug, PartialEq)]
+enum ExchangeError {
+    /// The connection was closed or reset before the first byte of an answer.
+    ClosedUnanswered,
+    /// Anything else: no connection, a time limit, or an answer that broke off or cannot be read.
+    Failed,
+}
+
+impl From<std::io::Error> for ExchangeError {
+    fn from(_: std::io::Error) -> ExchangeError {
+        ExchangeError::Failed
+    }
+}
+
+/// Reads an error met before the first byte of an answer: ClosedUnanswered when the peer closed the connection, Failed otherwise (a time limit).
+fn before_the_answer(error: std::io::Error) -> ExchangeError {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected};
+    match error.kind() {
+        BrokenPipe | ConnectionAborted | ConnectionReset | NotConnected => ExchangeError::ClosedUnanswered,
+        _ => ExchangeError::Failed,
+    }
+}
+
 /// One kept-alive plain-http connection to the collector.
 struct Poster {
     endpoint: Endpoint,
@@ -264,7 +288,9 @@ impl Poster {
         Ok(stream)
     }
 
-    fn exchanged(&mut self, body: &[u8], timeout: Duration) -> std::io::Result<(u16, bool)> {
+    /// Sends one body on the kept connection (opening it when there is none) and answers the status and whether the connection must be closed, or
+    /// how the exchange failed.
+    fn exchanged(&mut self, body: &[u8], timeout: Duration) -> Result<(u16, bool), ExchangeError> {
         let host = if self.endpoint.port == 80 { self.endpoint.host.clone() } else { format!("{}:{}", self.endpoint.host, self.endpoint.port) };
         let head = format!(
             "POST {} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
@@ -272,9 +298,12 @@ impl Poster {
             body.len()
         );
         let stream = self.connected(timeout)?;
-        stream.write_all(head.as_bytes())?;
-        stream.write_all(body)?;
+        stream.write_all(head.as_bytes()).map_err(before_the_answer)?;
+        stream.write_all(body).map_err(before_the_answer)?;
         let mut reader = BufReader::new(&*stream);
+        if reader.fill_buf().map_err(before_the_answer)?.is_empty() {
+            return Err(ExchangeError::ClosedUnanswered);
+        }
         let mut status_line = String::new();
         reader.read_line(&mut status_line)?;
         let status: u16 =
@@ -285,7 +314,7 @@ impl Poster {
         loop {
             let mut line = String::new();
             if reader.read_line(&mut line)? == 0 {
-                return Err(std::io::Error::other("頭の途中で切れた"));
+                return Err(ExchangeError::Failed);
             }
             let line = line.trim_end();
             if line.is_empty() {
@@ -324,9 +353,24 @@ impl Poster {
         Ok((status, close))
     }
 
-    /// POSTs one body; answers whether the collector took it with 2xx. A failed connection is closed and opened again by the next POST.
+    /// POSTs one body within the timeout; answers whether the collector took it with 2xx. A failed connection is closed and opened again by the
+    /// next POST.
+    ///
+    /// The collector closes a kept connection that stays idle (60 s) or when it is replaced, and the sender only learns that from the next POST.
+    /// So a reused connection that closes before the first byte of an answer gets the same body once more on a new connection, in the time that
+    /// is left. Nothing else is sent again.
     fn posted(&mut self, body: &[u8], timeout: Duration) -> bool {
-        match self.exchanged(body, timeout) {
+        let until = Instant::now() + timeout;
+        let reused = self.stream.is_some();
+        let mut exchange = self.exchanged(body, timeout);
+        if reused && exchange == Err(ExchangeError::ClosedUnanswered) {
+            self.stream = None;
+            let left = until.saturating_duration_since(Instant::now());
+            if !left.is_zero() {
+                exchange = self.exchanged(body, left);
+            }
+        }
+        match exchange {
             Ok((status, close)) => {
                 if close {
                     self.stream = None;
@@ -657,6 +701,188 @@ mod tests {
             body,
             "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"k\",\"value\":{\"stringValue\":\"v\"}}]},\"scopeLogs\":[{\"scope\":{\"name\":\"doeff.job-log\"},\"logRecords\":[{\"timeUnixNano\":\"5\",\"body\":{\"stringValue\":\"é\\\"\"},\"attributes\":[{\"key\":\"doeff.line\",\"value\":{\"intValue\":\"7\"}},{\"key\":\"doeff.dropped\",\"value\":{\"intValue\":\"2\"}}]}]}]}]}"
         );
+    }
+
+    /// What the test collector does with one request on a connection.
+    #[derive(Clone, Copy)]
+    enum Step {
+        /// Reads the request and answers these bytes.
+        Answer(&'static str),
+        /// Reads the request and keeps silent until the sender gives up.
+        Silent,
+        /// Reads the request and closes the connection without an answer.
+        CloseUnanswered,
+    }
+
+    const OK: Step = Step::Answer("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+
+    /// Reads one request; answers its body, or None when the sender closed the connection.
+    fn request_body(reader: &mut BufReader<TcpStream>) -> Option<String> {
+        let mut length = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("Content-Length: ") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0u8; length];
+        reader.read_exact(&mut body).ok()?;
+        Some(String::from_utf8(body).unwrap())
+    }
+
+    /// A collector that serves one accepted connection per script (a connection is closed at the end of its script); the receiver tells
+    /// (connection number, body) of every request it read.
+    fn collector(scripts: Vec<Vec<Step>>) -> (Endpoint, std::sync::mpsc::Receiver<(usize, String)>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (told, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (number, script) in scripts.into_iter().enumerate() {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                for step in script {
+                    let Some(body) = request_body(&mut reader) else { break };
+                    told.send((number, body)).unwrap();
+                    match step {
+                        Step::Answer(answer) => (&stream).write_all(answer.as_bytes()).unwrap(),
+                        Step::Silent => {
+                            let _ = reader.read(&mut [0u8; 1]);
+                        }
+                        Step::CloseUnanswered => break,
+                    }
+                }
+            }
+        });
+        (Endpoint { host: "127.0.0.1".into(), port, path: "/v1/logs".into() }, requests)
+    }
+
+    const POST: Duration = Duration::from_secs(5);
+
+    fn poster(endpoint: Endpoint) -> Poster {
+        Poster { endpoint, stream: None }
+    }
+
+    /// Waits until the collector's close of the kept connection reached this side.
+    fn closed_by_the_peer(poster: &Poster) {
+        let stream = poster.stream.as_ref().unwrap();
+        stream.set_read_timeout(Some(POST)).unwrap();
+        assert_eq!(stream.peek(&mut [0u8; 1]).unwrap(), 0);
+    }
+
+    fn received(requests: &std::sync::mpsc::Receiver<(usize, String)>) -> Vec<(usize, String)> {
+        requests.try_iter().collect()
+    }
+
+    fn told(rows: &[(usize, &str)]) -> Vec<(usize, String)> {
+        rows.iter().map(|(number, body)| (*number, body.to_string())).collect()
+    }
+
+    #[test]
+    fn posts_in_a_row_use_one_connection() {
+        let (endpoint, requests) = collector(vec![vec![OK, OK, OK]]);
+        let mut poster = poster(endpoint);
+        for body in ["a", "b", "c"] {
+            assert!(poster.posted(body.as_bytes(), POST));
+        }
+        assert_eq!(received(&requests), told(&[(0, "a"), (0, "b"), (0, "c")]));
+    }
+
+    #[test]
+    fn a_batch_met_by_an_idle_closed_connection_is_sent_again_on_a_new_one() {
+        let (endpoint, requests) = collector(vec![vec![OK], vec![OK]]);
+        let mut poster = poster(endpoint);
+        assert!(poster.posted(b"a", POST));
+        closed_by_the_peer(&poster);
+        assert!(poster.posted(b"b", POST));
+        assert_eq!(received(&requests), told(&[(0, "a"), (1, "b")]));
+    }
+
+    #[test]
+    fn a_batch_is_sent_again_at_most_once() {
+        let (endpoint, requests) = collector(vec![vec![OK, Step::CloseUnanswered], vec![Step::CloseUnanswered], vec![OK]]);
+        let mut poster = poster(endpoint);
+        assert!(poster.posted(b"a", POST));
+        assert!(!poster.posted(b"b", POST));
+        assert_eq!(received(&requests), told(&[(0, "a"), (0, "b"), (1, "b")]));
+        assert!(poster.posted(b"c", POST));
+        assert_eq!(received(&requests), told(&[(2, "c")]));
+    }
+
+    #[test]
+    fn a_new_connection_that_closes_unanswered_is_not_tried_again() {
+        let (endpoint, requests) = collector(vec![vec![Step::CloseUnanswered], vec![OK]]);
+        assert!(!poster(endpoint).posted(b"a", POST));
+        assert_eq!(received(&requests), told(&[(0, "a")]));
+    }
+
+    #[test]
+    fn an_answer_that_began_or_refused_is_not_sent_again() {
+        for answer in ["H", "HTTP/1.1 200 OK\r\nContent-Le", "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n"] {
+            let (endpoint, requests) = collector(vec![vec![OK, Step::Answer(answer)], vec![OK]]);
+            let mut poster = poster(endpoint);
+            assert!(poster.posted(b"a", POST));
+            assert!(!poster.posted(b"b", POST), "{answer}");
+            assert_eq!(received(&requests), told(&[(0, "a"), (0, "b")]), "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_silent_collector_is_not_sent_again_and_the_time_limit_holds() {
+        let (endpoint, requests) = collector(vec![vec![OK, Step::Silent], vec![OK]]);
+        let mut poster = poster(endpoint);
+        assert!(poster.posted(b"a", POST));
+        let started = Instant::now();
+        assert!(!poster.posted(b"b", Duration::from_millis(300)));
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_eq!(received(&requests), told(&[(0, "a"), (0, "b")]));
+    }
+
+    /// A running shipper to the endpoint that gathers for 1 ms (every other limit is the shim's).
+    fn shipping_to(endpoint: Endpoint) -> Shipping {
+        let limits = ShipLimits { interval: Duration::from_millis(1), ..SHIP_LIMITS };
+        let shipping = Shipping::of(JobLogPlan::Target { endpoint, resource: Vec::new() }, limits);
+        shipping.begin();
+        shipping
+    }
+
+    #[test]
+    fn a_failed_batch_is_counted_as_dropped_in_the_next_one() {
+        let refused = Step::Answer("HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n");
+        let (endpoint, requests) = collector(vec![vec![refused, OK]]);
+        let shipping = shipping_to(endpoint);
+        shipping.take(b"one\n", 1);
+        assert!(!requests.recv_timeout(POST).unwrap().1.contains("doeff.dropped"));
+        shipping.take(b"two\n", 2);
+        let (_, second) = requests.recv_timeout(POST).unwrap();
+        assert!(second.contains("two") && !second.contains("one"), "{second}");
+        assert!(second.contains("{\"key\":\"doeff.dropped\",\"value\":{\"intValue\":\"1\"}}"), "{second}");
+        assert_eq!(shipping.end(), None);
+    }
+
+    #[test]
+    fn the_end_limit_cuts_a_silent_collector_on_a_reused_connection() {
+        let (endpoint, requests) = collector(vec![vec![OK, Step::Silent]]);
+        let shipping = shipping_to(endpoint);
+        shipping.take(b"one\n", 1);
+        requests.recv_timeout(POST).unwrap();
+        shipping.take(b"two\n", 2);
+        requests.recv_timeout(POST).unwrap();
+        let started = Instant::now();
+        assert_eq!(shipping.end(), Some(OutputCut::ShippingCut { limit: SHIP_LIMITS.end, unsent: 1 }));
+        assert!(started.elapsed() < SHIP_LIMITS.end * 3, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn the_shipping_limits_are_the_shims() {
+        let limits = SHIP_LIMITS;
+        assert_eq!((limits.queue_lines, limits.queue_bytes, limits.batch_lines, limits.batch_bytes), (10_000, 4 << 20, 1_000, 1 << 20));
+        assert_eq!((limits.post, limits.end, limits.pause), (Duration::from_secs(5), Duration::from_millis(500), Duration::from_secs(2)));
     }
 
     #[test]
