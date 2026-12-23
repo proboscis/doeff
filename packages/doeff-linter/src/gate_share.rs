@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 use crate::build_info::{BUILD_COMMIT, INPUT_KEY};
 use crate::path_dep_flag::PathDependencyDirs;
 use cpu_budget::CpuBudget;
+use socket::{Listener, SocketName};
 
 /// What a run says when it ends: the exit code with the text of stdout and of stderr.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,7 +89,7 @@ pub(crate) enum Role {
 
 /// The run whose reads the guests share.
 pub(crate) struct Host {
-    listener: socket::Listener,
+    listener: Listener,
 }
 
 impl Host {
@@ -105,11 +106,11 @@ impl Host {
 
 /// The part this run takes in `scope`: its host when no other run has the scope's socket name, else a guest answered by the host that has it. Anything that goes wrong on the way is `Role::Alone`.
 pub(crate) fn join(scope: Option<Scope<'_>>, asked: &Asked) -> Role {
-    let Some(name) = scope.and_then(|scope| scope.name()) else { return Role::Alone };
-    if let Some(listener) = socket::Listener::bind(&name) {
+    let Some(name) = scope.and_then(|scope| scope.name()).and_then(|name| SocketName::of(&name)) else { return Role::Alone };
+    if let Some(listener) = name.hold() {
         return Role::Host(Host { listener });
     }
-    let said = serde_json::to_vec(asked).ok().and_then(|asked| socket::call(&name, &asked)).and_then(|answer| serde_json::from_slice(&answer).ok());
+    let said = serde_json::to_vec(asked).ok().and_then(|asked| name.call(&asked)).and_then(|answer| serde_json::from_slice(&answer).ok());
     said.map_or(Role::Alone, Role::Answered)
 }
 

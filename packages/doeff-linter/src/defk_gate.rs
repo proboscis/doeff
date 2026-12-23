@@ -25,9 +25,9 @@ mod tree;
 
 use std::path::Path;
 
-use change::{Change, Touched};
+use change::Change;
 use counts::BaseCounts;
-use judge::{FileJudge, FileJudged};
+use judge::FileJudge;
 use outcome::PREFIX;
 
 use crate::gate_share::{self, Asked, Role, Said, Scope};
@@ -73,24 +73,21 @@ impl<'a> GateWork<'a> {
         let touched = self.change.touched()?;
         let callers = BaseCallers { index: &counts.callers, changed: &touched.changed };
         let judge = FileJudge { root: self.root, settings: self.settings, named, callers, reads: Reads::Shared(&self.memo), fresh: &touched.fresh };
-        let judged = judge.judge_all(&touched.blobs)?;
-        Ok(Outcome::Judged { reads: self.reads_line(touched, &judged, counts.defks), new: judged.into_iter().flat_map(|one| one.new).collect() })
-    }
-
-    /// The line that tells what the gate read to make `judged` (`base_defks`: how many defks the base tree defines).
-    fn reads_line(&self, touched: &Touched, judged: &[FileJudged], base_defks: usize) -> String {
-        format!(
-            "gate reads — paths={} judged={} base_blobs={} base_judged={} base_hit_files={} fresh_defks={} base_defks={base_defks} renamed={} whole_walk=no shared_reads_made={} shared_reads_kept={}",
+        let judged = judge.judge_all(&touched.files)?;
+        let reads = format!(
+            "gate reads — paths={} judged={} base_blobs={} base_judged={} base_hit_files={} fresh_defks={} base_defks={} renamed={} whole_walk=no shared_reads_made={} shared_reads_kept={}",
             self.given,
-            self.change.files.len(),
-            touched.blobs.iter().filter(|(_, blob)| blob.is_some()).count(),
+            touched.files.len(),
+            touched.files.iter().filter(|file| file.at_base.is_some()).count(),
             judged.iter().filter(|one| one.base_judged).count(),
             judged.iter().filter(|one| one.base_had_hits).count(),
             touched.fresh.len(),
+            counts.defks,
             touched.renamed,
             self.memo.made(),
             self.memo.kept()
-        )
+        );
+        Ok(Outcome::Judged { reads, new: judged.into_iter().flat_map(|one| one.new).collect() })
     }
 
     /// What a gate started beside this one says: its judgment made from the reads kept here, with a line on stderr that tells so.

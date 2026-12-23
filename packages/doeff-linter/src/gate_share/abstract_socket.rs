@@ -11,15 +11,39 @@ use std::time::Duration;
 const ANSWER_WAIT: Duration = Duration::from_secs(20);
 const ASK_WAIT: Duration = Duration::from_millis(500);
 
+/// A name two processes may meet at.
+pub(super) struct SocketName(SocketAddr);
+
+impl SocketName {
+    /// The name spelled `name` (None when it is not one the namespace can have).
+    pub(super) fn of(name: &str) -> Option<Self> {
+        SocketAddr::from_abstract_name(name).ok().map(Self)
+    }
+
+    /// The holder of the name from now on (None when another process holds it, or it cannot be taken).
+    pub(super) fn hold(&self) -> Option<Listener> {
+        UnixListener::bind_addr(&self.0).ok().map(Listener)
+    }
+
+    /// The answer of the name's holder to `asked` (None when nobody of this user holds it, or the connection failed; empty when the holder declined).
+    pub(super) fn call(&self, asked: &[u8]) -> Option<Vec<u8>> {
+        let mut stream = UnixStream::connect_addr(&self.0).ok()?;
+        if !same_user(&stream) {
+            return None;
+        }
+        stream.set_read_timeout(Some(ANSWER_WAIT)).ok()?;
+        stream.write_all(asked).ok()?;
+        stream.shutdown(Shutdown::Write).ok()?;
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).ok()?;
+        Some(answer)
+    }
+}
+
 /// The holder of a name (the name goes away with it).
 pub(super) struct Listener(UnixListener);
 
 impl Listener {
-    /// The holder of `name` from now on (None when another process holds it, or it cannot be taken).
-    pub(super) fn bind(name: &str) -> Option<Self> {
-        UnixListener::bind_addr(&SocketAddr::from_abstract_name(name).ok()?).ok().map(Self)
-    }
-
     /// The callers waiting for an answer, up to the moment none is left (it never waits for one).
     pub(super) fn waiting_callers(self) -> impl Iterator<Item = Caller> {
         let ready = self.0.set_nonblocking(true).is_ok();
@@ -43,20 +67,6 @@ impl Caller {
         stream.read_to_end(&mut asked).ok()?;
         stream.write_all(&answer(&asked)?).ok()
     }
-}
-
-/// The answer of the holder of `name` to `asked` (None when nobody of this user holds the name, or the connection failed; empty when the holder declined).
-pub(super) fn call(name: &str, asked: &[u8]) -> Option<Vec<u8>> {
-    let mut stream = UnixStream::connect_addr(&SocketAddr::from_abstract_name(name).ok()?).ok()?;
-    if !same_user(&stream) {
-        return None;
-    }
-    stream.set_read_timeout(Some(ANSWER_WAIT)).ok()?;
-    stream.write_all(asked).ok()?;
-    stream.shutdown(Shutdown::Write).ok()?;
-    let mut answer = Vec::new();
-    stream.read_to_end(&mut answer).ok()?;
-    Some(answer)
 }
 
 /// Whether the other end runs as this process's user (the abstract namespace has no file permissions).

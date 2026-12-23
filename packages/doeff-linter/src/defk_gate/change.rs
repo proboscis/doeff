@@ -51,16 +51,24 @@ fn blob_at(repo: &GitRepo, base: &str, rel: &str) -> Result<Option<String>, Stri
 }
 
 /// The defks the change made: those of the changed files that their base blobs did not have (names including the module, as a hit's `BareCallee` names its defk).
-fn fresh_defks(root: &Path, files: &[(String, Option<String>)]) -> BTreeSet<String> {
+fn fresh_defks(root: &Path, files: &[ChangedFile]) -> BTreeSet<String> {
     let mut fresh = BTreeSet::new();
-    for (rel, blob) in files {
+    for ChangedFile { rel, at_base } in files {
         let Ok(source) = std::fs::read_to_string(root.join(rel)) else { continue };
         let module = project::affected_tests::module_name(root, rel);
         let tip = bare_calls::defk_names_in(&source, &module);
-        let base = blob.as_deref().map(|blob| bare_calls::defk_names_in(blob, &module)).unwrap_or_default();
+        let base = at_base.as_deref().map(|blob| bare_calls::defk_names_in(blob, &module)).unwrap_or_default();
         fresh.extend(tip.not_in(&base));
     }
     fresh
+}
+
+/// One file to judge.
+pub(super) struct ChangedFile {
+    /// Its path from the root, at the tip.
+    pub(super) rel: String,
+    /// Its contents at the base (None when the base has no such file).
+    pub(super) at_base: Option<String>,
 }
 
 /// What the change touches: the files to judge with their base blobs, beside what judging any of them needs to know of the others.
@@ -69,10 +77,23 @@ pub(super) struct Touched {
     pub(super) renamed: usize,
     /// The Hy files the change touched (`Diff::changed`).
     pub(super) changed: BTreeSet<String>,
-    /// Each file to judge with its contents at the base (None when the base has no such file), sorted by path.
-    pub(super) blobs: Vec<(String, Option<String>)>,
+    /// The files to judge, sorted by path.
+    pub(super) files: Vec<ChangedFile>,
     /// The defks the change made (`fresh_defks`).
     pub(super) fresh: BTreeSet<String>,
+}
+
+impl Touched {
+    /// What the change since `base` of the tree `root` touches, of which `files` are to be judged, or the reason git cannot tell it.
+    fn read(root: &Path, base: &str, files: &[String]) -> Result<Self, String> {
+        let diff = diff_since(root, base)?;
+        let files: Vec<ChangedFile> = crate::timing::timed("defk-calls.gate.blobs", || {
+            let repo = GitRepo::new(root.to_path_buf());
+            files.iter().map(|file| blob_at(&repo, base, diff.renamed.get(file).unwrap_or(file)).map(|at_base| ChangedFile { rel: file.clone(), at_base })).collect::<Result<_, String>>()
+        })?;
+        let fresh = crate::timing::timed("defk-calls.gate.fresh", || fresh_defks(root, &files));
+        Ok(Self { renamed: diff.renamed.len(), changed: diff.changed, files, fresh })
+    }
 }
 
 /// One change of one tree since the commit `base`.
@@ -93,18 +114,7 @@ impl<'a> Change<'a> {
 
     /// What the change touches, or the reason git cannot tell it (read when first asked, the answer kept).
     pub(super) fn touched(&self) -> Result<&Touched, String> {
-        self.touched.get_or_init(|| self.read_touched()).as_ref().map_err(String::clone)
-    }
-
-    /// What the change touches as git tells it now, or the reason it cannot.
-    fn read_touched(&self) -> Result<Touched, String> {
-        let Diff { renamed, changed } = diff_since(self.root, &self.base)?;
-        let blobs: Vec<(String, Option<String>)> = crate::timing::timed("defk-calls.gate.blobs", || {
-            let repo = GitRepo::new(self.root.to_path_buf());
-            self.files.iter().map(|file| blob_at(&repo, &self.base, renamed.get(file).unwrap_or(file)).map(|blob| (file.clone(), blob))).collect::<Result<Vec<_>, String>>()
-        })?;
-        let fresh = crate::timing::timed("defk-calls.gate.fresh", || fresh_defks(self.root, &blobs));
-        Ok(Touched { renamed: renamed.len(), changed, blobs, fresh })
+        self.touched.get_or_init(|| Touched::read(self.root, &self.base, &self.files)).as_ref().map_err(String::clone)
     }
 }
 

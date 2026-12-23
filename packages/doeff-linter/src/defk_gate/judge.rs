@@ -5,6 +5,7 @@ use std::path::Path;
 
 use rayon::prelude::*;
 
+use super::change::ChangedFile;
 use crate::path_dep_flag::PathDependencyDirs;
 use crate::project::batch_memo::Reads;
 use crate::project::settings::ProjectSettings;
@@ -70,30 +71,30 @@ pub(super) struct FileJudge<'a> {
 }
 
 impl FileJudge<'_> {
-    /// The judgments of `blobs` (each changed file with its contents at the base) in their order, or the reason of the first file that cannot be judged.
+    /// The judgments of `files` in their order, or the reason of the first file that cannot be judged.
     ///
     /// The first file is judged alone so the reads most files share (the registry, the lists, the modules a package's files all import) are made once and kept; the rest are judged
     /// on every core. A gate of many files is otherwise one serial process that keeps running alone after the land gate's other linters are done (L27790: 75 files, the gate's wall
     /// ran past 5 seconds with its CPU less than half the wall). The memo is shared: two threads that miss the same read both make it, the value is the same.
-    pub(super) fn judge_all(&self, blobs: &[(String, Option<String>)]) -> Result<Vec<FileJudged>, String> {
-        let judge = |(file, blob): &(String, Option<String>)| self.judge(file, blob.as_deref());
-        let judged: Vec<Result<FileJudged, String>> = match blobs.split_first() {
+    pub(super) fn judge_all(&self, files: &[ChangedFile]) -> Result<Vec<FileJudged>, String> {
+        let judged: Vec<Result<FileJudged, String>> = match files.split_first() {
             None => Vec::new(),
-            Some((first, rest)) => std::iter::once(judge(first)).chain(rest.par_iter().map(judge).collect::<Vec<_>>()).collect(),
+            Some((first, rest)) => std::iter::once(self.judge(first)).chain(rest.par_iter().map(|file| self.judge(file)).collect::<Vec<_>>()).collect(),
         };
         // The files are judged in their sorted order, so the first that cannot be judged is the one a serial gate would have stopped at.
         judged.into_iter().collect()
     }
 
-    /// The judgment of one changed file against its base blob (`blob`: None when the base has no such file), or the reason it cannot be judged.
-    fn judge(&self, file: &str, blob: Option<&str>) -> Result<FileJudged, String> {
+    /// The judgment of one changed file against its contents at the base, or the reason it cannot be judged.
+    fn judge(&self, changed: &ChangedFile) -> Result<FileJudged, String> {
+        let file = changed.rel.as_str();
         let source = std::fs::read_to_string(self.root.join(file)).map_err(|error| format!("cannot read {file}: {error}"))?;
         let tip = crate::timing::timed("defk-calls.gate.file", || self.hits_in(file, &source)).map_err(|reason| format!("{file} cannot be judged: {reason}"))?;
         // A file with no hit at the tip has nothing that can be new: its base blob is not judged (the usual case, and half of the gate's cost).
         if tip.is_empty() {
             return Ok(FileJudged { new: Vec::new(), base_judged: false, base_had_hits: false });
         }
-        let had: Vec<BareCallee> = match blob {
+        let had: Vec<BareCallee> = match &changed.at_base {
             None => Vec::new(),
             Some(blob) => crate::timing::timed("defk-calls.gate.base", || self.hits_in(file, blob))
                 .map_err(|reason| format!("the base of {file} cannot be judged: {reason}"))?
@@ -102,7 +103,7 @@ impl FileJudge<'_> {
                 .collect(),
         };
         let base_had_hits = !had.is_empty();
-        Ok(FileJudged { new: new_among(tip.into_iter().map(|hit| (hit.finding, hit.callee)).collect(), &had, self.fresh), base_judged: blob.is_some(), base_had_hits })
+        Ok(FileJudged { new: new_among(tip.into_iter().map(|hit| (hit.finding, hit.callee)).collect(), &had, self.fresh), base_judged: changed.at_base.is_some(), base_had_hits })
     }
 
     /// The DOEFF126 hits of one one-file run of `source` as the file `rel` (the defks it needs are read from the working tree), or the reason the run cannot be trusted.

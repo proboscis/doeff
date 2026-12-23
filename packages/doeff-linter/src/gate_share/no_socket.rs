@@ -1,14 +1,29 @@
-//! The stand-in for `abstract_socket` where there is no abstract socket namespace: no name can be held, so every run is alone.
+//! The stand-in for `abstract_socket` where there is no abstract socket namespace: no process can meet another, so every run is alone.
+
+/// A name two processes may meet at, of which there is none here.
+pub(super) enum SocketName {}
+
+impl SocketName {
+    /// None: there is no namespace to have a name in.
+    pub(super) fn of(_name: &str) -> Option<Self> {
+        None
+    }
+
+    /// The holder of a name that cannot be.
+    pub(super) fn hold(&self) -> Option<Listener> {
+        match *self {}
+    }
+
+    /// The answer of the holder of a name that cannot be.
+    pub(super) fn call(&self, _asked: &[u8]) -> Option<Vec<u8>> {
+        match *self {}
+    }
+}
 
 /// The holder of a name, of which there is none here.
 pub(super) enum Listener {}
 
 impl Listener {
-    /// None: no name can be held.
-    pub(super) fn bind(_name: &str) -> Option<Self> {
-        None
-    }
-
     /// The callers of a holder that cannot be.
     pub(super) fn waiting_callers(self) -> impl Iterator<Item = Caller> {
         std::iter::empty()
@@ -23,9 +38,4 @@ impl Caller {
     pub(super) fn answer(self, _answer: impl FnOnce(&[u8]) -> Option<Vec<u8>>) -> Option<()> {
         match self {}
     }
-}
-
-/// None: nobody holds a name.
-pub(super) fn call(_name: &str, _asked: &[u8]) -> Option<Vec<u8>> {
-    None
 }
