@@ -160,7 +160,7 @@ from doeff_events._effects.notices import (
     SubscribeChannels,
     TakeHandover,
 )
-from doeff_events._handlers._claimed_tasks import KeptHandle, let_begin, spawn_held
+from doeff_events._handlers._claimed_tasks import KeptHandle, let_begin, notice_site, spawn_held
 from doeff_events._handlers._notice_sends import (
     NoticeSends,
     gap_told_now,
@@ -502,13 +502,14 @@ def _back_announced(promise: Promise[bool]) -> "EffectGenerator[None]":
 
 
 @do
-def _came_back_within(seconds: float) -> "EffectGenerator[bool]":
+def _came_back_within(source: str, seconds: float) -> "EffectGenerator[bool]":
     """Wait for the broker's return for at most ``seconds`` (True = it is back). One watcher task receives the
     answer of ``AwaitBrokerBack`` and one ``WaitWithin`` waits for it — nothing is retried on a timer."""
     if seconds <= 0:
         return False
     promise: Promise[bool] = yield CreatePromise()
-    held = yield spawn_held(_back_announced(promise))
+    watching = _back_announced(promise)
+    held = yield spawn_held(watching, notice_site(watching, source))
     watcher = held.task
     # The stop effects run on an exception and on the normal end, not in ``finally``: yielding inside the
     # GeneratorExit of a discarded process is an error (the same reason as doeff-records' came-back-within).
@@ -548,7 +549,7 @@ def _subscribed_after_outage(plan: _Plan, first: BrokerUnreachable) -> "EffectGe
     answer: ChannelSubscription | BrokerUnreachable = first
     while isinstance(answer, BrokerUnreachable):
         now: datetime = yield GetTime()
-        back = yield _came_back_within(patience - (now - since).total_seconds())
+        back = yield _came_back_within(plan.source, patience - (now - since).total_seconds())
         if not back:
             raise NoticeSourceUnreachable(
                 f"source {plan.source!r}: the notice broker did not come back within {patience} s: {answer.detail}"
@@ -809,7 +810,8 @@ def _started_gaps_told(
         yield marked_gaps_told(sends)
     if awaited:
         handover.words.expect(awaited)
-        held = yield spawn_held(_handover_awaited(plan, started_ms, sends, handover, awaited))
+        waiting = _handover_awaited(plan, started_ms, sends, handover, awaited)
+        held = yield spawn_held(waiting, notice_site(waiting, plan.source))
         handover.waiter.keep(held)
         yield let_begin(held)
 
@@ -965,7 +967,8 @@ def _run(plan: _Plan, sends_at_once: int, body: "Program[_T]") -> "EffectGenerat
         # A wrapper with no route answers nothing around the body (the source alone is enough).
         wrapped = _body_handler(plan, sends)(body) if plan.answered() else body
         if source:
-            held_body = yield spawn_held(_run_body(wrapped))
+            # Named by the body as it was given: ``wrapped`` and ``_run_body`` are the same for every body.
+            held_body = yield spawn_held(_run_body(wrapped), notice_site(body, plan.source))
             body_task = held_body.task
             body_tasks = (body_task,)
             yield let_begin(held_body)

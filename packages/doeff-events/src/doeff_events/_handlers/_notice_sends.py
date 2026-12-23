@@ -23,7 +23,13 @@ from doeff_events._effects.events import (
     PublishAnswer,
 )
 from doeff_events._effects.notices import Announce, AwaitBrokerBack, BrokerUnreachable
-from doeff_events._handlers._claimed_tasks import KeptHandle, OneHeldTask, let_begin, spawn_held
+from doeff_events._handlers._claimed_tasks import (
+    KeptHandle,
+    OneHeldTask,
+    let_begin,
+    notice_site,
+    spawn_held,
+)
 from doeff_events._handlers._send_gate import SendGate, through
 from doeff_events._handlers._stopped_tasks import FirstFailure, stop_tasks
 
@@ -273,8 +279,9 @@ def _return_awaited(sends: NoticeSends) -> "EffectGenerator[None]":
 def _return_wait_begun(sends: NoticeSends) -> "EffectGenerator[None]":
     """Spawn the task waiting for the broker's return (run shielded by ``_return_awaited``)."""
     wait = sends.return_wait.begin()
+    telling = _gaps_told_on_return(sends, wait)
     try:
-        held = yield spawn_held(_gaps_told_on_return(sends, wait))
+        held = yield spawn_held(telling, notice_site(telling, sends.source))
     except Exception:
         sends.return_wait.end(wait)
         raise

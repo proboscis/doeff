@@ -93,6 +93,7 @@ from doeff_core_effects._scheduler import Task as Task
 from doeff_core_effects._scheduler import TaskCancelledError as TaskCancelledError
 from doeff_core_effects._scheduler import TaskPriority as TaskPriority
 from doeff_core_effects._scheduler import Wait as Wait
+from doeff_core_effects._scheduler import program_qualname as program_qualname
 from doeff_core_effects._scheduler import scheduled as scheduled
 from doeff_core_effects._scheduler import shielded as shielded
 
