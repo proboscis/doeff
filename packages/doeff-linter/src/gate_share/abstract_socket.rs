@@ -25,7 +25,7 @@ impl SocketName {
         UnixListener::bind_addr(&self.0).ok().map(Listener)
     }
 
-    /// The answer of the name's holder to `asked` (None when nobody of this user holds it, or the connection failed; empty when the holder declined).
+    /// The answer of the name's holder to `asked`, waited for up to `ANSWER_WAIT` (None when nobody of this user holds it, or the connection failed; empty when the holder declined).
     pub(super) fn call(&self, asked: &[u8]) -> Option<Vec<u8>> {
         let mut stream = UnixStream::connect_addr(&self.0).ok()?;
         if !same_user(&stream) {
@@ -44,7 +44,7 @@ impl SocketName {
 pub(super) struct Listener(UnixListener);
 
 impl Listener {
-    /// The callers waiting for an answer, up to the moment none is left (it never waits for one).
+    /// The callers waiting for an answer, up to the moment none is left (it never waits for one: a socket that cannot be asked without waiting has none).
     pub(super) fn waiting_callers(self) -> impl Iterator<Item = Caller> {
         let ready = self.0.set_nonblocking(true).is_ok();
         std::iter::from_fn(move || if ready { self.0.accept().ok() } else { None }).map(|(stream, _)| Caller(stream))

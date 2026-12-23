@@ -4,6 +4,7 @@
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CpuBudget {
     used: f64,
+    /// None when there is no limit, or it cannot be read.
     limit: Option<f64>,
 }
 

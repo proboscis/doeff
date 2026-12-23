@@ -31,7 +31,7 @@ struct Diff {
     changed: BTreeSet<String>,
 }
 
-/// The tracked files that differ between the base and the tree (`git diff -M --name-status`: `R<score>\t<old>\t<new>`, `M\t<path>`, …).
+/// The tracked files that differ between the base and the tree, or the reason git cannot list them (`git diff -M --name-status`: `R<score>\t<old>\t<new>`, `M\t<path>`, …).
 fn diff_since(root: &Path, base: &str) -> Result<Diff, String> {
     let out = git(root, &["diff", "-M", "--name-status", base, "--"]).map_err(|reason| format!("cannot list the files that differ from {base}: {reason}"))?;
     let text = String::from_utf8_lossy(&out);
@@ -50,7 +50,7 @@ fn blob_at(repo: &GitRepo, base: &str, rel: &str) -> Result<Option<String>, Stri
     }
 }
 
-/// The defks the change made: those of the changed files that their base blobs did not have (names including the module, as a hit's `BareCallee` names its defk).
+/// The defks the change made: those of the changed files that their base blobs did not have (a file that cannot be read gives none; names including the module, as a hit's `BareCallee` names its defk).
 fn fresh_defks(root: &Path, files: &[ChangedFile]) -> BTreeSet<String> {
     let mut fresh = BTreeSet::new();
     for ChangedFile { rel, at_base } in files {

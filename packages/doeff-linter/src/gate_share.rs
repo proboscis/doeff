@@ -60,14 +60,14 @@ impl<'a> Scope<'a> {
         Some(Scope { parent: std::os::unix::process::parent_id(), user, linter: this_build()?, root: root.canonicalize().ok()?, base, paths })
     }
 
-    /// The socket name of the scope: a hash, since the name has room for about 100 bytes.
+    /// The socket name of the scope (None when the scope cannot be spelled): a hash, since the name has room for about 100 bytes.
     fn name(&self) -> Option<String> {
         let spelled = serde_json::to_vec(self).ok()?;
         Some(format!("doeff-linter-gate-{}", Sha256::digest(spelled).iter().map(|byte| format!("{byte:02x}")).collect::<String>()))
     }
 }
 
-/// What tells this build of the linter from another. The land gate gives each row its own copy of one binary, so a clean build is told by its commit; a build of a dirty tree only by its file.
+/// What tells this build of the linter from another (None when the process cannot find its own file). The land gate gives each row its own copy of one binary, so a clean build is told by its commit; a build of a dirty tree only by its file.
 fn this_build() -> Option<String> {
     if !BUILD_COMMIT.is_empty() && BUILD_COMMIT != "unknown" && !BUILD_COMMIT.contains("+dirty") {
         return Some(format!("{BUILD_COMMIT}/{INPUT_KEY}"));
@@ -93,7 +93,7 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    /// Answers the guests that have called by now, one after another. A guest is declined (its connection closed without an answer) when the CPU limit has no room or it cannot be understood.
+    /// Answers the guests that have called by now, one after another (a guest is declined, its connection closed without an answer, when the CPU limit has no room or it cannot be understood).
     pub(crate) fn serve(self, answer: impl Fn(&Asked) -> Said) {
         for caller in self.listener.waiting_callers() {
             if CpuBudget::of_this_process().has_room() {
@@ -104,7 +104,7 @@ impl Host {
     }
 }
 
-/// The part this run takes in `scope`: its host when no other run has the scope's socket name, else a guest answered by the host that has it. Anything that goes wrong on the way is `Role::Alone`.
+/// The part this run takes in `scope`: its host when no other run has the scope's socket name, else a guest answered by the host that has it (`Role::Alone` when anything goes wrong on the way).
 pub(crate) fn join(scope: Option<Scope<'_>>, asked: &Asked) -> Role {
     let Some(name) = scope.and_then(|scope| scope.name()).and_then(|name| SocketName::of(&name)) else { return Role::Alone };
     if let Some(listener) = name.hold() {

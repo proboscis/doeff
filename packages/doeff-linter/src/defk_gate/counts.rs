@@ -32,7 +32,7 @@ pub(super) struct Counts {
     pub(super) callers: SpellIndex,
 }
 
-/// The counts of the base tree, or the reason the base cannot be trusted (not at a commit, or a path dependency is missing).
+/// The counts of the base tree, or the reason the base cannot be trusted: not at a commit, or a path dependency is missing (making them warms the fact cache of the defk names).
 fn counts_of(root: &Path, named: &PathDependencyDirs) -> Result<Counts, String> {
     let rev = GitTree::open(root)?.head;
     if let Some(note) = path_dependencies::missing_notes(root, named).first() {
@@ -50,7 +50,7 @@ fn counts_json(root: &Path, named: &PathDependencyDirs) -> Result<String, String
     serde_json::to_string(&counts_of(root, named)?).map_err(|error| format!("cannot turn the counts into JSON: {error}"))
 }
 
-/// The base tree's counts as one JSON line on stdout (it also warms the fact cache of the defk names the gate reads).
+/// The outcome that tells the base tree's counts as one line of JSON, or why there are none (it also warms the fact cache of the defk names the gate reads).
 pub fn count(root: &Path, named: &PathDependencyDirs) -> Outcome {
     match counts_json(root, named) {
         Ok(text) => Outcome::Passed(vec![text]),
@@ -58,7 +58,7 @@ pub fn count(root: &Path, named: &PathDependencyDirs) -> Outcome {
     }
 }
 
-/// The base tree's counts written to the file `out` (it also warms the fact cache of the defk names the gate reads).
+/// The outcome of writing the base tree's counts to the file `out`, or why it could not be done (it also warms the fact cache of the defk names the gate reads).
 pub fn count_to(root: &Path, named: &PathDependencyDirs, out: &Path) -> Outcome {
     match counts_json(root, named).and_then(|text| write_atomic(out, text.as_bytes())) {
         Ok(()) => Outcome::Passed(Vec::new()),
@@ -66,7 +66,7 @@ pub fn count_to(root: &Path, named: &PathDependencyDirs, out: &Path) -> Outcome 
     }
 }
 
-/// Places `bytes` at `path` through a temporary file in the same dir, so a reader never sees half a file.
+/// Places `bytes` at `path` through a temporary file in the same dir (created when missing) so a reader never sees half a file, or tells why it could not.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
@@ -111,7 +111,7 @@ impl BaseCounts {
         Self { base, last: Mutex::new(None) }
     }
 
-    /// The counts the file at `path` holds, or the reason they are not those of the base.
+    /// The counts the file at `path` holds (kept for the next file of the same text), or the reason they are not those of the base.
     pub(super) fn at(&self, path: &Path) -> Result<Arc<Counts>, String> {
         let text = counts_text(path)?;
         let mut last = self.last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
