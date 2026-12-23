@@ -332,9 +332,9 @@ fn many_changed_files_that_import_the_same_module_read_it_once_and_judge_as_they
 #[test]
 fn a_gate_parses_each_source_once_and_its_log_line_says_so() {
     let names: Vec<String> = (0..6).map(|n| format!("controllers/user_{n}.hy")).collect();
-    let mut files: Vec<(&str, &str)> = vec![("controllers/lib.hy", LIB)];
+    let mut files: Vec<(&str, &str)> = vec![("architecture.hy", ARCHITECTURE_OUTSIDE_THE_CATALOG), ("controllers/lib.hy", LIB)];
     files.extend(names.iter().map(|name| (name.as_str(), USER_BAD)));
-    let repo = repo(&files);
+    let repo = repo_with_config(CONFIG_WITH_LAWS, &files);
     assert_eq!(code(&repo.count()), 0);
     // Each has its own text, one hit the base had and one that is new, so the base blobs are judged too.
     let edited = |n: usize| format!("{}(defk second-{n} [x]\n  {{:pre [(: x object)] :post [(: % str)]}}\n  (helper x))\n", USER_BAD.replace("padding", &format!("padding {n}")));
@@ -347,8 +347,8 @@ fn a_gate_parses_each_source_once_and_its_log_line_says_so() {
     let log = stderr(&rejected);
     let note = kept_line(&log);
     let (read, parsed, asked) = (read_count(note, "files"), read_count(note, "parsed"), read_count(note, "asked"));
-    // The six tips, the module they import and the one text their bases share.
-    assert!(read >= names.len() + 2, "{note}");
+    // The six tips, the module they import, the one text their bases share and the architecture declaration (asked for while judging, since the config's reading of it failed).
+    assert_eq!(read, names.len() + 3, "{note}");
     assert!(parsed <= read, "a source was parsed twice: {note}");
     assert!(asked > read, "nothing was asked twice, so the test shows nothing: {note}");
     assert!(note.contains("fact_cache=off") && note.ends_with("judged_by=itself"), "{note}");
@@ -419,12 +419,13 @@ const ARCHITECTURE_OUTSIDE_THE_CATALOG: &str = r#"
                      :wraps ["doeff_cluster.host_contract:host-reader"])])
 "#;
 
+/// The config's laws name layers the declaration owns, so the declaration has to be read for the config to be valid at all.
+const CONFIG_WITH_LAWS: &str = "[project]\nname = \"app\"\ndependencies = []\n\n[tool.doeff-linter]\nenable = [\"DOEFF126\"]\nworld_catalogs = [\"../doeff-agent-tools/doeff-linter/world_handlers.json\"]\n\n[tool.doeff-linter.definitions]\npaths = [\"controllers\"]\n\n[[tool.doeff-linter.laws]]\nname = \"core-law\"\nadr = \"ADR-TEST\"\nrules = [\"DOEFF130\"]\nlayers = [\"core\"]\nstatement = \"core stays pure\"\n";
+
 /// Count and gate go on past a :wraps outside the catalog (said on stderr), which stops the whole run.
 #[test]
 fn an_architecture_declaration_error_does_not_stop_count_or_gate_but_a_broken_config_does() {
-    // The config's laws name layers the declaration owns, so the declaration has to be read for the config to be valid at all.
-    let config = "[project]\nname = \"app\"\ndependencies = []\n\n[tool.doeff-linter]\nenable = [\"DOEFF126\"]\nworld_catalogs = [\"../doeff-agent-tools/doeff-linter/world_handlers.json\"]\n\n[tool.doeff-linter.definitions]\npaths = [\"controllers\"]\n\n[[tool.doeff-linter.laws]]\nname = \"core-law\"\nadr = \"ADR-TEST\"\nrules = [\"DOEFF130\"]\nlayers = [\"core\"]\nstatement = \"core stays pure\"\n";
-    let repo = repo_with_config(config, &[("architecture.hy", ARCHITECTURE_OUTSIDE_THE_CATALOG), ("controllers/lib.hy", LIB), ("controllers/user.hy", USER_OK)]);
+    let repo = repo_with_config(CONFIG_WITH_LAWS, &[("architecture.hy", ARCHITECTURE_OUTSIDE_THE_CATALOG), ("controllers/lib.hy", LIB), ("controllers/user.hy", USER_OK)]);
     // The whole-run command still stops on it (the declaration's checks are its job there).
     let whole = repo.linter(&["--no-log"]);
     assert_eq!(code(&whole), 2, "{}", describe(&whole));

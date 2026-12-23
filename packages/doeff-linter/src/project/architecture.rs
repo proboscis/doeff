@@ -34,7 +34,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use doeff_indexer::hy_index::reader::{Delim, Form, Node, ReadIssue, Reader, StrKind};
+use doeff_indexer::hy_index::reader::{Delim, Form, Node, ReadIssue, StrKind};
+use doeff_indexer::hy_index::source_forms::{self, SourceForms};
 use doeff_indexer::hy_index::LineIndex;
 use serde::{Deserialize, Serialize};
 
@@ -1059,15 +1060,14 @@ impl Architecture {
     /// declaration — for a reader that judges only DOEFF212 to 216 on every commit (doeff-design-gate). A reason in the file's syntax or the defarchitecture's key
     /// list fails it, as it fails `parse_sources`.
     pub fn design_evidence_of(source: &str, path: &Path, root: &Path) -> Result<Option<DesignEvidenceDecl>, Vec<String>> {
-        let mut reader = Reader::new(source, 0, source.len());
-        let forms = reader.read_all();
+        let SourceForms { forms, issues } = source_forms::read(source);
         let lines = LineIndex::new(source);
         let mut parser = Parser { src: source, lines: &lines, path, root, problems: Vec::new(), unknown: Vec::new(), list_keys: Vec::new() };
-        if !reader.issues.is_empty() {
+        if !issues.is_empty() {
             return Err(vec![format!("{}: a parenthesis or string is not closed or is mismatched", path.display())]);
         }
         let mut found = None;
-        for form in &forms {
+        for form in forms.iter() {
             let Some(items) = parser.paren(form) else { continue };
             if items.first().and_then(|h| parser.symbol(h)) != Some("defarchitecture") {
                 continue;
@@ -1095,11 +1095,10 @@ impl Architecture {
         let mut services: Vec<(ArchService, String)> = Vec::new();
         let mut lists: Vec<ArchitectureLists> = Vec::new();
         for (path, source) in sources {
-            let mut reader = Reader::new(source, 0, source.len());
-            let forms = reader.read_all();
+            let SourceForms { forms, issues } = source_forms::read(source);
             let lines = LineIndex::new(source);
             let mut parser = Parser { src: source, lines: &lines, path, root, problems: Vec::new(), unknown: Vec::new(), list_keys: Vec::new() };
-            for issue in &reader.issues {
+            for issue in issues.iter() {
                 let offset = match issue {
                     ReadIssue::Unclosed { open, .. } => *open,
                     ReadIssue::Mismatched { at, .. } | ReadIssue::StrayCloser { at } => *at,
@@ -1108,7 +1107,7 @@ impl Architecture {
                 let at = lines.position(offset);
                 parser.problems.push(format!("{}:{}:{}: a parenthesis or string is not closed or is mismatched", path.display(), at.line + 1, at.character + 1));
             }
-            for form in &forms {
+            for form in forms.iter() {
                 let Some(items) = parser.paren(form) else { continue };
                 match items.first().and_then(|h| parser.symbol(h)) {
                     Some("defarchitecture") => {
