@@ -4183,3 +4183,27 @@ rules:
       exclude:
         - "/tests/**"
         - "**/tests/**"
+
+  # Keep child-process deadlines scaled by load in doeff-adr and semgrep tests
+  # (2026-12-22 daily packages stage killed test_collection_internals_have_one_owner_with_repo_fixtures
+  # at fixed timeout=30 while deadline_scale_factor was 3.1).
+  - id: doeff-adr-tests-no-fixed-child-timeout
+    languages: [python]
+    severity: ERROR
+    message: >
+      Do not pass a numeric literal timeout= in packages/doeff-adr/tests/ or tests/semgrep/.
+      Use the load-scaled child_deadline fixture (packages/doeff-adr/tests/conftest.py) or
+      per_test_deadline (root conftest.py) so overloaded runs do not kill healthy children.
+    patterns:
+      - pattern-either:
+          - pattern: $FN(..., timeout=$TIMEOUT, ...)
+          - pattern: $OBJ.$METHOD(..., timeout=$TIMEOUT, ...)
+      - metavariable-regex:
+          metavariable: $TIMEOUT
+          regex: '^(?:\d+(?:_\d+)*(?:\.\d+(?:_\d+)*)?|\.\d+(?:_\d+)*)(?:[eE][+-]?\d+)?$'
+    paths:
+      include:
+        - /packages/doeff-adr/tests/**/*.py
+        - /tests/semgrep/**/*.py
+      exclude:
+        - "**/fixtures/**"

@@ -49,10 +49,14 @@ def _type_checking_imports() -> set[str]:
     return set(_type_checking_import_modules())
 
 
-def _run_python(code: str) -> subprocess.CompletedProcess[str]:
+def _run_python(code: str, child_deadline: float) -> subprocess.CompletedProcess[str]:
     """Run code in a fresh interpreter (without carrying over sys.modules pollution)."""
     return subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=False
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=child_deadline,
+        check=False,
     )
 
 
@@ -71,28 +75,33 @@ def test_every_public_name_is_the_defining_module_value() -> None:
         assert vars(doeff_adr)[name] is defined
 
 
-def test_unknown_names_fail_as_before() -> None:
+def test_unknown_names_fail_as_before(child_deadline: float) -> None:
     """A non-public name raises ``AttributeError``, and ``from doeff_adr import`` raises ``ImportError`` (never silently None)."""
     assert not hasattr(doeff_adr, "no_such_name")
-    result = _run_python("from doeff_adr import no_such_name")
+    result = _run_python("from doeff_adr import no_such_name", child_deadline)
     assert result.returncode != 0
     assert "ImportError: cannot import name 'no_such_name'" in result.stderr
 
 
-def test_loading_the_pytest_plugin_reads_neither_the_registry_nor_yaml() -> None:
+def test_loading_the_pytest_plugin_reads_neither_the_registry_nor_yaml(
+    child_deadline: float,
+) -> None:
     """If pytest merely loads the plugin (collection), the registry and YAML are not read. They are read only when a public name is used."""
     result = _run_python(
         "import sys, doeff_adr._pytest_plugin\n"
         "print('before', 'doeff_adr._registry' in sys.modules, 'yaml' in sys.modules)\n"
         "import doeff_adr\n"
         "doeff_adr.GetAdr\n"
-        "print('after', 'doeff_adr._registry' in sys.modules)\n"
+        "print('after', 'doeff_adr._registry' in sys.modules)\n",
+        child_deadline,
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.split("\n")[:2] == ["before False False", "after True"]
 
 
-def test_a_broken_registry_import_raises_its_own_error_at_first_use() -> None:
+def test_a_broken_registry_import_raises_its_own_error_at_first_use(
+    child_deadline: float,
+) -> None:
     """If the registry import is broken (e.g. the YAML dependency is missing), that exception is raised as is at the place of first use."""
     result = _run_python(
         "import sys\n"
@@ -104,7 +113,8 @@ def test_a_broken_registry_import_raises_its_own_error_at_first_use() -> None:
         "sys.meta_path.insert(0, NoYaml())\n"
         "import doeff_adr\n"
         "print('imported')\n"
-        "doeff_adr.GetAdr\n"
+        "doeff_adr.GetAdr\n",
+        child_deadline,
     )
     assert "imported" in result.stdout
     assert result.returncode != 0

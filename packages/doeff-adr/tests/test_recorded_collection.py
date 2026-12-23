@@ -257,9 +257,11 @@ class Run:
 _VERBOSE_OUTCOMES = frozenset({"PASSED", "FAILED", "SKIPPED", "ERROR", "XFAIL", "XPASS"})
 
 
-def _run(pytester: pytest.Pytester, *args: str) -> Run:
+def _run(pytester: pytest.Pytester, child_deadline: float, *args: str) -> Run:
     """Run in a separate process, and read the nodeids, the results (the line of -v ``<nodeid> <result> [..%]``) and the number of results."""
-    result = pytester.runpytest_subprocess("-p", "no:cacheprovider", "-v", *args, timeout=30)
+    result = pytester.runpytest_subprocess(
+        "-p", "no:cacheprovider", "-v", *args, timeout=child_deadline
+    )
     rows = [line.split() for line in result.stdout.lines]
     nodeids = [
         f"{row[0]} {row[1]}"
@@ -269,10 +271,10 @@ def _run(pytester: pytest.Pytester, *args: str) -> Run:
     return Run(nodeids, result.parseoutcomes(), result.stdout.str())
 
 
-def _collect(pytester: pytest.Pytester, *args: str) -> list[str]:
+def _collect(pytester: pytest.Pytester, child_deadline: float, *args: str) -> list[str]:
     """Read the order of nodeids (including order) of --collect-only -q in a separate process."""
     result = pytester.runpytest_subprocess(
-        "--collect-only", "-q", "-p", "no:cacheprovider", *args, timeout=30
+        "--collect-only", "-q", "-p", "no:cacheprovider", *args, timeout=child_deadline
     )
     return [line for line in result.stdout.lines if "::" in line and not line.startswith(" ")]
 
@@ -287,25 +289,28 @@ class ColdAndWarm:
     warm_ids: list[str]
 
 
-def _cold_then_warm(pytester: pytest.Pytester) -> ColdAndWarm:
+def _cold_then_warm(pytester: pytest.Pytester, child_deadline: float) -> ColdAndWarm:
     """Run the first time (no records, so collect by import) and the second time (collect from records), and take the nodeid order of collection
     in both a place without records (import path) and a place with records (shortcut)."""
-    cold = _run(pytester)
-    warm = _run(pytester)
+    cold = _run(pytester, child_deadline)
+    warm = _run(pytester, child_deadline)
     cold_ids = _collect(
-        pytester, "-o", "doeff_adr_items_cache=" + str(pytester.path / "no-records")
+        pytester, child_deadline, "-o", "doeff_adr_items_cache=" + str(pytester.path / "no-records")
     )
-    warm_ids = _collect(pytester)
+    warm_ids = _collect(pytester, child_deadline)
     return ColdAndWarm(cold, warm, cold_ids, warm_ids)
 
 
 def test_fixture_resolution_is_not_shared_across_modules_conftests_or_registrations(
-    pytester: pytest.Pytester, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    pytester: pytest.Pytester,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    child_deadline: float,
 ) -> None:
     """Module fixture override (in one file only), lower conftest override, additional registration before collection, autouse, ini and module
     usefixtures, and a usefixtures mark with no arguments — all collected from records, and resolve to the same fixtures as the imported collection."""
     _write_project(pytester, tmp_path, monkeypatch, FILES)
-    runs = _cold_then_warm(pytester)
+    runs = _cold_then_warm(pytester, child_deadline)
     cold, warm, cold_ids, warm_ids = runs.cold, runs.warm, runs.cold_ids, runs.warm_ids
     assert cold.outcomes.get("passed") == 14, cold.out
     assert warm.outcomes == cold.outcomes, warm.out
@@ -358,12 +363,15 @@ def test_recollection_in_the_same_process_resolves_fixtures_afresh(
 
 
 def test_parametrize_ids_counts_values_and_skips_match_the_imported_collection(
-    pytester: pytest.Pytester, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    pytester: pytest.Pytester,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    child_deadline: float,
 ) -> None:
     """A file that is imported because it has a Cartesian product of literals, dynamic values and explicit ids, indirect parametrize combined with direct, and individual marks — nodeids,
     counts, values (checked inside the tests) and skips are the same as in the imported collection."""
     _write_project(pytester, tmp_path, monkeypatch, PARAM_FILES)
-    runs = _cold_then_warm(pytester)
+    runs = _cold_then_warm(pytester, child_deadline)
     cold, warm, cold_ids, warm_ids = runs.cold, runs.warm, runs.cold_ids, runs.warm_ids
     assert cold.outcomes == {"passed": 18, "skipped": 1}, cold.out
     assert warm.outcomes == cold.outcomes, warm.out
@@ -378,13 +386,16 @@ def test_parametrize_ids_counts_values_and_skips_match_the_imported_collection(
 
 
 def test_unknown_collection_plugins_import_the_real_module_before_collection(
-    pytester: pytest.Pytester, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    pytester: pytest.Pytester,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    child_deadline: float,
 ) -> None:
     """Files in a dir that has ``pytest_generate_tests`` which asks for the type of FunctionDefinition and adds values, and a wrapper of ``pytest_pycollect_makeitem`` which
     attaches information to an item and adds an item to the module, import the real module and go to pytest's normal collection — makeitem is
     also called for names that are not functions (names of module fixtures), and the added items are not missing. Files outside it stay on the shortcut."""
     _write_project(pytester, tmp_path, monkeypatch, PLUGIN_FILES)
-    runs = _cold_then_warm(pytester)
+    runs = _cold_then_warm(pytester, child_deadline)
     cold, warm, cold_ids, warm_ids = runs.cold, runs.warm, runs.cold_ids, runs.warm_ids
     assert cold.outcomes == {"passed": 5}, cold.out
     assert warm.outcomes == cold.outcomes, warm.out
@@ -397,17 +408,20 @@ def test_unknown_collection_plugins_import_the_real_module_before_collection(
     assert "import: pkg/test_plain.hy" not in warm.out
     log = tmp_path / "makeitem.log"
     log.write_text("")
-    _collect(pytester)
+    _collect(pytester, child_deadline)
     assert "answer" in log.read_text().split()
 
 
 def test_a_name_recorded_twice_becomes_one_item_at_its_first_position_with_its_last_body(
-    pytester: pytest.Pytester, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    pytester: pytest.Pytester,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    child_deadline: float,
 ) -> None:
     """A file with two deftests of the same name has only one item of the last definition at the first position, as in a Python module
     (the first prototype collected the records twice and had one item too many)."""
     _write_project(pytester, tmp_path, monkeypatch, DUPLICATE_FILES)
-    runs = _cold_then_warm(pytester)
+    runs = _cold_then_warm(pytester, child_deadline)
     cold, warm, cold_ids, warm_ids = runs.cold, runs.warm, runs.cold_ids, runs.warm_ids
     assert cold.outcomes == {"passed": 2}, cold.out
     assert warm.outcomes == cold.outcomes, warm.out
@@ -420,7 +434,10 @@ def test_a_name_recorded_twice_becomes_one_item_at_its_first_position_with_its_l
 
 
 def test_fixture_alias_keeps_the_attribute_used_by_pytest(
-    pytester: pytest.Pytester, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    pytester: pytest.Pytester,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    child_deadline: float,
 ) -> None:
     files = {
         "pkg/__init__.py": "",
@@ -433,7 +450,7 @@ def test_fixture_alias_keeps_the_attribute_used_by_pytest(
 """,
     }
     _write_project(pytester, tmp_path, monkeypatch, files)
-    runs = _cold_then_warm(pytester)
+    runs = _cold_then_warm(pytester, child_deadline)
     assert runs.cold.outcomes == {"passed": 2}, runs.cold.out
     assert runs.warm.outcomes == runs.cold.outcomes, runs.warm.out
     assert runs.warm_ids == runs.cold_ids
@@ -441,7 +458,10 @@ def test_fixture_alias_keeps_the_attribute_used_by_pytest(
 
 
 def test_item_specific_fixture_registration_does_not_reuse_the_sibling_closure(
-    pytester: pytest.Pytester, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    pytester: pytest.Pytester,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    child_deadline: float,
 ) -> None:
     files = {
         "pkg/__init__.py": "",
@@ -467,7 +487,7 @@ def pytest_collect_file(file_path, parent):
     return collectors
 """
     )
-    runs = _cold_then_warm(pytester)
+    runs = _cold_then_warm(pytester, child_deadline)
     assert runs.cold.outcomes == {"passed": 2}, runs.cold.out
     assert runs.warm.outcomes == runs.cold.outcomes, runs.warm.out
     assert runs.warm_ids == runs.cold_ids

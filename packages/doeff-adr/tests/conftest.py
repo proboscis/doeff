@@ -33,3 +33,13 @@ def _no_outer_semgrep_verdict_store(monkeypatch: pytest.MonkeyPatch) -> None:
     test_semgrep_installed_batch went red with 0 runs). Tests that check the location re-inject their own location by name.
     """
     monkeypatch.delenv(SEMGREP_VERDICTS_ENV, raising=False)
+
+
+# Per-child time limit, before it is stretched by load (seconds).
+CHILD_DEADLINE_SECONDS = 30
+
+
+@pytest.fixture
+def child_deadline(deadline_scale_factor: float) -> float:
+    """Per-child time limit. Stretched by the load factor that the root conftest applies to the pytest-timeout deadline."""
+    return CHILD_DEADLINE_SECONDS * deadline_scale_factor

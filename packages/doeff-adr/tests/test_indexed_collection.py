@@ -39,16 +39,7 @@ def indexed_project(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) 
     return pytester
 
 
-# Per-child time limit, before it is stretched by load (seconds).
-CHILD_DEADLINE_SECONDS = 30
-
 Collect = Callable[[pytest.Pytester], pytest.RunResult]
-
-
-@pytest.fixture
-def child_deadline(deadline_scale_factor: float) -> float:
-    """Per-child time limit. Stretched by the load factor that the root conftest applies to the pytest-timeout deadline."""
-    return CHILD_DEADLINE_SECONDS * deadline_scale_factor
 
 
 @pytest.fixture
@@ -481,7 +472,7 @@ item = Function.from_parent(collector, name=name, fixtureinfo=info)
 
 
 def test_pytest_patch_guard_semgrep_test_disables_network_checks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child_deadline: float
 ) -> None:
     spy = mock.Mock(
         return_value=subprocess.CompletedProcess(
@@ -489,9 +480,7 @@ def test_pytest_patch_guard_semgrep_test_disables_network_checks(
         )
     )
     monkeypatch.setattr(subprocess, "run", spy)
-    test_pytest_patch_guard_rejects_mutation_and_accepts_local_cache(
-        tmp_path, CHILD_DEADLINE_SECONDS
-    )
+    test_pytest_patch_guard_rejects_mutation_and_accepts_local_cache(tmp_path, child_deadline)
 
     test_calls = [call.args[0] for call in spy.call_args_list if "--test" in call.args[0]]
     assert len(test_calls) == 1
@@ -563,7 +552,8 @@ def test_child_deadline_follows_the_load_scale(child_deadline: float) -> None:
     Counterexample: a fixed 30 seconds per child. In the daily 10-11 20:00 node-a run, while the worker Pod was pinned at its CPU limit of 8,
     the second child of test_plain_items_share_closures_without_definition_nodes (1.5 seconds alone) was killed at 30 seconds.
     """
-    assert child_deadline == pytest.approx(2.0 * CHILD_DEADLINE_SECONDS)
+    # Counterexample: a fixed 30 seconds per child (conftest.CHILD_DEADLINE_SECONDS == 30).
+    assert child_deadline == pytest.approx(2.0 * 30)
 
 
 def test_every_child_deadline_in_this_file_is_scaled() -> None:

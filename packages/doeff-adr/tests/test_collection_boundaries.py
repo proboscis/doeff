@@ -29,7 +29,7 @@ def test_macro_provider_lookup_is_memoized_only_for_one_collection() -> None:
 
 
 def test_session_paths_resolve_the_root_and_prepare_patterns_once(
-    pytester: pytest.Pytester,
+    pytester: pytest.Pytester, child_deadline: float
 ) -> None:
     pytester.makeini("[pytest]\ndoeff_adr_wiring = off\ndoeff_adr_hy_files = test_*.hy\n")
     pytester.makefile(
@@ -56,12 +56,14 @@ def pytest_configure(config):
     finally:
         Path.resolve = original
 """)
-    result = pytester.runpytest_subprocess("--collect-only", "-q", timeout=30)
+    result = pytester.runpytest_subprocess("--collect-only", "-q", timeout=child_deadline)
     assert result.ret == 0, result.stdout.str()
 
 
 @pytest.mark.semgrep
-def test_collection_internals_have_one_owner_with_repo_fixtures(tmp_path: Path) -> None:
+def test_collection_internals_have_one_owner_with_repo_fixtures(
+    tmp_path: Path, child_deadline: float
+) -> None:
     root = Path(__file__).resolve().parents[3]
     data = yaml.safe_load((root / ".semgrep.yaml").read_text())
     rule = next(
@@ -84,7 +86,7 @@ def test_collection_internals_have_one_owner_with_repo_fixtures(tmp_path: Path) 
         ],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=child_deadline,
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -102,7 +104,7 @@ def test_collection_internals_have_one_owner_with_repo_fixtures(tmp_path: Path) 
         ],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=child_deadline,
         check=False,
     )
     assert found.returncode == 0, found.stdout + found.stderr
@@ -110,7 +112,7 @@ def test_collection_internals_have_one_owner_with_repo_fixtures(tmp_path: Path) 
 
 
 def test_collection_internals_semgrep_test_disables_network_checks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child_deadline: float
 ) -> None:
     spy = mock.Mock(
         return_value=subprocess.CompletedProcess(
@@ -118,7 +120,7 @@ def test_collection_internals_semgrep_test_disables_network_checks(
         )
     )
     monkeypatch.setattr(subprocess, "run", spy)
-    test_collection_internals_have_one_owner_with_repo_fixtures(tmp_path)
+    test_collection_internals_have_one_owner_with_repo_fixtures(tmp_path, child_deadline)
 
     test_calls = [call.args[0] for call in spy.call_args_list if "--test" in call.args[0]]
     assert len(test_calls) == 1
@@ -126,13 +128,32 @@ def test_collection_internals_semgrep_test_disables_network_checks(
     assert "--disable-version-check" in test_calls[0]
 
 
+@pytest.mark.parametrize("deadline_scale_factor", [2.5])
+def test_collection_internals_semgrep_calls_use_scaled_child_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child_deadline: float
+) -> None:
+    spy = mock.Mock(
+        return_value=subprocess.CompletedProcess(
+            args=["semgrep"], returncode=0, stdout='{"results": []}', stderr=""
+        )
+    )
+    monkeypatch.setattr(subprocess, "run", spy)
+    test_collection_internals_have_one_owner_with_repo_fixtures(tmp_path, child_deadline)
+
+    assert child_deadline == pytest.approx(2.5 * 30)
+    assert [call.kwargs["timeout"] for call in spy.call_args_list] == [
+        pytest.approx(child_deadline),
+        pytest.approx(child_deadline),
+    ]
+
+
 def test_empty_hy_files_still_do_not_count_as_collected_for_wiring(
-    pytester: pytest.Pytester,
+    pytester: pytest.Pytester, child_deadline: float
 ) -> None:
     pytester.makeini("[pytest]\ndoeff_adr_wiring = strict\ndoeff_adr_items_cache = items\n")
     pytester.makefile(".hy", defadr_empty="(setv placeholder 42)\n")
     for _ in range(2):
-        result = pytester.runpytest_subprocess("--collect-only", "-q", timeout=30)
+        result = pytester.runpytest_subprocess("--collect-only", "-q", timeout=child_deadline)
         assert result.ret != 0
         assert "defadr_empty.hy" in result.stderr.str()
         assert "were not collected" in result.stderr.str()
