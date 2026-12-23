@@ -202,11 +202,19 @@ def _units(code: CodeType) -> Iterator[CodeType]:
 
 @dataclass(frozen=True)
 class _NameUse:
-    """One instruction that takes a name from co_names: its position in the code (counted in two-byte code units), the instruction, and the name."""
+    """One instruction that takes a name from co_names, located by its position in the code (counted in two-byte code units)."""
 
     at: int
     opname: str
     name: str
+
+
+def _positions(ops: bytes, opcode: int) -> Iterator[int]:
+    """Yield, in ascending order, each index of ``opcode`` in ``ops``."""
+    at = ops.find(opcode)
+    while at >= 0:
+        yield at
+        at = ops.find(opcode, at + 1)
 
 
 def _name_uses(code: CodeType, names: frozenset[str], opnames: frozenset[str]) -> list[_NameUse]:
@@ -219,14 +227,12 @@ def _name_uses(code: CodeType, names: frozenset[str], opnames: frozenset[str]) -
         return []
     raw = code.co_code
     ops, args = raw[::2], raw[1::2]
-    uses: list[_NameUse] = []
-    for opname in opnames:
-        at = ops.find(_OPCODES[opname])
-        while at >= 0:
-            name = wanted.get(_argument(ops, args, at) >> _NAME_SHIFTS[opname])
-            if name is not None:
-                uses.append(_NameUse(at, opname, name))
-            at = ops.find(_OPCODES[opname], at + 1)
+    found = (
+        (at, opname, wanted.get(_argument(ops, args, at) >> _NAME_SHIFTS[opname]))
+        for opname in opnames
+        for at in _positions(ops, _OPCODES[opname])
+    )
+    uses = (_NameUse(at, opname, name) for at, opname, name in found if name is not None)
     return sorted(uses, key=lambda use: use.at)
 
 
