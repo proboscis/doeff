@@ -37,7 +37,7 @@
 (import doeff_core_effects [BoundAbsent maybe result on-raise absent-as absent-raises])
 
 ;; The foundation vocabulary and its defhandler-made responders (derived from __doeff_body__ without annotation - D6).
-(import doeff_core_effects [StatPath ReadText ReadBytes WriteText WriteBytes AppendText AppendBytes TruncateFile SyncDirectory MakeDirectory ListDirectory WalkTree StatTree RemoveTree RenamePath CopyFile CopyTree AcquireLock TryLock ReleaseLock ReadDiskFree ReadDiskUsage MeasureTree LinkFile LinkFiles MakeSymlink CompilePythonSources ReadMemoryFiles])
+(import doeff_core_effects [StatPath ReadText ReadTexts ReadBytes WriteText WriteBytes AppendText AppendBytes TruncateFile SyncDirectory MakeDirectory ListDirectory WalkTree StatTree RemoveTree RenamePath CopyFile CopyTree AcquireLock TryLock ReleaseLock ReadDiskFree ReadDiskUsage MeasureTree LinkFile LinkFiles MakeSymlink CompilePythonSources ReadMemoryFiles])
 (import doeff_core_effects [os-file-handler])
 ;; memory-file-handler is a plain function that picks one of these two by the kind of store it is given (MemoryFiles or MemoryFileStore), so it
 ;; carries no structural information - the defhandlers are listed from the implementation module, as with http / memo.
@@ -233,7 +233,7 @@
 
 (defdomain doeff-file
   :title "File vocabulary - generic file system reads and writes"
-  :effects [StatPath ReadText ReadBytes WriteText WriteBytes AppendText
+  :effects [StatPath ReadText ReadTexts ReadBytes WriteText WriteBytes AppendText
             AppendBytes TruncateFile SyncDirectory
             MakeDirectory ListDirectory WalkTree StatTree RemoveTree RenamePath
             CopyFile CopyTree AcquireLock TryLock ReleaseLock ReadDiskFree

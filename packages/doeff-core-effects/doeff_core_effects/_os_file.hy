@@ -13,8 +13,8 @@
 ;;; (while the worker cleanup measures and removes a tree of thousands of files, other tasks (the worker coordination loop) keep running even on a clogged disk.
 ;;; The same while the cleanup walks the bytecode store of 100 thousand files). The placement is the same as offloaded-lock-handler (inside os-file-handler,
 ;;; scheduled outside).
-;;; offloaded-file-handler likewise calls the synchronous file effects the tick touches (WriteText, ReadText, StatPath, ListDirectory, MakeDirectory, RenamePath,
-;;; ReadDiskFree) and waits with one thread per call (when the main thread went into D state waiting on the disk block layer, the background heartbeat of the same
+;;; offloaded-file-handler likewise calls the synchronous file effects the tick touches (WriteText, ReadText, ReadTexts -- one thread call for all its paths --,
+;;; StatPath, ListDirectory, MakeDirectory, RenamePath, ReadDiskFree) and waits with one thread per call (when the main thread went into D state waiting on the disk block layer, the background heartbeat of the same
 ;;; thread stopped with it. The main body keeps running other tasks during the wait). The placement is the same as offloaded-tree-handler.
 ;;; On 2026-10-18 it also began to accept the single-file and tree-copy effects (ReadBytes, WriteBytes, AppendText, CopyFile, CopyTree, WalkTree, LinkFile, MakeSymlink,
 ;;; ReadDiskUsage) (the turn-host of agora read and copied conversation records in the scheduler thread, and all turns stopped on a disk with a shallow
@@ -35,7 +35,7 @@
 (import tempfile)
 (import time)
 (import pathlib [Path])
-(import doeff_core_effects._file_effects [PathKind FileFailed PathStat DirEntry EntryStat LockHeld LockBusy DiskUsage Appended StatPath ReadText ReadBytes
+(import doeff_core_effects._file_effects [PathKind FileFailed PathStat DirEntry EntryStat LockHeld LockBusy DiskUsage Appended StatPath ReadText ReadTexts ReadBytes
                                          WriteText WriteBytes AppendText AppendBytes TruncateFile SyncDirectory MakeDirectory ListDirectory
                                          WalkTree StatTree CopyFile CopyTree RenamePath RemoveTree
                                          AcquireLock TryLock ReleaseLock ReadDiskFree ReadDiskUsage MeasureTree LinkFile
@@ -279,12 +279,41 @@
       answer)))
 
 
+;; The most bytes one os.read of text-at asks for (each call reserves this much, so a larger one costs a small file more; a smaller one costs a large file more).
+(val READ-BYTES (** 2 16))
+
+
+(deff text-at [path]  ; cannot be a defk: the one read that read-file and read-texts share (a Program per file is the per-file cost ReadTexts removes)
+  {:pre [(: path str)] :post [(: % (| str FileFailed))]}
+  "To read the text of one file (UTF-8 with unreadable bytes replaced), an OSError as a FileFailed."
+  ;; The same answer as Path.read_text (\r\n and \r are read as \n), without the Path and the file object it makes per file: for a small file they cost more than the read.
+  ;; It reads until the end is answered, not up to the size: a cgroup or proc file answers size 0.
+  (try
+    (setv fd (os.open path os.O-RDONLY))
+    (try
+      (setv parts [])
+      (while (setx part (os.read fd READ-BYTES))
+        (.append parts part))
+      (finally (os.close fd)))
+    (setv text (.decode (.join b"" parts) "utf-8" "replace"))
+    (if (in "\r" text) (.replace (.replace text "\r\n" "\n") "\r" "\n") text)
+    (except [error OSError]
+      ;; A read of a dir is refused by os.read, which does not know the path: the reason names it as the refusal of an open does.
+      (FileFailed :path path :detail (str (OSError error.errno error.strerror path))))))
+
+
+(defk read-texts [paths]
+  {:pre [(: paths tuple)] :post [(: % tuple)]}
+  "To read the text of each file of paths in order (a refused file is a FileFailed in its place and the rest are still read)."
+  (tuple (gfor path paths (text-at path))))
+
+
 (defk read-file [path binary limit offset]
   {:pre [(: path str) (: binary bool) (: limit (| int None)) (: offset int)] :post [(: % (| str bytes FileFailed))]}
   "To read the contents of a file (text is UTF-8 with unreadable bytes replaced; bytes is only limit bytes from position offset -- None = to the end)."
   (try
     (cond
-      (not binary) (.read-text (Path path) :encoding "utf-8" :errors "replace")
+      (not binary) (text-at path)
       (and (is limit None) (= offset 0)) (.read-bytes (Path path))
       True (with [handle (open path "rb")]
              (.seek handle offset)
@@ -416,6 +445,9 @@
   (ReadText [path]
     (<- answer (read-file path False None 0))
     (resume answer))
+  (ReadTexts [paths]
+    (<- texts tuple (read-texts paths))
+    (resume texts))
   (ReadBytes [path limit offset]
     (<- answer (read-file path True limit offset))
     (resume answer))
@@ -537,6 +569,10 @@
   (ReadText [path]
     (<- answer (| str FileFailed) (offloaded FILE-THREADS (fn [] (run-detached (read-file path False None 0))) keep-nothing))
     (resume answer))
+  (ReadTexts [paths]
+    ;; All the paths go to one thread call (not one per path).
+    (<- texts tuple (offloaded FILE-THREADS (fn [] (run-detached (read-texts paths))) keep-nothing))
+    (resume texts))
   (StatPath [path follow-symlinks]
     (<- answer (| PathStat FileFailed) (offloaded FILE-THREADS (fn [] (run-detached (stat-path path follow-symlinks))) keep-nothing))
     (resume answer))

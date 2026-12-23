@@ -200,6 +200,7 @@ if TYPE_CHECKING:
     from doeff_core_effects._file_effects import ReadDiskUsage as ReadDiskUsage
     from doeff_core_effects._file_effects import ReadMemoryFiles as ReadMemoryFiles
     from doeff_core_effects._file_effects import ReadText as ReadText
+    from doeff_core_effects._file_effects import ReadTexts as ReadTexts
     from doeff_core_effects._file_effects import ReleaseLock as ReleaseLock
     from doeff_core_effects._file_effects import RemoveTree as RemoveTree
     from doeff_core_effects._file_effects import RenamePath as RenamePath
@@ -659,6 +660,7 @@ _LAZY_EXPORTS = {
     "ReadDiskUsage": "doeff_core_effects._file_effects",
     "ReadMemoryFiles": "doeff_core_effects._file_effects",
     "ReadText": "doeff_core_effects._file_effects",
+    "ReadTexts": "doeff_core_effects._file_effects",
     "ReleaseLock": "doeff_core_effects._file_effects",
     "TryLock": "doeff_core_effects._file_effects",
     "RemoveTree": "doeff_core_effects._file_effects",

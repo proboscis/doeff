@@ -15,7 +15,7 @@
 (import posixpath)
 (import dataclasses [replace])
 (import doeff [EffectBase])
-(import doeff_core_effects._file_effects [FileFailed PathStat LockHeld LockBusy Appended StatPath ReadText ReadBytes WriteText WriteBytes AppendText
+(import doeff_core_effects._file_effects [FileFailed PathStat LockHeld LockBusy Appended StatPath ReadText ReadTexts ReadBytes WriteText WriteBytes AppendText
                                          AppendBytes TruncateFile SyncDirectory
                                          MakeDirectory ListDirectory WalkTree StatTree CopyFile CopyTree RenamePath RemoveTree AcquireLock TryLock
                                          ReleaseLock ReadDiskFree DiskUsage ReadDiskUsage MeasureTree LinkFile
@@ -100,6 +100,18 @@
     (<- answer (LinkFiles outer))
     (<- inner ANSWER (inner-answer root answer))
     (resume inner))
+  (ReadTexts [paths]
+    ;; Every path is moved under root, and each refusal in the answer names its inner path (the same as ReadText).
+    (val outer [])
+    (for [path paths]
+      (<- at str (outer-path root path))
+      (.append outer at))
+    (<- texts tuple (ReadTexts (tuple outer)))
+    (val shown [])
+    (for [text texts]
+      (<- inner ANSWER (inner-answer root text))
+      (.append shown inner))
+    (resume (tuple shown)))
   (CompilePythonSources [tree items jobs roots]
     ;; The answer is a relative path inside the tree, so only the tree's path is mapped outward.
     (<- outer str (outer-path root tree))

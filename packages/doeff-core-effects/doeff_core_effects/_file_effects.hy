@@ -10,6 +10,9 @@
 ;;;   ReadText / ReadBytes    The contents of a file (text is UTF-8, unreadable bytes are replaced). Answer = str / bytes. The offset of ReadBytes is the byte position to start
 ;;;                  reading at (default 0 -- for a reader of an appended-to file that reads only past where it read last time. Beyond the end of the file it is
 ;;;                  empty bytes); limit reads only limit bytes from offset (None = to the end -- for a reader that needs only the first line of a large file)
+;;;   ReadTexts      The contents of many files as text (paths in order). Answer = a tuple of the same length and order as paths, where each item is what ReadText answers for
+;;;                  that path (str, or FileFailed -- a refused file does not stop the reading of the others; the same path twice is answered twice; no paths = an empty tuple).
+;;;                  For a reader of many small files in one call (a ReadText per file would emit as many effects as there are files)
 ;;;   WriteText / WriteBytes  Write a file. replace = True writes under another name and then replaces (so a half-written file is never read). mode is applied after writing. Answer = None
 ;;;   AppendText     Append to the end of a file (create it if missing). Answer = None
 ;;;   AppendBytes    Append bytes to the end of a file (create it if missing). sync = True fsyncs after appending and then answers. Answer = Appended (the size in bytes of the file after
@@ -138,6 +141,11 @@
 (defclass [(dataclass :frozen True)] ReadText [(get EffectBase (| str FileFailed))]
   "Read text (header note)."
   (#^ str path))
+
+
+(defclass [(dataclass :frozen True)] ReadTexts [(get EffectBase (get tuple #((| str FileFailed) ...)))]
+  "Read the text of many files, each answered on its own (header note)."
+  (#^ (get tuple #(str ...)) paths))
 
 
 (defclass [(dataclass :frozen True)] ReadBytes [(get EffectBase (| bytes FileFailed))]

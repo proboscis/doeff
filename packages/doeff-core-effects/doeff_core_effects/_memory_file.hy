@@ -37,7 +37,7 @@
 (import doeff_core_effects._scheduler [CreatePromise CompletePromise CreateExternalPromise ExternalPromise TaskPriority Wait])
 (import doeff_core_effects._file_effects [PathKind FileFailed PathStat DirEntry EntryStat LockHeld LockBusy MemoryFile MemoryLink MemoryFiles ReadMemoryFiles
                                          StatPath MakeSymlink Appended AppendBytes TruncateFile SyncDirectory
-                                         ReadText ReadBytes WriteText WriteBytes AppendText MakeDirectory ListDirectory WalkTree StatTree CopyFile
+                                         ReadText ReadTexts ReadBytes WriteText WriteBytes AppendText MakeDirectory ListDirectory WalkTree StatTree CopyFile
                                          CopyTree RenamePath RemoveTree AcquireLock TryLock ReleaseLock ReadDiskFree DiskUsage ReadDiskUsage
                                          MeasureTree LinkFile LinkFiles CompilePythonSources SourceNotCompiled])
 (import doeff_core_effects._python_bytecode [compiled-pyc kept-pyc pyc-path])
@@ -413,9 +413,19 @@
 ;; The file effects that only read the contents (read-of answers them) and the ones that change them (changed computes the change): closed sums. The
 ;; handlers of both kinds of store give each of these effects a clause that hands it to read-of or changed, so what an effect does to the contents is
 ;; written once, and the handlers differ only in where the contents live (FileStoreSource).
-(val FileRead (| StatPath ReadText ReadBytes SyncDirectory ListDirectory WalkTree StatTree MeasureTree ReadDiskFree ReadDiskUsage ReadMemoryFiles))
+(val FileRead (| StatPath ReadText ReadTexts ReadBytes SyncDirectory ListDirectory WalkTree StatTree MeasureTree ReadDiskFree ReadDiskUsage ReadMemoryFiles))
 (val FileChange (| WriteText WriteBytes AppendText AppendBytes TruncateFile MakeDirectory CopyFile CompilePythonSources MakeSymlink LinkFile LinkFiles
                    CopyTree RenamePath RemoveTree TryLock))
+
+
+(defk texts-in [files paths]
+  {:pre [(: files MemoryFiles) (: paths tuple)] :post [(: % tuple)] :tags {:context "file" :role "foundation"}}
+  "To answer ReadTexts from the contents files: the answer of ReadText for each path, in order (all from the same contents)."
+  (val texts [])
+  (for [path paths]
+    (<- text (| str FileFailed) (read-of files (ReadText path)))
+    (.append texts text))
+  (tuple texts))
 
 
 (defk read-of [files read]
@@ -426,6 +436,7 @@
     (StatPath) (do (<- stat (on-path files read.path read.follow-symlinks stat-in)) stat)
     (ReadText) (do (<- content (on-path files read.path True content-of))
                    (if (isinstance content bytes) (.decode content "utf-8" "replace") content))
+    (ReadTexts) (do (<- texts tuple (texts-in files read.paths)) texts)
     (ReadBytes) (do (<- content (on-path files read.path True content-of))
                     (if (isinstance content bytes) (cut content read.offset (if (is read.limit None) None (+ read.offset read.limit))) content))
     (SyncDirectory) (do (<- refusal (on-path files read.path True dir-refusal)) refusal)
@@ -540,6 +551,7 @@
   (session var waiters #())
   (StatPath [] (<- answer (read-of store effect)) (resume answer))
   (ReadText [] (<- answer (read-of store effect)) (resume answer))
+  (ReadTexts [] (<- answer (read-of store effect)) (resume answer))
   (ReadBytes [] (<- answer (read-of store effect)) (resume answer))
   (SyncDirectory [] (<- answer (read-of store effect)) (resume answer))
   (ListDirectory [] (<- answer (read-of store effect)) (resume answer))
@@ -681,6 +693,7 @@
    from the same contents (header comment)."
   (StatPath [] (<- answer (read-of (shared-files shared) effect)) (resume answer))
   (ReadText [] (<- answer (read-of (shared-files shared) effect)) (resume answer))
+  (ReadTexts [] (<- answer (read-of (shared-files shared) effect)) (resume answer))
   (ReadBytes [] (<- answer (read-of (shared-files shared) effect)) (resume answer))
   (SyncDirectory [] (<- answer (read-of (shared-files shared) effect)) (resume answer))
   (ListDirectory [] (<- answer (read-of (shared-files shared) effect)) (resume answer))

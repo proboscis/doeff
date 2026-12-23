@@ -14,16 +14,17 @@
 (import tempfile)
 (import shutil)
 (import dataclasses [dataclass])
+(import pathlib [Path])
 (import typing [TypeVar])
 (import doeff [run with_handlers Program])
 (import doeff [UnhandledEffect])
 (import doeff_core_effects [state])
 (import doeff_core_effects [scheduled Spawn Wait])
 (import doeff_core_effects [EnvEntry ProcessOutcome RunProcess WorkingDirectory ReadMachineName ReadEnvironment])
-(import doeff_core_effects [PathKind FileFailed PathStat DirEntry LockHeld LockBusy TryLock MemoryFile MemoryFiles ReadMemoryFiles StatPath ReadDiskFree ReadText ReadBytes WriteText WriteBytes AppendText MakeDirectory ListDirectory WalkTree StatTree CopyFile CopyTree RenamePath RemoveTree AcquireLock ReleaseLock DiskUsage ReadDiskUsage MeasureTree LinkFile LinkFiles CompilePythonSources MakeSymlink])
+(import doeff_core_effects [PathKind FileFailed PathStat DirEntry LockHeld LockBusy TryLock MemoryFile MemoryFiles ReadMemoryFiles StatPath ReadDiskFree ReadText ReadTexts ReadBytes WriteText WriteBytes AppendText MakeDirectory ListDirectory WalkTree StatTree CopyFile CopyTree RenamePath RemoveTree AcquireLock ReleaseLock DiskUsage ReadDiskUsage MeasureTree LinkFile LinkFiles CompilePythonSources MakeSymlink])
 (import doeff_core_effects._python_bytecode [pyc-path])
 (import doeff_core_effects [subprocess-handler])
-(import doeff_core_effects [os-file-handler])
+(import doeff_core_effects [os-file-handler offloaded-file-handler MemoryFileStore])
 (import doeff_core_effects [memory-file-handler])
 (import doeff_core_effects [rooted-file-handler])
 (import doeff_core_effects [ScriptedCommand ProcessScript scripted-process-handler scripted-command-peer run-scripted]
@@ -616,6 +617,59 @@
   (assert (= memory real) #(memory real))
   (<- rooted tuple (with_handlers [(state) (memory-file-handler (MemoryFiles :dirs #("/r/in"))) (rooted-file-handler "/r")] (links-journey "/in")))
   (assert (= rooted real) #(rooted real)))
+
+
+(defk texts-journey [root]
+  {:pre [(: root str)] :post [(: % tuple)] :tags {:context "file-system" :role "program"}}
+  "A scenario that reads a mixed batch (files, an unreadable byte, a missing path, a dir, a path through a file, a symlink, the same path twice) by one ReadTexts and by a ReadText per
+   path, and the empty batch, and returns the three answers."
+  (<- (MakeDirectory (+ root "/s/dir")))
+  (<- (WriteText (+ root "/s/a") "αβ"))
+  (<- (WriteBytes (+ root "/s/bad") b"x\xffy"))
+  (<- (WriteText (+ root "/s/empty") ""))
+  (<- (MakeSymlink (+ root "/s/link") "a"))
+  (val paths (tuple (gfor name #("a" "none" "bad" "dir" "a/under" "empty" "link" "a") (+ root "/s/" name))))
+  (<- together tuple (ReadTexts paths))
+  (val singles [])
+  (for [path paths]
+    (<- text (| str FileFailed) (ReadText path))
+    (.append singles text))
+  (<- nothing tuple (ReadTexts #()))
+  #(together (tuple singles) nothing))
+
+
+(deftest test-read-texts-answers-like-a-read-text-per-path-on-every-file-handler [tmp-path]
+  ;; One ReadTexts answers the same values in the same order as a ReadText per path: a refused file (missing, a dir, a path through a file) is a FileFailed in its place
+  ;; and the files after it are still read. The rooted refusals name the inner path.
+  (val root (os.path.realpath (str tmp-path)))
+  (os.mkdir (+ root "/direct"))
+  (os.mkdir (+ root "/offloaded"))
+  (val cases {"os" #([os-file-handler] (+ root "/direct"))
+              "offloaded" #([os-file-handler offloaded-file-handler] (+ root "/offloaded"))
+              "memory" #([(state) (memory-file-handler (MemoryFiles :dirs #("/m")))] "/m")
+              "shared-memory" #([(state) (memory-file-handler (MemoryFileStore (MemoryFiles :dirs #("/m"))))] "/m")
+              "rooted" #([(state) (memory-file-handler (MemoryFiles :dirs #("/r/in"))) (rooted-file-handler "/r")] "/in")})
+  (for [#(name #(handlers at)) (.items cases)]
+    (val got (on handlers (texts-journey at)))
+    (val together (get got 0))
+    (val singles (get got 1))
+    (val nothing (get got 2))
+    (assert (= together singles) #(name together singles))
+    (assert (= nothing #()) #(name nothing))
+    (assert (= (tuple (gfor text together (if (isinstance text FileFailed) (.replace text.path at "") #(text))))
+               #(#("αβ") "/s/none" #("x\ufffdy") "/s/dir" "/s/a/under" #("") #("αβ") #("αβ")))
+            #(name together))))
+
+
+(deftest test-the-real-text-read-answers-like-path-read-text [tmp-path]
+  ;; ReadText and ReadTexts read the bytes and decode them; the text is the one Path.read_text gives (line ends, unreadable and cut-off bytes, a byte order mark, a file larger than one read).
+  (val contents [b"" b"a\r\nb\rc\n" b"\r\r\n\n\r" b"x\xffy" b"cut \xe3\x81" b"\xef\xbb\xbfbom" (* b"\xce\xb1\r\n" 300000)])
+  (for [#(i content) (enumerate contents)]
+    (.write-bytes (/ tmp-path (str i)) content))
+  (val paths (tuple (gfor i (range (len contents)) (str (/ tmp-path (str i))))))
+  (<- texts tuple (with_handlers [os-file-handler] (ReadTexts paths)))
+  (val expected (tuple (gfor path paths (.read-text (Path path) :encoding "utf-8" :errors "replace"))))
+  (assert (= texts expected) (lfor #(got want) (zip texts expected) (= got want))))
 
 
 (defk flagged-journey []

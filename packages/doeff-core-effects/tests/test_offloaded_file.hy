@@ -6,8 +6,9 @@
 (import pathlib [Path])
 (import doeff [Program with_handlers])
 (import doeff_core_effects._offloaded_call [ThreadPerCall run-detached])
-(import doeff_core_effects [WriteText ReadText StatPath ListDirectory MakeDirectory RenamePath ReadDiskFree FileFailed PathKind ReadBytes WriteBytes AppendText CopyFile CopyTree WalkTree LinkFile MakeSymlink ReadDiskUsage])
+(import doeff_core_effects [WriteText ReadText ReadTexts StatPath ListDirectory MakeDirectory RenamePath ReadDiskFree FileFailed PathKind ReadBytes WriteBytes AppendText CopyFile CopyTree WalkTree LinkFile MakeSymlink ReadDiskUsage])
 (import doeff_core_effects [os-file-handler offloaded-file-handler])
+(import doeff_core_effects._os_file [FILE-THREADS])
 (import doeff_core_effects [scheduled CreateExternalPromise Spawn Wait Task])
 
 (val SCENARIO-LIMIT 5.0)
@@ -128,3 +129,27 @@
   (.setattr monkeypatch Path "read_bytes" (fn [self] (.wait gate (* 2 SCENARIO-LIMIT)) (original self)))
   (<- content bytes (in-thread (read-while-another-runs (str target) gate) [os-file-handler offloaded-file-handler]))
   (assert (= content b"payload") content))
+
+
+(defk texts-read [paths]
+  {:pre [(: paths tuple)] :post [(: % tuple)] :tags {:context "file-test" :role "program"}}
+  "To return the answer of reading many files at once (a Program passed to in-thread)."
+  (<- texts tuple (ReadTexts paths))
+  texts)
+
+
+(deftest test-read-texts-makes-one-thread-call-however-many-paths [tmp-path monkeypatch]
+  ;; The calls handed to the threads are counted at FILE-THREADS.submit: one for 1, 3 and 84 paths (a ReadText per path would hand over as many calls as paths).
+  (val paths (tuple (gfor i (range 84) (str (/ tmp-path (str i))))))
+  (for [#(i path) (enumerate paths)]
+    (.write-text (Path path) (str i)))
+  (val calls [])
+  (val original FILE-THREADS.submit)
+  (.setattr monkeypatch FILE-THREADS "submit" (fn [call #* args] (.append calls call) (original call #* args)))
+  (val counts [])
+  (for [size [1 3 84]]
+    (.clear calls)
+    (<- texts tuple (in-thread (texts-read (cut paths size)) [os-file-handler offloaded-file-handler]))
+    (assert (= texts (tuple (gfor i (range size) (str i)))) texts)
+    (.append counts (len calls)))
+  (assert (= counts [1 1 1]) counts))

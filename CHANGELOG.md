@@ -6,6 +6,9 @@
 
 - **doeff-core-effects:** `SqlIndex` takes `where`, the condition of a partial index (default `None`: every row).
   sqlite and PostgreSQL create the partial index; ClickHouse refuses it with `SqlFailed` (`0A000`).
+- **doeff-core-effects:** `ReadTexts(paths)` reads the text of many files in one effect. The answer is a tuple of the
+  same length and order as `paths`; each item is what `ReadText` answers for that path (`str`, or `FileFailed` — a
+  refused file does not stop the others). `offloaded_file_handler` makes one thread call for all the paths.
 - **doeff-core-effects:** `run_apart_scheduled()` makes a handler that runs a program on another thread under a
   scheduler of its own. `run_apart` sends every effect back, so the tasks a program spawns run in the firing run; here
   the program's tasks and everything its own handlers answer stay on the other thread, and only an effect that gets
