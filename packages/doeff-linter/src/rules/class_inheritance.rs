@@ -28,7 +28,7 @@ use rustpython_ast::{Constant, Expr, Fold, Mod, Ranged, Stmt, StmtClassDef};
 use rustpython_parser::{parse, Mode};
 use serde::Deserialize;
 
-use crate::origins::{dotted_parts, import_roots_within, lazy_exports, lookup, python_bindings, reexport_hop, Binding, MAX_REEXPORT_DEPTH, PYTHON_FILES};
+use crate::origins::{dotted_parts, lazy_exports, lookup, python_bindings, reexport_hop, Binding, StartingDirs, MAX_REEXPORT_DEPTH, PYTHON_FILES};
 use crate::utils::nested_bodies;
 
 /// Initialization methods — names written to `self` here are names the class places, and DOEFF002 does not fire. `__set_name__` is descriptor initialization
@@ -426,7 +426,7 @@ pub fn set_repo_root(root: &Path) {
 
 /// Origin dirs (nearest first) from which absolute imports are resolved.
 fn import_roots(from: &Path) -> Vec<PathBuf> {
-    import_roots_within(from, REPO_ROOT.get().map(PathBuf::as_path).filter(|root| from.starts_with(root)))
+    StartingDirs::above(from, REPO_ROOT.get().map(PathBuf::as_path).filter(|root| from.starts_with(root)))
 }
 
 /// The file of the module an import points to (level = number of dots of a relative import; 0 means absolute).
@@ -708,7 +708,7 @@ class Held(Base):
         std::fs::create_dir_all(root.join("pkg/src/inner")).unwrap();
         std::fs::write(root.join("pkg/src/inner/__init__.py"), "").unwrap();
         let file = root.join("pkg/src/inner/mod.py");
-        let roots = import_roots_within(&file, None);
+        let roots = StartingDirs::above(&file, None);
         assert!(!roots.contains(&root.join("pkg/src/inner")), "a package dir is not a root");
         assert_eq!(roots, vec![root.join("pkg/src"), root.join("pkg/src/src"), root.join("pkg"), root.to_path_buf(), root.join("src")]);
     }
@@ -720,8 +720,8 @@ class Held(Base):
         let root = tree.path().join("tree");
         std::fs::create_dir_all(root.join("pkg")).unwrap();
         let file = root.join("pkg/mod.py");
-        assert_eq!(import_roots_within(&file, Some(&root)), vec![root.join("pkg"), root.join("pkg/src"), root.clone(), root.join("src")]);
-        let above = import_roots_within(&file, None);
+        assert_eq!(StartingDirs::above(&file, Some(&root)), vec![root.join("pkg"), root.join("pkg/src"), root.clone(), root.join("src")]);
+        let above = StartingDirs::above(&file, None);
         assert!(above.contains(&tree.path().to_path_buf()), "without knowing the root, it searches up to the upper dirs: {above:?}");
     }
 }

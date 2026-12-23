@@ -8,8 +8,8 @@ use std::sync::Arc;
 use crate::project::batch_memo::{BatchMemo, MemoKey, Reads};
 use crate::project::file_stamp::Stamp;
 
-/// Dirs in lookup order, as part of the key of a shared lookup: a clone shares the list, and the hash is taken once when the list is made. A gate asks tens of thousands of lookups of the same
-/// few dozen dirs, and copying and hashing each path per lookup cost more CPU than the lookups themselves.
+/// Dirs in lookup order held as the key part of a shared lookup, whose clones share one list with one precomputed hash.
+/// A gate asks tens of thousands of lookups of the same few dozen dirs, where copying then hashing each path per lookup cost more CPU than the lookups themselves.
 #[derive(Debug, Clone)]
 pub struct DirList {
     dirs: Arc<[PathBuf]>,
@@ -26,6 +26,7 @@ impl From<Vec<PathBuf>> for DirList {
 }
 
 impl Deref for DirList {
+    /// The list is read as the slice of its dirs.
     type Target = [PathBuf];
 
     /// The dirs in lookup order.

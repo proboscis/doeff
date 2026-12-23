@@ -480,7 +480,7 @@ where
     }
 }
 
-/// `per_file_in` for a gate that judges many files: with shared `reads` the fact of a named file is built once however many files name it, and each of them borrows the one value.
+/// `per_file_in` for a gate that judges many files: with shared `reads` the fact of a named file is built once however many files name it, the returned `Arc`s sharing that one value.
 pub fn per_file_in_with<T, F>(reads: Reads<'_>, reach: Reach, root: &Path, kind: &str, key: &str, files: &[(String, PathBuf)], compute: F) -> Vec<Arc<T>>
 where
     T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
