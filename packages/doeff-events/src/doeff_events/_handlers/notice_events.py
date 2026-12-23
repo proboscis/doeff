@@ -160,7 +160,7 @@ from doeff_events._effects.notices import (
     SubscribeChannels,
     TakeHandover,
 )
-from doeff_events._handlers._claimed_tasks import KeptHandle, let_begin, notice_site, spawn_held
+from doeff_events._handlers._claimed_tasks import KeptHandle, let_begin, spawn_held
 from doeff_events._handlers._notice_sends import (
     NoticeSends,
     gap_told_now,
@@ -509,7 +509,7 @@ def _came_back_within(source: str, seconds: float) -> "EffectGenerator[bool]":
         return False
     promise: Promise[bool] = yield CreatePromise()
     watching = _back_announced(promise)
-    held = yield spawn_held(watching, notice_site(watching, source))
+    held = yield spawn_held(watching, source, named=watching)
     watcher = held.task
     # The stop effects run on an exception and on the normal end, not in ``finally``: yielding inside the
     # GeneratorExit of a discarded process is an error (the same reason as doeff-records' came-back-within).
@@ -811,7 +811,7 @@ def _started_gaps_told(
     if awaited:
         handover.words.expect(awaited)
         waiting = _handover_awaited(plan, started_ms, sends, handover, awaited)
-        held = yield spawn_held(waiting, notice_site(waiting, plan.source))
+        held = yield spawn_held(waiting, plan.source, named=waiting)
         handover.waiter.keep(held)
         yield let_begin(held)
 
@@ -968,7 +968,7 @@ def _run(plan: _Plan, sends_at_once: int, body: "Program[_T]") -> "EffectGenerat
         wrapped = _body_handler(plan, sends)(body) if plan.answered() else body
         if source:
             # Named by the body as it was given: ``wrapped`` and ``_run_body`` are the same for every body.
-            held_body = yield spawn_held(_run_body(wrapped), notice_site(body, plan.source))
+            held_body = yield spawn_held(_run_body(wrapped), plan.source, named=body)
             body_task = held_body.task
             body_tasks = (body_task,)
             yield let_begin(held_body)
