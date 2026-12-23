@@ -902,3 +902,152 @@ def test_a_changed_return_annotation_reads_the_caller_again(
     assert reads["holders.by_return"] >= 1
     assert "Handed" not in gap_names(changed)
     assert len(changed.unresolved) == 1
+
+
+# --------------------------------------------------------------------------- the passed holders
+#
+# The holder is a parameter whose value the caller wrote as a construction (``Running(hand=desk.hand)``)
+# or as a Program call.  When the field cannot be read from that value, the parameter's annotation says
+# the record type and the table names its builder; a field the value does say is read from the value.
+
+PASSING_PY = """\
+from doeff import Ask, do, with_handlers
+
+from {pkg}.effects import Queued
+from {pkg}.entry import guarded, run_turn
+from {pkg}.handlers import queue_handler
+from {pkg}.records import Desk, Lane, Running
+
+
+@do
+def typed(running: Running):
+    yield running.hand("event")
+
+
+@do
+def untyped(running):
+    yield running.hand("event")
+
+
+@do
+def performs(running: Running):
+    yield running
+
+
+@do
+def running_of(name):
+    return (yield Ask(name))
+
+
+@do
+def constructed_typed():
+    desk = yield Ask("desk")
+    yield typed(Running(hand=desk.hand))
+
+
+@do
+def constructed_untyped():
+    desk = yield Ask("desk")
+    yield untyped(Running(hand=desk.hand))
+
+
+@do
+def constructed_local_typed():
+    desk = yield Ask("desk")
+    running = Running(hand=desk.hand)
+    yield typed(running)
+
+
+@do
+def constructed_readable():
+    running = Running(hand=guarded)
+    yield typed(running)
+
+
+@do
+def program_typed():
+    yield typed(running_of("r"))
+
+
+@do
+def program_untyped():
+    yield untyped(running_of("r"))
+
+
+@do
+def program_performed():
+    yield performs(run_turn(None, None, "chat"))
+
+
+@do
+def under_lane(lane: Lane):
+    return (yield with_handlers(lane.handlers, Queued()))
+
+
+@do
+def constructed_lane():
+    lane = Lane(handlers=[queue_handler])
+    return (yield under_lane(lane))
+
+
+def build_lane():
+    return Lane(handlers=())
+"""
+
+LANE_PY = """
+
+@dataclass(frozen=True)
+class Lane:
+    handlers: object
+"""
+
+
+@pytest.fixture
+def passing(make_tree) -> str:
+    """The package with the callers that pass a ``Running`` they wrote on."""
+    return make_tree(
+        {
+            **FILES,
+            "records.py": RECORDS_PY + LANE_PY,
+            "passing.py": PASSING_PY,
+            "pyproject.toml": TABLE + '"{pkg}.records:Lane" = "{pkg}.passing:build_lane"\n',
+        }
+    )
+
+
+@pytest.mark.parametrize("program", ["constructed_typed", "constructed_local_typed", "program_typed"])
+def test_a_passed_holder_the_value_does_not_say_is_read_by_its_annotation(
+    passing: str, program: str
+) -> None:
+    report = analyze_program(f"{passing}.passing:{program}")
+    assert unresolved(report) == [], program
+    assert "Handed" in names(report.effect_types), program
+
+
+@pytest.mark.parametrize("program", ["constructed_untyped", "program_untyped"])
+def test_a_passed_holder_with_no_annotation_stays_unresolved(passing: str, program: str) -> None:
+    report = analyze_program(f"{passing}.passing:{program}")
+    assert unresolved(report) == [UNRESOLVED_FIELD], program
+    assert "Handed" not in names(report.effect_types), program
+
+
+@pytest.mark.parametrize(
+    ("program", "effect"),
+    [
+        ("constructed_readable", "Guarded"),  # the construction names the function
+        ("program_performed", "Ran"),  # the Program passed is the one performed
+    ],
+)
+def test_what_the_passed_value_says_is_not_replaced_by_the_annotation(
+    passing: str, program: str, effect: str
+) -> None:
+    report = analyze_program(f"{passing}.passing:{program}")
+    assert unresolved(report) == [], program
+    assert names(report.effect_types) == {effect}, program
+
+
+def test_a_handler_list_field_of_a_construction_is_not_read_by_the_annotation(passing: str) -> None:
+    """The annotation is read for a call of a field only: the handler list of a passed construction
+    stays the unread place it was (its builder writes another list)."""
+    module = importlib.import_module(f"{passing}.passing")
+    assert len(check_coverage(module.constructed_lane).unknown) == 1
