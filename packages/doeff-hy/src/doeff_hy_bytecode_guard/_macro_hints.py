@@ -22,8 +22,9 @@ Macro names live in one place, ``MACRO_HOMES`` (provider module name -> names th
 packages/doeff-hy/tests/test_macro_hints.py. Macros of packages outside doeff-hy (doeff-cluster, etc. — published by their owning packages) are not included.
 
 This is part of :mod:`doeff_hy_bytecode_guard`, which is loaded at startup of every Python in the venv, but this module is loaded
-the first time a Hy module is loaded (not at startup — ``hy`` loads it only when building the name table). For a correct module it finishes with just a comparison of the record's names against co_names and
-does not walk the bytecode (even for a module that uses the same spelling as a macro only as a local name).
+the first time a Hy module is loaded (not at startup — ``hy`` loads it only when building the name table). For most correct modules it finishes with just a comparison of the record's names against co_names;
+where a macro's spelling is in co_names (``rules.check`` puts ``check`` there), :func:`_name_uses` searches the instruction bytes for the few instructions that matter. ``dis.get_instructions``
+is not used on any path: it renders text for every instruction, which was half of the CPU of loading the 80 Hy modules of one command.
 """
 
 import dis
@@ -32,6 +33,7 @@ import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import cache
+from itertools import islice
 from types import CodeType
 
 from doeff_hy_bytecode_guard._records import MacroRecord
@@ -79,6 +81,20 @@ MACRO_HOMES: Mapping[str, tuple[str, ...]] = {
 #: Instructions that read a name (without looking up a binding) and instructions that bind one. Local names (LOAD_FAST etc.) are not module-namespace names, so they are not counted.
 _READS = frozenset({"LOAD_NAME", "LOAD_GLOBAL"})
 _BINDS = frozenset({"STORE_NAME", "STORE_GLOBAL", "DELETE_NAME", "DELETE_GLOBAL"})
+#: The instructions of an import statement: the module it names, and each name it takes from that module.
+_IMPORTS = frozenset({"IMPORT_NAME", "IMPORT_FROM"})
+
+#: Every instruction read here -> the right shift that gets the co_names index from its argument (the low bits are flags: one in LOAD_GLOBAL, and from Python 3.15 two in
+#: IMPORT_NAME — PEP 810). test_macro_hints.py compares these with ``dis`` on each supported Python.
+_NAME_SHIFTS: Mapping[str, int] = {
+    **dict.fromkeys(_READS | _BINDS | _IMPORTS, 0),
+    "LOAD_GLOBAL": 1,
+    "IMPORT_NAME": 2 if sys.version_info >= (3, 15) else 0,
+}
+#: Their opcodes. On a Python without one of them this module fails to load with a KeyError that names it: a missing opcode means the reading below is wrong, not that there is no mistake.
+_OPCODES: Mapping[str, int] = {opname: dis.opmap[opname] for opname in _NAME_SHIFTS}
+#: Opcode of a star import. Only Python 3.11 has it — from 3.12 a star import is a CALL_INTRINSIC_1, which is not recognized here.
+_IMPORT_STAR = dis.opmap.get("IMPORT_STAR")
 
 
 @dataclass(frozen=True)
@@ -147,15 +163,14 @@ def warn_about_macro_use(code: CodeType, record: MacroRecord, path: str, fullnam
 
 
 def _hints(code: CodeType, record: MacroRecord) -> Iterator[Hint]:
-    """Yield a warning for each mistake in the code (forgotten require, imported instead). Do not walk the bytecode if there are no candidates."""
+    """Yield a warning for each mistake in the code (forgotten require, imported instead). Do not read the bytecode if there are no candidates."""
     table = macro_table()
     if table is None:
         return
     candidates = frozenset(name for name in record.absent if name in table.first_home)
     if candidates:
         yield from _forgotten_requires(code, candidates, table)
-    # Walk instructions only for a module whose top-level code has the provider module's name and one of its macro names in its names (walking all instructions takes
-    # ten-odd ms for a large module — comparing names takes µs).
+    # Look at the import instructions only of a module whose top-level code has the provider module's name and one of its macro names in its names.
     names = frozenset(code.co_names)
     importable = {
         _python_module(home): macros
@@ -185,11 +200,55 @@ def _units(code: CodeType) -> Iterator[CodeType]:
             yield from _units(const)
 
 
-def _line(instruction: dis.Instruction) -> int:
-    """Return the instruction's line (line 1 for an instruction without a position)."""
-    positions = instruction.positions
-    line = None if positions is None else positions.lineno
+@dataclass(frozen=True)
+class _NameUse:
+    """One instruction that takes a name from co_names: its position in the code (counted in two-byte code units), the instruction, and the name."""
+
+    at: int
+    opname: str
+    name: str
+
+
+def _name_uses(code: CodeType, names: frozenset[str], opnames: frozenset[str]) -> list[_NameUse]:
+    """List, in code order, the instructions of ``opnames`` that take one of ``names`` (nested code is not looked into).
+
+    ``co_code`` is the form before specialization with zeroed cache entries, so every even byte is an opcode or 0, and the search for an opcode runs in C.
+    """
+    wanted = {index: name for index, name in enumerate(code.co_names) if name in names}
+    if not wanted:
+        return []
+    raw = code.co_code
+    ops, args = raw[::2], raw[1::2]
+    uses: list[_NameUse] = []
+    for opname in opnames:
+        at = ops.find(_OPCODES[opname])
+        while at >= 0:
+            name = wanted.get(_argument(ops, args, at) >> _NAME_SHIFTS[opname])
+            if name is not None:
+                uses.append(_NameUse(at, opname, name))
+            at = ops.find(_OPCODES[opname], at + 1)
+    return sorted(uses, key=lambda use: use.at)
+
+
+def _argument(ops: bytes, args: bytes, at: int) -> int:
+    """Return the argument of the instruction at ``at``, with the high bits that the EXTENDED_ARG instructions before it carry."""
+    argument, shift = args[at], 8
+    while at > 0 and ops[at - 1] == dis.EXTENDED_ARG:
+        at -= 1
+        argument |= args[at] << shift
+        shift += 8
+    return argument
+
+
+def _line(code: CodeType, use: _NameUse) -> int:
+    """Return the line of the instruction (line 1 for an instruction without a position)."""
+    line = next(islice(code.co_positions(), use.at, None))[0]
     return 1 if line is None else line
+
+
+def _has_star_import(code: CodeType) -> bool:
+    """Whether the module's own code, the only place a star import can be, has the IMPORT_STAR instruction."""
+    return _IMPORT_STAR is not None and _IMPORT_STAR in code.co_code[::2]
 
 
 def _forgotten_requires(
@@ -197,26 +256,14 @@ def _forgotten_requires(
 ) -> Iterator[Hint]:
     """Turn the candidate names that the module's code reads without binding into warnings, each with a require line (per provider)."""
     units = tuple(_units(code))
-    # Both read names (LOAD_NAME, LOAD_GLOBAL) and bound names (STORE_NAME, STORE_GLOBAL, etc.) come from co_names, so if the candidates are not in the
-    # union of co_names there is no warning — a module that uses the same spelling as a local name (``(check row)`` is LOAD_FAST) does not walk the instructions
-    # (about 1 second each for a large module — dis is slow on free-threaded builds).
-    # Walk only the units whose co_names hold a candidate (a unit that neither reads nor binds a candidate by name adds nothing below), plus the
-    # module's own code, the only place a star import can be.
-    named = tuple(unit for unit in units if not candidates.isdisjoint(unit.co_names))
-    if not named:
-        return
-    walked = named if named[0] is code else (code, *named)
-    instructions = tuple(ins for unit in walked for ins in dis.get_instructions(unit))
-    if any(ins.opname == "IMPORT_STAR" for ins in instructions):
+    uses = [(unit, use) for unit in units for use in _name_uses(unit, candidates, _READS)]
+    if not uses:
+        return  # a candidate in co_names is only an attribute (``rules.check``) or only bound
+    read = frozenset(use.name for _, use in uses)
+    bound = frozenset(use.name for unit in units for use in _name_uses(unit, read, _BINDS))
+    if read <= bound or _has_star_import(code):
         return  # for a module where it is unknown what gets brought in, we cannot say there is no binding
-    bound = frozenset(ins.argval for ins in instructions if ins.opname in _BINDS)
-    reads = [
-        (_line(ins), ins.argval)
-        for ins in instructions
-        if ins.opname in _READS and ins.argval in candidates and ins.argval not in bound
-    ]
-    if not reads:
-        return
+    reads = [(_line(unit, use), use.name) for unit, use in uses if use.name not in bound]
     first_line = {name: min(line for line, other in reads if other == name) for _, name in reads}
     macros = [table.first_home[name] for name in sorted(first_line, key=first_line.__getitem__)]
     lines = [
@@ -247,13 +294,13 @@ def _macro_imports(
 ) -> Iterator[_ImportedMacro]:
     """Yield those names in the module's top-level ``from provider import name`` that are macros of the provider."""
     source = ""
-    for instruction in dis.get_instructions(code):
-        if instruction.opname == "IMPORT_NAME":
-            source = instruction.argval
-        elif instruction.opname == "IMPORT_FROM":
-            macro = importable.get(source, {}).get(instruction.argval)
-            if macro is not None:
-                yield _ImportedMacro(source, _line(instruction), macro)
+    for use in _name_uses(code, frozenset(code.co_names), _IMPORTS):
+        if use.opname == "IMPORT_NAME":
+            source = use.name
+            continue
+        macro = importable.get(source, {}).get(use.name)
+        if macro is not None:
+            yield _ImportedMacro(source, _line(code, use), macro)
 
 
 def _imported_macros(

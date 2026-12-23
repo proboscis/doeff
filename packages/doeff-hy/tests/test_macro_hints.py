@@ -15,11 +15,14 @@ the section Using Hy in docs/01-getting-started.md. The existing checks that run
 
 from __future__ import annotations
 
+import dis
 import importlib
+import importlib.util
 import os
 import subprocess
 import sys
 from pathlib import Path
+from types import CodeType
 
 import pytest
 from doeff_hy_bytecode_guard import _records as records
@@ -262,3 +265,210 @@ def test_a_macro_spelling_read_as_a_global_inside_a_function_is_still_reported()
     hints = list(macro_hints._hints(nested, _record("check")))
     assert [hint.line for hint in hints] == [2]
     assert "(require doeff-hy.macros [check])" in hints[0].message
+
+
+# --- Reading the instructions without dis.get_instructions ---------------------------------------------------------------------------------------------
+# dis.get_instructions renders text for every instruction. Loading the 80 Hy modules of one command spent half of its CPU there, for correct modules that only
+# have an attribute spelled like a macro. The checks below count the calls (not the time, which depends on the machine) and compare the reading with dis.
+
+
+@pytest.fixture
+def rendered(monkeypatch: pytest.MonkeyPatch) -> list[CodeType]:
+    """The code objects that dis.get_instructions was called on while the check ran."""
+    from doeff_hy_bytecode_guard import _macro_hints as macro_hints
+
+    calls: list[CodeType] = []
+    original = dis.get_instructions
+
+    def counted(code: CodeType):
+        calls.append(code)
+        return original(code)
+
+    monkeypatch.setattr(macro_hints.dis, "get_instructions", counted)
+    return calls
+
+
+def _hints_of(source: str, *absent: str) -> list[tuple[int, str]]:
+    """The line and message of each warning for Python source that compiles to the same instructions as the Hy form."""
+    import hy  # noqa: F401 — the table is built with Hy's mangle
+    from doeff_hy_bytecode_guard import _macro_hints as macro_hints
+
+    code = compile(source, "main.hy", "exec")
+    return [(hint.line, hint.message) for hint in macro_hints._hints(code, _record(*absent))]
+
+
+#: More names than one byte (or two) can index, so that the names after them are reached through one EXTENDED_ARG (or two).
+ONE_EXTENSION = "".join(f"n{index}\n" for index in range(300))
+TWO_EXTENSIONS = "".join(f"n{index}\n" for index in range(33_000))
+
+
+def _in_function(body: str) -> str:
+    """A function whose body is the lines, each name read as a global."""
+    return "def f():\n" + "".join(f"    {line}\n" for line in body.splitlines())
+
+
+CORRECT_MODULES = {
+    "attribute": "import rules\nrules.check(1)\ndef f(row):\n    return row.check\n",
+    "attribute-behind-extended-arg": ONE_EXTENSION + "n0.check\n",
+    "defined": "def check(x):\n    return x\ncheck(1)\ndef f():\n    return check(2)\n",
+    "defined-behind-extended-arg": ONE_EXTENSION
+    + "check = 1\n"
+    + _in_function(ONE_EXTENSION + "check"),
+    "defined-by-a-nested-global": "def f():\n    global check\n    check = len\ndef g():\n    return check(1)\n",
+    "imported-from-elsewhere": "from helpers import check\ncheck(1)\n",
+    "other-name-of-the-provider": "from doeff_hy.macros import other\nother.check(1)\n",
+    "macro-spelling-from-elsewhere-beside-the-provider": (
+        "from doeff_hy.macros import other\nfrom helpers import check\ncheck(1)\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(CORRECT_MODULES))
+def test_a_correct_module_gets_no_warning_and_no_instruction_is_rendered(
+    name: str, rendered: list[CodeType]
+) -> None:
+    assert _hints_of(CORRECT_MODULES[name], "check") == []
+    assert rendered == []
+
+
+FORGOTTEN = {
+    "module-level": ("x = 1\ncheck(x)\n", 2),
+    "read-without-a-call": ("def f():\n    return check\n", 2),
+    "nested-twice": ("class C:\n    def f(self):\n        return lambda: check(self)\n", 3),
+    "behind-extended-arg": (ONE_EXTENSION + "check(1)\n", 301),
+    "global-behind-extended-arg": (_in_function(ONE_EXTENSION + "check(1)"), 302),
+    "beside-an-attribute-of-the-same-name": ("import rules\nrules.check\ncheck(1)\n", 3),
+}
+
+
+@pytest.mark.parametrize("name", sorted(FORGOTTEN))
+def test_a_forgotten_require_is_reported_at_its_line(name: str, rendered: list[CodeType]) -> None:
+    source, line = FORGOTTEN[name]
+    ((reported, message),) = _hints_of(source, "check")
+    assert reported == line
+    assert "(require doeff-hy.macros [check])" in message
+    assert rendered == []
+
+
+def test_macros_on_one_line_are_listed_in_the_order_they_are_read() -> None:
+    ((_, message),) = _hints_of("val(defk(check))\n", "check", "defk", "val")
+    assert "(require doeff-hy.macros [val defk check])" in message
+
+
+def test_an_imported_macro_is_reported_beside_correct_imports(rendered: list[CodeType]) -> None:
+    source = "from helpers import val\nfrom doeff_hy.macros import other\nfrom doeff_hy.macros import check\n"
+    ((line, message),) = _hints_of(source)
+    assert line == 3
+    assert "(require doeff-hy.macros [check])" in message
+    assert rendered == []
+
+
+def test_a_star_import_silences_the_warning_only_where_it_has_its_own_instruction() -> None:
+    # Python 3.11 compiles a star import to IMPORT_STAR. From 3.12 it is a CALL_INTRINSIC_1, which the hints have never recognized.
+    assert bool(_hints_of("from helpers import *\ncheck(1)\n", "check")) == (
+        "IMPORT_STAR" not in dis.opmap
+    )
+    assert _hints_of("from helpers import *\nimport rules\nrules.check(1)\n", "check") == []
+
+
+def test_bindings_are_searched_only_for_names_that_are_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from doeff_hy_bytecode_guard import _macro_hints as macro_hints
+
+    searched: list[frozenset[str]] = []
+    original = macro_hints._name_uses
+
+    def recorded(code: CodeType, names: frozenset[str], opnames: frozenset[str]):
+        searched.append(opnames)
+        return original(code, names, opnames)
+
+    monkeypatch.setattr(macro_hints, "_name_uses", recorded)
+    assert _hints_of(CORRECT_MODULES["attribute"], "check") == []
+    assert set(searched) == {macro_hints._READS}
+
+
+def test_the_table_is_built_once_for_all_modules() -> None:
+    from doeff_hy_bytecode_guard import _macro_hints as macro_hints
+
+    macro_hints._mangled_table.cache_clear()
+    for source in CORRECT_MODULES.values():
+        _hints_of(source, "check")
+    assert macro_hints._mangled_table.cache_info().misses == 1
+
+
+#: Every instruction the hints read, in both forms of LOAD_GLOBAL's flag (a call and a plain read), with names behind no, one and two EXTENDED_ARG.
+EVERY_INSTRUCTION = """\
+import a.b
+import a.b as c
+from a import d, e as g
+from . import h
+i = d
+del i
+def f():
+    global j, k
+    j = d(1)
+    k = d
+    del k
+class C:
+    l = d
+    m = l(1)
+"""
+#: Standard library modules whose code is compared too (real code, compiled by the Python that runs the check).
+REAL_SOURCES = ("argparse", "ast", "dataclasses", "inspect", "subprocess", "tarfile", "typing")
+
+
+def _real_source(module: str) -> str:
+    spec = importlib.util.find_spec(module)
+    assert spec is not None
+    assert spec.origin is not None
+    return Path(spec.origin).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["none", "one", "two", "one-in-function", "two-in-function", *REAL_SOURCES],
+)
+def test_the_instructions_read_are_the_ones_dis_reports(case: str) -> None:
+    # The layout of the argument belongs to the Python version, so this is what fails first on a version that changes it.
+    from doeff_hy_bytecode_guard import _macro_hints as macro_hints
+
+    prefixes = {"none": "", "one": ONE_EXTENSION, "two": TWO_EXTENSIONS}
+    if case in prefixes:
+        source = prefixes[case] + EVERY_INSTRUCTION
+    elif case.endswith("-in-function"):
+        source = _in_function(prefixes[case.removesuffix("-in-function")] + "check(1)\ncheck")
+    else:
+        source = _real_source(case)
+    opnames = frozenset(macro_hints._NAME_SHIFTS)
+    seen: set[str] = set()
+    for unit in macro_hints._units(compile(source, "case.py", "exec")):
+        expected = [
+            (ins.offset // 2, ins.opname, ins.argval, ins.positions and ins.positions.lineno)
+            for ins in dis.get_instructions(unit)
+            if ins.opname in opnames
+        ]
+        lines = [position[0] for position in unit.co_positions()]
+        uses = macro_hints._name_uses(unit, frozenset(unit.co_names), opnames)
+        assert [(use.at, use.opname, use.name, lines[use.at]) for use in uses] == expected
+        seen.update(use.opname for use in uses)
+    if case in prefixes:
+        assert seen == opnames
+
+
+def test_a_python_without_one_of_the_instructions_fails_to_load_the_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Reading on with a missing instruction would silently report no mistakes.
+    from doeff_hy_bytecode_guard import _macro_hints as macro_hints
+
+    # A new dict, because dis.opmap itself is read-only from Python 3.15.
+    without = {name: opcode for name, opcode in dis.opmap.items() if name != "STORE_NAME"}
+    monkeypatch.setattr(dis, "opmap", without)
+    spec = importlib.util.spec_from_file_location("macro_hints_copy", macro_hints.__file__)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    with pytest.raises(KeyError, match="STORE_NAME"):
+        spec.loader.exec_module(module)
