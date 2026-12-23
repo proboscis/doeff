@@ -98,8 +98,10 @@ impl Touched {
 
 /// One change of one tree since the commit `base`.
 pub(super) struct Change<'a> {
-    root: &'a Path,
+    pub(super) root: &'a Path,
     pub(super) base: String,
+    /// How many paths were given as changed.
+    pub(super) given: usize,
     /// The files to judge (`files_to_judge`).
     pub(super) files: Vec<String>,
     touched: OnceLock<Result<Touched, String>>,
@@ -109,7 +111,7 @@ impl<'a> Change<'a> {
     /// The change of the tree `root` since `base` in the files `paths`, or the reason it cannot be told (`root` is no git root at a commit, or `base` names no commit).
     pub(super) fn since(root: &'a Path, base: &str, paths: &[String]) -> Result<Self, String> {
         let base = GitTree::open(root)?.base_rev(base)?;
-        Ok(Self { root, base, files: files_to_judge(root, paths), touched: OnceLock::new() })
+        Ok(Self { root, base, given: paths.len(), files: files_to_judge(root, paths), touched: OnceLock::new() })
     }
 
     /// What the change touches, or the reason git cannot tell it (read when first asked, the answer kept).

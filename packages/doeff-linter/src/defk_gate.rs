@@ -41,10 +41,7 @@ pub use outcome::Outcome;
 
 /// One change of one tree under judgment, with what was read for it kept: the runs that share it (`gate_share`) differ only in the path dependencies and the counts file they are asked with.
 struct GateWork<'a> {
-    root: &'a Path,
     settings: &'a ProjectSettings,
-    /// How many paths the gate was given.
-    given: usize,
     change: Change<'a>,
     counts: BaseCounts,
     /// The changed files share what they read (the registry, the lists, the modules they import): each is read once for the whole gate, and let go when the gate is done.
@@ -56,7 +53,7 @@ impl<'a> GateWork<'a> {
     fn new(root: &'a Path, settings: &'a ProjectSettings, base: &str, paths: &[String]) -> Result<Self, String> {
         let change = Change::since(root, base, paths)?;
         let counts = BaseCounts::of(change.base.clone());
-        Ok(Self { root, settings, given: paths.len(), change, counts, memo: BatchMemo::default() })
+        Ok(Self { settings, change, counts, memo: BatchMemo::default() })
     }
 
     /// The outcome of judging the changed files against the base's hits with the path dependencies `named` and the counts file at `counts_path` (what it read and the new hits, or why it cannot judge).
@@ -68,15 +65,15 @@ impl<'a> GateWork<'a> {
     fn judged(&self, named: &PathDependencyDirs, counts_path: &Path) -> Result<Outcome, String> {
         let counts = self.counts.at(counts_path)?;
         if self.change.files.is_empty() {
-            return Ok(Outcome::Passed(vec![format!("{PREFIX}nothing to judge — none of the {} given path(s) is a changed .hy file that still exists", self.given)]));
+            return Ok(Outcome::Passed(vec![format!("{PREFIX}nothing to judge — none of the {} given path(s) is a changed .hy file that still exists", self.change.given)]));
         }
         let touched = self.change.touched()?;
         let callers = BaseCallers { index: &counts.callers, changed: &touched.changed };
-        let judge = FileJudge { root: self.root, settings: self.settings, named, callers, reads: Reads::Shared(&self.memo), fresh: &touched.fresh };
-        let judged = judge.judge_all(&touched.files)?;
+        let judge = FileJudge { root: self.change.root, settings: self.settings, named, callers, reads: Reads::Shared(&self.memo) };
+        let judged = judge.judge_all(touched)?;
         let reads = format!(
             "gate reads — paths={} judged={} base_blobs={} base_judged={} base_hit_files={} fresh_defks={} base_defks={} renamed={} whole_walk=no shared_reads_made={} shared_reads_kept={}",
-            self.given,
+            self.change.given,
             touched.files.len(),
             touched.files.iter().filter(|file| file.at_base.is_some()).count(),
             judged.iter().filter(|one| one.base_judged).count(),
@@ -110,7 +107,10 @@ pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs,
         Ok(work) => work,
         Err(reason) => return Outcome::Unjudgeable(reason).finish(),
     };
-    let code = work.judge(named, counts_path).finish();
+    let outcome = work.judge(named, counts_path);
+    // A run that judged no file has no reads to share, nor a cost to tell a guest's by.
+    let host = host.filter(|_| matches!(outcome, Outcome::Judged { .. }));
+    let code = outcome.finish();
     if let Some(host) = host {
         host.serve(|asked| work.said_to_guest(asked));
     }

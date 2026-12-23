@@ -8,7 +8,8 @@
 //!   host, so nothing is left on disk and a dead host is never found.
 //! - The host prints its own answer first and serves the guests that called meanwhile after that. It never waits for a guest.
 //! - A guest that gets no whole answer (the host was gone, died, or declined) judges for itself, exactly as a run alone does. Sharing changes what a gate costs, never what it answers.
-//! - The host's CPU limit (`RLIMIT_CPU`, which the land gate sets on each linter) holds for the guests' work too, so a host that has used much of it declines (`Budget`).
+//! - The host's CPU limit (`RLIMIT_CPU`, which the land gate sets on each linter) holds for the guests' work too, so a host that has used much of it declines, the sooner when the guest reads path
+//!   dependencies the host left out (`CpuBudget`). A host that judged no file serves nobody.
 //! - Off Linux there is no such namespace and every run is alone.
 
 mod cpu_budget;
@@ -23,7 +24,7 @@ use sha2::{Digest, Sha256};
 
 use crate::build_info::{BUILD_COMMIT, INPUT_KEY};
 use crate::path_dep_flag::PathDependencyDirs;
-use cpu_budget::CpuBudget;
+use cpu_budget::{CpuBudget, GuestCost};
 use socket::{Listener, SocketName};
 
 /// What a run says when it ends: the exit code with the text of stdout and of stderr.
@@ -41,23 +42,42 @@ pub(crate) struct Asked {
     pub(crate) counts: PathBuf,
 }
 
-/// What the runs that may share have in common.
+/// The process a run is, as far as runs that may share are alike.
 #[derive(Debug, Serialize)]
-pub(crate) struct Scope<'a> {
+struct Runner {
     parent: u32,
     user: u32,
     linter: String,
+}
+
+impl Runner {
+    /// This process (None when it cannot tell its build).
+    fn this_process() -> Option<Self> {
+        // SAFETY: getuid takes nothing and cannot fail.
+        let user = unsafe { libc::getuid() };
+        Some(Self { parent: std::os::unix::process::parent_id(), user, linter: this_build()? })
+    }
+}
+
+/// What a run is asked to judge, as far as runs that may share are alike.
+#[derive(Debug, Serialize)]
+struct Subject<'a> {
     root: PathBuf,
     base: &'a str,
     paths: &'a [String],
 }
 
+/// What the runs that may share have in common.
+#[derive(Debug, Serialize)]
+pub(crate) struct Scope<'a> {
+    runner: Runner,
+    subject: Subject<'a>,
+}
+
 impl<'a> Scope<'a> {
     /// The scope of this process judging `paths` of the tree `root` against `base` (None when the process cannot tell its build or tree, so it does not share).
     pub(crate) fn of_this_run(root: &Path, base: &'a str, paths: &'a [String]) -> Option<Self> {
-        // SAFETY: getuid takes nothing and cannot fail.
-        let user = unsafe { libc::getuid() };
-        Some(Scope { parent: std::os::unix::process::parent_id(), user, linter: this_build()?, root: root.canonicalize().ok()?, base, paths })
+        Some(Self { runner: Runner::this_process()?, subject: Subject { root: root.canonicalize().ok()?, base, paths } })
     }
 
     /// The socket name of the scope (None when the scope cannot be spelled): a hash, since the name has room for about 100 bytes.
@@ -87,19 +107,31 @@ pub(crate) enum Role {
     Answered(Said),
 }
 
+/// How many guests one host answers at most (the land gate starts two runs side by side).
+const MAX_GUESTS: usize = 8;
+
 /// The run whose reads the guests share.
 pub(crate) struct Host {
     listener: Listener,
+    /// What this run is told about the path dependencies: what it read, by which a guest's cost is told.
+    named: PathDependencyDirs,
 }
 
 impl Host {
-    /// Answers the guests that have called by now, one after another (a guest is declined, its connection closed without an answer, when the CPU limit has no room or it cannot be understood).
+    /// Answers the guests that have called by now, one after another, up to `MAX_GUESTS` or the end of the CPU limit's room (a guest is declined, its connection closed without an answer, when there is no
+    /// room for what it asks or it cannot be understood).
     pub(crate) fn serve(self, answer: impl Fn(&Asked) -> Said) {
-        for caller in self.listener.waiting_callers() {
-            if CpuBudget::of_this_process().has_room() {
-                // A guest that is not answered judges for itself, so there is nothing to report here.
-                let _ = caller.answer(|asked| serde_json::to_vec(&answer(&serde_json::from_slice(asked).ok()?)).ok());
+        let Self { listener, named } = self;
+        for caller in listener.waiting_callers().take(MAX_GUESTS) {
+            if !CpuBudget::of_this_process().has_room(GuestCost::WithinHost) {
+                break;
             }
+            // A guest that is not answered judges for itself, so there is nothing to report here.
+            let _ = caller.answer(|asked| {
+                let asked: Asked = serde_json::from_slice(asked).ok()?;
+                let cost = if asked.named.reads_no_more_than(&named) { GuestCost::WithinHost } else { GuestCost::BeyondHost };
+                CpuBudget::of_this_process().has_room(cost).then(|| answer(&asked)).and_then(|said| serde_json::to_vec(&said).ok())
+            });
         }
     }
 }
@@ -108,7 +140,7 @@ impl Host {
 pub(crate) fn join(scope: Option<Scope<'_>>, asked: &Asked) -> Role {
     let Some(name) = scope.and_then(|scope| scope.name()).and_then(|name| SocketName::of(&name)) else { return Role::Alone };
     if let Some(listener) = name.hold() {
-        return Role::Host(Host { listener });
+        return Role::Host(Host { listener, named: asked.named.clone() });
     }
     let said = serde_json::to_vec(asked).ok().and_then(|asked| name.call(&asked)).and_then(|answer| serde_json::from_slice(&answer).ok());
     said.map_or(Role::Alone, Role::Answered)

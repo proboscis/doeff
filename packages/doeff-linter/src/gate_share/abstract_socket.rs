@@ -10,6 +10,9 @@ use std::time::Duration;
 /// How long one side waits for the other on the socket. A host answers after its own judgment, which the land gate stops within seconds; a guest sends at once.
 const ANSWER_WAIT: Duration = Duration::from_secs(20);
 const ASK_WAIT: Duration = Duration::from_millis(500);
+/// The most bytes one side reads of the other: a question is a few paths, an answer the printed hits of one gate.
+const MAX_ASK_BYTES: u64 = 1 << 20;
+const MAX_ANSWER_BYTES: u64 = 16 << 20;
 
 /// A name two processes may meet at.
 pub(super) struct SocketName(SocketAddr);
@@ -25,7 +28,7 @@ impl SocketName {
         UnixListener::bind_addr(&self.0).ok().map(Listener)
     }
 
-    /// The answer of the name's holder to `asked`, waited for up to `ANSWER_WAIT` (None when nobody of this user holds it, or the connection failed; empty when the holder declined).
+    /// The answer of the name's holder to `asked`, waited for up to `ANSWER_WAIT` (None when nobody of this user holds it, the connection failed, or the answer is over `MAX_ANSWER_BYTES`; empty when the holder declined).
     pub(super) fn call(&self, asked: &[u8]) -> Option<Vec<u8>> {
         let mut stream = UnixStream::connect_addr(&self.0).ok()?;
         if !same_user(&stream) {
@@ -34,9 +37,7 @@ impl SocketName {
         stream.set_read_timeout(Some(ANSWER_WAIT)).ok()?;
         stream.write_all(asked).ok()?;
         stream.shutdown(Shutdown::Write).ok()?;
-        let mut answer = Vec::new();
-        stream.read_to_end(&mut answer).ok()?;
-        Some(answer)
+        read_whole(stream, MAX_ANSWER_BYTES)
     }
 }
 
@@ -55,7 +56,7 @@ impl Listener {
 pub(super) struct Caller(UnixStream);
 
 impl Caller {
-    /// Sends the caller what `answer` makes of its question (None when it got no answer: it runs as another user, the connection failed, or `answer` made none).
+    /// Sends the caller what `answer` makes of its question (None when it got no answer: it runs as another user, the connection failed, the question is over `MAX_ASK_BYTES`, or `answer` made none).
     pub(super) fn answer(self, answer: impl FnOnce(&[u8]) -> Option<Vec<u8>>) -> Option<()> {
         let Self(mut stream) = self;
         if !same_user(&stream) {
@@ -63,10 +64,16 @@ impl Caller {
         }
         stream.set_nonblocking(false).ok()?;
         stream.set_read_timeout(Some(ASK_WAIT)).ok()?;
-        let mut asked = Vec::new();
-        stream.read_to_end(&mut asked).ok()?;
+        let asked = read_whole(&stream, MAX_ASK_BYTES)?;
         stream.write_all(&answer(&asked)?).ok()
     }
+}
+
+/// All that `from` has to its end (None when that is over `max` bytes, or the read failed).
+fn read_whole(from: impl Read, max: u64) -> Option<Vec<u8>> {
+    let mut read = Vec::new();
+    from.take(max + 1).read_to_end(&mut read).ok()?;
+    (read.len() as u64 <= max).then_some(read)
 }
 
 /// Whether the other end runs as this process's user (the abstract namespace has no file permissions).
@@ -77,4 +84,16 @@ fn same_user(stream: &UnixStream) -> bool {
     let read = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, std::ptr::from_mut(&mut peer).cast(), &mut size) };
     // SAFETY: getuid takes nothing and cannot fail.
     read == 0 && peer.uid == unsafe { libc::getuid() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_over_the_most_bytes_is_not_read_as_a_whole() {
+        assert_eq!(read_whole(&b"1234"[..], 4), Some(b"1234".to_vec()));
+        assert_eq!(read_whole(&b"12345"[..], 4), None);
+        assert_eq!(read_whole(&b""[..], 4), Some(Vec::new()));
+    }
 }

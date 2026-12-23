@@ -1,5 +1,15 @@
 //! How much CPU time this process may still spend on others (`RLIMIT_CPU`, which the land gate sets on each linter).
 
+/// What a guest's judgment may cost, told by what the host's own run cost.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum GuestCost {
+    /// The guest reads nothing the host did not. With the reads kept it costs about a quarter of the host's run (measured: 0.34 of 1.28 CPU seconds, 24 changed Hy files); half is left for it.
+    WithinHost,
+    /// The guest reads path dependencies the host left out. Three times the host's run is left for it: one for the judgments the host made too, one for the base of each file (which the host judges only
+    /// where it finds a hit, and the guest may find one in every file), one for the reads of the dependencies (measured: the run with them costs 1.2 times the one without, 56 changed files).
+    BeyondHost,
+}
+
 /// The CPU seconds the process has used and may use.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct CpuBudget {
@@ -18,9 +28,13 @@ impl CpuBudget {
         Self { used, limit: (read == 0 && limit.rlim_cur != libc::RLIM_INFINITY).then_some(limit.rlim_cur as f64) }
     }
 
-    /// Whether one more judgment fits. With the reads kept it costs about a quarter of the first run (measured: 0.34 of 1.28 CPU seconds, 24 changed Hy files); half is left for it.
-    pub(super) fn has_room(self) -> bool {
-        self.limit.is_none_or(|limit| self.used * 1.5 <= limit)
+    /// Whether a guest's judgment of the cost `guest` fits in what the limit leaves.
+    pub(super) fn has_room(self, guest: GuestCost) -> bool {
+        let with_guest = match guest {
+            GuestCost::WithinHost => self.used * 1.5,
+            GuestCost::BeyondHost => self.used * 4.0,
+        };
+        self.limit.is_none_or(|limit| with_guest <= limit)
     }
 }
 
@@ -41,8 +55,15 @@ mod tests {
 
     #[test]
     fn a_host_near_its_cpu_limit_has_no_room_for_a_guest() {
-        assert!(CpuBudget { used: 100.0, limit: None }.has_room());
-        assert!(CpuBudget { used: 3.0, limit: Some(5.0) }.has_room());
-        assert!(!CpuBudget { used: 3.5, limit: Some(5.0) }.has_room());
+        assert!(CpuBudget { used: 100.0, limit: None }.has_room(GuestCost::WithinHost));
+        assert!(CpuBudget { used: 3.0, limit: Some(5.0) }.has_room(GuestCost::WithinHost));
+        assert!(!CpuBudget { used: 3.5, limit: Some(5.0) }.has_room(GuestCost::WithinHost));
+    }
+
+    #[test]
+    fn a_guest_that_reads_more_than_the_host_needs_room_for_a_whole_run_and_more() {
+        assert!(CpuBudget { used: 100.0, limit: None }.has_room(GuestCost::BeyondHost));
+        assert!(CpuBudget { used: 1.25, limit: Some(5.0) }.has_room(GuestCost::BeyondHost));
+        assert!(!CpuBudget { used: 1.3, limit: Some(5.0) }.has_room(GuestCost::BeyondHost));
     }
 }
