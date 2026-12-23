@@ -14,14 +14,15 @@ from pathlib import Path
 
 import maturin
 
-# Hooks that do no building use the ones from the common entry point (passed straight to maturin). uv and pip look up hooks by this module's attribute names,
+# Hooks that build no wheel use the ones from the common entry point. uv and pip look up hooks by this module's attribute names,
 # so they are named re-exports in the `X as X` form (no __all__ is placed -- DOEFF021).
 from doeff_cargo_backend import (
     ConfigSettings,
-    cargo_target_dir,
     editable_from_store,
+    require_current_lock,
     wheel_from_store,
 )
+from doeff_cargo_backend import build_sdist as build_sdist
 from doeff_cargo_backend import get_requires_for_build_editable as get_requires_for_build_editable
 from doeff_cargo_backend import get_requires_for_build_sdist as get_requires_for_build_sdist
 from doeff_cargo_backend import get_requires_for_build_wheel as get_requires_for_build_wheel
@@ -78,7 +79,9 @@ def _ensure_cli_binary(target_dir: Path) -> None:
 
 
 def _compile_with_cli(target: Path, wheel_directory: str, config_settings: ConfigSettings | None) -> str:
-    """How to build when it is not in the store: build the CLI binary with this build's target, copy it under python/, and bundle it into the wheel with maturin."""
+    """How to build when it is not in the store: build the CLI binary with this build's target, copy it under python/, and bundle it into the wheel with maturin.
+    The lock check comes first and covers both cargo runs (with DOEFF_INDEXER_SKIP_CLI_BUILD=1, the one maturin starts)."""
+    require_current_lock()
     _ensure_cli_binary(target)
     return maturin.build_wheel(wheel_directory, config_settings, None)
 
@@ -99,9 +102,3 @@ def build_editable(
 ) -> str:
     """To answer from the stored wheel even for an editable install (place the CLI binary and the extension module under python/)."""
     return editable_from_store(wheel_directory, config_settings, _compile_with_cli)
-
-
-def build_sdist(sdist_directory: str, config_settings: ConfigSettings | None = None) -> str:
-    """So that, when building an sdist too, the target that maturin has cargo create is placed outside the working tree."""
-    with cargo_target_dir():
-        return maturin.build_sdist(sdist_directory, config_settings)
