@@ -4,6 +4,11 @@
 
 ### Added
 
+- **doeff-core-effects:** `program_qualname(program)` answers the name of what a program runs (the function of a `@do`
+  call, else the program's type) — the rule the never-retrieved warning names a task by. Pass it as
+  `Spawn(..., site=...)` where many kinds of work are spawned from one line.
+- **doeff-events:** the tasks of `notice_events_handler` have spawn sites of their own in the step tally:
+  `<body or task name>  notice:<source>` instead of one shared `spawn_held  _claimed_tasks.py:<line>`.
 - **doeff-core-effects:** `SqlIndex` takes `where`, the condition of a partial index (default `None`: every row).
   sqlite and PostgreSQL create the partial index; ClickHouse refuses it with `SqlFailed` (`0A000`).
 - **doeff-core-effects:** `run_apart_scheduled()` makes a handler that runs a program on another thread under a

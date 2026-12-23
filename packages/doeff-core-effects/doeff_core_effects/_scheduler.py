@@ -1678,6 +1678,24 @@ def _program_definition(program: object) -> object:
     return type(program)
 
 
+def _definition_qualname(definition: object) -> str:
+    """The name of a ``_program_definition``."""
+    match definition:
+        case type() | FunctionType():
+            return definition.__qualname__
+        case _:
+            return repr(definition)
+
+
+def program_qualname(program: object) -> str:
+    """The name of what ``program`` runs: the qualified name of the function a ``@do`` call runs, else of the program's
+    type. The never-retrieved warning names a task's program by the same rule; a caller that spawns many kinds of work
+    from one place passes it as (a part of) ``Spawn(..., site=...)``, so the step tally counts each kind apart.
+
+    Name the program before wrapping it in handlers: a wrapped program has the name of its wrapper."""
+    return _definition_qualname(_program_definition(program))
+
+
 def _describe_unretrieved_exception(
     task_id: int, definition: object, spawn_site: str | None, error: BaseException
 ) -> str:
@@ -1687,11 +1705,7 @@ def _describe_unretrieved_exception(
     claimed its outcome yet, so the entry outlives the task's row.
     ``definition`` is the task's ``_program_definition``.
     """
-    match definition:
-        case type() | FunctionType():
-            program = definition.__qualname__
-        case _:
-            program = repr(definition)
+    program = _definition_qualname(definition)
     spawned = f" (spawned at {spawn_site})" if spawn_site else ""
     raised = ""
     frame = error.__traceback__

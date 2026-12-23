@@ -8,7 +8,15 @@ its spawner keeps the handle where its stop finds it, and ``let_begin`` lets the
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Generic, TypeVar, final
 
-from doeff_core_effects import CompletePromise, CreatePromise, Promise, Spawn, Task, Wait
+from doeff_core_effects import (
+    CompletePromise,
+    CreatePromise,
+    Promise,
+    Spawn,
+    Task,
+    Wait,
+    program_qualname,
+)
 
 from doeff import Program, do
 
@@ -91,16 +99,25 @@ def _begun_when_claimed(claim: Promise[bool], program: "Program[_T]") -> "Effect
     return None
 
 
+def notice_site(program: "Program[object]", source: str) -> str:
+    """The spawn site of a task of the wrapper named ``source`` that runs ``program``. Both parts are needed: wrappers
+    of one source differ by program, and nested wrappers around one kind of body differ by source."""
+    return f"{program_qualname(program)}  notice:{source}"
+
+
 @do
-def spawn_held(program: "Program[_T]") -> "EffectGenerator[HeldTask[_T | None]]":
+def spawn_held(program: "Program[_T]", site: str) -> "EffectGenerator[HeldTask[_T | None]]":
     """Spawn ``program`` held back until its spawner claims it. The scheduler drops the answer of a ``Spawn`` (the
     task's handle) when the spawner is cancelled before it resumes, and the tasks made here wait for
     what only a cancel ends (``AwaitBrokerBack``): a task begun at once would wait on with nobody able to stop it
     (the spawner's stop never learned it). So the spawner keeps the handle first and ``let_begin`` lets the task
-    begin; a spawner cancelled in the ``Spawn`` releases the claim in its own stop, and the task ends unbegun."""
+    begin; a spawner cancelled in the ``Spawn`` releases the claim in its own stop, and the task ends unbegun.
+
+    ``site`` (``notice_site``) names the task in the step tally: every task made here is spawned from the line below,
+    so without a name of their own they would all be counted as one."""
     claim: Promise[bool] = yield CreatePromise()
     try:
-        task: Task[_T | None] = yield Spawn(_begun_when_claimed(claim, program))
+        task: Task[_T | None] = yield Spawn(_begun_when_claimed(claim, program), site=site)
     except Exception:
         yield CompletePromise(claim, False)
         raise
