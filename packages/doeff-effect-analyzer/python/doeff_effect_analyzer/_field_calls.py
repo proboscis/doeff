@@ -16,19 +16,23 @@ import dataclasses
 import importlib
 import types
 from dataclasses import dataclass
+from typing import Any
 
 from doeff_effect_analyzer._port_builders import PortBuilder
 from doeff_effect_analyzer._program_effects import (
     _NO_BINDINGS,
     Unresolved,
     _AppliedCall,
+    _ConstructedInstance,
     _declared_hint,
+    _evaluated_annotation,
     _filled,
     _function_of,
     _held,
     _locate,
     _mangle,
     _module_source,
+    _ProgramArg,
     _Reader,
     _Scope,
 )
@@ -61,14 +65,36 @@ def field_call(
 ) -> _AppliedCall | None:
     """``x.f(c…)`` where ``x``'s declared type ``T`` has a builder in ``table``, as the call of the
     function the field ``f`` holds in the one construction of ``T`` in the builder — None when it
-    cannot be read that way (the call stays a place the reader cannot follow)."""
-    found = field_value(call.func, scope, table)
+    cannot be read that way (the call stays a place the reader cannot follow).  The reader asks only
+    about a call it could not resolve from the values, so what a value says is never replaced here."""
+    if not table or not isinstance(call.func, ast.Attribute):
+        return None
+    hint = _called_holder_hint(call.func.value, scope)
+    if not isinstance(hint, type):
+        return None
+    found = _field_expression(hint, call.func.attr, table, frozenset())
     if found is None:
         return None
     held = _held(found.expr, found.scope)
     if held is None:
         return None  # not a function (an empty-tuple default, a value the builder cannot name)
     return held.applied(call, scope)
+
+
+def _called_holder_hint(holder: ast.expr, scope: _Scope) -> Any:
+    """The type declared for ``x`` of a call ``x.f(…)`` the reader could not resolve (None when there
+    is none to read): ``_declared_hint``, else — for a parameter whose value the caller wrote as a
+    construction (``g(Running(hand=desk.hand))``) or as a Program (``g(running_of(r))``) that does not
+    say what ``f`` holds — the parameter's own annotation."""
+    hint = _declared_hint(holder, scope)
+    if hint is not None or not isinstance(holder, ast.Name):
+        return hint
+    annotation = scope.local_declared.get(holder.id)
+    if annotation is None or not isinstance(
+        scope.resolve(holder), (_ConstructedInstance, _ProgramArg)
+    ):
+        return None
+    return _evaluated_annotation(annotation, scope.module)
 
 
 @dataclass(frozen=True)
