@@ -486,23 +486,25 @@ def test_a_drop_route_goes_out_beside_a_gap() -> None:
 
 
 def test_nothing_is_kept_of_a_channel_whose_gap_was_told() -> None:
-    from doeff_events._handlers.notice_events import _checked_plan, _Gaps, _sent
+    from doeff_events._handlers._notice_sends import NoticeSends
+    from doeff_events._handlers._send_gate import SendGate
+    from doeff_events._handlers.notice_events import _checked_plan, _sent
 
     line = Line()
     line._mut_away = frozenset({"0"})
     plan = _checked_plan("sender", _routes())
-    gaps = _Gaps(plan.sends_at_once)
+    sends = NoticeSends(plan.source, SendGate(plan.sends_at_once))
     told = plan.routes[0]
 
     @do
     def body() -> "EffectGenerator[object]":
-        yield _sent(plan, gaps, told, Told(0))
-        held = tuple(gaps._mut_channels)
+        yield _sent(sends, told, Told(0))
+        held = tuple(sends.gaps._mut_channels)
         tasks: tuple[Task[object], ...] = ()
         for n in range(1, SENDS):
-            tasks = (*tasks, (yield Spawn(_sent(plan, gaps, told, Told(n, f"channel-{n % 3}" if n % 2 else "one")))))
+            tasks = (*tasks, (yield Spawn(_sent(sends, told, Told(n, f"channel-{n % 3}" if n % 2 else "one")))))
         yield Gather(*tasks)
-        return (held, tuple(gaps._mut_channels))
+        return (held, tuple(sends.gaps._mut_channels))
 
     layers = memory_notice_handler(MemoryBroker())(_return_told(line)(_takes_time(line)(body())))
     assert run_on_virtual_clock(layers) == (("one",), ())

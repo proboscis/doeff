@@ -90,7 +90,7 @@ What the wrapper does:
   A cancel can land while the answer of a ``Spawn`` (the task's handle) is still queued, and the scheduler then drops
   the answer: the spawner never learns the task it made. The source task ends by itself when the wrapper has ended
   (``_Reading``); the tasks that wait for the broker's return (the watcher of an outage, the one telling the gaps)
-  do not begin before their spawner holds their handle (``_spawned`` / ``_claimed``) — a wait for the return ends
+  do not begin before their spawner holds their handle (``_claimed_tasks``) — a wait for the return ends
   by nothing but a cancel.
 
 The channels a wrapper reads are fixed when it is built (``_Plan.channels`` is the one place that holds them).
@@ -100,7 +100,7 @@ import logging
 import os
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
 from typing import TYPE_CHECKING, Final, Generic, TypeVar, Union, final
@@ -126,8 +126,6 @@ from doeff import handler as _program_handler
 from doeff_events._effects.events import (
     GapAnswer,
     NoticeDropped,
-    NoticeGapMarked,
-    NoticeGapTold,
     NoticeSent,
     Publish,
     PublishAnswer,
@@ -162,6 +160,16 @@ from doeff_events._effects.notices import (
     SubscribeChannels,
     TakeHandover,
 )
+from doeff_events._handlers._claimed_tasks import KeptHandle, let_begin, spawn_held
+from doeff_events._handlers._notice_sends import (
+    NoticeSends,
+    gap_told_now,
+    gaps_told,
+    marked_gaps_told,
+    sent_or_marked,
+)
+from doeff_events._handlers._send_gate import SendGate, through
+from doeff_events._handlers._stopped_tasks import stop_task, stop_tasks
 
 if TYPE_CHECKING:
     from doeff import EffectGenerator
@@ -245,141 +253,61 @@ allows 100 by default), and a send that finds the pool full falls (``BrokerConne
 
 
 @final
-class _Gate:
-    """A gate that at most ``limit`` sends are inside of at a time; the others queue, first come, first served. The two
-    uses: the wrapper's places for notices on their way (``sends_at_once``), and a channel's exit while its gap is told
-    (``limit`` 1). ``take`` and ``leave`` perform no effect, so a send that finds a place costs no scheduler step."""
+@dataclass(eq=False, slots=True)
+class _AwaitedWords:
+    """The start channels still waiting for the word of a clean end (``MarkGap.hand_over_wait``): not marked yet, not
+    handed over either."""
 
-    __slots__ = ("_mut_queued", "_mut_taken", "limit")
+    _mut_starts: "tuple[_StartChannel, ...]" = field(default=(), init=False)
 
-    def __init__(self, limit: int) -> None:
-        """Start with every place free."""
-        self.limit = limit
-        self._mut_taken = 0
-        self._mut_queued: tuple[Promise[None], ...] = ()
+    def expect(self, starts: "tuple[_StartChannel, ...]") -> None:
+        """Note the channels before the task that waits for them is made."""
+        self._mut_starts = starts
 
-    def take(self) -> bool:
-        """Take a place if one is free (``False`` = none is)."""
-        if self._mut_taken >= self.limit:
-            return False
-        self._mut_taken += 1
-        return True
+    def answered(self, start: "_StartChannel") -> None:
+        """Take off a channel whose wait is over."""
+        self._mut_starts = tuple(other for other in self._mut_starts if other != start)
 
-    def leave(self) -> Promise[None] | None:
-        """Give a place back: to the first who queues (its promise, which the caller completes), or free (``None``)."""
-        if not self._mut_queued:
-            self._mut_taken -= 1
-            return None
-        turn, self._mut_queued = self._mut_queued[0], self._mut_queued[1:]
-        return turn
-
-    def queue(self, turn: Promise[None]) -> None:
-        """Queue behind everyone who queues already."""
-        self._mut_queued = (*self._mut_queued, turn)
-
-    def unqueue(self, turn: Promise[None]) -> bool:
-        """Leave the queue (``False`` = ``turn`` was not in it: it was handed a place already)."""
-        left = tuple(queued for queued in self._mut_queued if queued is not turn)
-        found = len(left) != len(self._mut_queued)
-        self._mut_queued = left
-        return found
+    def taken(self) -> "tuple[_StartChannel, ...]":
+        """Take off every channel still waiting, for the body's end to settle."""
+        starts, self._mut_starts = self._mut_starts, ()
+        return starts
 
 
 @final
-class _ChannelGap:
-    """What is kept of one channel while it has a gap not told yet, or its gap is being told: how many times it was
-    marked since the last gap told there (0 = nothing left to tell), whether it is a kept channel (its gap notice goes
-    to the channel's log too), and the exit the ones who tell its gap take, one at a time."""
+@dataclass(eq=False, slots=True)
+class _Holds:
+    """The start channels a body holds for its process (``KeepSending``) and has not released yet."""
 
-    __slots__ = ("_mut_kept", "_mut_marks", "exit")
+    _mut_channels: tuple[str, ...] = field(default=(), init=False)
 
-    def __init__(self) -> None:
-        """Start with nothing to tell and the exit free."""
-        self.exit = _Gate(1)
-        self._mut_marks = 0
-        self._mut_kept = False
+    def began(self, channel: str) -> None:
+        """Note that ``channel`` is held."""
+        self._mut_channels = (*self._mut_channels, channel)
+
+    def ended(self, channel: str) -> None:
+        """Note that the hold of ``channel`` ended."""
+        self._mut_channels = tuple(held for held in self._mut_channels if held != channel)
+
+    def has(self, channel: str) -> bool:
+        """Whether ``channel`` is held."""
+        return channel in self._mut_channels
+
+    def taken(self) -> tuple[str, ...]:
+        """Take off every channel still held, for the caller to release."""
+        channels, self._mut_channels = self._mut_channels, ()
+        return channels
 
 
 @final
-class _ReturnWait:
-    """The one task waiting for the broker's return (``None`` = it is being spawned)."""
+@dataclass(frozen=True, eq=False, slots=True)
+class _Handover:
+    """What one wrapped body keeps on its start channels for the words of clean ends (``MarkGap.hand_over``)."""
 
-    __slots__ = ("_mut_task",)
-
-    def __init__(self) -> None:
-        """Start before the task is made."""
-        self._mut_task: Task[object] | None = None
-
-
-@final
-class _Gaps:
-    """What one wrapped body keeps for its sends: the places of the notices on their way to the broker, the channels
-    with a gap not told yet (first-marked order; a channel with nothing to tell is not in it), the wait for the
-    broker's return (``None`` = none), the error of a waiting task that failed
-    (raised when the body ends), and the start channels still waiting for the word of a clean end
-    (``MarkGap.hand_over_wait`` — not marked yet, not handed over either) with the task that waits for them, and the
-    start channels this body ends without settling because a process started before it still sends there.
-
-    Locks are taken in one order: a channel's exit, then a place. Nobody holding a place waits for an exit, and nobody
-    holds two exits, so the sends cannot wait for each other in a ring."""
-
-    __slots__ = (
-        "_mut_awaited",
-        "_mut_awaiter",
-        "_mut_channels",
-        "_mut_failure",
-        "_mut_holds",
-        "_mut_return_wait",
-        "_mut_started_ms",
-        "_mut_yielded",
-        "places",
-    )
-
-    def __init__(self, sends_at_once: int) -> None:
-        """Start with no gap and every place free."""
-        self.places = _Gate(sends_at_once)
-        self._mut_channels: dict[str, _ChannelGap] = {}
-        self._mut_return_wait: _ReturnWait | None = None
-        self._mut_failure: Exception | None = None
-        self._mut_awaited: tuple[_StartChannel, ...] = ()
-        self._mut_awaiter: Task[object] | None = None
-        # The start channels this body holds for its process (``KeepSending``) and has not released yet.
-        self._mut_holds: tuple[str, ...] = ()
-        # When the body started (ms since the epoch — ``KeepSending.started_ms``; 0 = not started yet).
-        self._mut_started_ms = 0
-        # The start channels left to a process started before this one that still sends there at this body's end
-        # (``_awaited_settled``): no gap is told and no word is left there.
-        self._mut_yielded: tuple[str, ...] = ()
-
-    def mark(self, channel: str, kept: bool) -> None:
-        """Mark ``channel`` as having a gap (the entries are bounded by the channels); ``kept`` = it is a kept
-        channel. A mark made while a gap notice of the channel is on its way is counted apart: that notice may reach
-        the readers before what this mark is about, so it does not tell it."""
-        gap = self._mut_channels.get(channel)
-        if gap is None:
-            gap = _ChannelGap()
-            self._mut_channels = {**self._mut_channels, channel: gap}
-        gap._mut_marks += 1
-        gap._mut_kept = gap._mut_kept or kept
-
-    def is_marked(self, channel: str) -> bool:
-        """Whether ``channel`` has a gap not told yet (one on its way counts as not told)."""
-        gap = self._mut_channels.get(channel)
-        return gap is not None and gap._mut_marks > 0
-
-    def marked(self) -> tuple[str, ...]:
-        """The channels with a gap not told yet, first-marked order."""
-        return tuple(channel for channel, gap in self._mut_channels.items() if gap._mut_marks > 0)
-
-    def settle(self, channel: str, gap: _ChannelGap) -> None:
-        """Forget ``channel`` once nothing is left to tell there and nobody is in or before its exit."""
-        if gap._mut_marks == 0 and gap.exit._mut_taken == 0 and self._mut_channels.get(channel) is gap:
-            self._mut_channels = {name: kept for name, kept in self._mut_channels.items() if name != channel}
-
-    def running(self) -> "tuple[Task[object], ...]":
-        """The waiting tasks that run (the tasks to stop)."""
-        returning = None if self._mut_return_wait is None else self._mut_return_wait._mut_task
-        return tuple(task for task in (returning, self._mut_awaiter) if task is not None)
+    words: _AwaitedWords = field(default_factory=_AwaitedWords, init=False)
+    # The task that waits for ``words`` (the body's end stops it).
+    waiter: KeptHandle = field(default_factory=KeptHandle, init=False)
+    holds: _Holds = field(default_factory=_Holds, init=False)
 
 
 @final
@@ -573,77 +501,23 @@ def _back_announced(promise: Promise[bool]) -> "EffectGenerator[None]":
 
 
 @do
-def _stop_task(task: Task[object]) -> "EffectGenerator[Exception | None]":
-    """Stop a task and wait until it is unwound. Answers the error of a task that had already failed (``None`` for
-    one that ended by this cancel or by itself) — the caller decides whether to raise it."""
-    yield Cancel(task)
-    try:
-        # Shielded: the stopping task may be cancelled itself, and its waits raise again.
-        yield shielded(Wait(task))
-    except TaskCancelledError:
-        return None
-    except Exception as error:
-        return error
-    return None
-
-
-@dataclass(frozen=True)
-class _Spawned(Generic[_T]):
-    """A task made by ``_spawned`` and the claim that lets it begin (``_claimed``)."""
-
-    task: Task[_T]
-    claim: Promise[bool]
-
-
-@do
-def _begun_when_claimed(claim: Promise[bool], program: "Program[_T]") -> "EffectGenerator[_T | None]":
-    """The body of a task made by ``_spawned``: do nothing until the spawner claims it, then run ``program``. A
-    spawner that was cancelled before it held this task's handle releases the claim instead (``False``)."""
-    if (yield Wait(claim.future)):
-        return (yield program)
-    return None
-
-
-@do
-def _spawned(program: "Program[_T]") -> "EffectGenerator[_Spawned[_T | None]]":
-    """Spawn ``program`` held back until its spawner claims it. The scheduler drops the answer of a ``Spawn`` (the
-    task's handle) when the spawner is cancelled before it resumes, and the tasks of this file wait in
-    ``AwaitBrokerBack``, which only a cancel wakes: a task begun at once would wait on with nobody able to stop it
-    (the spawner's stop never learned it). So the spawner keeps the handle first and ``_claimed`` lets the task
-    begin; a spawner cancelled in the ``Spawn`` releases the claim in its own stop, and the task ends unbegun."""
-    claim: Promise[bool] = yield CreatePromise()
-    try:
-        task: Task[_T | None] = yield Spawn(_begun_when_claimed(claim, program))
-    except Exception:
-        yield CompletePromise(claim, False)
-        raise
-    return _Spawned(task, claim)
-
-
-@do
-def _claimed(spawned: _Spawned[_T]) -> "EffectGenerator[None]":
-    """Let a task made by ``_spawned`` begin — after its spawner has kept its handle where its stop finds it."""
-    yield CompletePromise(spawned.claim, True)
-
-
-@do
 def _came_back_within(seconds: float) -> "EffectGenerator[bool]":
     """Wait for the broker's return for at most ``seconds`` (True = it is back). One watcher task receives the
     answer of ``AwaitBrokerBack`` and one ``WaitWithin`` waits for it — nothing is retried on a timer."""
     if seconds <= 0:
         return False
     promise: Promise[bool] = yield CreatePromise()
-    spawned = yield _spawned(_back_announced(promise))
-    watcher = spawned.task
+    held = yield spawn_held(_back_announced(promise))
+    watcher = held.task
     # The stop effects run on an exception and on the normal end, not in ``finally``: yielding inside the
     # GeneratorExit of a discarded process is an error (the same reason as doeff-records' came-back-within).
     try:
-        yield _claimed(spawned)
+        yield let_begin(held)
         came = yield WaitWithin(promise.future, seconds)
     except Exception:
-        yield _stop_task(watcher)
+        yield stop_task(watcher)
         raise
-    failed = yield _stop_task(watcher)
+    failed = yield stop_task(watcher)
     if failed is not None:
         # Nobody could tell whether the broker is back (for example no handler answers AwaitBrokerBack).
         raise failed
@@ -772,228 +646,51 @@ def _failure_announced(
 
 
 @do
-def _place_awaited(gate: _Gate) -> "EffectGenerator[None]":
-    """Take a place of ``gate`` after everyone who queued before (the one leaving hands it over). A task stopped
-    while it queues leaves the queue, and one stopped right after it was handed a place hands it on, so no place is
-    left taken by nobody."""
-    turn: Promise[None] = yield CreatePromise()
-    if gate.take():
-        return None
-    gate.queue(turn)
-    try:
-        yield Wait(turn.future)
-    except Exception:
-        if not gate.unqueue(turn):
-            yield _place_left(gate)
-        raise
-    return None
-
-
-@do
-def _place_left(gate: _Gate) -> "EffectGenerator[None]":
-    """Give a place back, waking the one it is handed to."""
-    turn = gate.leave()
-    if turn is not None:
-        yield CompletePromise(turn, None)
-
-
-@do
-def _announced(gaps: _Gaps, notice: Announce) -> "EffectGenerator[int | BrokerUnreachable]":
-    """Send one notice in a place of the wrapper, and give the place back afterwards — also when it raises or is
-    stopped."""
-    if not gaps.places.take():
-        yield _place_awaited(gaps.places)
-    try:
-        receivers = yield notice
-    except Exception:
-        yield _place_left(gaps.places)
-        raise
-    yield _place_left(gaps.places)
+def _announced(route: NoticeRoute[object], channel: str, event: object) -> "EffectGenerator[int | BrokerUnreachable]":
+    """Announce one event as its route writes it, answering what the broker answered."""
+    receivers: int | BrokerUnreachable = yield Announce(
+        channel, route.wire_name, route.encode(event), kept=route.kept
+    )
     return receivers
 
 
 @do
-def _gap_told(
-    plan: _Plan, gaps: _Gaps, channel: str, gap: _ChannelGap
-) -> "EffectGenerator[BrokerUnreachable | None]":
-    """Tell ``channel``'s gap until no mark is left there (the caller holds the channel's exit). A mark made while the
-    notice was on its way is told by another one. Answers ``None``, or the broker's refusal (the marks stay)."""
-    while gap._mut_marks > 0:
-        covered = gap._mut_marks
-        receivers = yield _announced(gaps, Announce.gap(channel, plan.source, kept=gap._mut_kept))
-        if isinstance(receivers, BrokerUnreachable):
-            return receivers
-        gap._mut_marks -= covered
-    return None
-
-
-@do
-def _gap_told_through_exit(plan: _Plan, gaps: _Gaps, channel: str) -> "EffectGenerator[BrokerUnreachable | None]":
-    """Tell ``channel``'s gap holding the channel's exit, or find it told once the one before left the exit. The exit
-    is left also when the telling raises or is stopped, and nothing is kept of a channel with nothing left to tell."""
-    gap = gaps._mut_channels.get(channel)
-    if gap is None:
-        return None
-    if not gap.exit.take():
-        yield _place_awaited(gap.exit)
-    try:
-        refused = yield _gap_told(plan, gaps, channel, gap)
-    except Exception:
-        yield _place_left(gap.exit)
-        gaps.settle(channel, gap)
-        raise
-    yield _place_left(gap.exit)
-    gaps.settle(channel, gap)
-    return refused
-
-
-@do
-def _gaps_told(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[BrokerUnreachable | None]":
-    """Tell every marked gap, oldest first. Answers ``None`` when all were told, or the broker's refusal (the rest
-    stay marked)."""
-    for channel in gaps.marked():
-        refused = yield _gap_told_through_exit(plan, gaps, channel)
-        if refused is not None:
-            return refused
-    return None
-
-
-@do
-def _gaps_told_on_return(plan: _Plan, gaps: _Gaps, wait: _ReturnWait) -> "EffectGenerator[None]":
-    """The task waiting for the broker's return: wait for ``AwaitBrokerBack``, then tell the gaps, each through its
-    channel's exit, and wait again if the broker is away again. Ends when no gap is left (a later
-    mark starts a new task); the ``Publish`` that told the last gap stops it. When ``AwaitBrokerBack`` cannot be
-    answered (nothing answers it, or its answerer fails), this task fails: no new task is started for the marks,
-    the next ``Publish`` that gets through still tells them, and the failure is raised when the body ends."""
-    while gaps.marked():
-        yield AwaitBrokerBack()
-        yield _gaps_told(plan, gaps)
-    if gaps._mut_return_wait is wait:
-        gaps._mut_return_wait = None
-
-
-@do
-def _return_awaited(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
-    """Make sure one task waits for the broker's return. The wait is noted before the task is spawned, so sends refused
-    together spawn one; it is shielded, so a send cancelled here does not leave the marks of the others with nobody
-    waiting."""
-    if gaps._mut_return_wait is None:
-        yield shielded(_return_wait_begun(plan, gaps))
-
-
-@do
-def _return_wait_begun(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
-    """Spawn the task waiting for the broker's return (run shielded by ``_return_awaited``)."""
-    wait = _ReturnWait()
-    gaps._mut_return_wait = wait
-    try:
-        spawned = yield _spawned(_gaps_told_on_return(plan, gaps, wait))
-    except Exception:
-        gaps._mut_return_wait = None
-        raise
-    wait._mut_task = spawned.task
-    yield _claimed(spawned)
-
-
-@do
-def _return_wait_stopped(gaps: _Gaps) -> "EffectGenerator[None]":
-    """Stop the task waiting for the broker's return: the last gap was told without it. It is let go of before it is
-    stopped, so a channel marked meanwhile gets a wait of its own. A failure it had ended with is kept for the body's
-    end."""
-    wait = gaps._mut_return_wait
-    if wait is None or wait._mut_task is None:
-        return None
-    gaps._mut_return_wait = None
-    failed = yield _stop_task(wait._mut_task)
-    gaps._mut_failure = gaps._mut_failure if gaps._mut_failure is not None else failed
-    return None
-
-
-@do
-def _gaps_told_first(plan: _Plan, gaps: _Gaps, channel: str) -> "EffectGenerator[BrokerUnreachable | None]":
-    """Before a send on ``channel``: tell the gaps of the other channels that nobody is telling (their marks do not wait
-    for a send of their own), then the gap of ``channel``, behind whoever is telling it. A gap of another channel that
-    is being told holds nobody up here. Answers the broker's refusal, or ``None``."""
-    for other in gaps.marked():
-        if other != channel and gaps.is_marked(other) and gaps._mut_channels[other].exit._mut_taken == 0:
-            refused = yield _gap_told_through_exit(plan, gaps, other)
-            if refused is not None:
-                return refused
-    refused = yield _gap_told_through_exit(plan, gaps, channel)
-    if refused is None and not gaps.marked():
-        yield _return_wait_stopped(gaps)
-    return refused
-
-
-@do
-def _sent_or_marked(
-    plan: _Plan, gaps: _Gaps, channel: str, route: NoticeRoute[object], event: object
+def _sent_or_dropped(
+    places: SendGate, announcing: "Program[int | BrokerUnreachable]"
 ) -> "EffectGenerator[PublishAnswer]":
-    """Send one event of a ``MarkGap`` route: at once beside the other sends while ``channel`` has no gap, after the gap
-    while it has one. The channel is looked at again once the send has its place (it may have been marked while the send
-    queued for one), and it is marked before the place of a refused send is handed on — so no send of a channel begins
-    between its first miss and its gap."""
-    while True:
-        if gaps._mut_channels:
-            refused = yield _gaps_told_first(plan, gaps, channel)
-            if refused is not None:
-                gaps.mark(channel, route.kept)
-                yield _return_awaited(plan, gaps)
-                return NoticeGapMarked(channel=channel, detail=refused.detail)
-        if not gaps.places.take():
-            yield _place_awaited(gaps.places)
-        if not gaps.is_marked(channel):
-            break
-        yield _place_left(gaps.places)
-    try:
-        receivers = yield Announce(channel, route.wire_name, route.encode(event), kept=route.kept)
-    except Exception:
-        yield _place_left(gaps.places)
-        raise
-    if not isinstance(receivers, BrokerUnreachable):
-        yield _place_left(gaps.places)
-        return NoticeSent(receivers)
-    gaps.mark(channel, route.kept)
-    yield _place_left(gaps.places)
-    yield _return_awaited(plan, gaps)
-    return NoticeGapMarked(channel=channel, detail=receivers.detail)
+    """Send one event whose miss is not kept, answering ``NoticeSent`` or ``NoticeDropped``. It waits for a place only,
+    never for a gap."""
+    receivers = yield through(places, announcing)
+    if isinstance(receivers, BrokerUnreachable):
+        return NoticeDropped(detail=receivers.detail)
+    return NoticeSent(receivers)
 
 
 @do
-def _sent(plan: _Plan, gaps: _Gaps, route: NoticeRoute[object], event: object) -> "EffectGenerator[PublishAnswer]":
-    """Send one routed event. Sends of different tasks run beside each other, up to ``sends_at_once``, and are not
-    promised to arrive in the order they came; what one task publishes in turn leaves in that order (each ``Publish``
-    answers once the broker took it). What the broker cannot take is marked (``MarkGap``) or dropped (``Drop``)."""
+def _sent(sends: NoticeSends, route: NoticeRoute[object], event: object) -> "EffectGenerator[PublishAnswer]":
+    """Send one routed event, answering by what its route does with a miss (``when_unsent``). Sends of different tasks
+    run beside each other, up to ``sends_at_once``, and are not promised to arrive in the order they came; what one task
+    publishes in turn leaves in that order (each ``Publish`` answers once the broker took it)."""
     channel = route.channel(event)
+    announcing = _announced(route, channel, event)
     match route.when_unsent:
         case Drop():
-            receivers = yield _announced(
-                gaps, Announce(channel, route.wire_name, route.encode(event), kept=route.kept)
-            )
-            if isinstance(receivers, BrokerUnreachable):
-                return NoticeDropped(detail=receivers.detail)
-            return NoticeSent(receivers)
+            answer: PublishAnswer = yield _sent_or_dropped(sends.places, announcing)
         case MarkGap():
-            answer: PublishAnswer = yield _sent_or_marked(plan, gaps, channel, route, event)
-            return answer
+            answer = yield sent_or_marked(sends, channel, route.kept, announcing)
+    return answer
 
 
 @do
-def _gap_published(plan: _Plan, gaps: _Gaps, route: NoticeRoute[object], event: object) -> "EffectGenerator[GapAnswer]":
-    """Tell the gap of ``event``'s channel (``PublishGap``): the channel is marked like a missed send, and the marks are
-    told now, through the exits. What the broker cannot take stays marked for
-    the return or the next ``Publish`` (``MarkGap``); a ``Drop`` route keeps nothing."""
-    channel = route.channel(event)
+def _gap_published(sends: NoticeSends, route: NoticeRoute[object], event: object) -> "EffectGenerator[GapAnswer]":
+    """Tell the gap of ``event``'s channel (``PublishGap``), answering by what its route does with a miss
+    (``when_unsent``): the channel is marked like a missed send and told now, or nothing is kept (``Drop``)."""
     match route.when_unsent:
         case Drop():
             return NoticeDropped(detail=f"the route {route.wire_name!r} drops what it misses: no gap is kept")
         case MarkGap():
-            gaps.mark(channel, route.kept)
-            refused = yield _gaps_told_first(plan, gaps, channel)
-            if refused is not None:
-                yield _return_awaited(plan, gaps)
-                return NoticeGapMarked(channel=channel, detail=refused.detail)
-            return NoticeGapTold(channel=channel)
+            answer: GapAnswer = yield gap_told_now(sends, route.channel(event), route.kept)
+            return answer
 
 
 def _foreign_failure(plan: _Plan, wanted: tuple[type[object], ...], came: object) -> bool:
@@ -1007,7 +704,7 @@ def _own_failure(plan: _Plan, came: object) -> SourceFailed | None:
     return came if isinstance(came, SourceFailed) and came.source == plan.source else None
 
 
-def _body_handler(plan: _Plan, gaps: _Gaps) -> "ProgramHandler":
+def _body_handler(plan: _Plan, sends: NoticeSends) -> "ProgramHandler":
     """The handler around the body: sends routed ``Publish`` (marking what the broker cannot take) and passes
     ``WaitForEvent`` / ``WaitForEvents`` outward with ``SourceFailed`` added, so that a failure of this wrapper's
     source ends the body's wait with its error. Its effect annotation is ``plan.answered`` (read per closure by the
@@ -1024,14 +721,14 @@ def _body_handler(plan: _Plan, gaps: _Gaps) -> "ProgramHandler":
                 if route is None:
                     yield Pass(effect, k)
                     return None
-                answer = yield _sent(plan, gaps, route, event)
+                answer = yield _sent(sends, route, event)
                 return (yield Resume(k, answer))
             case PublishGapEffect(event=event):
                 route = plan.route_of(event)
                 if route is None:
                     yield Pass(effect, k)
                     return None
-                told = yield _gap_published(plan, gaps, route, event)
+                told = yield _gap_published(sends, route, event)
                 return (yield Resume(k, told))
             case WaitForEventEffect(event_types=wanted):
                 came = yield WaitForEventEffect((*wanted, SourceFailed))
@@ -1055,18 +752,25 @@ def _body_handler(plan: _Plan, gaps: _Gaps) -> "ProgramHandler":
     return _program_handler(handler)
 
 
-@do
-def _stopped_tasks(tasks: "tuple[Task[object], ...]") -> "EffectGenerator[Exception | None]":
-    """Stop every task; answer the first error of one that had already failed (``None`` if none had)."""
-    first: Exception | None = None
-    for task in tasks:
-        failed = yield _stop_task(task)
-        first = first if first is not None else failed
-    return first
+def _waiting_starts(plan: _Plan) -> tuple[_StartChannel, ...]:
+    """The start channels that wait for the word of a clean end (``MarkGap.hand_over_wait``)."""
+    return tuple(start for start in plan.start_channels() if start.hand_over and start.wait > 0)
 
 
 @do
-def _started_gaps_told(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
+def _body_started(plan: _Plan) -> "EffectGenerator[int]":
+    """When the body starts, in ms since the epoch (``KeepSending.started_ms``), or 0 when no start channel waits. Only
+    a start that waits asks the clock (the clock handler is needed then anyway — ``_handover_awaited``)."""
+    if not _waiting_starts(plan):
+        return 0
+    started: datetime = yield GetTime()
+    return max(1, round(started.timestamp() * 1000))
+
+
+@do
+def _started_gaps_told(
+    plan: _Plan, started_ms: int, sends: NoticeSends, handover: _Handover
+) -> "EffectGenerator[None]":
     """Tell a gap on every start channel of the routes (what the previous process may have ended holding), but on
     one whose word of a clean end is taken (``TakeHandover`` — the previous process ended with nothing unsent there);
     what the broker cannot take stays marked for the return or the next ``Publish``. A start channel that waits for
@@ -1075,15 +779,12 @@ def _started_gaps_told(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
     the ones that find none are waited for by one task beside the body (``_handover_awaited``)."""
     handed: tuple[str, ...] = ()
     awaited: tuple[_StartChannel, ...] = ()
-    waiting = tuple(start for start in plan.start_channels() if start.hand_over and start.wait > 0)
+    waiting = _waiting_starts(plan)
     if waiting:
-        # Only a start that waits asks the clock (the clock handler is needed then anyway — ``_handover_awaited``).
-        started: datetime = yield GetTime()
-        gaps._mut_started_ms = max(1, round(started.timestamp() * 1000))
-        yield _sending_kept(plan, gaps, waiting)
+        yield _sending_kept(plan, started_ms, handover.holds, waiting)
     for start in plan.start_channels():
         if start in waiting:
-            found = yield _handover_answer(plan, gaps, start.channel, 0.0)
+            found = yield _handover_answer(plan, started_ms, start.channel, 0.0)
             if found is True:
                 handed = (*handed, start.channel)
             else:
@@ -1096,20 +797,20 @@ def _started_gaps_told(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
         else:
             if start.hand_over:
                 _missed_warning(plan, start.channel, taken)
-            gaps.mark(start.channel, start.kept)
+            sends.gaps.mark(start.channel, start.kept)
     if handed:
         _logger.info(
             "source %r: the previous process ended with nothing unsent on %s: no start gap told there",
             plan.source,
             ", ".join(handed),
         )
-    if gaps.marked():
-        yield _marked_gaps_told(plan, gaps)
+    if sends.gaps.marked():
+        yield marked_gaps_told(sends)
     if awaited:
-        gaps._mut_awaited = awaited
-        spawned = yield _spawned(_handover_awaited(plan, gaps))
-        gaps._mut_awaiter = spawned.task
-        yield _claimed(spawned)
+        handover.words.expect(awaited)
+        held = yield spawn_held(_handover_awaited(plan, started_ms, sends, handover, awaited))
+        handover.waiter.keep(held)
+        yield let_begin(held)
 
 
 def _missed_warning(plan: _Plan, channel: str, taken: "bool | HandoverStillHeld | BrokerUnreachable") -> None:
@@ -1124,15 +825,6 @@ def _missed_warning(plan: _Plan, channel: str, taken: "bool | HandoverStillHeld 
     )
 
 
-@do
-def _marked_gaps_told(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
-    """Tell the marked gaps through their exits; what the broker refuses stays marked, and a task waits for its return
-    (unless one waits already — it tells every mark)."""
-    refused = yield _gaps_told(plan, gaps)
-    if refused is not None:
-        yield _return_awaited(plan, gaps)
-
-
 # The part of this process's token that tells it from an earlier process that had the same pid (``KeepSending``).
 _TOKEN_TAIL: Final = uuid.uuid4().hex[:12]
 
@@ -1144,14 +836,16 @@ def _process_token() -> str:
 
 
 @do
-def _sending_kept(plan: _Plan, gaps: _Gaps, waiting: tuple[_StartChannel, ...]) -> "EffectGenerator[None]":
+def _sending_kept(
+    plan: _Plan, started_ms: int, holds: _Holds, waiting: tuple[_StartChannel, ...]
+) -> "EffectGenerator[None]":
     """Hold every start channel that waits for a word for this process until its body ends (``KeepSending`` — the
     broker keeps it; nothing here renews it): a successor that starts meanwhile waits for this process to end instead
     of telling a gap. A broker that cannot be reached now is said once per channel: the Redis handler writes the hold
     at its next renewal, and the end releases it all the same."""
     for start in waiting:
-        kept = yield KeepSending(start.channel, plan.source, _process_token(), plan.holder, gaps._mut_started_ms)
-        gaps._mut_holds = (*gaps._mut_holds, start.channel)
+        kept = yield KeepSending(start.channel, plan.source, _process_token(), plan.holder, started_ms)
+        holds.began(start.channel)
         if isinstance(kept, BrokerUnreachable):
             _logger.warning(
                 "source %r (pid %d): the broker did not take the hold on %s (%s): a successor that starts now does "
@@ -1164,27 +858,28 @@ def _sending_kept(plan: _Plan, gaps: _Gaps, waiting: tuple[_StartChannel, ...]) 
 
 
 @do
-def _holds_released(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
+def _holds_released(plan: _Plan, holds: _Holds) -> "EffectGenerator[None]":
     """Release the holds of this body that are still kept (``ReleaseSending`` — the ones a word of a clean end did not
     end)."""
-    holds, gaps._mut_holds = gaps._mut_holds, ()
-    for channel in holds:
+    for channel in holds.taken():
         yield ReleaseSending(channel, plan.source, _process_token(), plan.holder)
 
 
 @do
 def _handover_answer(
-    plan: _Plan, gaps: _Gaps, channel: str, seconds: float, past_held: bool = False
+    plan: _Plan, started_ms: int, channel: str, seconds: float, past_held: bool = False
 ) -> "EffectGenerator[bool | HandoverStillHeld | BrokerUnreachable]":
     """Wait in the broker for the word of a clean end on ``channel`` for ``seconds`` (``AwaitHandover``) and take it."""
     answer = yield AwaitHandover(
-        channel, plan.source, _process_token(), seconds, plan.holder, gaps._mut_started_ms, past_held
+        channel, plan.source, _process_token(), seconds, plan.holder, started_ms, past_held
     )
     return answer
 
 
 @do
-def _handover_awaited(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
+def _handover_awaited(
+    plan: _Plan, started_ms: int, sends: NoticeSends, handover: _Handover, awaited: tuple[_StartChannel, ...]
+) -> "EffectGenerator[None]":
     """The task beside the body that waits for the word of a clean end on the start channels that found none
     (``MarkGap.hand_over_wait``): one ``AwaitHandover`` per channel, which the broker answers when a word is left, a
     hold before this one ends or the wait runs out — never on an interval (ADR-DOE-EVENTS-002 R3). A channel whose
@@ -1193,10 +888,10 @@ def _handover_awaited(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
     the other, each up to its own wait counted from this task's start. Stopped with the body: what it still waits for
     then is settled by the end (``_awaited_settled``)."""
     since: datetime = yield GetTime()
-    for start in gaps._mut_awaited:
+    for start in awaited:
         now: datetime = yield GetTime()
         waited = (now - since).total_seconds()
-        answer = yield _handover_answer(plan, gaps, start.channel, max(0.0, start.wait - waited))
+        answer = yield _handover_answer(plan, started_ms, start.channel, max(0.0, start.wait - waited))
         if isinstance(answer, HandoverStillHeld):
             _logger.info(
                 "source %r (pid %d): the previous process still sends on %s after %.0f s: "
@@ -1206,8 +901,8 @@ def _handover_awaited(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
                 start.channel,
                 start.wait,
             )
-            answer = yield _handover_answer(plan, gaps, start.channel, 0.0, past_held=True)
-        gaps._mut_awaited = tuple(other for other in gaps._mut_awaited if other != start)
+            answer = yield _handover_answer(plan, started_ms, start.channel, 0.0, past_held=True)
+        handover.words.answered(start)
         if answer is True:
             _logger.info(
                 "source %r: the previous process ended with nothing unsent on %s after this one started: "
@@ -1217,9 +912,9 @@ def _handover_awaited(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
             )
             continue
         _missed_warning(plan, start.channel, answer)
-        gaps.mark(start.channel, start.kept)
-        yield _marked_gaps_told(plan, gaps)
-    gaps._mut_awaiter = None
+        sends.gaps.mark(start.channel, start.kept)
+        yield marked_gaps_told(sends)
+    handover.waiter.forget()
 
 
 @final
@@ -1246,7 +941,8 @@ def _run(plan: _Plan, body: "Program[_T]") -> "EffectGenerator[_T]":
     when either ends stop the other and the task waiting for the return, then close the subscription the source held
     (a process that wraps body after body holds one subscription at a time, not one per body). A wrapper that only
     sends has no source: nothing to subscribe, no body task to spawn, nothing to tell but its start gaps."""
-    gaps = _Gaps(plan.sends_at_once)
+    sends = NoticeSends(plan.source, SendGate(plan.sends_at_once))
+    handover = _Handover()
     first: ChannelSubscription | None = None
     if plan.channels:
         first = yield _first_subscription(plan)
@@ -1262,14 +958,15 @@ def _run(plan: _Plan, body: "Program[_T]") -> "EffectGenerator[_T]":
                 _failure_announced(plan.source, reading, _read_notices(plan, first, reading))
             )
             source = (reader,)
-        yield _started_gaps_told(plan, gaps)
+        started_ms: int = yield _body_started(plan)
+        yield _started_gaps_told(plan, started_ms, sends, handover)
         # A wrapper with no route answers nothing around the body (the source alone is enough).
-        wrapped = _body_handler(plan, gaps)(body) if plan.answered else body
+        wrapped = _body_handler(plan, sends)(body) if plan.answered else body
         if source:
-            spawned_body = yield _spawned(_run_body(wrapped))
-            body_task = spawned_body.task
+            held_body = yield spawn_held(_run_body(wrapped))
+            body_task = held_body.task
             body_tasks = (body_task,)
-            yield _claimed(spawned_body)
+            yield let_begin(held_body)
             winner = yield Race(body_task, source[0])
             if not isinstance(winner, _BodyDone):
                 raise NoticeSourceStopped(
@@ -1281,43 +978,46 @@ def _run(plan: _Plan, body: "Program[_T]") -> "EffectGenerator[_T]":
     except Exception as error:
         reading._mut_ended = True
         _told_no_handover(plan, error)
-        yield _stopped_tasks((*body_tasks, *source, *gaps.running()))
-        yield _holds_released(plan, gaps)
+        yield stop_tasks((*body_tasks, *source, *sends.return_wait.running(), *handover.waiter.running()))
+        yield _holds_released(plan, handover.holds)
         yield _subscription_closed(reading)
         if isinstance(error, TaskCancelledError) and reading._mut_source_error is not None:
             raise reading._mut_source_error from error
         raise
     reading._mut_ended = True
-    failed = yield _stopped_tasks((*source, *gaps.running()))
+    failed = yield stop_tasks((*source, *sends.return_wait.running(), *handover.waiter.running()))
     yield _subscription_closed(reading)
-    failed = gaps._mut_failure if gaps._mut_failure is not None else failed
+    earlier = sends.failure.error()
+    failed = earlier if earlier is not None else failed
     if failed is not None:
         # A task fell while the body did not wait: the failure is not dropped.
-        yield _holds_released(plan, gaps)
+        yield _holds_released(plan, handover.holds)
         raise failed
-    yield _awaited_settled(plan, gaps)
-    yield _handover_left(plan, gaps)
-    yield _holds_released(plan, gaps)
+    yielded: tuple[str, ...] = yield _awaited_settled(plan, started_ms, sends, handover.words)
+    yield _handover_left(plan, sends, handover.holds, yielded)
+    yield _holds_released(plan, handover.holds)
     return answer
 
 
 @do
-def _awaited_settled(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
+def _awaited_settled(
+    plan: _Plan, started_ms: int, sends: NoticeSends, words: _AwaitedWords
+) -> "EffectGenerator[tuple[str, ...]]":
     """At a normal end, settle the start channels still waiting for the word of a clean end: take it once more
     (``AwaitHandover`` with no wait), and tell the gap where none came — a body shorter than the wait still tells what
     its previous process may have ended holding. What the broker refuses stays marked (so the end leaves no word
     there). A channel that a process started before this one still holds is not settled here: that process still
     sends and will leave its own word, so this end tells no gap there and leaves no word of its own
     (``_handover_left``) — a standby that ends beside the process it waited for must not tell a gap nor add a second
-    word."""
-    awaited, gaps._mut_awaited = gaps._mut_awaited, ()
-    for start in awaited:
-        taken = yield _handover_answer(plan, gaps, start.channel, 0.0)
+    word. Answers those channels."""
+    yielded: tuple[str, ...] = ()
+    for start in words.taken():
+        taken = yield _handover_answer(plan, started_ms, start.channel, 0.0)
         if taken is True:
             continue
         if isinstance(taken, HandoverStillHeld):
             # No word yet: a process started before this one that still holds the channel leaves its own word later.
-            gaps._mut_yielded = (*gaps._mut_yielded, start.channel)
+            yielded = (*yielded, start.channel)
             _logger.info(
                 "source %r (pid %d): ends while the previous process holds %s with no word left yet: "
                 "no gap told and no word left there (the previous process leaves its own)",
@@ -1327,16 +1027,20 @@ def _awaited_settled(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
             )
         else:
             _missed_warning(plan, start.channel, taken)
-            gaps.mark(start.channel, start.kept)
-    yield _gaps_told(plan, gaps)
+            sends.gaps.mark(start.channel, start.kept)
+    yield gaps_told(sends)
+    return yielded
 
 
 @do
-def _handover_left(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
+def _handover_left(
+    plan: _Plan, sends: NoticeSends, holds: _Holds, yielded: tuple[str, ...]
+) -> "EffectGenerator[None]":
     """At a normal end with no gap left marked, leave word of the clean end on every start channel
     (``LeaveHandover``), so the next start there tells no gap. A channel still marked has a gap not told: nothing is
-    left anywhere, and the next start tells it. What the broker cannot take is not left either (the same)."""
-    unsure = (*gaps.marked(), *(start.channel for start in gaps._mut_awaited))
+    left anywhere, and the next start tells it. What the broker cannot take is not left either (the same). ``yielded``
+    = the channels a process started before this one still holds (``_awaited_settled``): it leaves the word there."""
+    unsure = sends.gaps.marked()
     if unsure:
         handing = tuple(start.channel for start in plan.start_channels() if start.hand_over)
         if handing:
@@ -1350,14 +1054,14 @@ def _handover_left(plan: _Plan, gaps: _Gaps) -> "EffectGenerator[None]":
             )
     else:
         for start in plan.start_channels():
-            if not start.hand_over or start.channel in gaps._mut_yielded:
+            if not start.hand_over or start.channel in yielded:
                 continue
             # A channel this process holds ends its hold in the same step (the successor waiting behind it goes on).
-            held = start.channel in gaps._mut_holds
+            held = holds.has(start.channel)
             token = _process_token() if held else ""
             left = yield LeaveHandover(start.channel, plan.source, plan.holder, token)
             if held and not isinstance(left, BrokerUnreachable):
-                gaps._mut_holds = tuple(channel for channel in gaps._mut_holds if channel != start.channel)
+                holds.ended(start.channel)
             if isinstance(left, BrokerUnreachable):
                 _logger.warning(
                     "source %r (pid %d): the broker did not take the clean end on %s (%s): the next start there tells a gap",

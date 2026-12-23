@@ -1,5 +1,6 @@
 """Event handler implementations."""
 
+from doeff_events._effects.events import NoticeGapMarked, NoticeGapTold
 from doeff_events._handlers.memory_files import MemoryFiles, announce_file_change, memory_file_watch_handler
 from doeff_events._handlers.memory_notices import (
     MemoryBroker,
@@ -14,8 +15,6 @@ from doeff_events._handlers.notice_events import (
     GapAnswer,
     MarkGap,
     NoticeDropped,
-    NoticeGapMarked,
-    NoticeGapTold,
     NoticeRoute,
     NoticeSent,
     NoticeSourceStopped,

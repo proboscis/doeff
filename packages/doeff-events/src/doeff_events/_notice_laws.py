@@ -62,6 +62,8 @@ from doeff_core_effects import Spawn, Wait
 
 from doeff import Program, do
 from doeff_events._effects.events import (
+    NoticeGapMarked,
+    NoticeGapTold,
     Publish,
     PublishGap,
     SourceMissed,
@@ -85,8 +87,6 @@ from doeff_events._effects.notices import (
 )
 from doeff_events._handlers.notice_events import (
     MarkGap,
-    NoticeGapMarked,
-    NoticeGapTold,
     NoticeRoute,
     NoticeSent,
 )
