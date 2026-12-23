@@ -18,7 +18,9 @@
 //! run (a path dependency of `[tool.uv.sources]` that is not beside the checkout — its defks are not in the index), or a read error. `count` stops the same way.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use doeff_complexity::git::{FileRead, GitRepo};
 use doeff_indexer::hy_index::HY_EXTENSIONS;
@@ -26,6 +28,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::commit_hook::{git, git_toplevel};
+use crate::gate_share::{self, Asked, Role, Said, Scope};
 use crate::project::batch_memo::{BatchMemo, Reads};
 use crate::project::rule::ProjectRule;
 use crate::path_dep_flag::PathDependencyDirs;
@@ -66,26 +69,31 @@ pub enum Outcome {
 impl Outcome {
     /// Exit code of the outcome (0 passed or judged with no new hit, 1 new hits, 2 cannot judge) with its lines and new hits printed on stdout and its reads, hit count and reason on stderr.
     pub fn finish(self) -> u8 {
+        print(&self.said())
+    }
+
+    /// The exit code with the text for stdout and stderr (what `finish` prints).
+    fn said(self) -> Said {
         match self {
-            Outcome::Passed(lines) => {
-                lines.iter().for_each(|line| println!("{line}"));
-                0
-            }
-            Outcome::Judged { reads, new } => {
-                eprintln!("{PREFIX}{reads}");
-                if new.is_empty() {
-                    return 0;
-                }
-                new.iter().for_each(|finding| println!("{}:{}: DOEFF126 {}\n  {}", finding.rel, finding.range.start.line + 1, finding.message, finding.hint));
-                eprintln!("{PREFIX}{} new bare call(s) of a defk — the change is refused", new.len());
-                1
-            }
-            Outcome::Unjudgeable(reason) => {
-                eprintln!("{PREFIX}cannot judge — {reason}");
-                2
-            }
+            Outcome::Passed(lines) => Said { code: 0, out: lines.iter().map(|line| format!("{line}\n")).collect(), err: String::new() },
+            Outcome::Judged { reads, new } if new.is_empty() => Said { code: 0, out: String::new(), err: format!("{PREFIX}{reads}\n") },
+            Outcome::Judged { reads, new } => Said {
+                code: 1,
+                out: new.iter().map(|finding| format!("{}:{}: DOEFF126 {}\n  {}\n", finding.rel, finding.range.start.line + 1, finding.message, finding.hint)).collect(),
+                err: format!("{PREFIX}{reads}\n{PREFIX}{} new bare call(s) of a defk — the change is refused\n", new.len()),
+            },
+            Outcome::Unjudgeable(reason) => Said { code: 2, out: String::new(), err: format!("{PREFIX}cannot judge — {reason}\n") },
         }
     }
+}
+
+/// Prints what a run says, and returns its exit code.
+fn print(said: &Said) -> u8 {
+    print!("{}", said.out);
+    eprint!("{}", said.err);
+    // Said before a host goes on to serve: its own answer does not depend on what happens after.
+    let _ = std::io::stdout().flush();
+    said.code
 }
 
 /// The one rule the gate judges: DOEFF126 (a defk called bare).
@@ -159,9 +167,13 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
-fn read_counts(path: &Path, base: &str) -> Result<Counts, String> {
-    let text = std::fs::read_to_string(path).map_err(|error| format!("the counts file {} cannot be read: {error} (run `defk-calls count --out` in the base tree first)", path.display()))?;
-    let counts: Counts = serde_json::from_str(&text).map_err(|error| format!("the counts file {} is broken: {error}", path.display()))?;
+fn counts_text(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|error| format!("the counts file {} cannot be read: {error} (run `defk-calls count --out` in the base tree first)", path.display()))
+}
+
+/// The counts `text` holds, or the reason they are not those of `base` (`path` is the file it was read from, named in the reason).
+fn counts_in(text: &str, path: &Path, base: &str) -> Result<Counts, String> {
+    let counts: Counts = serde_json::from_str(text).map_err(|error| format!("the counts file {} is broken: {error}", path.display()))?;
     if counts.format != FORMAT {
         return Err(format!("the counts file {} has format {} (this build reads {FORMAT}) — write it again with `count`", path.display(), counts.format));
     }
@@ -298,79 +310,127 @@ fn judged_file(
     Ok(FileJudged { new: new_among(tip.into_iter().map(|hit| (hit.finding, hit.callee)).collect(), &had, fresh), base_judged: blob.is_some(), base_had_hits })
 }
 
-/// `gate`: the outcome of judging the changed files against the base's hits (what it read and the new hits, or why it cannot judge).
-pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs, base: &str, counts_path: &Path, paths: &[String]) -> Outcome {
-    // The changed files share what they read (the registry, the lists, the modules they import): each is read once for the whole gate, and let go when the gate is done.
-    let memo = BatchMemo::default();
-    if let Err(reason) = tree_rev(root) {
-        return Outcome::Unjudgeable(reason);
+/// What the change touches: the files to judge with their base blobs, and what judging any of them needs to know of the others.
+struct Changes {
+    renamed: BTreeMap<String, String>,
+    changed: BTreeSet<String>,
+    /// Each file to judge with its contents at the base (None when the base has no such file), sorted by path.
+    blobs: Vec<(String, Option<String>)>,
+    fresh: BTreeSet<String>,
+}
+
+/// One change of one tree under judgment, with what was read for it kept: the runs that share it (`gate_share`) differ only in the path dependencies and the counts file they are asked with.
+struct GateWork<'a> {
+    root: &'a Path,
+    settings: &'a ProjectSettings,
+    base: String,
+    paths: &'a [String],
+    files: Vec<String>,
+    /// The changed files share what they read (the registry, the lists, the modules they import): each is read once for the whole gate, and let go when the gate is done.
+    memo: BatchMemo,
+    changes: OnceLock<Result<Changes, String>>,
+    /// The last counts read, by the text they were read from: the counts files of two rows hold the same text.
+    counts: Mutex<Option<(String, Arc<Counts>)>>,
+}
+
+impl<'a> GateWork<'a> {
+    fn new(root: &'a Path, settings: &'a ProjectSettings, base: &str, paths: &'a [String]) -> Result<Self, String> {
+        tree_rev(root)?;
+        Ok(Self { root, settings, base: rev_of(root, base)?, paths, files: files_to_judge(root, paths), memo: BatchMemo::default(), changes: OnceLock::new(), counts: Mutex::new(None) })
     }
-    let base = match rev_of(root, base) {
-        Ok(base) => base,
-        Err(reason) => return Outcome::Unjudgeable(reason),
-    };
-    let counts = match read_counts(counts_path, &base) {
-        Ok(counts) => counts,
-        Err(reason) => return Outcome::Unjudgeable(reason),
-    };
-    let files = files_to_judge(root, paths);
-    if files.is_empty() {
-        return Outcome::Passed(vec![format!("{PREFIX}nothing to judge — none of the {} given path(s) is a changed .hy file that still exists", paths.len())]);
+
+    fn counts_at(&self, path: &Path) -> Result<Arc<Counts>, String> {
+        let text = counts_text(path)?;
+        let mut last = self.counts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((read, counts)) = last.as_ref() {
+            if *read == text {
+                return Ok(counts.clone());
+            }
+        }
+        let counts = Arc::new(counts_in(&text, path, &self.base)?);
+        *last = Some((text, counts.clone()));
+        Ok(counts)
     }
-    let Diff { renamed, changed } = match diff_since(root, &base) {
-        Ok(diff) => diff,
-        Err(reason) => return Outcome::Unjudgeable(reason),
-    };
-    let callers = BaseCallers { index: &counts.callers, changed: &changed };
-    let reads = Reads::Shared(&memo);
-    let blobs: Vec<(String, Option<String>)> = match crate::timing::timed("defk-calls.gate.blobs", || {
-        let repo = GitRepo::new(root.to_path_buf());
-        files.iter().map(|file| blob_at(&repo, &base, renamed.get(file).unwrap_or(file)).map(|blob| (file.clone(), blob))).collect::<Result<Vec<_>, String>>()
-    }) {
-        Ok(blobs) => blobs,
-        Err(reason) => return Outcome::Unjudgeable(reason),
-    };
-    let fresh = crate::timing::timed("defk-calls.gate.fresh", || fresh_defks(root, &blobs));
-    let judge = |(file, blob): &(String, Option<String>)| judged_file(root, settings, named, callers, reads, file, blob.as_deref(), &fresh);
-    // The first file is judged alone so the reads most files share (the registry, the lists, the modules a package's files all import) are made once and kept; the rest are judged
-    // on every core. A gate of many files is otherwise one serial process that keeps running alone after the land gate's other linters are done (L27790: 75 files, the gate's wall
-    // ran past 5 seconds with its CPU less than half the wall). The memo is shared: two threads that miss the same read both make it, the value is the same.
-    let judged: Vec<Result<FileJudged, String>> = match blobs.split_first() {
-        None => Vec::new(),
-        Some((first, rest)) => std::iter::once(judge(first)).chain(rest.par_iter().map(judge).collect::<Vec<_>>()).collect(),
-    };
-    let mut new_hits: Vec<Finding> = Vec::new();
-    let mut base_hit_files = 0;
-    let mut base_judged = 0;
-    for one in judged {
-        // The files are judged in their sorted order, so the first that cannot be judged is the one a serial gate would have stopped at.
-        let one = match one {
-            Ok(one) => one,
-            Err(reason) => return Outcome::Unjudgeable(reason),
+
+    fn read_changes(&self) -> Result<Changes, String> {
+        let Diff { renamed, changed } = diff_since(self.root, &self.base)?;
+        let blobs: Vec<(String, Option<String>)> = crate::timing::timed("defk-calls.gate.blobs", || {
+            let repo = GitRepo::new(self.root.to_path_buf());
+            self.files.iter().map(|file| blob_at(&repo, &self.base, renamed.get(file).unwrap_or(file)).map(|blob| (file.clone(), blob))).collect::<Result<Vec<_>, String>>()
+        })?;
+        let fresh = crate::timing::timed("defk-calls.gate.fresh", || fresh_defks(self.root, &blobs));
+        Ok(Changes { renamed, changed, blobs, fresh })
+    }
+
+    /// The outcome of judging the changed files against the base's hits with the path dependencies `named` (what it read and the new hits, or why it cannot judge).
+    fn judge(&self, named: &PathDependencyDirs, counts_path: &Path) -> Outcome {
+        self.judged(named, counts_path).unwrap_or_else(Outcome::Unjudgeable)
+    }
+
+    fn judged(&self, named: &PathDependencyDirs, counts_path: &Path) -> Result<Outcome, String> {
+        let counts = self.counts_at(counts_path)?;
+        if self.files.is_empty() {
+            return Ok(Outcome::Passed(vec![format!("{PREFIX}nothing to judge — none of the {} given path(s) is a changed .hy file that still exists", self.paths.len())]));
+        }
+        let Changes { renamed, changed, blobs, fresh } = self.changes.get_or_init(|| self.read_changes()).as_ref().map_err(String::clone)?;
+        let callers = BaseCallers { index: &counts.callers, changed };
+        let reads = Reads::Shared(&self.memo);
+        let judge = |(file, blob): &(String, Option<String>)| judged_file(self.root, self.settings, named, callers, reads, file, blob.as_deref(), fresh);
+        // The first file is judged alone so the reads most files share (the registry, the lists, the modules a package's files all import) are made once and kept; the rest are judged
+        // on every core. A gate of many files is otherwise one serial process that keeps running alone after the land gate's other linters are done (L27790: 75 files, the gate's wall
+        // ran past 5 seconds with its CPU less than half the wall). The memo is shared: two threads that miss the same read both make it, the value is the same.
+        let judged: Vec<Result<FileJudged, String>> = match blobs.split_first() {
+            None => Vec::new(),
+            Some((first, rest)) => std::iter::once(judge(first)).chain(rest.par_iter().map(judge).collect::<Vec<_>>()).collect(),
         };
-        base_judged += usize::from(one.base_judged);
-        base_hit_files += usize::from(one.base_had_hits);
-        new_hits.extend(one.new);
+        // The files are judged in their sorted order, so the first that cannot be judged is the one a serial gate would have stopped at.
+        let judged: Vec<FileJudged> = judged.into_iter().collect::<Result<_, String>>()?;
+        let reads = format!(
+            "gate reads — paths={} judged={} base_blobs={} base_judged={} base_hit_files={} fresh_defks={} base_defks={} renamed={} whole_walk=no shared_reads_made={} shared_reads_kept={}",
+            self.paths.len(),
+            self.files.len(),
+            blobs.iter().filter(|(_, blob)| blob.is_some()).count(),
+            judged.iter().filter(|one| one.base_judged).count(),
+            judged.iter().filter(|one| one.base_had_hits).count(),
+            fresh.len(),
+            counts.defks,
+            renamed.len(),
+            self.memo.made(),
+            self.memo.kept()
+        );
+        Ok(Outcome::Judged { reads, new: judged.into_iter().flat_map(|one| one.new).collect() })
     }
-    let reads = format!(
-        "gate reads — paths={} judged={} base_blobs={} base_judged={} base_hit_files={} fresh_defks={} base_defks={} renamed={} whole_walk=no shared_reads_made={} shared_reads_kept={}",
-        paths.len(),
-        files.len(),
-        blobs.iter().filter(|(_, blob)| blob.is_some()).count(),
-        base_judged,
-        base_hit_files,
-        fresh.len(),
-        counts.defks,
-        renamed.len(),
-        memo.made(),
-        memo.kept()
-    );
-    Outcome::Judged { reads, new: new_hits }
+}
+
+/// `gate`: judges the changed files against the base's hits, prints the outcome and returns the exit code. A gate of the same change started beside this one shares its reads (`gate_share`).
+pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs, base: &str, counts_path: &Path, paths: &[String]) -> u8 {
+    let asked = Asked { named: named.clone(), counts: std::path::absolute(counts_path).unwrap_or_else(|_| counts_path.to_path_buf()) };
+    let role = gate_share::join(Scope::of_this_run(root, base, paths), &asked);
+    if let Role::Answered(said) = role {
+        return print(&said);
+    }
+    let work = match GateWork::new(root, settings, base, paths) {
+        Ok(work) => work,
+        Err(reason) => return Outcome::Unjudgeable(reason).finish(),
+    };
+    let code = work.judge(named, counts_path).finish();
+    if let Role::Host(host) = role {
+        host.serve(|asked| {
+            let mut said = work.judge(&asked.named, &asked.counts).said();
+            said.err.push_str(&format!("{PREFIX}judged by the gate run {} started beside this one, with the reads it had made\n", std::process::id()));
+            said
+        });
+    }
+    code
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_counts(path: &Path, base: &str) -> Result<Counts, String> {
+        counts_in(&counts_text(path)?, path, base)
+    }
 
     fn keys(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| item.to_string()).collect()

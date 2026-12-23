@@ -869,7 +869,7 @@ fn run_defk_calls(argv: &[String]) -> ExitCode {
     let outcome = match &cli.command {
         DefkCallsCommand::Count { out: Some(out) } => doeff_linter::defk_gate::count_to(&setup.root, &named, out),
         DefkCallsCommand::Count { out: None } => doeff_linter::defk_gate::count(&setup.root, &named),
-        DefkCallsCommand::Gate { base, counts, paths } => doeff_linter::defk_gate::gate(&setup.root, &setup.settings, &named, base, counts, paths),
+        DefkCallsCommand::Gate { base, counts, paths } => return doeff_linter::defk_gate::gate(&setup.root, &setup.settings, &named, base, counts, paths).into(),
     };
     outcome.finish().into()
 }

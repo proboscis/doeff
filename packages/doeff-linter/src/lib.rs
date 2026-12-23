@@ -16,6 +16,7 @@ pub mod commit_hook;
 pub mod config;
 pub mod defk_gate;
 pub mod editor;
+pub mod gate_share;
 pub mod logging;
 pub mod models;
 pub mod noqa;

@@ -2,12 +2,14 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 /// What a run is told about the path dependencies it cannot find beside the tree. It is empty when it is told nothing.
 ///
 /// A dir is named for a path dependency, keyed by the `path` that dependency declares. A monorepo's packages are declared as `../repo` and `../repo/packages/x`.
 /// Naming the dir of the first stands for the checkout of `../repo`, so the second is read from `<dir>/packages/x`.
 /// A dependency can instead be said to be absent: it is left out of the index and no note is made for it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PathDependencyDirs {
     dirs: Vec<(PathBuf, PathBuf)>,
     absent: Vec<String>,

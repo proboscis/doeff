@@ -551,3 +551,47 @@ fn an_absent_path_dep_is_left_out_of_the_index_and_said_and_the_other_missing_on
     assert_eq!(code(&both), 2, "{}", describe(&both));
     assert!(stderr(&both).contains("also given a dir by --path-dep"), "{}", describe(&both));
 }
+
+/// Two gates started side by side over one change, told differently about a path dependency (as the land gate's two rows are), each answer as they do alone, and one of them answers for both.
+/// Sharing depends on the two overlapping, so the pair is started until it is seen (on a busy machine one may end before the other starts); the answers are checked every time.
+#[cfg(target_os = "linux")]
+#[test]
+fn two_gates_started_side_by_side_answer_as_they_do_alone_and_one_judges_for_both() {
+    const CONFIG: &str = "[project]\nname = \"app\"\ndependencies = [\"lib\"]\n\n[tool.uv.sources]\nlib = { path = \"../missing-lib\", editable = true }\n\n[tool.doeff-linter]\nenable = [\"DOEFF126\"]\n\n[tool.doeff-linter.definitions]\npaths = [\"controllers\"]\n";
+    const RUN_FIRST: &str = "(import lib._wire [dump-json])\n(defk record-text [value]\n  {:pre [(: value object)] :post [(: % str)]}\n  (<- text (dump-json value))\n  text)\n";
+    const BARE: &str = "(import lib._wire [dump-json])\n(defk record-text [value]\n  {:pre [(: value object)] :post [(: % str)]}\n  (dump-json value))\n";
+    let names: Vec<String> = (0..40).map(|n| format!("controllers/user_{n:02}.hy")).collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), RUN_FIRST)).collect();
+    let repo = repo_with_config(CONFIG, &files);
+    let lib = repo.side.path().join("lib-checkout");
+    write(&lib, "src/lib/__init__.py", "");
+    write(&lib, "src/lib/_wire.hy", "(defk dump-json [value]\n  {:pre [(: value object)] :post [(: % str)]}\n  \"x\")\n");
+    let (counts, base, named) = (repo.counts(), repo.base(), format!("lib={}", lib.display()));
+    let counted = repo.linter(&["defk-calls", "count", "--out", counts.to_str().unwrap(), "--path-dep", &named]);
+    assert_eq!(code(&counted), 0, "{}", describe(&counted));
+    names.iter().for_each(|name| write(repo.root(), name, BARE));
+    let gate = |told: [&str; 2]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_doeff-linter"));
+        command.args(["defk-calls", "gate"]).args(told).args(["--base", &base, "--counts", counts.to_str().unwrap(), "--paths"]).args(&names).current_dir(repo.root());
+        command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        command
+    };
+    let (absent, given) = (["--absent-path-dep", "lib"], ["--path-dep", named.as_str()]);
+    let alone = [gate(absent).output().unwrap(), gate(given).output().unwrap()];
+    assert_eq!((code(&alone[0]), code(&alone[1])), (0, 1), "{}\n{}", describe(&alone[0]), describe(&alone[1]));
+    let mut shared = 0;
+    for turn in 0..20 {
+        let pair = if turn % 2 == 0 { [absent, given] } else { [given, absent] };
+        let running = pair.map(|told| gate(told).spawn().unwrap());
+        for (told, child) in pair.into_iter().zip(running) {
+            let out = child.wait_with_output().unwrap();
+            let expected = &alone[usize::from(told == given)];
+            assert_eq!((code(&out), stdout(&out)), (code(expected), stdout(expected)), "{}", describe(&out));
+            shared += usize::from(stderr(&out).contains("judged by the gate run"));
+        }
+        if shared >= 2 {
+            return;
+        }
+    }
+    panic!("no two gates shared their reads in 20 turns ({shared} did)");
+}
