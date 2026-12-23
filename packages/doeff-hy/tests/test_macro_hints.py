@@ -21,6 +21,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 from types import CodeType
 
@@ -294,7 +295,10 @@ def _hints_of(source: str, *absent: str) -> list[tuple[int, str]]:
     from doeff_hy_bytecode_guard import _macro_hints as macro_hints
 
     code = compile(source, "main.hy", "exec")
-    return [(hint.line, hint.message) for hint in macro_hints._hints(code, _record(*absent))]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        macro_hints.warn_about_macro_use(code, _record(*absent), "main.hy", "main")
+    return [(warning.lineno, str(warning.message)) for warning in caught]
 
 
 #: More names than one byte (or two) can index, so that the names after them are reached through one EXTENDED_ARG (or two).
@@ -371,30 +375,30 @@ def test_a_star_import_silences_the_warning_only_where_it_has_its_own_instructio
     assert _hints_of("from helpers import *\nimport rules\nrules.check(1)\n", "check") == []
 
 
-def test_bindings_are_searched_only_for_names_that_are_read(
-    monkeypatch: pytest.MonkeyPatch,
+NEVER_READ = {
+    "only-an-attribute": "import rules\nrules.check(1)\ndef f(row):\n    return row.check\n",
+    "only-bound": "check = 1\ndef f():\n    global check\n    check = 2\n",
+    "an-attribute-and-bound": "import rules\ncheck = 1\nrules.check(1)\n",
+}
+
+
+@pytest.mark.parametrize("name", sorted(NEVER_READ))
+def test_a_macro_spelling_that_is_never_read_gets_no_warning_and_no_instruction_is_rendered(
+    name: str, rendered: list[CodeType]
 ) -> None:
-    from doeff_hy_bytecode_guard import _macro_hints as macro_hints
-
-    searched: list[frozenset[str]] = []
-    original = macro_hints._name_uses
-
-    def recorded(code: CodeType, names: frozenset[str], opnames: frozenset[str]):
-        searched.append(opnames)
-        return original(code, names, opnames)
-
-    monkeypatch.setattr(macro_hints, "_name_uses", recorded)
-    assert _hints_of(CORRECT_MODULES["attribute"], "check") == []
-    assert set(searched) == {macro_hints._READS}
+    assert _hints_of(NEVER_READ[name], "check") == []
+    assert rendered == []
 
 
 def test_the_table_is_built_once_for_all_modules() -> None:
+    import hy  # noqa: F401 — the table is built with Hy's mangle
     from doeff_hy_bytecode_guard import _macro_hints as macro_hints
 
-    macro_hints._mangled_table.cache_clear()
+    table = macro_hints.macro_table()
+    assert table is not None
     for source in CORRECT_MODULES.values():
-        _hints_of(source, "check")
-    assert macro_hints._mangled_table.cache_info().misses == 1
+        assert _hints_of(source, "check") == []
+        assert macro_hints.macro_table() is table
 
 
 #: Every instruction the hints read, in both forms of LOAD_GLOBAL's flag (a call and a plain read), with names behind no, one and two EXTENDED_ARG.
