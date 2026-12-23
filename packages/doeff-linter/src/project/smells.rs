@@ -289,7 +289,7 @@ pub(super) fn live_items(items: &[Form]) -> Vec<&Form> {
 }
 
 /// The children of a form (the contents of a sequence, the target of an annotation, the contents of a prefix).
-pub(super) fn children(form: &Form) -> Vec<&Form> {
+pub(crate) fn children(form: &Form) -> Vec<&Form> {
     match &form.node {
         Node::Seq { items, .. } => live_items(items),
         Node::Prefixed { inner: Some(inner), .. } | Node::Tagged { inner: Some(inner) } => vec![inner.as_ref()],

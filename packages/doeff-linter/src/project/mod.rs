@@ -1004,7 +1004,8 @@ fn run_pairing(
                     }
                     let mut defks = crate::timing::timed("defk-names", || bare_calls::defk_names_over(root, enabled, facts_cache::Reach::Named, &named_files, reads));
                     if enabled.contains(&ProjectRule::DefkCalledBare) {
-                        report.notes.extend(path_dependencies::missing_notes(root, named));
+                        let missing = || batch_memo::MemoKey::MissingDependencies { root: root.to_path_buf(), named: named.clone() };
+                        report.notes.extend(reads.once(missing, || path_dependencies::missing_notes(root, named)));
                     }
                     let program_fields = crate::timing::timed("program-fields", || {
                         let files: Vec<(String, PathBuf)> = named_files.iter().chain(&named_py_files).cloned().collect();
@@ -4017,7 +4018,7 @@ fn judge_business_fakes(
     let counterexamples = table(&decl.counterexamples, registry::Absent::Unreadable);
     let unserved = table(&decl.unserved, registry::Absent::Empty);
     // A clause's effect and a table row's effect are both matched by the canonical name of their defining origin (a table row stays in the spelling as written — notices are given with the key as written).
-    let mut origins = crate::origins::Origins::new(root, hy, &PathDependencyDirs::default(), batch_memo::Reads::Alone);
+    let mut origins = crate::origins::Origins::new(root, hy, &PathDependencyDirs::default());
     origins.extend(architecture.import_roots.iter().cloned());
     let mut names = EffectNames::new(origins);
     let (external, external_written) = names.table(&external, decl.external_effects.as_deref(), &mut problems);
@@ -5727,7 +5728,7 @@ fn program_fields_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: fact
     if !enabled.contains(&ProjectRule::DefkCalledBare) {
         return all;
     }
-    let found: Vec<bare_calls::ProgramFields> = facts_cache::per_file_in_with(reads, reach, root, "program-fields", "", files, |rel, path| {
+    let found: Vec<Arc<bare_calls::ProgramFields>> = facts_cache::per_file_in_with(reads, reach, root, "program-fields", "", files, |rel, path| {
         let source = std::fs::read_to_string(path).ok()?;
         if rel.ends_with(".py") {
             return Some(bare_calls::py_value_classes_in(&source, &affected_tests::module_name(root, rel))).filter(|f| !f.is_empty());
@@ -5741,7 +5742,7 @@ fn program_fields_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: fact
     for (rel, _) in files {
         all.insert_module(affected_tests::module_name(root, rel));
     }
-    for fields in found {
+    for fields in &found {
         all.extend(fields);
     }
     all
@@ -6025,11 +6026,12 @@ fn judge_bare_calls(
 /// The resolver of outside defks for DOEFF126 — the same `origins::Origins` (and `architecture.import_roots`, the commit hook's `--import-root`) the effect rules use, with the path dependencies in `named` taken from their named dirs.
 fn dependency_defks<'a>(root: &Path, settings: &ProjectSettings, hy: &'a HashMap<String, HyFileIndex>, named: &PathDependencyDirs, reads: batch_memo::Reads<'a>) -> bare_calls::DependencyDefks<'a> {
     let roots = settings.architecture.as_ref().map(|architecture| architecture.import_roots.clone()).unwrap_or_default();
-    let mut outside = crate::origins::dependency_roots(root, named);
-    outside.extend(roots.iter().filter(|dir| !outside.contains(dir)).cloned().collect::<Vec<_>>());
-    let mut origins = crate::origins::Origins::new(root, hy, named, reads);
-    origins.extend(roots);
-    bare_calls::DependencyDefks::new(origins, outside, reads)
+    let starting = reads.once(
+        || batch_memo::MemoKey::StartingDirs { root: root.to_path_buf(), named: named.clone(), added: roots.clone() },
+        || crate::origins::StartingDirs::of(root, named, &roots),
+    );
+    let outside = starting.outside.clone();
+    bare_calls::DependencyDefks::new(crate::origins::Origins::starting_from(starting, hy, reads), outside, reads)
 }
 
 /// Material for the second form of DOEFF126 — among all calls in the repo, those that pass a defk or fnk as an argument (only when the rule is enabled).

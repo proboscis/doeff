@@ -16,14 +16,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use doeff_indexer::hy_index::reader::{Form, Node};
 use doeff_indexer::hy_index::{self, HyFileIndex};
 use rustpython_ast::{Constant, Expr, Mod, Stmt};
 use rustpython_parser::{parse, Mode};
 
 use crate::path_dep_flag::PathDependencyDirs;
 use crate::project::batch_memo::Reads;
-use crate::project::file_stamp;
-use crate::search_roots::{SearchLookup, SearchRoots};
+use crate::project::{file_stamp, shared_forms, smells};
+use crate::search_roots::{DirList, SearchLookup, SearchRoots};
 use crate::utils::each_statement;
 
 /// The upper limit on the steps of tracing a re-export.
@@ -248,11 +249,59 @@ fn name_of(expr: &Expr) -> Option<String> {
     }
 }
 
+/// Every symbol (mangled) written inside an `(import …)` of `source`, at any depth: a superset of the names the file binds by importing.
+fn spelled_in_imports(source: &str) -> HashSet<String> {
+    let (forms, _) = shared_forms::read(source);
+    let mut names = HashSet::new();
+    let mut pending: Vec<(&Form, bool)> = forms.iter().map(|form| (form, false)).collect();
+    while let Some((form, in_import)) = pending.pop() {
+        let text = &source[form.span.start..form.span.end];
+        if in_import && matches!(form.node, Node::Symbol) {
+            names.insert(hy_index::mangle(text));
+        }
+        let Node::Seq { items, .. } = &form.node else {
+            pending.extend(smells::children(form).into_iter().map(|child| (child, in_import)));
+            continue;
+        };
+        let import = items.first().is_some_and(|head| matches!(head.node, Node::Symbol) && &source[head.span.start..head.span.end] == "import");
+        pending.extend(items.iter().map(|item| (item, in_import || import)));
+    }
+    names
+}
+
 /// The reading of one module file.
 enum Facts {
     Python(PythonModule),
     Hy(Arc<HyFileIndex>),
     Unreadable,
+}
+
+/// Where a project's modules are looked up from, derived from the project's own files: it is the same for every file of the project, so a gate derives it once.
+#[derive(Debug, Clone)]
+pub(crate) struct StartingDirs {
+    project_root: PathBuf,
+    /// The project root, its `src`, the path dependencies and `.venv`, then the dirs the settings add.
+    dirs: DirList,
+    /// The dirs of `dependency_roots`, then the dirs the settings add.
+    pub(crate) outside: DirList,
+}
+
+impl StartingDirs {
+    /// The starting dirs of the project at `root` (the path dependencies in `named` from their named dirs), with the dirs `added` after them.
+    pub(crate) fn of(root: &Path, named: &PathDependencyDirs, added: &[PathBuf]) -> Self {
+        let project_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let derived: Vec<PathBuf> = derived_dirs(root, named).into_iter().map(|dir| dir.canonicalize().unwrap_or(dir)).filter(|dir| dir.is_dir()).collect();
+        let own = [root.to_path_buf(), root.join("src")].into_iter().map(|dir| dir.canonicalize().unwrap_or(dir)).filter(|dir| dir.is_dir());
+        let dirs = each_once(own.chain(derived.iter().cloned()).chain(added.iter().cloned()));
+        let outside = each_once(derived.into_iter().filter(|dir| !dir.starts_with(&project_root)).chain(added.iter().cloned()));
+        StartingDirs { project_root, dirs: dirs.into(), outside: outside.into() }
+    }
+}
+
+/// The dirs in their order, a dir that comes again left out.
+fn each_once(dirs: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    dirs.filter(|dir| seen.insert(dir.clone())).collect()
 }
 
 /// Resolves a name of an effect and the like (full name `<module>.<name>`) to the canonical name of its definition. Resolved once per name and per file within one judgment.
@@ -263,32 +312,28 @@ pub(crate) struct Origins<'a> {
     /// The modules of the project's Hy files (index name — `-` in a dir becomes `_`) -> path from root.
     project_modules: HashMap<String, String>,
     files: HashMap<PathBuf, Arc<Facts>>,
+    /// Hy file -> the names its import forms spell.
+    imported: HashMap<PathBuf, Arc<HashSet<String>>>,
     /// (The dir of the file where the name was written, name) -> the resolved name.
     names: HashMap<(Option<PathBuf>, String), Option<String>>,
 }
 
 impl<'a> Origins<'a> {
-    /// The resolver that looks up the project root `root`'s modules and the sources of path dependencies outside it (the ones in `named` from their named dirs). Its lookups are shared as `reads` says, but only when it looks
-    /// nothing up in a file's own index (`project_hy` empty), since a name's answer then depends on the starting dirs and the dir it was written in alone.
-    pub(crate) fn new(root: &Path, project_hy: &'a HashMap<String, HyFileIndex>, named: &PathDependencyDirs, reads: Reads<'a>) -> Self {
-        let mut roots: Vec<PathBuf> = Vec::new();
-        let mut push = |dir: PathBuf| {
-            let dir = dir.canonicalize().unwrap_or(dir);
-            if dir.is_dir() && !roots.contains(&dir) {
-                roots.push(dir);
-            }
-        };
-        push(root.to_path_buf());
-        push(root.join("src"));
-        for dir in derived_dirs(root, named) {
-            push(dir);
-        }
+    /// The resolver that looks up the project root `root`'s modules and the sources of path dependencies outside it (the ones in `named` from their named dirs), sharing nothing.
+    pub(crate) fn new(root: &Path, project_hy: &'a HashMap<String, HyFileIndex>, named: &PathDependencyDirs) -> Self {
+        Self::starting_from(StartingDirs::of(root, named, &[]), project_hy, Reads::Alone)
+    }
+
+    /// The resolver that looks modules up from `starting`. Its lookups are shared as `reads` says, but only when it looks nothing up in a file's own index (`project_hy` empty), since a name's answer
+    /// then depends on the starting dirs and the dir it was written in alone.
+    pub(crate) fn starting_from(starting: StartingDirs, project_hy: &'a HashMap<String, HyFileIndex>, reads: Reads<'a>) -> Self {
         let project_modules = project_hy.iter().map(|(rel, index)| (index.module.clone(), rel.clone())).collect();
         Self {
-            search: SearchRoots::new(root.canonicalize().unwrap_or_else(|_| root.to_path_buf()), roots, if project_hy.is_empty() { reads } else { Reads::Alone }),
+            search: SearchRoots::new(starting.project_root, starting.dirs, if project_hy.is_empty() { reads } else { Reads::Alone }),
             project_hy,
             project_modules,
             files: HashMap::new(),
+            imported: HashMap::new(),
             names: HashMap::new(),
         }
     }
@@ -313,6 +358,32 @@ impl<'a> Origins<'a> {
         found
     }
 
+    /// The same as `origin_from` for a caller that asks only about definitions outside the project: also None when the name's module is a Hy file of the project none of whose imports spells the
+    /// name, since such a name ends in that file (or nowhere). Most calls are of such names, and their answer needs only the file's import forms, not the index of its definitions.
+    pub(crate) fn origin_beyond_project(&mut self, name: &str, written_in: &str) -> Option<String> {
+        let (module, short) = name.rsplit_once('.')?;
+        let file = self.module_file(module, Some(&self.search.project_root.join(written_in)))?;
+        let in_project = file.starts_with(&self.search.project_root) && file.extension().is_some_and(|ext| ext == "hy");
+        if in_project && !self.imported_names(&file).contains(&hy_index::mangle(short)) {
+            return None;
+        }
+        self.origin_from(name, Some(written_in))
+    }
+
+    /// The names (mangled) that the import forms of the Hy file `file` spell.
+    fn imported_names(&mut self, file: &Path) -> Arc<HashSet<String>> {
+        if let Some(hit) = self.imported.get(file) {
+            return Arc::clone(hit);
+        }
+        let read = || Arc::new(std::fs::read_to_string(file).map(|source| spelled_in_imports(&source)).unwrap_or_default());
+        let names = match file_stamp::stamp_of(file) {
+            Some(stamp) => self.search.keyed(|| SearchLookup::ImportedNames { file: file.to_path_buf(), stamp }).once(read),
+            None => read(),
+        };
+        self.imported.insert(file.to_path_buf(), Arc::clone(&names));
+        names
+    }
+
     /// The canonical name of `name` (the walk of `origin_from`, without the answers kept).
     fn resolve(&mut self, name: &str, from: Option<&Path>) -> Option<String> {
         name.rsplit_once('.').and_then(|(module, short)| self.walk(module, short, 0, from))
@@ -326,10 +397,16 @@ impl<'a> Origins<'a> {
         let shared = self.search.keyed(|| SearchLookup::ModuleFile { from: from.and_then(Path::parent).map(Path::to_path_buf), module: module.to_string() });
         shared.once(|| {
             let parts: Vec<String> = dotted_parts(module).collect();
-            let bound = from.filter(|f| f.starts_with(&self.search.project_root)).map(|_| self.search.project_root.as_path());
-            let near = from.map(|f| import_roots_within(f, bound)).unwrap_or_default();
-            near.iter().chain(&self.search.dirs).find_map(|root| lookup(root, &parts, SOURCE_FILES))
+            let Some(written_in) = from else { return self.search.dirs.iter().find_map(|root| lookup(root, &parts, SOURCE_FILES)) };
+            // The dirs near the file differ from dir to dir, the starting dirs do not: what those hold is looked up once for all the dirs that name the module.
+            self.near_roots(written_in).iter().find_map(|root| lookup(root, &parts, SOURCE_FILES)).or_else(|| self.module_file(module, None))
         })
+    }
+
+    /// The import starting dirs above `written_in` (`import_roots_within`, up to the project root for a file inside it), the same for every file of its dir.
+    fn near_roots(&self, written_in: &Path) -> DirList {
+        let bound = written_in.starts_with(&self.search.project_root).then_some(self.search.project_root.as_path());
+        self.search.keyed(|| SearchLookup::NearRoots { dir: written_in.parent().map(Path::to_path_buf) }).once(|| import_roots_within(written_in, bound).into())
     }
 
     fn walk(&mut self, module: &str, name: &str, depth: usize, from: Option<&Path>) -> Option<String> {
@@ -446,15 +523,7 @@ fn derived_dirs(root: &Path, named: &PathDependencyDirs) -> Vec<PathBuf> {
 /// a path dependency does not resolve on the HEAD side only, and its hits look new on the tip).
 /// The path dependencies in `named` are taken from their named dirs.
 pub(crate) fn dependency_roots(root: &Path, named: &PathDependencyDirs) -> Vec<PathBuf> {
-    let inside = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let mut out: Vec<PathBuf> = Vec::new();
-    for dir in derived_dirs(root, named) {
-        let dir = dir.canonicalize().unwrap_or(dir);
-        if dir.is_dir() && !dir.starts_with(&inside) && !out.contains(&dir) {
-            out.push(dir);
-        }
-    }
-    out
+    StartingDirs::of(root, named, &[]).outside.to_vec()
 }
 
 /// The dir of a path dependency in `[tool.uv.sources]` of `pyproject.toml` (a path relative to root is from root), read by `path_dependencies`.
@@ -541,7 +610,7 @@ mod tests {
             ("pkg/_shared/model.hy", "(defeffect Op [name])\n"),
         ]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default(), Reads::Alone);
+        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("pkg.Op").as_deref(), Some("pkg._shared.model.Op"));
         assert_eq!(origins.origin("pkg._shared.model.Op").as_deref(), Some("pkg._shared.model.Op"));
     }
@@ -557,7 +626,7 @@ mod tests {
             ("pkg/_model.py", "class Op:\n    pass\n"),
         ]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default(), Reads::Alone);
+        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("pkg.Op").as_deref(), Some("pkg._model.Op"));
     }
 
@@ -565,7 +634,7 @@ mod tests {
     fn a_relative_reexport_climbs_from_the_package() {
         let dir = tree(&[("pkg/__init__.py", "from .sub.model import Op\n"), ("pkg/sub/model.py", "Op = object()\n")]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default(), Reads::Alone);
+        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("pkg.Op").as_deref(), Some("pkg.sub.model.Op"));
     }
 
@@ -577,7 +646,7 @@ mod tests {
             ("lib/src/lib/_effects.py", "class Op:\n    pass\n"),
         ]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(&dir.path().join("project"), &empty, &PathDependencyDirs::default(), Reads::Alone);
+        let mut origins = Origins::new(&dir.path().join("project"), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("lib.Op").as_deref(), Some("lib._effects.Op"));
     }
 
@@ -591,7 +660,7 @@ mod tests {
             ("pkg/_new.hy", "(defeffect Op [name])\n"),
         ]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default(), Reads::Alone);
+        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("pkg.old.Op").as_deref(), Some("pkg._new.Op"));
     }
 
@@ -599,7 +668,7 @@ mod tests {
     fn a_package_under_a_nested_import_root_is_found_from_the_file_that_names_it() {
         let dir = tree(&[("tool/cli/app/__init__.py", ""), ("tool/cli/app/model.py", "class Op:\n    pass\n")]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default(), Reads::Alone);
+        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("app.model.Op"), None);
         assert_eq!(origins.origin_from("app.model.Op", Some("tool/cli/app/user.hy")).as_deref(), Some("app.model.Op"));
     }
@@ -608,8 +677,23 @@ mod tests {
     fn a_name_that_cannot_be_traced_is_none_not_its_spelling() {
         let dir = tree(&[("pkg/__init__.py", "")]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default(), Reads::Alone);
+        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("pkg.Missing"), None);
         assert_eq!(origins.origin("nowhere.Op"), None);
+    }
+
+    #[test]
+    fn a_name_is_asked_beyond_the_project_only_when_the_module_imports_it() {
+        let dir = tree(&[
+            ("app/pyproject.toml", "[tool.uv.sources]\nlib = { path = \"../lib\" }\n"),
+            ("app/pkg/entry.hy", "(import lib.wire [dump-json :as dump])\n(defn own [] 1)\n(defn late [] (import lib.wire [read-json]) (read-json))\n"),
+            ("lib/lib/wire.hy", "(defk dump-json [v] v)\n(defk read-json [v] v)\n"),
+        ]);
+        let empty = HashMap::new();
+        let mut origins = Origins::new(&dir.path().join("app"), &empty, &PathDependencyDirs::default());
+        for (name, beyond) in [("pkg.entry.dump", Some("lib.wire.dump_json")), ("pkg.entry.read_json", Some("lib.wire.read_json")), ("lib.wire.dump_json", Some("lib.wire.dump_json")), ("pkg.entry.own", None)] {
+            assert_eq!(origins.origin_beyond_project(name, "pkg/caller.hy").as_deref(), beyond, "{name}");
+        }
+        assert_eq!(origins.origin_from("pkg.entry.own", Some("pkg/caller.hy")).as_deref(), Some("pkg.entry.own"));
     }
 }

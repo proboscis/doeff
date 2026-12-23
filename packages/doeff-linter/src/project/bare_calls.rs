@@ -41,6 +41,7 @@ use std::path::{Path, PathBuf};
 use doeff_indexer::hy_index::reader::{Delim, Form, Node, Prefix, Reader, StrKind};
 
 use super::facts::ByteSpan;
+use crate::search_roots::DirList;
 use super::batch_memo::{MemoKey, Reads};
 use super::file_stamp;
 use super::facts_cache;
@@ -82,9 +83,9 @@ impl DefkNames {
     }
 
     /// Adds another set.
-    pub fn extend(&mut self, other: DefkNames) {
-        self.names.extend(other.names);
-        self.params.extend(other.params);
+    pub fn extend(&mut self, other: &DefkNames) {
+        self.names.extend(other.names.iter().cloned());
+        self.params.extend(other.params.iter().map(|(name, params)| (name.clone(), params.clone())));
     }
 
     /// The parameter list and types of a defk (name including the module).
@@ -257,11 +258,11 @@ pub fn defk_names_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: fact
     }
     // A file's defk names are decided by that file's contents alone, so only changed files are re-read (even a single-file run on every save
     // needs the names of the whole repo — #1025).
-    let found: Vec<DefkNames> = facts_cache::per_file_in_with(reads, reach, root, "defk-names", "", files, |rel, path| {
+    let found: Vec<std::sync::Arc<DefkNames>> = facts_cache::per_file_in_with(reads, reach, root, "defk-names", "", files, |rel, path| {
         let source = std::fs::read_to_string(path).ok()?;
         source.contains("(defk").then(|| defk_names_in(&source, &super::affected_tests::module_name(root, rel)))
     });
-    for names in found {
+    for names in &found {
         all.extend(names);
     }
     all
@@ -274,7 +275,7 @@ pub fn defk_names_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: fact
 pub struct DependencyDefks<'a> {
     origins: std::sync::Mutex<crate::origins::Origins<'a>>,
     /// The import starting dirs outside the project (`origins::dependency_roots` and the commit hook's `--import-root`) — where a defining Hy file is looked up.
-    outside_roots: Vec<PathBuf>,
+    outside_roots: DirList,
         reads: Reads<'a>,
     /// Defining file outside the project -> its top-level defks (named by the defining module).
     files: std::sync::Mutex<BTreeMap<PathBuf, std::sync::Arc<DefkNames>>>,
@@ -282,7 +283,7 @@ pub struct DependencyDefks<'a> {
 
 impl<'a> DependencyDefks<'a> {
     /// An empty lookup that resolves call heads with `origins` and finds defining Hy files under `outside_roots`. With shared `reads` each file is looked up and read once for all the files a gate judges.
-    pub fn new(origins: crate::origins::Origins<'a>, outside_roots: Vec<PathBuf>, reads: Reads<'a>) -> Self {
+    pub fn new(origins: crate::origins::Origins<'a>, outside_roots: DirList, reads: Reads<'a>) -> Self {
         DependencyDefks { origins: std::sync::Mutex::new(origins), outside_roots, reads, files: std::sync::Mutex::new(BTreeMap::new()) }
     }
 
@@ -295,20 +296,20 @@ impl<'a> DependencyDefks<'a> {
                 continue;
             }
             if let Some(found) = self.outside_defk(&qualified, rel) {
-                added.extend(found);
+                added.extend(&found);
             }
         }
         if added.is_empty() {
             return std::borrow::Cow::Borrowed(defks);
         }
         let mut all = defks.clone();
-        all.extend(added);
+        all.extend(&added);
         std::borrow::Cow::Owned(all)
     }
 
     /// The one-name set holding `qualified` (with the `:pre` types of the defk it names) when it resolves to a defk in a Hy file outside the project, else None.
     fn outside_defk(&self, qualified: &str, rel: &str) -> Option<DefkNames> {
-        let canonical = self.origins.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).origin_from(qualified, Some(rel))?;
+        let canonical = self.origins.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).origin_beyond_project(qualified, rel)?;
         let module = canonical.rsplit_once('.').map(|(module, _)| module.to_string())?;
         let hy_files = [crate::origins::ModuleFile::Module("hy"), crate::origins::ModuleFile::Package("hy")];
         let find = || {
@@ -372,12 +373,12 @@ pub struct ProgramFields {
 
 impl ProgramFields {
     /// Adds another table.
-    pub fn extend(&mut self, other: ProgramFields) {
-        for (record, fields) in other.fields {
-            self.fields.entry(record).or_default().extend(fields);
+    pub fn extend(&mut self, other: &ProgramFields) {
+        for (record, fields) in &other.fields {
+            self.fields.entry(record.clone()).or_default().extend(fields.iter().cloned());
         }
-        self.records.extend(other.records);
-        self.modules.extend(other.modules);
+        self.records.extend(other.records.iter().cloned());
+        self.modules.extend(other.modules.iter().cloned());
     }
 
     /// Records that a repo module was scanned into this table.
@@ -1403,7 +1404,7 @@ Either: TypeAlias = Step | Plain
   (return p))"#;
         let bindings = crate::project::facts::hy_bindings(source, "m");
         let mut defks = defk_names_in(source, "m");
-        defks.extend(DefkNames::of(&["other.mod.remote_fetch"]));
+        defks.extend(&DefkNames::of(&["other.mod.remote_fetch"]));
         let fields = program_fields_in(source, "m");
         let got: Vec<String> =
             bare_calls_with(source, Scope { module: "m", bindings: &bindings }, &defks, &fields).iter().map(|c| c.detail()).collect();
@@ -1480,7 +1481,7 @@ Either: TypeAlias = int | Program
 (deff plain-builder [x]
   {:pre [(: x int)] :post [(: % Program)]}
   (history-spans x 1 True))"#;
-        fields.extend(program_fields_in(source, "m"));
+        fields.extend(&program_fields_in(source, "m"));
         let bindings = crate::project::facts::hy_bindings(source, "m");
         let defks = defk_names_in(source, "m");
         let got: Vec<String> =

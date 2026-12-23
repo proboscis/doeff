@@ -304,7 +304,7 @@ mod tests {
             .collect();
         let mut defks = DefkNames::default();
         for (rel, source) in files.iter().filter(|(_, source)| source.contains("(defk")) {
-            defks.extend(defk_names_in(source, &module_name(root, rel)));
+            defks.extend(&defk_names_in(source, &module_name(root, rel)));
         }
         let mut params = ProgramParams::default();
         if defks.is_empty() {

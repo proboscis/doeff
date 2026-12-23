@@ -1,6 +1,6 @@
 //! The identity of a file, as the facts cache on disk and the gate's memo both see it: its size and modification time, so a file written after it was read is read again.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
@@ -19,11 +19,6 @@ pub fn stamp_of(path: &Path) -> Option<Stamp> {
     Some(Stamp { len: meta.len(), mtime_ns })
 }
 
-/// The identities of all of `files` together, as the key of something built from the files as a whole (None when one of them cannot be read).
-pub fn stamps(files: &[(String, PathBuf)]) -> Option<Vec<(String, PathBuf, Stamp)>> {
-    files.iter().map(|(rel, path)| stamp_of(path).map(|stamp| (rel.clone(), path.clone(), stamp))).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -37,6 +32,5 @@ mod tests {
         std::fs::write(&path, "(defk a [] 12)").unwrap();
         assert_ne!(stamp_of(&path).unwrap(), before);
         assert!(stamp_of(&dir.path().join("missing.hy")).is_none());
-        assert!(stamps(&[("a.hy".to_string(), path)]).is_some());
     }
 }

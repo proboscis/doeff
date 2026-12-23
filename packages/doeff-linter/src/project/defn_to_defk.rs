@@ -1335,7 +1335,7 @@ fn residual_bare_calls(files: &[HyFile], rewritten: &BTreeMap<usize, String>, si
     for (index, file) in files.iter().enumerate() {
         let text = text_of(index);
         if text.contains("(defk") {
-            defks.extend(bare_calls::defk_names_in(text, &file.module));
+            defks.extend(&bare_calls::defk_names_in(text, &file.module));
         }
     }
     let mut checked: BTreeSet<usize> = rewritten.keys().copied().collect();

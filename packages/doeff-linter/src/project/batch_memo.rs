@@ -13,7 +13,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use super::file_stamp::Stamp;
-use crate::search_roots::SearchLookup;
+use crate::path_dep_flag::PathDependencyDirs;
+use crate::search_roots::{DirList, SearchLookup};
 
 /// What a read of a gate is about: one variant for each kind of read the gate shares, holding what decides its answer.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -25,13 +26,15 @@ pub enum MemoKey {
     /// The Python files under a source root.
     PyModuleFiles(PathBuf),
     /// The Hy file that defines a module, looked up in the dirs outside the project.
-    OutsideFile { roots: Vec<PathBuf>, module: String },
+    OutsideFile { roots: DirList, module: String },
     /// The defks of an outside file as it was when read.
     OutsideDefks { file: PathBuf, stamp: Stamp, module: String },
     /// A lookup of the module resolver, which the project root and its starting dirs decide.
-    Search { project_root: PathBuf, dirs: Vec<PathBuf>, lookup: SearchLookup },
-    /// The facts of a set of named files as they were when read.
-    NamedFacts { root: PathBuf, kind: String, key: String, files: Vec<(String, PathBuf, Stamp)> },
+    Search { project_root: PathBuf, dirs: DirList, lookup: SearchLookup },
+    /// The dirs the resolver starts from, derived from the project's own files (`pyproject.toml`, `.venv`) with the dirs the settings add.
+    StartingDirs { root: PathBuf, named: PathDependencyDirs, added: Vec<PathBuf> },
+    /// The notes for the path dependencies that are not beside the tree.
+    MissingDependencies { root: PathBuf, named: PathDependencyDirs },
     /// The fact of one file as it was when read.
     FileFact { identity: String, rel: String, file: PathBuf, stamp: Stamp },
 }
