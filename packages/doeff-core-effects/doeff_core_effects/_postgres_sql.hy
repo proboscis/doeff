@@ -76,7 +76,7 @@
 (import doeff_core_effects._sql_effects [SqlQuery SqlInsertRows SqlBatch SqlTransaction SqlEnsureTables SqlNotify SqlHangNotice SqlDropNotice
                                         SqlRows SqlFailed SqlUnreachable SqlLock
                                         SqlSchemaApplied SqlParam SqlColumnType SqlText SqlPlaceholder split-statement checked-params
-                                        checked-identifier checked-identifiers checked-rows normalized-rows])
+                                        checked-identifier checked-identifiers index-statement checked-rows normalized-rows SqlTable])
 (import doeff_core_effects._sql_transaction [TransactionFlush run-in-transaction run-in-batched-transaction stray-batch])
 
 ;; Map from the class of a driver error that has no SQLSTATE to the SQLSTATE class code of that class (the inverse of the table psycopg uses to choose a class from SQLSTATE).
@@ -436,24 +436,17 @@
                     :reason message)))
 
 
-(defk postgres-schema-statements [tables]
-  {:pre [(: tables tuple)] :post [(: % tuple)]
+(defk postgres-table-statement [table]
+  {:pre [(: table SqlTable)] :post [(: % str)]
    :tags {:context "sql" :role "foundation"}}
-  "Renders table declarations as PostgreSQL DDL (CREATE TABLE / INDEX IF NOT EXISTS)."
-  (var statements [])
-  (for [table tables]
-    (val table-name (! (checked-identifier table.name)))
-    (var definitions [])
-    (for [column table.columns]
-      (.append definitions (.format "{} {}{}" (! (checked-identifier column.name)) (get POSTGRES-TYPES column.type)
-                                    (if column.nullable "" " NOT NULL"))))
-    (when table.primary-key
-      (.append definitions (.format "PRIMARY KEY ({})" (.join ", " (! (checked-identifiers table.primary-key))))))
-    (.append statements (.format "CREATE TABLE IF NOT EXISTS {} ({})" table-name (.join ", " definitions)))
-    (for [index table.indexes]
-      (.append statements (.format "CREATE {}INDEX IF NOT EXISTS {} ON {} ({})" (if index.unique "UNIQUE " "") (! (checked-identifier index.name))
-                                   table-name (.join ", " (! (checked-identifiers index.columns)))))))
-  (tuple statements))
+  "Renders the columns and the primary key of one table declaration as PostgreSQL's CREATE TABLE IF NOT EXISTS (its indexes are index-statement)."
+  (var definitions [])
+  (for [column table.columns]
+    (.append definitions (.format "{} {}{}" (! (checked-identifier column.name)) (get POSTGRES-TYPES column.type)
+                                  (if column.nullable "" " NOT NULL"))))
+  (when table.primary-key
+    (.append definitions (.format "PRIMARY KEY ({})" (.join ", " (! (checked-identifiers table.primary-key))))))
+  (.format "CREATE TABLE IF NOT EXISTS {} ({})" (! (checked-identifier table.name)) (.join ", " definitions)))
 
 
 (defk postgres-error [error]
@@ -546,16 +539,45 @@
           failure))))
 
 
+(defk postgres-missing-indexes [connection table]
+  {:pre [(: connection "a psycopg connection") (: table SqlTable)] :post [(: % (| tuple SqlFailed SqlUnreachable))]
+   :tags {:context "sql" :role "foundation"}}
+  "Reads the catalog and answers the declared indexes (SqlIndex) of table that the table does not have, in the declared order | the failure of the read.
+   The read takes no lock that stops writes. An unquoted name is lower case in the catalog."
+  (when (not table.indexes)
+    (return #()))
+  (<- read (postgres-run connection
+                         (.format "SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = to_regclass('{}')"
+                                  (! (checked-identifier table.name)))
+                         None False))
+  (when (isinstance read #(SqlFailed SqlUnreachable))
+    (return read))
+  (val held (frozenset (gfor row read.rows (get row 0))))
+  (tuple (gfor index table.indexes :if (not-in (.lower index.name) held) index)))
+
+
 (defk postgres-ensure-tables [connection tables]
   {:pre [(: connection "a psycopg connection") (: tables tuple)] :post [(: % (| SqlSchemaApplied SqlFailed SqlUnreachable))]
    :tags {:context "sql" :role "foundation"}}
-  "Renders table declarations as DDL and runs them in order (stops at the first failure)."
-  (<- statements (postgres-schema-statements tables))
-  (for [statement statements]
-    (<- answer (postgres-run connection statement None False))
-    (when (isinstance answer #(SqlFailed SqlUnreachable))
-      (return answer)))
-  (SqlSchemaApplied :statements statements))
+  "Creates each declared table and the indexes it does not have yet, in order (stops at the first failure). Answer = the DDL statements sent | the failure.
+   An index the table already has is not sent: CREATE INDEX IF NOT EXISTS takes the lock that stops the writes of the table before it looks for the index."
+  (var statements [])
+  (for [table tables]
+    (<- create (postgres-table-statement table))
+    (<- created (postgres-run connection create None False))
+    (when (isinstance created #(SqlFailed SqlUnreachable))
+      (return created))
+    (.append statements create)
+    (<- missing (postgres-missing-indexes connection table))
+    (when (isinstance missing #(SqlFailed SqlUnreachable))
+      (return missing))
+    (for [index missing]
+      (<- statement (index-statement table index))
+      (<- answer (postgres-run connection statement None False))
+      (when (isinstance answer #(SqlFailed SqlUnreachable))
+        (return answer))
+      (.append statements statement)))
+  (SqlSchemaApplied :statements (tuple statements)))
 
 
 ;; The statements of the lock that serializes transactions with the same key (neutral notation); run after BEGIN in a transaction's first round trip. The shared lock (SqlLock's shared) is

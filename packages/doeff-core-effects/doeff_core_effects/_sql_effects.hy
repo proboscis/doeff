@@ -58,7 +58,8 @@
 ;;;                    rejected under guarantee (2)). Issuing it inside a non-batched transaction or outside a transaction is rejected by name with SqlTransactionMisuse.
 ;;;                    The ClickHouse responder does not answer it.
 ;;;   SqlEnsureTables  Renders the declarations of tables, columns, and indexes (SqlTable) as the dialect's DDL and sends them (does nothing if they exist). Answer = SqlSchemaApplied | SqlFailed |
-;;;                    SqlUnreachable. PostgreSQL's DO $$ and CONCURRENTLY and ClickHouse's engine details are not part of the declaration (they cannot be a common statement)
+;;;                    SqlUnreachable. On PostgreSQL an index the table already has is not sent again: CREATE INDEX IF NOT EXISTS takes the lock that stops the
+;;;                    writes of the table (ShareLock) before it looks whether the index exists. PostgreSQL's DO $$ and CONCURRENTLY and ClickHouse's engine details are not part of the declaration (they cannot be a common statement)
 ;;;
 ;;;   SqlNotify        Emits a signal on the notification channel for the relevant names (topics - None = a signal whose names are unknown = relevant to all) (inside a transaction it
 ;;;                    is delivered only on commit) - PostgreSQL's pg_notify. Can be issued inside a SqlTransaction (the exception to guarantee (2) - if batched it is remembered and
@@ -174,10 +175,13 @@
 
 
 (defrecord SqlIndex
-  "One index (columns = sequence of column names, unique = whether unique)."
+  "One index (columns = sequence of column names, unique = whether unique, where = the condition of a partial index: only the rows that meet it are in the
+   index; None = every row). where goes into the DDL as written, so write a constant that sqlite and PostgreSQL both accept, never a value from outside.
+   ClickHouse has no partial index and refuses it."
   (#^ str name)
   (#^ (get tuple #(str ...)) columns)
-  (setv #^ bool unique False))
+  (setv #^ bool unique False)
+  (setv #^ (| str None) where None))
 
 
 (defrecord SqlTable
@@ -407,6 +411,15 @@
   (for [name names]
     (.append checked (! (checked-identifier name))))
   (tuple checked))
+
+
+(defk index-statement [table index]
+  {:pre [(: table SqlTable) (: index SqlIndex)] :post [(: % str)]
+   :tags {:context "sql" :role "foundation"}}
+  "Renders the declaration of one index of table as the CREATE INDEX IF NOT EXISTS that sqlite and PostgreSQL both accept (a name that is not safe unquoted is a ValueError)."
+  (.format "CREATE {}INDEX IF NOT EXISTS {} ON {} ({}){}" (if index.unique "UNIQUE " "") (! (checked-identifier index.name))
+           (! (checked-identifier table.name)) (.join ", " (! (checked-identifiers index.columns)))
+           (if (is index.where None) "" (+ " WHERE " index.where))))
 
 
 (defk checked-rows [columns rows]

@@ -41,7 +41,8 @@
 (import doeff_core_effects [sqlite-sql-handler]
         doeff_core_effects._sqlite_sql [sqlite-statement sqlite-failure])
 (import doeff_core_effects [postgres-sql-handler PostgresDatabase PostgresConnections PostgresTimeouts]
-        doeff_core_effects._postgres_sql [postgres-statement postgres-insert-statement postgres-failure postgres-schema-statements])
+        doeff_core_effects._postgres_sql [postgres-statement postgres-insert-statement postgres-failure postgres-table-statement]
+        doeff_core_effects._sql_effects [index-statement])
 (import doeff_core_effects [pooled-postgres-sql-handler])
 (import doeff_core_effects [CreateExternalPromise Wait Spawn Gather Cancel TaskCancelledError])
 (import doeff_core_effects [clickhouse-http-sql-handler clickhouse-query-request clickhouse-answer clickhouse-schema-statements ClickHouseDatabase]
@@ -73,6 +74,10 @@
                                 (SqlColumn :name "doc" :type SqlColumnType.JSON :nullable True))
                      :primary-key #("id")
                      :indexes #((SqlIndex :name "items_label" :columns #("label") :unique True))))
+;; The same table with a partial index added to its declaration.
+(val FLAGGED (SqlTable :name ITEMS.name :columns ITEMS.columns :primary-key ITEMS.primary-key
+                       :indexes (+ ITEMS.indexes #((SqlIndex :name "items_unflagged" :columns #("label" "weight")
+                                                             :where "NOT flag AND weight IS NOT NULL")))))
 
 
 (defk seeded [database]
@@ -644,11 +649,71 @@
 
 
 (deftest test-postgres-draws-the-schema-declaration
-  (<- statements (postgres-schema-statements #(ITEMS)))
-  (assert (= statements
-             #("CREATE TABLE IF NOT EXISTS items (id bigint NOT NULL, label text NOT NULL, weight double precision, blob bytea, flag boolean, doc json, PRIMARY KEY (id))"
-               "CREATE UNIQUE INDEX IF NOT EXISTS items_label ON items (label)"))
-          statements))
+  (<- table (postgres-table-statement ITEMS))
+  (assert (= table "CREATE TABLE IF NOT EXISTS items (id bigint NOT NULL, label text NOT NULL, weight double precision, blob bytea, flag boolean, doc json, PRIMARY KEY (id))")
+          table)
+  (<- index (index-statement ITEMS (get ITEMS.indexes 0)))
+  (assert (= index "CREATE UNIQUE INDEX IF NOT EXISTS items_label ON items (label)") index)
+  (<- partial (index-statement ITEMS (get FLAGGED.indexes 1)))
+  (assert (= partial "CREATE INDEX IF NOT EXISTS items_unflagged ON items (label, weight) WHERE NOT flag AND weight IS NOT NULL") partial))
+
+
+(defk partial-index-journey []
+  {:pre [] :post [(: % tuple)]
+   :tags {:context "sql" :role "program"}}
+  "Prepares the table without the partial index, then declares it with the partial index twice, and reads rows the index covers and does not cover."
+  (<- (SqlQuery DB "DROP TABLE IF EXISTS items" #()))
+  (<- (SqlEnsureTables DB #(ITEMS)))
+  (<- added (SqlEnsureTables DB #(FLAGGED)))
+  (<- (SqlInsertRows DB "items" #("id" "label" "weight" "flag") #(#(1 "a" 1.0 False) #(2 "b" 2.0 True) #(3 "c" None False))))
+  (<- again (SqlEnsureTables DB #(FLAGGED)))
+  (<- rows (SqlQuery DB "SELECT id FROM items WHERE label = :label AND weight > 0 AND NOT flag" #((SqlParam :name "label" :value "a"))))
+  #(added again rows))
+
+
+(defk sqlite-partial-index-kept []
+  {:pre [] :post [(: % tuple)]
+   :tags {:context "sql" :role "program"}}
+  "Runs partial-index-journey on sqlite and reads the declaration of the partial index that sqlite kept."
+  (<- journey (partial-index-journey))
+  (<- kept (SqlQuery DB "SELECT sql FROM sqlite_master WHERE name = 'items_unflagged'" #()))
+  #(journey kept))
+
+
+(deftest test-sqlite-makes-a-partial-index
+  ;; Failure case: with the condition left out of the DDL, the kept declaration has no WHERE.
+  (<- answers (with-handler [(state) (sqlite-sql-handler #(DB))] (sqlite-partial-index-kept)))
+  (assert (= (. (get answers 0 2) rows) #(#(1))) answers)
+  (assert (.endswith (get (. (get answers 1) rows) 0 0) "(label, weight) WHERE NOT flag AND weight IS NOT NULL") answers))
+
+
+(deftest test-postgres-sends-only-the-indexes-the-table-does-not-have
+  {:skip-if POOLED-SKIP :skip-reason POOLED-SKIP-REASON}
+  ;; Real PG: a table prepared before gets only the index added to its declaration, and the next preparation sends no CREATE INDEX. The last preparation runs
+  ;; while another connection holds an uncommitted write of the table. Failure case: a CREATE INDEX IF NOT EXISTS sent for an index that exists waits for that
+  ;; write (ShareLock) and is cut at the statement limit (57014).
+  (val connections (PostgresConnections #((PostgresDatabase :name DB :dsn (or POSTGRES-DSN ""))) :size 2
+                                        :timeouts (PostgresTimeouts :connect-seconds 5 :keepalive-idle-seconds 10
+                                                                    :keepalive-interval-seconds 5 :keepalive-count 3
+                                                                    :unacknowledged-milliseconds 15000 :statement-milliseconds 1000
+                                                                    :idle-transaction-milliseconds None)))
+  (try
+    (<- journey (with-handler [(postgres-sql-handler connections)] (partial-index-journey)))
+    (<- kept (with-handler [(postgres-sql-handler connections)]
+               (SqlQuery DB "SELECT indexdef FROM pg_indexes WHERE indexname = 'items_unflagged'" #())))
+    (val writing (.acquire connections DB))
+    (.execute writing "BEGIN")
+    (.execute writing "INSERT INTO items (id, label) VALUES (9, 'open')")
+    (try
+      (<- beside (with-handler [(postgres-sql-handler connections)] (SqlEnsureTables DB #(FLAGGED))))
+      (finally (.execute writing "ROLLBACK") (.release connections DB writing)))
+    (finally (.close connections)))
+  (val names (fn [applied] (tuple (gfor statement applied.statements (get (.split statement " (") 0)))))
+  (assert (= (names (get journey 0)) #("CREATE TABLE IF NOT EXISTS items" "CREATE INDEX IF NOT EXISTS items_unflagged ON items")) journey)
+  (assert (= (names (get journey 1)) #("CREATE TABLE IF NOT EXISTS items")) journey)
+  (assert (= (. (get journey 2) rows) #(#(1))) journey)
+  (assert (in "WHERE ((NOT flag) AND (weight IS NOT NULL))" (get kept.rows 0 0)) kept)
+  (assert (isinstance beside SqlSchemaApplied) beside))
 
 
 (val CLICKHOUSE (ClickHouseDatabase :name "cold" :url "http://127.0.0.1:9/" :database "archive" :user "reader" :password "secret" :deadline 2.0))
@@ -760,7 +825,11 @@
              #("CREATE TABLE IF NOT EXISTS events (id Int64, body Nullable(String), INDEX events_body (body) TYPE minmax GRANULARITY 1) ENGINE = MergeTree ORDER BY (id)"))
           statements)
   (<- unique (clickhouse-schema-statements #(ITEMS)))
-  (assert (and (isinstance unique SqlFailed) (= unique.sqlstate "0A000")) unique))
+  (assert (and (isinstance unique SqlFailed) (= unique.sqlstate "0A000")) unique)
+  (<- partial (clickhouse-schema-statements
+                #((SqlTable :name "events" :columns #((SqlColumn :name "id" :type SqlColumnType.INTEGER)) :primary-key #("id")
+                            :indexes #((SqlIndex :name "events_id" :columns #("id") :where "id > 0"))))))
+  (assert (and (isinstance partial SqlFailed) (= partial.sqlstate "0A000")) partial))
 
 
 (defk clickhouse-without-engine []

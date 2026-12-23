@@ -4,6 +4,8 @@
 
 ### Added
 
+- **doeff-core-effects:** `SqlIndex` takes `where`, the condition of a partial index (default `None`: every row).
+  sqlite and PostgreSQL create the partial index; ClickHouse refuses it with `SqlFailed` (`0A000`).
 - **doeff-core-effects:** `run_apart_scheduled()` makes a handler that runs a program on another thread under a
   scheduler of its own. `run_apart` sends every effect back, so the tasks a program spawns run in the firing run; here
   the program's tasks and everything its own handlers answer stay on the other thread, and only an effect that gets
@@ -85,6 +87,10 @@
 
 ### Changed
 
+- **doeff-core-effects:** on PostgreSQL, `SqlEnsureTables` no longer sends `CREATE INDEX IF NOT EXISTS` for an index
+  the table already has. PostgreSQL takes the lock that stops the writes of the table before it looks for the index, so
+  every preparation of an existing table waited for, and held back, its writers. `SqlSchemaApplied.statements` lists
+  only the statements that were sent.
 - **doeff-events:** the sends of one `notice_events_handler` go to the broker beside each other, at most `sends_at_once`
   at a time (a new argument, 16 to 32, default 16). Before, every send of a body went through one exit, one at a time.
   Notices published by different tasks are no longer promised to arrive in the order they were published; what one

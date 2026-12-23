@@ -435,12 +435,14 @@
 (defk clickhouse-schema-statements [tables]
   {:pre [(: tables (get tuple #(SqlTable ...)))] :post [(: % (| (get tuple #(str ...)) SqlFailed))]
    :tags {:context "sql" :role "foundation"}}
-  "To render table declarations as ClickHouse DDL (MergeTree, ORDER BY = primary key, indexes are minmax data skipping). Unique indexes cannot be had, so
-   SqlFailed (0A000)."
+  "To render table declarations as ClickHouse DDL (MergeTree, ORDER BY = primary key, indexes are minmax data skipping). Unique indexes and partial
+   indexes cannot be had, so SqlFailed (0A000)."
   (var statements [])
   (for [table tables]
     (when (any (gfor index table.indexes index.unique))
       (return (SqlFailed :sqlstate NOT-SUPPORTED-SQLSTATE :reason (.format "ClickHouse cannot have unique indexes (table {})" table.name))))
+    (when (any (gfor index table.indexes (is-not index.where None)))
+      (return (SqlFailed :sqlstate NOT-SUPPORTED-SQLSTATE :reason (.format "ClickHouse cannot have partial indexes (table {})" table.name))))
     (var definitions [])
     (for [column table.columns]
       (.append definitions (.format "{} {}" (! (checked-identifier column.name))

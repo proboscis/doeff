@@ -18,7 +18,7 @@
 (import doeff [Program])
 (import doeff_core_effects._sql_effects [SqlQuery SqlInsertRows SqlBatch SqlTransaction SqlReadTransaction SqlEnsureTables SetSqlOutage SqlRows SqlFailed
                                         SqlUnreachable SqlSchemaApplied SqlColumnType SqlText SqlPlaceholder split-statement checked-params
-                                        param-value checked-identifier checked-identifiers checked-rows normalized-rows SqlTable SqlParam
+                                        param-value checked-identifier checked-identifiers index-statement checked-rows normalized-rows SqlTable SqlParam
                                         SqlValue])
 (import doeff_core_effects._sql_transaction [TransactionFlush run-in-transaction run-in-batched-transaction stray-batch])
 
@@ -100,8 +100,7 @@
       (.append definitions (.format "PRIMARY KEY ({})" (.join ", " (! (checked-identifiers table.primary-key))))))
     (.append statements (.format "CREATE TABLE IF NOT EXISTS {} ({})" table-name (.join ", " definitions)))
     (for [index table.indexes]
-      (.append statements (.format "CREATE {}INDEX IF NOT EXISTS {} ON {} ({})" (if index.unique "UNIQUE " "") (! (checked-identifier index.name))
-                                   table-name (.join ", " (! (checked-identifiers index.columns)))))))
+      (.append statements (! (index-statement table index)))))
   (tuple statements))
 
 
