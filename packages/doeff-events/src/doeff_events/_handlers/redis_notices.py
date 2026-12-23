@@ -20,7 +20,10 @@ How it talks to Redis:
   a message, and a connection that answers nothing — no notice, no answer to the ``PING`` — for the other half is
   lost: ``NextAnnouncement`` answers ``BrokerUnreachable`` and the source tells ``SourceStalled``. This is the
   second timed check of ADR-DOE-EVENTS-002 (R8): it reads no data, and it runs only while a ``NextAnnouncement``
-  waits.
+  waits. The silence is the peer's, not this process's: when the event loop itself stood still past the end of the
+  wait, the answer that came meanwhile and the timer are due in the same turn of the loop, so what has already come
+  is taken before the connection is counted lost (a turn host of agora stood still for 4.9 s, 2026-12-23, dropped a
+  connection whose server answered within 0.1 s, and lost the notice announced before it subscribed again).
 - When the server cannot be reached (connection refused, connection lost, a socket error) the answer is
   ``BrokerUnreachable`` with the library's words. The library's timed retries are not used, so the answer comes
   at once; waiting for the server's return is left to ``AwaitBrokerBack`` — which this handler does not answer:
@@ -841,11 +844,15 @@ async def _confirmed(pubsub: "PubSub", subscription: ChannelSubscription) -> Non
 async def _next_message(pubsub: "PubSub", silence_seconds: float) -> object:
     """The next message on the subscription's connection other than an answer to ``PING``. After half the silence
     without a message, ask ``PING``; after the other half without one either, the connection is lost (a server
-    that answers sends the ``PONG`` at once, so only a peer that stopped answering reaches the end)."""
+    that answers sends the ``PONG`` at once, so only a peer that stopped answering reaches the end). The end of a
+    half alone does not tell the peer's silence from this loop's own standstill (the module's notes), so what has
+    already come is taken first."""
     half = silence_seconds / 2
     asked = False
     while True:
         response: object = await pubsub.parse_response(block=False, timeout=half)
+        if response is None:
+            response = await pubsub.parse_response(block=False, timeout=0)
         if response is None:
             if asked:
                 raise _silent(silence_seconds, "a notice or the answer to PING")
@@ -975,15 +982,21 @@ async def _next_kept_entries(
 ) -> tuple[Announcement, ...]:
     """``XREAD BLOCK`` for the entries after ``positions`` (``count`` per stream at most — the module's notes on
     one read). Blocks half the silence; empty = nothing came (a quiet stream is not a lost connection). A server
-    that does not answer within the block and the silence is a lost connection."""
+    that does not answer within the block and the silence is a lost connection — unless its answer came while this
+    loop stood still: ``asyncio.wait`` leaves the read alone at the timeout, so a read whose answer has come ends in
+    the same turn of the loop and is taken (``asyncio.wait_for`` would cancel it)."""
     half = silence_seconds / 2
     streams = {_kept_key(channel): position for channel, position in positions.items()}
-    read = client.xread(streams, count=count, block=int(half * 1000))
+    read: asyncio.Future[object] = asyncio.ensure_future(client.xread(streams, count=count, block=int(half * 1000)))
     try:
-        answer: object = await asyncio.wait_for(read, timeout=half + silence_seconds)
-    except TimeoutError:
-        raise _silent(silence_seconds, "the answer of XREAD BLOCK") from None
-    return _entries(answer)
+        answered, _ = await asyncio.wait({read}, timeout=half + silence_seconds)
+    finally:
+        if not read.done():
+            read.cancel()
+            await asyncio.wait({read})
+    if not answered:
+        raise _silent(silence_seconds, "the answer of XREAD BLOCK")
+    return _entries(read.result())
 
 
 async def _read_ahead(client: "Redis", listening: _Listening, silence_seconds: float) -> None:

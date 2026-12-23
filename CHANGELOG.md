@@ -298,6 +298,11 @@
 
 ### Fixed
 
+- **doeff-events:** a Redis subscription no longer counts its own event loop's standstill as the server's silence.
+  When the loop stood still past the end of the silence, the server's answer and the timer were due in the same turn of
+  the loop and the timer won, so a healthy connection was dropped and every Pub/Sub notice until the next subscription
+  was lost. What has already come is now taken before the connection is counted lost, for the subscription's `PING` and
+  for `XREAD BLOCK` alike; a server that really answers nothing is still lost within `silence_seconds`.
 - **doeff-cluster:** the sim cluster's fence lets `ShieldEnter` and `ShieldExit` through (`SIM_PASSABLE`). It sent
   them back as `UnhandledEffect`, so `shielded` read that as "no scheduler" and ran its program unshielded: under
   `sim_cluster`, the cleanup a cancelled task waits for inside `shielded` (a lease given back, a subscription closed,
