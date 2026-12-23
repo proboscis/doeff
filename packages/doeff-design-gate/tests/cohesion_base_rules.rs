@@ -3,8 +3,9 @@
 //!     dir) with the fields an approval at the base lets it grow, and the watched file at the base as it is.
 //!   * An approval with a problem (a review not of the declared spelling, no why) lets no field grow, so its field is not in `approved`.
 //!   * A base without :design-evidence is `undeclared`, and the rest of the outcome is what it is without the flag.
-//!   * More types than `MAX_BASE_SHAPES` over the dirs of the changed paths (each dir under it alone), and a watched file larger than `MAX_WATCHED_BYTES`, are
-//!     `over-limit` with the reason, and nothing of the rules is written.
+//!   * The types and the watched file each have their own bound. Over `MAX_BASE_SHAPES` types in the dirs of the changed paths (each dir under it alone)
+//!     `declared.shapes` is `{"over-limit": why}` and the watched file is still written; a watched file larger than `MAX_WATCHED_BYTES` makes
+//!     `declared.watched` `{"over-limit": why}` and the types are still written; both over, both say so. At the bound, the part is written.
 //!   * Without the flag the outcome has no `base_rules`.
 
 use std::path::Path;
@@ -152,24 +153,54 @@ fn an_approval_with_a_problem_lets_no_field_grow_and_an_undeclared_base_says_so(
     assert_eq!(outcome, without);
 }
 
+/// A watched file of exactly `bytes` bytes.
+fn watched_of_size(bytes: usize) -> String {
+    let head = format!("{}# ", WATCHED);
+    format!("{}{}\n", head, "x".repeat(bytes - head.len() - 1))
+}
+
+/// Ledger keys for `kept` types in app/core and `other` types in app/other.
+fn many(kept: usize, other: usize) -> Vec<String> {
+    let core = (0..kept).map(|n| format!("app/core/kept.hy::T{n}"));
+    core.chain((0..other).map(|n| format!("app/other/other.hy::U{n}"))).collect()
+}
+
+const BOTH_DIRS: [&str; 2] = ["app/core/kept.hy", "app/other/other.hy"];
+
 #[test]
-fn more_types_over_the_changed_dirs_or_a_larger_watched_file_is_over_the_limit() {
-    // 1,400 types in each of two dirs: each dir alone is under the bound (2,600), the two together are over it.
-    let mut many: Vec<String> = (0..1_400).map(|n| format!("app/core/kept.hy::T{n}")).collect();
-    many.extend((0..1_400).map(|n| format!("app/other/other.hy::U{n}")));
-    let dir = repo(DECLARATION, &many, Some(WATCHED));
-    let alone = measure(dir.path(), true, &["app/core/kept.hy"]);
-    assert!(alone["base_rules"]["declared"].is_object(), "one dir is under the bound");
-    let outcome = measure(dir.path(), true, &["app/core/kept.hy", "app/other/other.hy"]);
-    let reason = outcome["base_rules"]["over-limit"].as_str().unwrap_or_else(|| panic!("{}", outcome["base_rules"]));
-    assert!(reason.contains("2800 types"), "{reason}");
-    assert!(outcome["base_rules"].get("declared").is_none());
-    // A watched file larger than 65,536 bytes.
-    let large = format!("{}# {}\n", WATCHED, "x".repeat(65_536));
-    let dir = repo(DECLARATION, &keys(&BASE_KEYS), Some(&large));
+fn more_types_than_the_bound_leave_the_watched_file_in_the_outcome() {
+    // 1,300 types in each of two dirs are exactly the bound (2,600); one more in either is over it, though each dir alone is under it.
+    let dir = repo(DECLARATION, &many(1_300, 1_300), Some(WATCHED));
+    let at = measure(dir.path(), true, &BOTH_DIRS);
+    assert_eq!(at["base_rules"]["declared"]["shapes"].as_array().map(Vec::len), Some(2_600), "at the bound the types are listed");
+    let dir = repo(DECLARATION, &many(1_301, 1_300), Some(WATCHED));
+    let outcome = measure(dir.path(), true, &BOTH_DIRS);
+    assert_eq!(outcome["base_rules"]["declared"]["shapes"], json!({"over-limit": "2601 types in the dirs of the changed paths (at most 2600)"}), "{}", outcome["base_rules"]);
+    assert_eq!(outcome["base_rules"]["declared"]["watched"], json!({"present": WATCHED}));
+}
+
+#[test]
+fn a_watched_file_larger_than_the_bound_leaves_the_types_in_the_outcome() {
+    let dir = repo(DECLARATION, &keys(&BASE_KEYS), Some(&watched_of_size(65_536)));
+    let at = measure(dir.path(), true, &["app/core/kept.hy"]);
+    assert!(at["base_rules"]["declared"]["watched"]["present"].is_string(), "at the bound the watched file is written");
+    let dir = repo(DECLARATION, &keys(&BASE_KEYS), Some(&watched_of_size(65_537)));
     let outcome = measure(dir.path(), true, &["app/core/kept.hy"]);
-    let reason = outcome["base_rules"]["over-limit"].as_str().unwrap_or_else(|| panic!("{}", outcome["base_rules"]));
-    assert!(reason.contains("the watched file is"), "{reason}");
+    assert_eq!(outcome["base_rules"]["declared"]["watched"], json!({"over-limit": "the watched file is 65537 bytes (at most 65536)"}), "{}", outcome["base_rules"]["declared"]["shapes"]);
+    assert_eq!(outcome["base_rules"]["declared"]["shapes"].as_array().map(Vec::len), Some(2));
+}
+
+#[test]
+fn both_over_their_bounds_say_so_each_on_its_own_part() {
+    let dir = repo(DECLARATION, &many(1_301, 1_300), Some(&watched_of_size(65_537)));
+    let outcome = measure(dir.path(), true, &BOTH_DIRS);
+    assert_eq!(
+        outcome["base_rules"],
+        json!({"declared": {
+            "shapes": {"over-limit": "2601 types in the dirs of the changed paths (at most 2600)"},
+            "watched": {"over-limit": "the watched file is 65537 bytes (at most 65536)"}
+        }})
+    );
 }
 
 #[test]
