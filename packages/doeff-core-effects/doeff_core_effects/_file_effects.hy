@@ -138,12 +138,16 @@
   (setv #^ bool follow-symlinks True))
 
 
-(defclass [(dataclass :frozen True)] ReadText [(get EffectBase (| str FileFailed))]
+;; The answer of reading the text of one file: ReadText answers one, ReadTexts answers one per path.
+(setv TextAnswer (| str FileFailed))
+
+
+(defclass [(dataclass :frozen True)] ReadText [(get EffectBase TextAnswer)]
   "Read text (header note)."
   (#^ str path))
 
 
-(defclass [(dataclass :frozen True)] ReadTexts [(get EffectBase (get tuple #((| str FileFailed) ...)))]
+(defclass [(dataclass :frozen True)] ReadTexts [(get EffectBase (get tuple #(TextAnswer ...)))]
   "Read the text of many files, each answered on its own (header note)."
   (#^ (get tuple #(str ...)) paths))
 
