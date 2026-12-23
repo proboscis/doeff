@@ -9,18 +9,20 @@
 ;;;     only-escaping-effects-cross take the handler to check, and fail with run-apart (test-run-apart-fails-the-three-checks keeps that difference).
 (require doeff-hy.macros [deftest defk <- val var])
 (require doeff-hy.handle [defhandler])
+(import os)
 (import threading)
 (import time)
 (import pytest)
 (import dataclasses [dataclass])
-(import doeff [with_handlers EffectBase Program])
+(import doeff [run with_handlers EffectBase Program])
 (import collections.abc [Callable])
 (import datetime [datetime timezone])
-(import doeff_core_effects [CompletePromise CreatePromise Get Promise Put RunOutside Spawn Task Wait Cancel TaskCancelledError run-apart-scheduled shielded state])
-(import doeff_core_effects [Try])
+(import doeff_core_effects [CompletePromise CreatePromise Get Promise Put RunOutside Spawn Task TaskPriority Wait Cancel TaskCancelledError run-apart-scheduled shielded state])
+(import doeff_core_effects [Try maybe result scheduled])
 (import doeff_core_effects [await-handler])
 (import doeff_time [Delay GetTime SimClock async-time-handler sim-time-handler])
 (import doeff_core_effects [ApartClosed run-apart])
+(import doeff_core_effects._scheduler [_QUIET-REPORT-PRIORITY])
 
 ;; The waits in this file are about real time on another thread (what they cover is in this file's row of tests/realtime_tests.toml) - the test-sleep rule
 ;; (DOEFF211 of doeff-linter) is not applied to sleeps inside a file that declares itself realtime.
@@ -431,11 +433,11 @@
   None)
 
 
-(defk under-virtual-clock [apart times]
-  {:pre [(: apart Callable) (: times (get list float))] :post [(: % None)]}
-  "To run computes-then-waits apart beside far-timer."
+(defk under-virtual-clock [apart program]
+  {:pre [(: apart Callable) (: program Program)] :post [(: % None)]}
+  "To run program apart beside far-timer."
   (<- timer Task (Spawn (far-timer)))
-  (<- (apart (computes-then-waits times)))
+  (<- (apart program))
   (<- (Cancel timer))
   None)
 
@@ -443,20 +445,72 @@
 (deftest test-the-virtual-clock-waits-for-the-program
   (val times [])
   (<- (with_handlers [(sim-time-handler :clock (SimClock SIM-START))]
-        (under-virtual-clock (run-apart-scheduled :holds-virtual-clock True) times)))
+        (under-virtual-clock (run-apart-scheduled :holds-virtual-clock True) (computes-then-waits times))))
   (assert (= times [1.0 2.0 3.0]) times)
   ;; Counterexample: a bridge that does not hold the clock lets it run on while the program computes.
   (val loose [])
-  (<- (with_handlers [(sim-time-handler :clock (SimClock SIM-START))] (under-virtual-clock (run-apart-scheduled) loose)))
+  (<- (with_handlers [(sim-time-handler :clock (SimClock SIM-START))] (under-virtual-clock (run-apart-scheduled) (computes-then-waits loose))))
   (assert (!= loose [1.0 2.0 3.0]) loose))
+
+
+(defk idle-work []
+  {:pre [] :post [(: % None)]}
+  "Work of an IDLE task of the program: a short real-time computation."
+  (time.sleep 0.05)
+  None)
+
+
+(defk waits-around-idle-work [times spawned-first]
+  {:pre [(: times (get list float)) (: spawned-first bool)] :post [(: % None)]}
+  "To finish an IDLE task in each round of a virtual wait - spawned before the wait or after its answer - and note the virtual second after each round."
+  (for [_ (range 3)]
+    (if spawned-first
+        (do (<- ahead Task (Spawn (idle-work) :priority TaskPriority.IDLE))
+            (<- (Delay 1.0))
+            (<- (Wait ahead)))
+        (do (<- (Delay 1.0))
+            (<- behind Task (Spawn (idle-work) :priority TaskPriority.IDLE))
+            (<- (Wait behind))))
+    (<- now datetime (GetTime))
+    (.append times (.total-seconds (- now SIM-START))))
+  None)
+
+
+;; The quiet report must come after every task of the program that can take a step, an IDLE one included, in either order of queueing and under
+;; both schedulers (the program's scheduler reads DOEFF_SCHEDULER when the thread starts).
+(deftest test-the-virtual-clock-waits-for-the-idle-tasks-of-the-program
+  (val before (.get os.environ "DOEFF_SCHEDULER"))
+  (try
+    (for [implementation ["python" "rust"]]
+      (.__setitem__ os.environ "DOEFF_SCHEDULER" implementation)
+      (for [spawned-first [True False]]
+        (val times [])
+        (run (scheduled (with_handlers [(sim-time-handler :clock (SimClock SIM-START))]
+                          (under-virtual-clock (run-apart-scheduled :holds-virtual-clock True) (waits-around-idle-work times spawned-first)))
+                        :implementation implementation))
+        (assert (= times [1.0 2.0 3.0]) #(implementation spawned-first times))))
+    (finally
+      (if (is before None)
+          (.pop os.environ "DOEFF_SCHEDULER" None)
+          (.__setitem__ os.environ "DOEFF_SCHEDULER" before)))))
+
+
+(deftest test-a-priority-at-or-below-the-quiet-report-is-refused
+  (val floor (- 1 (** 2 63)))
+  (for [priority [floor (- floor 10)]]
+    (with [(pytest.raises ValueError)] (Spawn (idle-work) :priority priority))
+    (with [(pytest.raises ValueError)] (Wait None :priority priority)))
+  ;; One step above the reserved value stays a user's priority, and only the reserved type itself passes at the reserved value.
+  (val above (Spawn (idle-work) :priority (+ floor 1)))
+  (assert (= above.priority (+ floor 1)))
+  (val own (Spawn (idle-work) :priority _QUIET-REPORT-PRIORITY))
+  (assert (= own.priority floor)))
 
 
 ;; The answer of a crossing effect comes back to the program as a value: the <- that emitted it opens it by the declaration (ADR-DOE-CORE-EFFECTS-003 R4), not
 ;; the task that answers it at the firing place. Counterexample: the bridge opened the answer at the firing place, so an absence there became an Absent with no
 ;; receiver (UnhandledEffect) instead of the program's own maybe giving Nothing.
 (require doeff-hy.macros [defeffect])
-(import doeff [run])
-(import doeff_core_effects [maybe result scheduled])
 
 (defclass [(dataclass :frozen True)] Row []
   "A row that could be read (the success answer)."

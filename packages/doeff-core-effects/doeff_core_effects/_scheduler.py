@@ -405,7 +405,8 @@ class TaskPriority(IntEnum):
     """The named task priorities a ``Spawn`` / ``Wait`` / ``Race`` takes (higher runs first).
 
     The scheduler orders ready work by the integer value, so a priority between the named
-    ones (any ``int``) is accepted where the field says ``TaskPriority | int``.
+    ones (any ``int`` above the reserved ``_QUIET_REPORT_PRIORITY``) is accepted where the
+    field says ``TaskPriority | int``.
     """
 
     IDLE = 0
@@ -414,6 +415,26 @@ class TaskPriority(IntEnum):
 
 
 PRIORITY_EXTERNAL_WAIT = 5   # above IDLE (blocks clock driver), below NORMAL (yields to real work)
+
+
+class _QuietReportPriority(int):
+    """The type of the one reserved priority (``_QUIET_REPORT_PRIORITY``)."""
+
+
+# The quiet report of run-apart-scheduled says "no task of this scheduler can take a step", so it has to run after every
+# task a program can spawn. It takes a priority that Spawn and Wait refuse to everyone else. -(2**63 - 1), not the i64
+# minimum: both schedulers negate a priority to order the ready heap.
+_QUIET_REPORT_PRIORITY = _QuietReportPriority(-(2**63 - 1))
+
+
+def _refuse_reserved_priority(effect: str, priority: object) -> None:
+    """Refuse a priority at or below the quiet report's, unless it is the quiet report's own."""
+    if not isinstance(priority, int) or isinstance(priority, _QuietReportPriority) or priority > _QUIET_REPORT_PRIORITY:
+        return
+    raise ValueError(
+        f"{effect} priority must be above {int(_QUIET_REPORT_PRIORITY)} "
+        f"(reserved for the quiet report of run-apart-scheduled), got {priority!r}"
+    )
 
 
 class Spawn(EffectBase["Task[_T]"], Generic[_T, _E]):
@@ -456,6 +477,7 @@ class Spawn(EffectBase["Task[_T]"], Generic[_T, _E]):
         site: str | None = None,
     ) -> None:
         super().__init__()
+        _refuse_reserved_priority("Spawn", priority)
         self.program = program
         self.priority = priority
         self.daemon = daemon
@@ -544,6 +566,7 @@ class Wait(EffectBase[_T], Generic[_T]):
         self, task: "Task[_T] | Future[_T]", priority: TaskPriority | int | None = None
     ) -> None:
         super().__init__()
+        _refuse_reserved_priority("Wait", priority)
         self.task = task
         self.priority = priority
 

@@ -68,7 +68,7 @@
 (import doeff [EffectBase Pass])
 (import doeff_core_effects._scheduler [AcquireSemaphore Cancel CompletePromise CreateExternalPromise CreatePromise CreateSemaphore Discard
                                        ExternalPromise FailPromise Gather Promise Race ReleaseSemaphore Semaphore ShieldEnter ShieldExit Spawn
-                                       Task TaskCancelledError TaskCompleted TaskPriority Wait _SchedulerIntrospection
+                                       Task TaskCancelledError TaskCompleted TaskPriority Wait _QUIET-REPORT-PRIORITY _SchedulerIntrospection
                                        scheduled shielded])
 (import doeff_core_effects._handlers [try-handler])
 
@@ -488,8 +488,9 @@
 
 (defk quiet-reported [lane]
   {:pre [(: lane OutletLane)] :post [(: % None)] :tags {:context "scheduler" :role "foundation"}}
-  "To tell the firing task each time the program has nothing left to do but wait for answers. It runs as a daemon of the lowest priority: it is reached only when no other task of the program can
-   take a step, and a wait for a thread at work keeps it out (the shield of the scheduler's external waits)."
+  "To tell the firing task each time the program has nothing left to do but wait for answers. It runs as a daemon at the priority reserved below every priority of the program
+   (_QUIET-REPORT-PRIORITY): it is reached only when no other task of the program can take a step, an IDLE one included, and a wait for a thread at work keeps it out (the shield of the
+   scheduler's external waits)."
   (while True
     (<- stirred (CreateExternalPromise :source-alive lane.open?))
     (.send lane (OutletQuiet :seen (.hang-stirred lane stirred)))
@@ -505,7 +506,7 @@
   (<- (CompletePromise ready None))
   (.accept-stop lane stop ready)
   (when lane.holds-clock
-    (<- (Spawn (quiet-reported lane) :priority TaskPriority.IDLE :daemon True)))
+    (<- (Spawn (quiet-reported lane) :priority _QUIET-REPORT-PRIORITY :daemon True)))
   (<- root (Spawn (with-handlers [(outlet-handler lane) try-handler] program)))
   (<- first (Race root stop.future :priority TaskPriority.IDLE))
   (when (is-not first STOPPED)
