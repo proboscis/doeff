@@ -29,7 +29,7 @@ from doeff_events import (
     notice_events_handler,
     subscribed_event_handler,
 )
-from doeff_events._handlers.notice_events import NOTICE_EVENTS_EFFECTS, _checked_plan, _run
+from doeff_events._handlers.notice_events import NOTICE_EVENTS_EFFECTS, SENDS_AT_ONCE, _checked_plan, _run
 
 from doeff import EffectBase, EffectGenerator, do, run, with_handlers
 
@@ -111,7 +111,7 @@ def _waits() -> EffectGenerator[Rang]:
 @do
 def _wrapped() -> EffectGenerator[Rang]:
     """The wrapper running the body ``_waits`` — the target for reading what it performs around the body."""
-    answer: Rang = yield _run(_checked_plan("rooms-source", ROUTES), _waits())
+    answer: Rang = yield _run(_checked_plan("rooms-source", ROUTES), SENDS_AT_ONCE, _waits())
     return answer
 
 
@@ -125,7 +125,7 @@ def _publishes() -> EffectGenerator[object]:
 @do
 def _wrapped_sender() -> EffectGenerator[object]:
     """The wrapper that only sends, running the body ``_publishes`` — the target for reading what it performs."""
-    answer: object = yield _run(_checked_plan("rooms-sender", SENDER_ROUTES), _publishes())
+    answer: object = yield _run(_checked_plan("rooms-sender", SENDER_ROUTES), SENDS_AT_ONCE, _publishes())
     return answer
 
 
@@ -158,7 +158,7 @@ def test_the_declared_effects_are_what_the_wrapper_performs_around_the_body() ->
     body = _answered(AnalyzeProgram(_waits)).residual_with(FOLD).effect_types
     # ``Announce`` is performed around the body (the start gaps) and inside the clause that sends a routed
     # ``Publish`` (``_sent``), which the reading of the run around the body does not enter — it is declared.
-    # ``SubscribeChannels`` is yielded as ``plan.subscribing()`` (a method that builds the effect), which the
+    # ``SubscribeChannels`` is yielded as ``plan.reads.subscribing(...)`` (a method that builds the effect), which the
     # reading does not follow — the wrapper does perform it before the body, so it is declared too.
     assert declared.effect_types == (around - body) | {Announce, SubscribeChannels}
 

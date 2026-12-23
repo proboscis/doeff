@@ -47,6 +47,7 @@ from doeff_events import (
     NoticeSent,
     Publish,
     PublishGap,
+    TakeHandover,
     cut_broker,
     memory_notice_handler,
     notice_events_handler,
@@ -486,28 +487,32 @@ def test_a_drop_route_goes_out_beside_a_gap() -> None:
 
 
 def test_nothing_is_kept_of_a_channel_whose_gap_was_told() -> None:
-    from doeff_events._handlers._notice_sends import NoticeSends
-    from doeff_events._handlers._send_gate import SendGate
-    from doeff_events._handlers.notice_events import _checked_plan, _sent
-
+    # What a told gap leaves behind would show: a later send would tell it again or wait for an exit, and the body's
+    # end would leave no word of a clean end (one is left only by a body that holds no mark).
     line = Line()
     line._mut_away = frozenset({"0"})
-    plan = _checked_plan("sender", _routes())
-    sends = NoticeSends(plan.source, SendGate(plan.sends_at_once))
-    told = plan.routes[0]
+    routes = _routes(MarkGap(start_channels=("one",), hand_over=True))
 
     @do
     def body() -> "EffectGenerator[object]":
-        yield _sent(sends, told, Told(0))
-        held = tuple(sends.gaps._mut_channels)
-        tasks: tuple[Task[object], ...] = ()
-        for n in range(1, SENDS):
-            tasks = (*tasks, (yield Spawn(_sent(sends, told, Told(n, f"channel-{n % 3}" if n % 2 else "one")))))
-        yield Gather(*tasks)
-        return (held, tuple(sends.gaps._mut_channels))
+        missed = yield Publish(Told(0))
+        yield _together(tuple(Told(n, f"channel-{n % 3}" if n % 2 else "one") for n in range(1, SENDS)))
+        gaps = tuple(channel for what, channel, name in line._mut_log if (what, name) == ("end", "gap"))
+        line._mut_log = ()
+        after = yield _afterwards(line)
+        again = tuple(channel for _, channel, name in line._mut_log if name == "gap")
+        return (isinstance(missed, NoticeGapMarked), gaps, after, again)
 
-    layers = memory_notice_handler(MemoryBroker())(_return_told(line)(_takes_time(line)(body())))
-    assert run_on_virtual_clock(layers) == (("one",), ())
+    @do
+    def ended() -> "EffectGenerator[object]":
+        seen = yield notice_events_handler("sender", routes)(body())
+        return (seen, (yield TakeHandover("one", "sender")))
+
+    under = memory_notice_handler(MemoryBroker())(_return_told(line)(_takes_time(line)(ended())))
+    seen, left = run_on_virtual_clock(subscribed_event_handler(EventBus(), "sender")(under))
+    # The start gap (no word was there to take), then the gap of the miss.
+    assert seen == (True, ("one", "one"), (0.9, 16), ()), seen
+    assert left is True
 
 
 def test_telling_a_gap_does_not_stop_the_wait_for_the_word_of_the_previous_process() -> None:

@@ -93,7 +93,7 @@ What the wrapper does:
   do not begin before their spawner holds their handle (``_claimed_tasks``) — a wait for the return ends
   by nothing but a cancel.
 
-The channels a wrapper reads are fixed when it is built (``_Plan.channels`` is the one place that holds them).
+The channels a wrapper reads are fixed when it is built (``_Plan.reads`` is the one place that holds them).
 """
 
 import logging
@@ -357,28 +357,44 @@ class _StartChannel:
 
 
 @dataclass(frozen=True)
+class _ReadChannels:
+    """The channels one wrapper reads (first-seen order, no repeats): fixed when it is built."""
+
+    names: tuple[str, ...]
+    # Those of them that are kept channels (read from their log).
+    kept: tuple[str, ...]
+
+    def subscribing(self, reader: str) -> SubscribeChannels:
+        """The subscription of these channels (the kept ones are read as the reader named ``reader``)."""
+        return SubscribeChannels(self.names, kept=self.kept, reader=reader if self.kept else None)
+
+    def answered(self) -> tuple[type[object], ...]:
+        """The waits of the body that a wrapper reading these channels answers. One that reads nothing has no source
+        whose failure could end the body's wait: the waits go outward as they are, without it (``()``)."""
+        return (WaitForEventEffect, WaitForEventsEffect) if self.names else ()
+
+
+@dataclass(frozen=True)
 class _Plan:
-    """A checked set of arguments of one wrapper: the source's name, the routes, the channels it reads
-    (first-seen order, no repeats), those of them that are kept channels (read from their log as the reader named
-    ``source``), and the effect classes its handler around the body answers (the Publish class of each routed type,
-    and the waits when it reads channels — ``()`` = it answers nothing). The patience is not part of it: the source asks
-    it when the broker goes away (``_asked_patience``)."""
+    """What one wrapper carries for whom, checked: who it speaks as to the broker (``source``, and ``holder`` for the
+    words of clean ends), the routes of its events and the channels they are read from. The patience is not part of it:
+    the source asks it when the broker goes away (``_asked_patience``). Neither is how many notices leave at once: that
+    is the gate's (``_run``)."""
 
     source: str
-    routes: tuple[NoticeRoute[object], ...]
-    channels: tuple[str, ...]
-    kept: tuple[str, ...]
-    answered: tuple[type[object], ...]
     # The name the words of clean ends are kept under besides the source (``notice_events_handler``'s
     # ``hand_over_holder`` — "" = the source's alone).
-    holder: str = ""
-    # How many notices this wrapper has on their way to the broker at most (``notice_events_handler``'s
-    # ``sends_at_once``).
-    sends_at_once: int = SENDS_AT_ONCE
+    holder: str
+    routes: tuple[NoticeRoute[object], ...]
+    reads: _ReadChannels
 
-    def subscribing(self) -> SubscribeChannels:
-        """The subscription of this wrapper's reads (its kept channels read as the reader ``source``)."""
-        return SubscribeChannels(self.channels, kept=self.kept, reader=self.source if self.kept else None)
+    def answered(self) -> tuple[type[object], ...]:
+        """The effect classes the handler around the body answers (``()`` = none). ``PublishGap`` has one class for
+        every event type: a wrapper with routes answers it, passing on the types it does not route."""
+        if not self.routes:
+            return self.reads.answered()
+        published = tuple(publish_effect_type(route.event_type) for route in self.routes)
+        return (*published, PublishGapEffect, *self.reads.answered())
 
     def start_channels(self) -> tuple[_StartChannel, ...]:
         """The start channels of the ``MarkGap`` routes (first-seen order, no repeats — routes that share a channel
@@ -409,7 +425,7 @@ class _Plan:
     def decoded(self, notice: Announcement) -> object:
         """The event of a received notice, by the route that reads its channel under its wire name; a gap notice
         on a channel this source reads is ``SourceMissed``."""
-        if notice.is_gap and notice.channel in self.channels:
+        if notice.is_gap and notice.channel in self.reads.names:
             return SourceMissed(source=self.source, channel=notice.channel)
         route = next(
             (known for known in self.routes if known.wire_name == notice.name and notice.channel in known.reads),
@@ -422,17 +438,8 @@ class _Plan:
         return route.decode(notice.body)
 
 
-def _checked_plan(
-    source: str,
-    routes: tuple[NoticeRoute[object], ...],
-    hand_over_holder: str = "",
-    sends_at_once: int = SENDS_AT_ONCE,
-) -> _Plan:
-    """Check the factory's arguments once, when the handler is built, and name what is wrong."""
-    if not isinstance(source, str) or not source:
-        raise ValueError("notice_events_handler: source must be a non-empty string")
-    if not isinstance(hand_over_holder, str):
-        raise TypeError(f"notice_events_handler({source!r}): hand_over_holder must be a string, got {hand_over_holder!r}")
+def _checked_limit(source: str, sends_at_once: int) -> int:
+    """``sends_at_once`` if a factory may be told it, else an error that names what is wrong."""
     if type(sends_at_once) is not int:
         raise TypeError(f"notice_events_handler({source!r}): sends_at_once must be an int, got {sends_at_once!r}")
     if not SENDS_AT_ONCE <= sends_at_once <= _SENDS_AT_ONCE_MOST:
@@ -440,6 +447,15 @@ def _checked_plan(
             f"notice_events_handler({source!r}): sends_at_once must be {SENDS_AT_ONCE} to {_SENDS_AT_ONCE_MOST}, "
             f"got {sends_at_once!r}"
         )
+    return sends_at_once
+
+
+def _checked_plan(source: str, routes: tuple[NoticeRoute[object], ...], hand_over_holder: str = "") -> _Plan:
+    """Check the factory's arguments once, when the handler is built, and name what is wrong."""
+    if not isinstance(source, str) or not source:
+        raise ValueError("notice_events_handler: source must be a non-empty string")
+    if not isinstance(hand_over_holder, str):
+        raise TypeError(f"notice_events_handler({source!r}): hand_over_holder must be a string, got {hand_over_holder!r}")
     for route in routes:
         if not isinstance(route, NoticeRoute):
             raise TypeError(f"notice_events_handler: routes must be NoticeRoute values, got {route!r}")
@@ -462,22 +478,7 @@ def _checked_plan(
             f"notice_events_handler({source!r}): the channels {sorted(plain & frozenset(kept))!r} are read both as kept "
             "channels and as Pub/Sub channels — every route of a channel names the same kept"
         )
-    # A wrapper that reads nothing has no source whose failure could end the body's wait: the waits go outward as
-    # they are, without it.
-    waits = (WaitForEventEffect, WaitForEventsEffect) if channels else ()
-    # ``PublishGap`` has one class for every event type: a wrapper with routes answers it and passes on the types it
-    # does not route.
-    gap = (PublishGapEffect,) if routes else ()
-    answered = (*(publish_effect_type(route.event_type) for route in routes), *gap, *waits)
-    return _Plan(
-        source=source,
-        holder=hand_over_holder,
-        sends_at_once=sends_at_once,
-        routes=routes,
-        channels=channels,
-        kept=kept,
-        answered=answered,
-    )
+    return _Plan(source=source, holder=hand_over_holder, routes=routes, reads=_ReadChannels(channels, kept))
 
 
 @do
@@ -552,7 +553,7 @@ def _subscribed_after_outage(plan: _Plan, first: BrokerUnreachable) -> "EffectGe
             raise NoticeSourceUnreachable(
                 f"source {plan.source!r}: the notice broker did not come back within {patience} s: {answer.detail}"
             )
-        answer = yield plan.subscribing()
+        answer = yield plan.reads.subscribing(plan.source)
     return answer
 
 
@@ -563,7 +564,7 @@ def _first_subscription(plan: _Plan) -> "EffectGenerator[ChannelSubscription]":
     subscription (``SourceStalled`` promises it — a program that keeps the stalled sources until their return
     would otherwise hold this one as stalled until the process ends). Answers once the
     broker confirmed the subscription."""
-    answer = yield plan.subscribing()
+    answer = yield plan.reads.subscribing(plan.source)
     if isinstance(answer, BrokerUnreachable):
         answer = yield _subscribed_after_outage(plan, answer)
         yield Publish(SourceResumed(source=plan.source))
@@ -707,10 +708,10 @@ def _own_failure(plan: _Plan, came: object) -> SourceFailed | None:
 def _body_handler(plan: _Plan, sends: NoticeSends) -> "ProgramHandler":
     """The handler around the body: sends routed ``Publish`` (marking what the broker cannot take) and passes
     ``WaitForEvent`` / ``WaitForEvents`` outward with ``SourceFailed`` added, so that a failure of this wrapper's
-    source ends the body's wait with its error. Its effect annotation is ``plan.answered`` (read per closure by the
+    source ends the body's wait with its error. Its effect annotation is ``plan.answered()`` (read per closure by the
     VM), so it is not called for an unrouted ``Publish``, nor for a wait when the wrapper reads nothing; the clauses
     below still pass such an effect on if it comes."""
-    answered = Union[plan.answered]  # noqa: UP007 — the VM's filter needs a union of the runtime classes
+    answered = Union[plan.answered()]  # noqa: UP007 — the VM's filter needs a union of the runtime classes
 
     @do
     def handler(effect: answered, k: K) -> "EffectGenerator[object]":  # pyright: ignore[reportInvalidTypeForm] — a union of the per-type Publish classes chosen when the wrapper is built (doeff_vm._effect_types reads it per closure)
@@ -934,17 +935,18 @@ def _run_body(program: "Program[_T]") -> "EffectGenerator[_BodyDone[_T]]":
 
 
 @do
-def _run(plan: _Plan, body: "Program[_T]") -> "EffectGenerator[_T]":
+def _run(plan: _Plan, sends_at_once: int, body: "Program[_T]") -> "EffectGenerator[_T]":
     """Begin the subscription, tell the start once it is confirmed, tell the start gaps, run the source task beside
     the body raced with ``Race`` (so any source failure, unexpected return, or external cancel stops the body at once
     even when the body is busy or holds its own subscriber queue, and a cancel from outside still stops both), and
     when either ends stop the other and the task waiting for the return, then close the subscription the source held
     (a process that wraps body after body holds one subscription at a time, not one per body). A wrapper that only
-    sends has no source: nothing to subscribe, no body task to spawn, nothing to tell but its start gaps."""
-    sends = NoticeSends(plan.source, SendGate(plan.sends_at_once))
+    sends has no source: nothing to subscribe, no body task to spawn, nothing to tell but its start gaps.
+    ``sends_at_once`` = how many notices this body has on their way to the broker at most."""
+    sends = NoticeSends(plan.source, SendGate(sends_at_once))
     handover = _Handover()
     first: ChannelSubscription | None = None
-    if plan.channels:
+    if plan.reads.names:
         first = yield _first_subscription(plan)
     reading = _Reading(first)
     source: tuple[Task[object], ...] = ()
@@ -961,7 +963,7 @@ def _run(plan: _Plan, body: "Program[_T]") -> "EffectGenerator[_T]":
         started_ms: int = yield _body_started(plan)
         yield _started_gaps_told(plan, started_ms, sends, handover)
         # A wrapper with no route answers nothing around the body (the source alone is enough).
-        wrapped = _body_handler(plan, sends)(body) if plan.answered else body
+        wrapped = _body_handler(plan, sends)(body) if plan.answered() else body
         if source:
             held_body = yield spawn_held(_run_body(wrapped))
             body_task = held_body.task
@@ -1119,7 +1121,7 @@ def notice_events_handler(
     The arguments are checked here; the subscription begins at the head of the wrapped body, before the body's
     first effect.
     """
-    return _BodyWrapper(_run, _checked_plan(source, routes, hand_over_holder, sends_at_once))
+    return _BodyWrapper(_run, _checked_plan(source, routes, hand_over_holder), _checked_limit(source, sends_at_once))
 
 
 def broker_patience_handler(patience: BrokerPatience) -> "ProgramHandler":
