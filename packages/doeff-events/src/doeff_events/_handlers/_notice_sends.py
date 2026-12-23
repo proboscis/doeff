@@ -86,6 +86,10 @@ class MarkedGaps:
             self._mut_channels = {**self._mut_channels, channel: gap}
         gap.mark(kept)
 
+    def is_any(self) -> bool:
+        """Whether a channel has a gap that is not told yet or is being told."""
+        return bool(self._mut_channels)
+
     def gap_of(self, channel: str) -> _ChannelGap | None:
         """What is kept of ``channel`` (``None`` = nothing: it has no gap)."""
         return self._mut_channels.get(channel)
@@ -135,7 +139,7 @@ def sent_or_marked(
     a kept channel."""
     answer: PublishAnswer | None = None
     while answer is None:
-        refused = (yield _way_cleared(sends, channel)) if sends.gaps._mut_channels else None
+        refused = (yield _way_cleared(sends, channel)) if sends.gaps.is_any() else None
         if refused is None:
             answer = yield through(sends.places, _sent_unless_marked(sends, channel, kept, announcing))
         else:

@@ -29,7 +29,12 @@ from doeff_events import (
     notice_events_handler,
     subscribed_event_handler,
 )
-from doeff_events._handlers.notice_events import NOTICE_EVENTS_EFFECTS, SENDS_AT_ONCE, _checked_plan, _run
+from doeff_events._handlers.notice_events import (
+    NOTICE_EVENTS_EFFECTS,
+    SENDS_AT_ONCE,
+    _checked_plan,
+    _run,
+)
 
 from doeff import EffectBase, EffectGenerator, do, run, with_handlers
 
