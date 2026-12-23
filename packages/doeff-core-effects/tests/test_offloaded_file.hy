@@ -1,14 +1,14 @@
 ;;; Tests for offloaded-file-handler (os_file.hy) -- that the handler which waits in a thread for the synchronous file effects touched by tick (WriteText, ReadText, StatPath,
 ;;; ListDirectory, MakeDirectory, RenamePath, ReadDiskFree) returns the same answers as os-file-handler, and that other tasks of the same scheduler keep running
 ;;; while a write waits in a thread. Uses real files (under tmp). Same structure as test_offloaded_tree.hy.
-(require doeff-hy.macros [defk deftest <- val])
+(require doeff-hy.macros [defk deftest defhandler <- val])
+(import os)
 (import threading)
 (import pathlib [Path])
 (import doeff [Program with_handlers])
 (import doeff_core_effects._offloaded_call [ThreadPerCall run-detached])
 (import doeff_core_effects [WriteText ReadText ReadTexts StatPath ListDirectory MakeDirectory RenamePath ReadDiskFree FileFailed PathKind ReadBytes WriteBytes AppendText CopyFile CopyTree WalkTree LinkFile MakeSymlink ReadDiskUsage])
 (import doeff_core_effects [os-file-handler offloaded-file-handler])
-(import doeff_core_effects._os_file [FILE-THREADS])
 (import doeff_core_effects [scheduled CreateExternalPromise Spawn Wait Task])
 
 (val SCENARIO-LIMIT 5.0)
@@ -138,18 +138,46 @@
   texts)
 
 
-(deftest test-read-texts-makes-one-thread-call-however-many-paths [tmp-path monkeypatch]
-  ;; The calls handed to the threads are counted at FILE-THREADS.submit: one for 1, 3 and 84 paths (a ReadText per path would hand over as many calls as paths).
+(defhandler counted-waits [#^ list waits]
+  "Note each outside wait (CreateExternalPromise) that the handlers inside it ask of the scheduler, and pass it on unchanged."
+  ;; Why it stays an argument: waits = the list one run appends to (made each time the program runs, not a setting read with Ask).
+  (CreateExternalPromise []
+    (.append waits "asked")
+    (<- promise (CreateExternalPromise))
+    (resume promise)))
+
+
+(deftest test-read-texts-makes-one-thread-call-however-many-paths [tmp-path]
+  ;; Each call handed to a thread is waited for with one CreateExternalPromise asked of the scheduler: one for 1, 3 and 84 paths (a ReadText per path would ask for as many as paths).
   (val paths (tuple (gfor i (range 84) (str (/ tmp-path (str i))))))
   (for [#(i path) (enumerate paths)]
     (.write-text (Path path) (str i)))
-  (val calls [])
-  (val original FILE-THREADS.submit)
-  (.setattr monkeypatch FILE-THREADS "submit" (fn [call #* args] (.append calls call) (original call #* args)))
   (val counts [])
   (for [size [1 3 84]]
-    (.clear calls)
-    (<- texts tuple (in-thread (texts-read (cut paths size)) [os-file-handler offloaded-file-handler]))
+    (val waits [])
+    (<- texts tuple (in-thread (texts-read (cut paths size)) [(counted-waits waits) os-file-handler offloaded-file-handler]))
     (assert (= texts (tuple (gfor i (range size) (str i)))) texts)
-    (.append counts (len calls)))
+    (.append counts (len waits)))
   (assert (= counts [1 1 1]) counts))
+
+
+(defk texts-read-while-another-writes [pipe paths]
+  {:pre [(: pipe str) (: paths tuple)] :post [(: % tuple)] :tags {:context "file-test" :role "program"}}
+  "To start, in another task, a read of many files that stays stopped at a named pipe until something is written to it, wait for the outside signal, then write to the pipe and return the read's
+   answer (if the read waits on the scheduler's thread, this task cannot come back and cannot write)."
+  (<- reading Task (Spawn (ReadTexts paths)))
+  (<- promise (CreateExternalPromise))
+  (.start (threading.Timer 0.2 (fn [] (.complete promise None))))
+  (<- (Wait promise.future))
+  (.write-text (Path pipe) "piped")
+  (<- texts tuple (Wait reading))
+  texts)
+
+
+(deftest test-another-task-runs-while-many-texts-are-read [tmp-path]
+  (val pipe (str (/ tmp-path "pipe")))
+  (val plain (str (/ tmp-path "plain")))
+  (os.mkfifo pipe)
+  (.write-text (Path plain) "plain")
+  (<- texts tuple (in-thread (texts-read-while-another-writes pipe #(plain pipe plain)) [os-file-handler offloaded-file-handler]))
+  (assert (= texts #("plain" "piped" "plain")) texts))
