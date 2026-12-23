@@ -723,6 +723,49 @@ def test_gap_law_holds_on_redis(law, redis_url: str) -> None:
     _run_on_wall_clock(law(gap_harness_over(_redis_party_under(redis_url))))
 
 
+def test_sends_of_many_tasks_reach_the_server_beside_each_other_on_redis(redis_url: str) -> None:
+    """35 tasks publish together through one wrapper: every notice reaches the reader once, more than one is on its way
+    at a time, and never more than the wrapper's 16 (each holds a connection of the client's pool)."""
+    inside = 0
+    peak = 0
+
+    @do
+    def counting(effect: Announce, k: K) -> "EffectGenerator[object]":
+        """Count the notices on their way to the server."""
+        nonlocal inside, peak
+        inside += 1
+        peak = max(peak, inside)
+        answer = yield effect
+        inside -= 1
+        return (yield Resume(k, answer))
+
+    names = frozenset(f"note-{number}" for number in range(35))
+    party = _redis_party_under(redis_url)(program_handler(counting))
+
+    @do
+    def publishes(name: str) -> "EffectGenerator[object]":
+        return (yield Publish(LawNote(name)))
+
+    @do
+    def sends_and_hears() -> "EffectGenerator[object]":
+        tasks: tuple[Task[object], ...] = ()
+        for name in sorted(names):
+            tasks = (*tasks, (yield Spawn(publishes(name))))
+        answers: tuple[object, ...] = ()
+        for task in tasks:
+            answers = (*answers, (yield Wait(task)))
+        heard: tuple[LawNote, ...] = ()
+        while len(heard) < len(names):
+            heard = (*heard, (yield WaitForEvent(LawNote)))
+        return (answers, heard)
+
+    answers, heard = _run_on_wall_clock(party("law-many-sends", (LawNote,), sends_and_hears()))
+    assert all(answer == NoticeSent(1) for answer in answers), answers
+    assert sorted(note.text for note in heard) == sorted(names), heard
+    assert 1 < peak <= 16, peak
+    assert inside == 0
+
+
 def test_a_server_that_stops_answering_cannot_hold_a_publish_past_the_timeout_on_redis(
     tmp_path: Path, redis_server: str
 ) -> None:

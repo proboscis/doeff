@@ -85,6 +85,11 @@
 
 ### Changed
 
+- **doeff-events:** the sends of one `notice_events_handler` go to the broker beside each other, at most `sends_at_once`
+  at a time (a new argument, 16 to 32, default 16). Before, every send of a body went through one exit, one at a time.
+  Notices published by different tasks are no longer promised to arrive in the order they were published; what one
+  task publishes in turn still is. A gap holds up only its own channel, and still arrives before any send of that
+  channel that had not begun when the gap was marked (ADR-DOE-EVENTS-002 R5, R7).
 - **Breaking (doeff-hy):** `<-` and `!` also refuse, at expansion time, a literal value (or a plain-value name in a
   `defk`) as the last form of a `do` or `let` in the value position of the bound expression — e.g.
   `(<- x (if c (f) (do (<- y (g)) (if (is y None) None (h y)))))`. The last form of a multi-line `do` is the value
