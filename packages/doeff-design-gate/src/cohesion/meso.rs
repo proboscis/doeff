@@ -65,6 +65,7 @@ struct Sides {
 }
 
 impl Sides {
+    /// Returns the readings of `change.was` and `change.now`, each None where that side has no text or no reader can parse it.
     fn of(change: &Change) -> Sides {
         let read = |text: Option<&str>| text.and_then(|text| entity_cohesion::read(&change.rel, text).ok());
         Sides { was: read(change.was.as_deref()), now: read(change.now.text()) }
