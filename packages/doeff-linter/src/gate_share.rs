@@ -9,11 +9,10 @@
 //! - The host prints its own answer first and serves the guests that called meanwhile after that. It never waits for a guest.
 //! - The run that reads the most should host, since what it read answers the others cheaply. A host that finds a guest reading more than itself before it starts to judge changes places with it
 //!   (`Host::hand_over`).
-//! - A guest never waits for an answer it will not get: the host watches its CPU while it judges and declines a guest the moment there is no room left for it (`Host::watch_while`). Declined only at the
-//!   end, the two runs of a large change ran one after the other (L28503: 60 files, the land gate's wall ran past 5 seconds).
+//! - A guest never waits for an answer it will not get: the host looks at its guests while it judges and declines at once one that reads more than itself, or any when there is no room left
+//!   (`Host::watch_while`). Declined only at the end, the two runs of a large change ran one after the other (60 files: the land gate's wall ran past 5 seconds).
 //! - A guest that gets no whole answer (the host was gone, died, or declined) judges for itself, exactly as a run alone does. Sharing changes what a gate costs, never what it answers.
-//! - The host's CPU limit (`RLIMIT_CPU`, which the land gate sets on each linter) holds for the guests' work too, so a host that has used much of it declines, the sooner when the guest reads path
-//!   dependencies the host left out (`CpuBudget`). A host that judged no file serves nobody.
+//! - The host's CPU limit (`RLIMIT_CPU`, which the land gate sets on each linter) holds for the guests' work too, so a host that has used much of it declines (`CpuBudget`). A host that judged no file serves nobody.
 //! - Off Linux there is no such namespace and every run is alone.
 
 mod cpu_budget;
@@ -59,15 +58,11 @@ impl Host {
     /// To be called before the run judges, so that nothing is judged twice.
     pub(crate) fn hand_over(&mut self, asked: &Asked) -> Option<Said> {
         let second = self.second.as_ref()?;
-        self.guests.look();
-        self.guests.take_replacement()?.reply(&serde_json::to_vec(&Reply::HostInstead).ok()?)?;
-        match reply_of(second, &Call { asked: asked.clone(), can_host: false })? {
-            Reply::Said(said) => Some(said),
-            Reply::HostInstead => None,
-        }
+        self.guests.give_place()?;
+        reply_of(second, &Call { asked: asked.clone(), can_host: false })?.said()
     }
 
-    /// What `judge` returns, with the guests looked at every `WATCH_EVERY` meanwhile so that each is let go as soon as there is no room for it.
+    /// What `judge` returns, with the guests looked at every `WATCH_EVERY` meanwhile so that each is let go as soon as it is known to get no answer.
     pub(crate) fn watch_while<T>(&mut self, judge: impl FnOnce() -> T) -> T {
         let guests = &mut self.guests;
         std::thread::scope(|threads| {
@@ -197,7 +192,23 @@ mod tests {
         });
     }
 
-    /// The guest goes on alone while the host still judges; declined only after the host's judgment, it would start when the host is done (L28503).
+    /// A guest that reads more came too late to take the host's place. It judges beside the host, whatever room is left.
+    #[test]
+    fn a_wider_guest_that_comes_while_the_host_judges_is_let_go_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vec!["a.hy".to_string()];
+        let (narrow, wide) = narrow_and_wide(dir.path());
+        let Role::Host(mut host) = join(scope(dir.path(), &paths), &told(&narrow, "narrow")) else { panic!("the first run is not the host") };
+        assert!(host.hand_over(&told(&narrow, "narrow")).is_none(), "no guest has called yet");
+        std::thread::scope(|threads| {
+            let (let_go, gone) = std::sync::mpsc::channel();
+            let (dir, paths, wide) = (&dir, &paths, &wide);
+            threads.spawn(move || let_go.send(matches!(join(scope(dir.path(), paths), &told(wide, "wide")), Role::Alone)).unwrap());
+            assert_eq!(host.watch_while(|| gone.recv_timeout(Duration::from_secs(10))), Ok(true));
+        });
+    }
+
+    /// The guest goes on alone while the host still judges; declined only after the host's judgment, it would start when the host is done.
     #[test]
     fn a_guest_there_is_no_room_for_is_let_go_while_the_host_still_judges() {
         let dir = tempfile::tempdir().unwrap();

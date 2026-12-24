@@ -39,6 +39,16 @@ pub(super) enum Reply {
     HostInstead,
 }
 
+impl Reply {
+    /// The answer the reply holds (None when it holds none).
+    pub(super) fn said(self) -> Option<Said> {
+        match self {
+            Reply::Said(said) => Some(said),
+            Reply::HostInstead => None,
+        }
+    }
+}
+
 /// The reply the holder of `name` sends to `call` (None when it sends none).
 pub(super) fn reply_of(name: &SocketName, call: &Call) -> Option<Reply> {
     let answer = name.call(&serde_json::to_vec(call).ok()?)?;

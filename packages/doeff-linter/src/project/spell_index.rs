@@ -5,8 +5,8 @@
 //! `count`, which keeps here, for every name the base tree defines, the files that spell it; the gate then reads only those files and the files the change touched.
 //!
 //! The names are those of the top-level definitions as the second form of DOEFF126 reads them (`param_calls::definition_names_in`, from the Hy reader), so a definition it looks callers up for is always among them.
-//! A name that no definition of the base tree has is not kept: the callers of a definition the change adds are all in the changed files, which the gate reads from its own tree. A name whose spelling
-//! cannot be fixed (`Spelling::folded_name` is None) is answered by None — the caller reads the repo as before.
+//! A name that no definition of the base tree has is not kept: the callers of a definition the change adds are all in the changed files, which the gate reads from its own tree. A name with
+//! characters no identifier has (`settled?`) is kept like any other, since the index keys a word by its mangled name, so every name is answered and the gate never reads the repo.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::blob_spell::symbol_tails;
 use super::facts_cache::{self, Reach};
 use super::param_calls::definition_names_in;
-use super::spelling::Spelling;
+use super::names::{hy_mangle, is_identifier};
 use super::bulk_read;
 
 /// The files of a tree that spell each name a definition of the tree has (the `(defk` files are listed too, for the check that a repo defines a defk at all).
@@ -26,7 +26,7 @@ use super::bulk_read;
 pub struct SpellIndex {
     /// The files read (paths from the root, in walk order); the numbers below are positions in this list.
     files: Vec<String>,
-    /// One line per defined name, in name order, each as `"\n<name>\t<step>,<step>,…"`: the name is the last segment with `-` folded to `_`, the steps are the positions of the files that spell it,
+    /// One line per defined name, in name order, each as `"\n<name>\t<step>,<step>,…"`: the name is the mangled last segment, the steps are the positions of the files that spell it,
     /// each as the step from the one before. One string rather than a map of 100 thousand entries: reading it is a copy, and a name is found by looking for its line.
     spelled_by: String,
     /// The positions of the files that contain `(defk`, each as the step from the one before.
@@ -35,18 +35,18 @@ pub struct SpellIndex {
 
 /// The ids of the defined names that `source` spells, each once and in order.
 fn spelled_in(source: &str, defined: &HashMap<String, u32>) -> Vec<u32> {
-    let mut found: Vec<u32> = symbol_tails(source).filter_map(|tail| defined.get(fold(tail).as_ref()).copied()).collect();
+    let mut found: Vec<u32> = symbol_tails(source).filter_map(|tail| defined.get(mangled(tail).as_ref()).copied()).collect();
     found.sort_unstable();
     found.dedup();
     found
 }
 
-/// The name as the index keys it: `-` is `_` (a name may be spelled either way). Borrowed when there is no `-` to fold.
-fn fold(word: &str) -> Cow<'_, str> {
-    if word.contains('-') {
-        Cow::Owned(word.replace('-', "_"))
-    } else {
+/// The name as the index keys it (`hy_mangle`, by which a name spelled with `-` or `_` is one). Borrowed when the word is its own mangled name, as most are.
+fn mangled(word: &str) -> Cow<'_, str> {
+    if is_identifier(word) {
         Cow::Borrowed(word)
+    } else {
+        Cow::Owned(hy_mangle(word))
     }
 }
 
@@ -87,7 +87,7 @@ impl SpellIndex {
         }
     }
 
-    /// The positions of the files that spell `name` (a defined name, folded), or none when no definition of the tree has it.
+    /// The positions of the files that spell `name` (a defined name, mangled), or none when no definition of the tree has it.
     fn spellers_of(&self, name: &str) -> Vec<u32> {
         let key = format!("\n{name}\t");
         let Some(at) = self.spelled_by.find(&key) else { return Vec::new() };
@@ -96,14 +96,9 @@ impl SpellIndex {
         positions(&steps).collect()
     }
 
-    /// The files (paths from the root) that may spell one of `spellings` — None when a name cannot be answered (its spelling is not fixed), so the caller reads the repo instead.
-    pub fn spelling_any(&self, spellings: &[Spelling]) -> Option<BTreeSet<&str>> {
-        let mut found: BTreeSet<&str> = BTreeSet::new();
-        for spelling in spellings {
-            let name = spelling.folded_name()?;
-            found.extend(self.spellers_of(name).into_iter().map(|at| self.files[at as usize].as_str()));
-        }
-        Some(found)
+    /// The files (paths from the root) that spell one of `names` (mangled last segments).
+    pub fn spelling_any(&self, names: &[&str]) -> BTreeSet<&str> {
+        names.iter().flat_map(|name| self.spellers_of(name)).map(|at| self.files[at as usize].as_str()).collect()
     }
 
     /// The files (paths from the root) that contain `(defk`.
@@ -114,6 +109,7 @@ impl SpellIndex {
 
 #[cfg(test)]
 mod tests {
+    use super::super::spelling::Spelling;
     use super::*;
 
     fn tree(files: &[(&str, &str)]) -> (tempfile::TempDir, Vec<(String, PathBuf)>) {
@@ -138,10 +134,10 @@ mod tests {
             ("app/other.hy", "(defk b [x] (helper x))\n"),
         ]);
         let index = SpellIndex::build(dir.path(), &paths);
-        let spellers = index.spelling_any(&[Spelling::of("rows_by_text")]).unwrap();
+        let spellers = index.spelling_any(&["rows_by_text"]);
         assert_eq!(spellers, BTreeSet::from(["app/hof.hy", "app/user.hy"]));
         // `payload-of` and `helper` are defined nowhere in the tree, so nothing is kept for them.
-        assert_eq!(index.spelling_any(&[Spelling::of("payload_of")]).unwrap(), BTreeSet::new());
+        assert_eq!(index.spelling_any(&["payload_of"]), BTreeSet::new());
         assert_eq!(index.defk_files().collect::<Vec<_>>(), vec!["app/hof.hy", "app/user.hy", "app/other.hy"]);
     }
 
@@ -149,7 +145,7 @@ mod tests {
     fn a_name_spelled_with_dashes_or_underscores_and_through_a_module_is_found() {
         let (dir, paths) = tree(&[("app/hof.hy", "(defk rows-by-text [r] r)\n"), ("app/user.hy", "(defk a [t] (! (h.rows_by_text t)))\n(defk b [t] (! (app.hof.rows-by-text t)))\n")]);
         let index = SpellIndex::build(dir.path(), &paths);
-        assert_eq!(index.spelling_any(&[Spelling::of("rows_by_text")]).unwrap(), BTreeSet::from(["app/hof.hy", "app/user.hy"]));
+        assert_eq!(index.spelling_any(&["rows_by_text"]), BTreeSet::from(["app/hof.hy", "app/user.hy"]));
     }
 
     /// The names are those the second form of DOEFF126 looks callers up for: also a decorated definition, `defn/a`, a typed name and a definition inside `do`.
@@ -161,15 +157,24 @@ mod tests {
         ]);
         let index = SpellIndex::build(dir.path(), &paths);
         for name in ["fetch_it", "with_decorator", "typed_one", "inside_do"] {
-            assert_eq!(index.spelling_any(&[Spelling::of(name)]).unwrap(), BTreeSet::from(["app/hof.hy", "app/user.hy"]), "{name}");
+            assert_eq!(index.spelling_any(&[name]), BTreeSet::from(["app/hof.hy", "app/user.hy"]), "{name}");
         }
     }
 
+    /// Mangling changes more than `-` in these names, so they are found only by an index that keys a word the way Hy does.
     #[test]
-    fn a_name_whose_spelling_is_not_fixed_is_not_answered() {
-        let (dir, paths) = tree(&[("app/hof.hy", "(defk rows-by-text [r] r)\n")]);
+    fn a_name_with_characters_no_identifier_has_is_found() {
+        let (dir, paths) = tree(&[
+            ("app/hof.hy", "(defk is-ok? [f] (f))\n(defk -bare [f] (f))\n(defk ->rows [f] (f))\n"),
+            ("app/ok.hy", "(defk a [t] (! (hof.is-ok? t)))\n"),
+            ("app/bare.hy", "(defk b [t] (! (-bare t)))\n"),
+            ("app/rows.hy", "(defk c [t] (! (->rows t)))\n"),
+            ("app/near.hy", "(defk d [t] (! (is-ok t)))\n(defk e [t] (! (_bare t)))\n"),
+        ]);
         let index = SpellIndex::build(dir.path(), &paths);
-        assert!(index.spelling_any(&[Spelling::of("rows_by_text"), Spelling::of("hyx_is_okXquestion_markX")]).is_none());
+        for (name, user) in [("is-ok?", "app/ok.hy"), ("-bare", "app/bare.hy"), ("->rows", "app/rows.hy")] {
+            assert_eq!(index.spelling_any(&[&hy_mangle(name)]), BTreeSet::from(["app/hof.hy", user]), "{name}");
+        }
     }
 
     #[test]
@@ -180,7 +185,7 @@ mod tests {
         assert_eq!(again, index);
         let spelling = Spelling::of("f_one");
         let by_text: BTreeSet<&str> = ["a.hy", "b.hy", "c.hy"].into_iter().filter(|rel| spelling.in_source(&std::fs::read_to_string(dir.path().join(rel)).unwrap())).collect();
-        assert!(by_text.is_subset(&again.spelling_any(&[Spelling::of("f_one")]).unwrap()));
+        assert!(by_text.is_subset(&again.spelling_any(&["f_one"])));
     }
 
     #[test]

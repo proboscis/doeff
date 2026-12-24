@@ -403,6 +403,33 @@ fn the_callers_of_a_changed_definition_come_from_the_counts_file_and_the_repo_is
     assert_eq!(code(&passed), 0, "{}", describe(&passed));
 }
 
+/// A class whose method calls its base bare: the bases stand where a definition has its parameters.
+const CLASS_CALLS_ITS_BASE: &str = "(import controllers.base [Shape])\n(defclass Circle [Shape]\n  (defn copied [self] (Shape self)))\n";
+/// A definition whose name has a character no identifier has, and that calls its argument bare after the change.
+const ODD_NAME_QUIET: &str = "(defk picked? [rows pick-of]\n  {:pre [(: rows object)] :post [(: % object)]}\n  rows)\n";
+const ODD_NAME_CALLING: &str = "(defk picked? [rows pick-of]\n  {:pre [(: rows object)] :post [(: % object)]}\n  (pick-of rows))\n";
+const PASSES_A_DEFK_TO_THE_ODD_NAME: &str = "(import controllers.lib [helper])\n(import controllers.odd [picked?])\n(defk go [x]\n  {:pre [(: x object)] :post [(: % object)]}\n  (<- r (picked? x helper))\n  r)\n";
+
+/// Neither a class nor a name like `picked?` makes the gate read the files that have nothing to do with the change (one changed class made it parse 9,885 files, and the land gate stopped it at 5 CPU seconds).
+#[test]
+fn a_changed_class_and_an_oddly_named_definition_do_not_make_the_gate_read_the_repo() {
+    let others: Vec<String> = (0..30).map(|n| format!("controllers/other_{n}.hy")).collect();
+    let mut files = vec![("controllers/lib.hy", LIB), ("controllers/shapes.hy", CLASS_CALLS_ITS_BASE), ("controllers/odd.hy", ODD_NAME_QUIET), ("controllers/caller.hy", PASSES_A_DEFK_TO_THE_ODD_NAME)];
+    files.extend(others.iter().map(|name| (name.as_str(), "(defk unrelated [x]\n  {:pre [(: x object)] :post [(: % object)]}\n  x)\n")));
+    let repo = repo(&files);
+    assert_eq!(code(&repo.count()), 0);
+    write(repo.root(), "controllers/shapes.hy", &format!("{CLASS_CALLS_ITS_BASE};; changed\n"));
+    let class = repo.gate_uncached(&["controllers/shapes.hy"]);
+    assert_eq!(code(&class), 0, "{}", describe(&class));
+    write(repo.root(), "controllers/odd.hy", ODD_NAME_CALLING);
+    let odd = repo.gate_uncached(&["controllers/odd.hy"]);
+    assert_eq!(code(&odd), 1, "the caller in a file the change left alone is found: {}", describe(&odd));
+    for out in [&class, &odd] {
+        let log = stderr(out);
+        assert!(read_count(kept_line(&log), "files") < others.len(), "the gate read the repo: {log}");
+    }
+}
+
 fn repo_with_files_without_caller() -> Repo {
     repo(&[("controllers/lib.hy", LIB), ("controllers/hof.hy", HOF_QUIET), ("controllers/other.hy", USER_OK)])
 }

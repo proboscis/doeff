@@ -122,11 +122,11 @@ fn read_scans(root: &Path, callees: &[String]) -> Vec<(String, PathBuf, Scan)> {
 
 impl BaseCallers<'_> {
     /// What reading the repo would give for `callees` (`read_scans`), without reading it: the files that may spell a callee's name and the files that contain `(defk`, in the walk's order. The base files the
-    /// change left alone are named by the index (and checked against their text); the files the change touched are read from the tip. None when a callee's spelling is not fixed (the repo is read instead).
-    fn scans(&self, root: &Path, callees: &[String]) -> Option<Vec<(String, PathBuf, Scan)>> {
+    /// change left alone are named by the index (and checked against their text); the files the change touched are read from the tip.
+    fn scans(&self, root: &Path, callees: &[String]) -> Vec<(String, PathBuf, Scan)> {
         let needles: Vec<Needle> = callees.iter().map(|callee| Needle::of(callee)).collect();
-        let spellings: Vec<Spelling> = needles.iter().map(|needle| Spelling::of(needle.callee.rsplit('.').next().unwrap_or(&needle.callee))).collect();
-        let spellers = self.index.spelling_any(&spellings)?;
+        let names: Vec<&str> = callees.iter().map(|callee| callee.rsplit('.').next().unwrap_or(callee)).collect();
+        let spellers = self.index.spelling_any(&names);
         let untouched = |rel: &&str| !self.changed.contains(*rel);
         let read: BTreeSet<&str> = spellers.into_iter().filter(untouched).chain(self.changed.iter().map(String::as_str)).collect();
         let mut scans: Vec<(String, PathBuf, Scan)> = read
@@ -141,7 +141,7 @@ impl BaseCallers<'_> {
             .collect();
         scans.extend(self.index.defk_files().filter(untouched).filter(|rel| !read.contains(rel)).map(|rel| (rel.to_string(), root.join(rel), Scan { source: None, mentions_defk: true })));
         scans.sort_by(|(one, _, _), (other, _, _)| Path::new(one).cmp(Path::new(other)));
-        Some(scans)
+        scans
     }
 }
 
@@ -186,11 +186,11 @@ impl<'a> SpelledCallers<'a> {
         self.analyzed.load(Ordering::SeqCst)
     }
 
-    /// The files that may hold callers of `callees`, each with what was read of it: from the base's index and the changed files (reading the repo instead when a callee's spelling is not fixed), or from the read
+    /// The files that may hold callers of `callees`, each with what was read of it: from the base's index and the changed files, or from the read
     /// of all the repo's Hy files that searched for the text of `callees` (the one started early when the callees fit, else read now).
     fn scans_for(&self, callees: &[String]) -> Vec<(String, PathBuf, Scan)> {
         match &self.lookup {
-            Lookup::Base(base) => base.scans(self.root, callees).unwrap_or_else(|| read_scans(self.root, callees)),
+            Lookup::Base(base) => base.scans(self.root, callees),
             Lookup::Repo(started) => self.repo_scans(started, callees),
         }
     }
@@ -464,19 +464,20 @@ mod tests {
         tip.iter_mut().filter(|(rel, _)| *rel == "app/user_a.hy").for_each(|(_, text)| *text = "(import app.hof [rows-by-text])\n(import app.payload [payload-of])\n(defk a [t] (! (rows-by-text t payload-of)))\n");
         tip.push(("app/user_d.hy", "(import app.hof [safe-one])\n(import app.payload [payload-of])\n(defk z [t] (! (safe-one t payload-of)))\n"));
         let tip = repo(&tip);
-        let found = from_index(tip.path(), &index, &["app/user_a.hy", "app/user_b.hy", "app/user_d.hy"], &callees[..3]);
-        assert_eq!(found, named(tip.path(), &callees[..3]).0);
+        let found = from_index(tip.path(), &index, &["app/user_a.hy", "app/user_b.hy", "app/user_d.hy"], &callees);
+        assert_eq!(found, named(tip.path(), &callees).0);
         assert!(!found[1].is_empty(), "the caller the change added is found");
     }
 
-    /// A callee whose spelling is not fixed is read from the repo as before, so the answer is the same.
+    /// A callee whose name has a character no identifier has is found from the index too, without its text having a spelling to narrow by.
     #[test]
-    fn a_callee_the_base_index_cannot_answer_is_read_from_the_repo() {
+    fn a_callee_named_with_a_question_mark_is_found_from_the_index() {
         let base = repo(&sample());
         let index = SpellIndex::build(base.path(), &named_files(base.path()));
         let callee = ["app.hof.hyx_checkXquestion_markX".to_string()];
-        assert!(index.spelling_any(&[Spelling::of("hyx_checkXquestion_markX")]).is_none());
-        assert_eq!(from_index(base.path(), &index, &[], &callee), named(base.path(), &callee).0);
+        let found = from_index(base.path(), &index, &[], &callee);
+        assert!(!found[0].is_empty(), "not enough test material");
+        assert_eq!(found, named(base.path(), &callee).0);
     }
 
     /// Using the read started early at the start of the run changes neither the facts nor their order. If the callee being pulled does not fit the estimate, it re-reads when pulling and returns the same answer.

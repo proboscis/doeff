@@ -236,14 +236,17 @@ impl ParamCall {
     }
 }
 
-/// The names and forms of top-level function definitions (including inside `do` and `eval-and-compile`).
+/// What a top-level form that defines no function (a class, a constant) is named by. No symbol is read as this name, so nothing calls it.
+const NO_FUNCTION: &str = "<module>";
+
+/// The names and forms of top-level function definitions (including inside `do` and `eval-and-compile`), with the other forms under `NO_FUNCTION`.
 fn top_definitions<'f>(hy: &Hy<'_>, forms: &'f [Form]) -> Vec<(String, &'f Form)> {
     let mut out = Vec::new();
     let mut pending: Vec<&Form> = forms.iter().rev().collect();
     while let Some(form) = pending.pop() {
         match hy.head(form) {
             Some("do" | "eval-and-compile" | "eval-when-compile") => pending.extend(live(form).unwrap_or_default().into_iter().skip(1).rev()),
-            Some(_) => out.push((definition_name(hy, form).map(hy_mangle).unwrap_or_else(|| "<module>".to_string()), form)),
+            Some(_) => out.push((definition_name(hy, form).map(hy_mangle).unwrap_or_else(|| NO_FUNCTION.to_string()), form)),
             None => {}
         }
     }
@@ -255,7 +258,7 @@ pub fn definition_names_in(source: &str) -> Vec<String> {
     let (shared, _) = super::shared_forms::read(source);
     let forms: &Vec<Form> = &shared;
     let hy = Hy { src: source };
-    top_definitions(&hy, &forms).into_iter().map(|(name, _)| name).filter(|name| name != "<module>").collect()
+    top_definitions(&hy, &forms).into_iter().map(|(name, _)| name).filter(|name| name != NO_FUNCTION).collect()
 }
 
 /// The name of a definition form (`(defk [decorators]? name …)`, `#^ T name`). None if it is not a definition.
@@ -323,7 +326,9 @@ struct Asking<'a, 'f> {
 /// Definitions that call some of their own arguments bare outside a Program position — definitions that look up the caller's facts.
 fn asking_definitions<'a, 'f>(hy: &Hy<'a>, forms: &'f [Form], scope: Scope<'_>, defks: &DefkNames) -> Vec<Asking<'a, 'f>> {
     let mut asking = Vec::new();
-    for (definition, form) in top_definitions(hy, forms) {
+    // A form that defines no function has no caller to look up. The bases of a class stand where a definition has its parameters, so a class that calls a base bare was looked up by a name no index has,
+    // and the gate read the whole repo for it (5.7 CPU seconds over 7 changed files).
+    for (definition, form) in top_definitions(hy, forms).into_iter().filter(|(definition, _)| definition != NO_FUNCTION) {
         let items = live(form).unwrap_or_default();
         let container = items.first().and_then(|h| hy.symbol(h)).unwrap_or("").to_string();
         let list_at = match items.get(1) {
