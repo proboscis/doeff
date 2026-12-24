@@ -5,7 +5,7 @@ use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::sys;
+use crate::sys::{self, PollOutcome};
 
 /// Pause between clean-up rounds after KILL reached a child, and the longer pause when no child took KILL (another uid's child).
 const SWEEP_PAUSE: Duration = Duration::from_millis(1);
@@ -150,7 +150,12 @@ pub fn awaited(job: libc::pid_t, wake: RawFd, leads_group: bool) -> Result<Optio
         if left.is_some_and(|l| l.is_zero()) {
             return Ok(None);
         }
-        sys::poll_readable(&[wake], left);
+        match sys::poll_readable(&[wake], left) {
+            // Each of these only wakes the loop, which reads the pipe, the children and the deadline again.
+            PollOutcome::Ready(_) | PollOutcome::TimedOut | PollOutcome::Interrupted => {}
+            // Without the wake pipe the loop still sees the job's end and the deadline, by looking again after a pause.
+            PollOutcome::Failed(_) => std::thread::sleep(SWEEP_IDLE),
+        }
     }
 }
 

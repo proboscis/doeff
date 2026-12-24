@@ -1,4 +1,5 @@
-//! Thin wrappers over the system calls the watcher uses (each answers a value or an io::Error; EINTR is retried).
+//! Thin wrappers over the system calls the watcher uses (each answers a value or an io::Error; EINTR is retried, or
+//! named by PollOutcome for the caller to judge).
 
 use std::ffi::CString;
 use std::io;
@@ -90,13 +91,22 @@ pub fn read(fd: RawFd, buffer: &mut [u8]) -> usize {
     }
 }
 
-/// What one read of a non-blocking fd found.
+/// What one read of a non-blocking fd found (Failed carries the errno).
 #[derive(Debug, PartialEq)]
 pub enum ReadOutcome {
     Data(usize),
     EndOfFile,
     WouldBlock,
-    Failed,
+    Failed(i32),
+}
+
+/// What a failed read of a non-blocking fd means (None when a signal interrupted it, so the read is made again).
+fn read_refusal(error: &io::Error) -> Option<ReadOutcome> {
+    match error.kind() {
+        io::ErrorKind::Interrupted => None,
+        io::ErrorKind::WouldBlock => Some(ReadOutcome::WouldBlock),
+        _ => Some(ReadOutcome::Failed(errno_of(error))),
+    }
 }
 
 /// Reads what is there from a non-blocking fd, telling end of file (every writer closed) apart from would-block (a writer still holds it).
@@ -104,16 +114,14 @@ pub fn read_nonblocking(fd: RawFd, buffer: &mut [u8]) -> ReadOutcome {
     loop {
         // SAFETY: read into the buffer we own, at most its length.
         let n = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
-        if n > 0 {
-            return ReadOutcome::Data(n as usize);
-        }
-        if n == 0 {
-            return ReadOutcome::EndOfFile;
-        }
-        match io::Error::last_os_error().kind() {
-            io::ErrorKind::Interrupted => continue,
-            io::ErrorKind::WouldBlock => return ReadOutcome::WouldBlock,
-            _ => return ReadOutcome::Failed,
+        match usize::try_from(n) {
+            Ok(0) => return ReadOutcome::EndOfFile,
+            Ok(read) => return ReadOutcome::Data(read),
+            Err(_) => {
+                if let Some(refusal) = read_refusal(&io::Error::last_os_error()) {
+                    return refusal;
+                }
+            }
         }
     }
 }
@@ -140,16 +148,41 @@ pub fn write_once(fd: RawFd, data: &[u8]) {
     unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
 }
 
-/// Waits until one of fds is readable (or hung up), or the timeout passes. Answers the readable fds.
-pub fn poll_readable(fds: &[RawFd], timeout: Option<Duration>) -> Vec<RawFd> {
+/// The errno of a failed system call (0 when the error does not come from one).
+pub fn errno_of(error: &io::Error) -> i32 {
+    error.raw_os_error().unwrap_or(0)
+}
+
+/// How one wait for readable fds ended. An interrupted wait says nothing about the fds or the time: it is its own case, so no caller can read it
+/// as the timeout.
+#[derive(Debug, PartialEq)]
+pub enum PollOutcome {
+    /// At least one fd, each readable or hung up.
+    Ready(Vec<RawFd>),
+    TimedOut,
+    /// A signal handler ran on this thread (poll is never restarted, SA_RESTART or not).
+    Interrupted,
+    /// poll refused, or one of the fds is not open (the errno).
+    Failed(i32),
+}
+
+/// Waits once until one of fds is readable (or hung up), the timeout passes, or a signal interrupts the wait.
+pub fn poll_readable(fds: &[RawFd], timeout: Option<Duration>) -> PollOutcome {
     let mut entries: Vec<libc::pollfd> = fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
     let millis = timeout.map_or(-1, |t| t.as_millis().min(i32::MAX as u128) as libc::c_int);
     // SAFETY: poll over the array we own.
     let n = unsafe { libc::poll(entries.as_mut_ptr(), entries.len() as libc::nfds_t, millis) };
-    if n <= 0 {
-        return Vec::new();
+    if n < 0 {
+        let error = io::Error::last_os_error();
+        return if error.kind() == io::ErrorKind::Interrupted { PollOutcome::Interrupted } else { PollOutcome::Failed(errno_of(&error)) };
     }
-    entries.iter().filter(|e| e.revents != 0).map(|e| e.fd).collect()
+    if n == 0 {
+        return PollOutcome::TimedOut;
+    }
+    if entries.iter().any(|e| e.revents & libc::POLLNVAL != 0) {
+        return PollOutcome::Failed(libc::EBADF);
+    }
+    PollOutcome::Ready(entries.iter().filter(|e| e.revents != 0).map(|e| e.fd).collect())
 }
 
 pub fn getpid() -> libc::pid_t {
@@ -229,4 +262,32 @@ pub fn replaced_file(path: &str, text: &str) -> io::Result<()> {
     let temporary = format!("{path}.tmp-{}", getpid());
     std::fs::write(&temporary, text)?;
     std::fs::rename(&temporary, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "C" fn ignored(_signal: libc::c_int) {}
+
+    #[test]
+    fn the_four_ends_of_a_wait_are_told_apart() {
+        let (read, write) = pipe_cloexec().unwrap();
+        assert_eq!(poll_readable(&[read], Some(Duration::ZERO)), PollOutcome::TimedOut);
+        // SAFETY: a handler that does nothing, for a signal only this test uses, and this thread's own id.
+        let thread = unsafe {
+            libc::signal(libc::SIGUSR2, ignored as extern "C" fn(libc::c_int) as libc::sighandler_t);
+            libc::pthread_self()
+        };
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            // SAFETY: the signalled thread joins this one before it ends.
+            unsafe { libc::pthread_kill(thread, libc::SIGUSR2) };
+        });
+        assert_eq!(poll_readable(&[read], Some(Duration::from_secs(10))), PollOutcome::Interrupted);
+        sender.join().unwrap();
+        write_all(write, b"x");
+        assert_eq!(poll_readable(&[read], None), PollOutcome::Ready(vec![read]));
+        assert_eq!(poll_readable(&[1 << 20], None), PollOutcome::Failed(libc::EBADF));
+    }
 }

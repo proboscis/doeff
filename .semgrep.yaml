@@ -729,6 +729,30 @@ rules:
         - "**/packages/doeff-vm/src/**/*.rs"
         - "**/packages/doeff-vm-core/src/**/*.rs"
 
+  - id: doeff-watch-threads-and-poll-have-one-entry
+    languages: [rust]
+    severity: ERROR
+    message: |
+      In doeff-watch a thread starts with `helper::helper_thread` and a wait on fds goes through
+      `sys::poll_readable`, never with `std::thread` or `libc::poll` directly.
+
+      The kernel gives a process-directed SIGCHLD or SIGTERM to any thread that does not block
+      it, and the handler interrupts whatever that thread waits for. `helper_thread` blocks both
+      signals, and `PollOutcome::Interrupted` keeps an interrupted wait apart from a timeout.
+
+      Regression (2026-12): an interrupted poll read as the end signal ended the thread that
+      reads a job's output, and the job blocked on the full pipe.
+    patterns:
+      - pattern-regex: (?m)(?:\bthread::(?:Builder::new|spawn)\s*\(|\blibc::(?:poll|ppoll|select)\s*\()
+      - pattern-not-inside: |
+          mod tests { ... }
+    paths:
+      include:
+        - "**/packages/doeff-watch/src/**/*.rs"
+      exclude:
+        - "**/packages/doeff-watch/src/helper.rs"
+        - "**/packages/doeff-watch/src/sys.rs"
+
   - id: vm-core-no-pyvm-module-export
     languages: [rust]
     severity: ERROR

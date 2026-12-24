@@ -12,6 +12,21 @@ doeff-watch <grace seconds> [--stamp-lines] [--notice-env <name>] [--orphan-seco
 Only plain `http` collectors are shipped to (no TLS stack in this process); an `https` collector is refused with a reason line and the log file still
 gets every line.
 
+## The threads that carry the output
+
+With `--stamp-lines` a thread reads the job's pipe until the end signal the watcher gives after the job ended. A signal that interrupts a wait is
+not the end: `sys::poll_readable` answers `Ready`, `TimedOut`, `Interrupted` or `Failed`, and the reader waits again on the middle two. Every
+helper thread starts with `helper::helper_thread`, which blocks SIGCHLD and SIGTERM, so those reach the main thread only.
+
+If a thread that carries the output cannot start or ends while the job still runs, the log file and the collector get one line at once:
+
+```
+line_stamp: output thread lost while the job runs -- <why>
+```
+
+Count the lines with this head to alert on it (the watcher has no metrics endpoint of its own). A job whose output nobody reads blocks as soon
+as the pipe is full.
+
 ## `--fetch`: run a binary taken from a registry by its digest
 
 ```

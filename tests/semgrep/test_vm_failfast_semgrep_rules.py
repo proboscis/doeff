@@ -167,3 +167,19 @@ def test_gc_traverse_null_guard_rule_reaches_nested_src_directories() -> None:
         "packages/doeff-vm/src/gc_traverse_unguarded.rs",
         "packages/doeff-vm-core/src/vm/gc_traverse_unguarded.rs",
     }
+
+
+def test_doeff_watch_threads_and_poll_rule_stops_both_outside_their_entry() -> None:
+    """A thread that takes SIGCHLD, or a raw poll whose EINTR looks like a timeout, is named; helper.rs and sys.rs are not."""
+    fixture_root = REPO_ROOT / "tests/semgrep/fixtures/rust"
+    results = _semgrep_results(
+        REPO_ROOT / ".semgrep.yaml", "packages/doeff-watch", cwd=fixture_root
+    )
+    rule_id = "doeff-watch-threads-and-poll-have-one-entry"
+    hit = {
+        (str(result["path"]), int(result["start"]["line"]))
+        for result in results
+        if _has_rule({str(result["check_id"])}, rule_id)
+    }
+    path = "packages/doeff-watch/src/thread_and_poll_elsewhere.rs"
+    assert hit == {(path, 5), (path, 9), (path, 13)}

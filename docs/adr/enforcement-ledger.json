@@ -120,6 +120,7 @@
     "doeff-vm-proto-003-no-pymodule-from-code-in-pyvm",
     "doeff-vm-proto-003-no-runtime-handler-dunder-probing",
     "doeff-vm-traverse-must-null-guard-py-fields",
+    "doeff-watch-threads-and-poll-have-one-entry",
     "doeff-withhandler-no-program-keyword",
     "doeff-withhandler-no-return-clause",
     "handler-filter-no-type-hint-fail-open",

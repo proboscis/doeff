@@ -180,7 +180,7 @@ KEEP_FILES: dict[str, str] = {
             " (doeff_cluster._worker.entry.shim and line_stamp in doeff-agent-tools); the worker, its contract tests and"
             " the log readers match them, and both watchers must write the same lines"
         )
-        for name in ("feed", "flags", "job", "main", "owner", "reap", "ship")
+        for name in ("feed", "file_feed", "flags", "job", "main", "owner", "reap", "ship")
     },
 }
 

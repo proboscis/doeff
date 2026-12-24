@@ -17,8 +17,11 @@
 mod cut;
 mod feed;
 mod fetch;
+mod file_feed;
 mod flags;
+mod helper;
 mod job;
+mod loss;
 mod owner;
 mod reap;
 mod registry;

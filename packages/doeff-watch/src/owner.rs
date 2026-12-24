@@ -9,6 +9,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::helper::helper_thread;
 use crate::job::NoticeRelay;
 use crate::sys;
 
@@ -84,7 +85,7 @@ fn worker_gone(loss: &OwnerLoss) {
             eprintln!("shim: worker が消えた — 退いた job として、自分で終わるのを最長 {} 秒待ちます", python_g(seconds));
             loss.relayed(RETIRED_LINE);
             let leads_group = loss.leads_group;
-            let _ = std::thread::Builder::new().stack_size(32 << 10).spawn(move || {
+            let _ = helper_thread("orphan-stop", 32 << 10, move || {
                 std::thread::sleep(Duration::from_secs_f64(seconds));
                 eprintln!("shim: worker が消えてから {} 秒を越えた — job を止めます", python_g(seconds));
                 stop(leads_group);
@@ -125,7 +126,7 @@ fn owned_lines(owner: u64, stream: impl Read, loss: &OwnerLoss) {
 /// Starts the reader of stdin (owner 0).
 pub fn watch_stdin(loss: &Arc<OwnerLoss>) {
     let loss = Arc::clone(loss);
-    let _ = std::thread::Builder::new().name("owner-0".into()).stack_size(64 << 10).spawn(move || {
+    let _ = helper_thread("owner-0", 64 << 10, move || {
         // SAFETY: fd 0 stays open for the life of the process; ManuallyDrop keeps it from being closed.
         let stdin = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(0) });
         owned_lines(0, &*stdin, &loss);
@@ -212,7 +213,7 @@ fn served(listener: UnixListener, loss: Arc<OwnerLoss>) {
                     let _ = connection.write_all(TOOK_LINE);
                     eprintln!("shim: 持ち主 {owner} が引き取った");
                     let loss = Arc::clone(&loss);
-                    let _ = std::thread::Builder::new().stack_size(64 << 10).spawn(move || {
+                    let _ = helper_thread("owner-next", 64 << 10, move || {
                         // SAFETY: the fd came to us over SCM_RIGHTS and is owned by this File from now on.
                         let stream = unsafe { std::fs::File::from_raw_fd(fd) };
                         owned_lines(owner, stream, &loss);
@@ -242,7 +243,7 @@ pub fn listen(path: &str, loss: &Arc<OwnerLoss>) -> std::io::Result<()> {
     let listener = unsafe { UnixListener::from_raw_fd(fd) };
     eprintln!("{OWNER_LISTENING} {path}");
     let loss = Arc::clone(loss);
-    std::thread::Builder::new().name("owner-socket".into()).stack_size(64 << 10).spawn(move || served(listener, loss)).map(|_| ())
+    helper_thread("owner-socket", 64 << 10, move || served(listener, loss)).map(|_| ())
 }
 
 #[cfg(test)]

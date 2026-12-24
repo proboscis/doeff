@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::cut::OutputCut;
+use crate::helper::helper_thread;
 
 const JOB_LOG_OTLP_VAR: &str = "DOEFF_JOB_LOG_OTLP";
 const JOB_LOG_ATTRIBUTES_VAR: &str = "DOEFF_JOB_LOG_ATTRIBUTES";
@@ -267,6 +268,17 @@ fn before_the_answer(error: std::io::Error) -> ExchangeError {
     }
 }
 
+/// Waits for the first bytes of an answer (empty = the peer closed). A signal that interrupts the wait is not an answer: a socket with a read
+/// timeout answers EINTR even under SA_RESTART, so the wait goes on until `until`.
+fn answer_started(reader: &mut impl BufRead, until: Instant) -> std::io::Result<&[u8]> {
+    while let Err(error) = reader.fill_buf() {
+        if error.kind() != std::io::ErrorKind::Interrupted || Instant::now() >= until {
+            return Err(error);
+        }
+    }
+    reader.fill_buf()
+}
+
 /// One kept-alive plain-http connection to the collector.
 struct Poster {
     endpoint: Endpoint,
@@ -301,7 +313,7 @@ impl Poster {
         stream.write_all(head.as_bytes()).map_err(before_the_answer)?;
         stream.write_all(body).map_err(before_the_answer)?;
         let mut reader = BufReader::new(&*stream);
-        if reader.fill_buf().map_err(before_the_answer)?.is_empty() {
+        if answer_started(&mut reader, Instant::now() + timeout).map_err(before_the_answer)?.is_empty() {
             return Err(ExchangeError::ClosedUnanswered);
         }
         let mut status_line = String::new();
@@ -553,10 +565,10 @@ impl Shipping {
             let endpoint = shipper.endpoint.clone();
             let resource = shipper.resource.clone();
             let limits = shipper.limits;
-            let _ = std::thread::Builder::new()
-                .name("job-log-ship".into())
-                .stack_size(128 << 10)
-                .spawn(move || shipped(Poster { endpoint, stream: None }, &resource, limits, &shared));
+            let started = helper_thread("job-log-ship", 128 << 10, move || shipped(Poster { endpoint, stream: None }, &resource, limits, &shared));
+            if let Err(error) = started {
+                eprintln!("line_stamp: no shipping thread ({error}) -- the lines are not shipped (the file has every line)");
+            }
         }
     }
 
