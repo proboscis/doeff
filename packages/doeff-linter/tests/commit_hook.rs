@@ -1141,14 +1141,50 @@ fn a_temporary_tree_is_written_only_when_every_slot_stays_in_use() {
     assert!(line.contains("writing the whole tree into this run's temporary dir"), "{}", line);
 }
 
-/// Pure: slots already at HEAD come first, then slots holding a tree, then slots not made yet; ties keep the slot order.
+/// Pure: a slot already at HEAD comes first, then the trees by how many files they are away, then slots not made yet; ties keep the slot order.
 #[test]
-fn slots_are_tried_at_head_first_then_present_then_new() {
-    use doeff_linter::commit_hook::slot_order;
-    assert_eq!(slot_order(&[(false, false), (false, false), (false, false), (false, false)]), vec![0, 1, 2, 3]);
-    assert_eq!(slot_order(&[(true, false), (true, true), (false, false), (true, false)]), vec![1, 0, 3, 2]);
+fn slots_are_tried_by_the_least_work_first() {
+    use doeff_linter::commit_hook::{slot_order, SlotState::*};
+    assert_eq!(slot_order(&[Unwritten, Unwritten, Unwritten, Unwritten]), vec![0, 1, 2, 3]);
+    assert_eq!(slot_order(&[Behind(3), AtHead, Unwritten, Behind(3)]), vec![1, 0, 3, 2]);
+    assert_eq!(slot_order(&[Behind(2283), Unlisted, Behind(4), Unwritten]), vec![2, 0, 1, 3]);
     assert_eq!(doeff_linter::commit_hook::slot_name("abcd", 0), "abcd");
     assert_eq!(doeff_linter::commit_hook::slot_name("abcd", 2), "abcd.2");
+}
+
+/// Failure case: commits on two bases in turn, none of them exactly at a slot's sha. Each takes the slot near its own base and rewrites only what differs from it (before,
+/// both took slot 0 and rewrote everything between the two bases every time).
+#[test]
+fn commits_on_two_bases_in_turn_each_advance_the_tree_near_their_base() {
+    use doeff_linter::commit_hook::TreeUpdate;
+    let dir = baseline_repo();
+    let root = dir.path();
+    let side = tempfile::TempDir::new().unwrap();
+    let (home, scratch) = (side.path().join("commit-hook-tree"), side.path().join("scratch"));
+    let commit = |rel: &str, text: &str| {
+        write(root, rel, text);
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "step"]);
+    };
+    git(root, &["branch", "old-base"]);
+    let on_old = place(root, &[], &home, &scratch);
+    for n in 0..40 {
+        write(root, &format!("app/bulk/m{}.py", n), "x = 1\n");
+    }
+    commit("app/bulk/last.py", "x = 1\n");
+    git(root, &["branch", "new-base"]);
+    let on_new = place(root, &[], &home, &scratch);
+    let (old_tree, new_tree) = (on_old.path.clone(), on_new.path.clone());
+    assert_ne!(old_tree, new_tree);
+    drop((on_old, on_new));
+    for turn in 0..2 {
+        for (base, tree) in [("new-base", &new_tree), ("old-base", &old_tree)] {
+            git(root, &["checkout", "-q", base]);
+            commit("app/queue/main.hy", &format!("(defk cycle [] {})\n", 10 + turn));
+            let got = place(root, &[], &home, &scratch);
+            assert_eq!((&got.path, &got.update), (tree, &TreeUpdate::Advanced { rewritten: 1, removed: 0 }), "{} turn {}", base, turn);
+        }
+    }
 }
 
 /// Failure case: a HEAD that moved by more than 4,000 paths since the tree's sha (a working tree on an old base, after another working tree moved the
@@ -1416,6 +1452,9 @@ fn a_tree_left_in_the_middle_of_an_update_is_rebuilt() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => panic!("{}", e),
     }
+    // Another file is staged too, so the kept answer of the HEAD version does not cover the stage and the tree is needed.
+    write(root, "app/queue/tool.py", "import sys\n");
+    git(root, &["add", "app/queue/tool.py"]);
     stage_and_hook(root, "(defk cycle [] 3)\n");
     assert_eq!(std::fs::read_to_string(tree.join("app/queue/main.hy")).unwrap(), "(defk cycle [] 1)\n", "used the crashed tree");
 }
@@ -1540,8 +1579,173 @@ fn a_staged_file_changed_after_staging_is_linted_again_and_named() {
     let second = doeff_linter::commit_hook::assess(&options);
     assert!(second.lines.iter().any(|l| l.contains("not reusing a kept answer of the staged files: app/queue/main.hy in the working tree differs from the stage")), "{:?}", second);
     let runs = linting_runs(&log);
-    assert_eq!(runs.len(), fired + 2, "{:?}", runs);
+    // The HEAD version does not depend on the working tree: its kept answer is still read.
+    assert_eq!(runs.len(), fired + 1, "{:?}", runs);
     assert!(runs[fired..].iter().all(|(_, paths)| paths == &vec!["app/queue/main.hy".to_string()]), "{:?}", runs);
+}
+
+/// The records of the HEAD trees placed under a cache.
+fn placed_trees(cache: &Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(cache.join("commit-hook-tree")).into_iter().flatten().flatten().map(|e| e.path().join("tree.sha")).filter(|p| p.exists()).collect()
+}
+
+/// Failure case: the kept answer of the HEAD version was read only after the HEAD tree had been brought to HEAD (2,283 files rewritten for an answer that was already
+/// there). With the placed trees gone, a run whose answers are kept judges the same, stops on the same violation, and writes no tree.
+#[test]
+fn a_kept_answer_of_the_head_version_is_read_without_preparing_the_tree() {
+    let dir = baseline_repo();
+    let root = dir.path();
+    write(root, "app/queue/tool.py", "from . import main\n");
+    write(root, "app/queue/main.hy", "(defk cycle [] 2)\n");
+    git(root, &["add", "-A"]);
+    let side = tempfile::TempDir::new().unwrap();
+    let (linter, log) = recording_linter(side.path());
+    let cache = side.path().join("cache");
+    let options = options_with(root, &linter, &cache, 60);
+    let first = doeff_linter::commit_hook::assess(&options);
+    assert_eq!(first.code, 1, "{:?}", first);
+    let fired = linting_runs(&log).len();
+    for record in placed_trees(&cache) {
+        std::fs::remove_dir_all(record.with_file_name("tree")).unwrap();
+        std::fs::remove_file(record).unwrap();
+    }
+    let second = doeff_linter::commit_hook::assess(&options);
+    assert_eq!(linting_runs(&log).len(), fired, "{:?}", linting_runs(&log));
+    assert!(placed_trees(&cache).is_empty(), "prepared the HEAD tree for an answer that was kept");
+    assert_eq!((first.code, &first.measurements), (second.code, &second.measurements));
+    // Another stage of the same files: only the staged files are linted, still with no tree, and without the violation it passes.
+    write(root, "app/queue/tool.py", "x = 2\n");
+    git(root, &["add", "-A"]);
+    let third = doeff_linter::commit_hook::assess(&options);
+    assert_eq!(third.code, 0, "{:?}", third);
+    assert_eq!(linting_runs(&log).len(), fired + 1);
+    assert!(placed_trees(&cache).is_empty());
+}
+
+/// Fallback: a kept answer that is broken, or that is JSON but not a report, is measured again -- read as an answer it would pass the staged error.
+#[test]
+fn a_broken_kept_answer_is_measured_again_and_still_stops() {
+    let dir = baseline_repo();
+    let root = dir.path();
+    write(root, "app/queue/tool.py", "from . import main\n");
+    git(root, &["add", "-A"]);
+    let side = tempfile::TempDir::new().unwrap();
+    let (linter, log) = recording_linter(side.path());
+    let cache = side.path().join("cache");
+    let options = options_with(root, &linter, &cache, 60);
+    let first = doeff_linter::commit_hook::assess(&options);
+    assert_eq!(first.code, 1, "{:?}", first);
+    for broken in ["{", "{}"] {
+        let before = linting_runs(&log).len();
+        let mut spoiled = 0;
+        for slot in std::fs::read_dir(cache.join("commit-hook-tree")).unwrap().flatten() {
+            for answer in std::fs::read_dir(slot.path().join("quick-answers")).into_iter().flatten().flatten() {
+                std::fs::write(answer.path(), broken).unwrap();
+                spoiled += 1;
+            }
+        }
+        assert_eq!(spoiled, 2);
+        let again = doeff_linter::commit_hook::assess(&options);
+        assert_eq!((again.code, &again.measurements), (first.code, &first.measurements), "{}", broken);
+        assert_eq!(linting_runs(&log).len(), before + 2, "{}", broken);
+    }
+}
+
+/// Failure case: the key named a path dependency and a catalog only by their paths, so an answer was reused after their contents changed. Now a new commit of the dependency
+/// is measured again, and with uncommitted changes there nothing is reused and the line names it.
+#[test]
+fn an_answer_is_not_reused_after_what_it_read_outside_the_repo_changed() {
+    use std::os::unix::fs::PermissionsExt;
+    let outer = tempfile::TempDir::new().unwrap();
+    let dependency = outer.path().join("dependency");
+    write(&dependency, "src/lib.py", "x = 1\n");
+    git(&dependency, &["init", "-q", "-b", "main"]);
+    git(&dependency, &["add", "-A"]);
+    git(&dependency, &["commit", "-q", "-m", "one"]);
+    let catalog = outer.path().join("catalog.json");
+    std::fs::write(&catalog, "{}").unwrap();
+    let dir = baseline_repo();
+    let root = dir.path();
+    write(root, "app/queue/main.hy", "(defk cycle [] 2)\n");
+    git(root, &["add", "-A"]);
+    // Answers with an empty report: only which runs are fired matters here.
+    let linter = outer.path().join("empty-linter");
+    let log = outer.path().join("runs.log");
+    let script = format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'linter 1'; exit 0; fi\necho run >> '{}'\necho '{{\"violations\": []}}'\n", log.display());
+    std::fs::write(&linter, script).unwrap();
+    std::fs::set_permissions(&linter, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut options = options_with(root, &linter, &outer.path().join("cache"), 60);
+    options.import_roots = vec![dependency.join("src").canonicalize().unwrap()];
+    options.world_catalogs = vec![catalog.clone()];
+    let count = || std::fs::read_to_string(&log).unwrap_or_default().lines().count();
+    let fired = || {
+        let before = count();
+        let got = doeff_linter::commit_hook::assess(&options);
+        assert_eq!(got.code, 0, "{:?}", got);
+        (count() - before, got.lines.join("\n"))
+    };
+    assert_eq!(fired().0, 2);
+    assert_eq!(fired().0, 0);
+    std::fs::write(&catalog, "{ }").unwrap();
+    assert_eq!(fired().0, 2, "reused an answer of the old catalog");
+    write(&dependency, "src/lib.py", "x = 2\n");
+    let (runs, lines) = fired();
+    assert_eq!(runs, 2, "{}", lines);
+    assert!(lines.contains("has uncommitted changes"), "{}", lines);
+    git(&dependency, &["commit", "-q", "-am", "two"]);
+    assert_eq!(fired().0, 2, "reused an answer of the old dependency");
+    assert_eq!(fired().0, 0);
+}
+
+/// The working tree is looked at only where it can differ from the stage in what the staged run reads: an untracked declaration still refuses the kept answer of the staged
+/// files, an unstaged change elsewhere is part of the key, and other untracked files are not looked at.
+#[test]
+fn an_untracked_declaration_or_an_unstaged_change_is_not_answered_from_before() {
+    let dir = baseline_repo();
+    let root = dir.path();
+    write(root, "app/queue/main.hy", "(defk cycle [] 2)\n");
+    git(root, &["add", "-A"]);
+    let side = tempfile::TempDir::new().unwrap();
+    let (linter, log) = recording_linter(side.path());
+    let mut options = options_with(root, &linter, &side.path().join("cache"), 60);
+    options.declarations.files.push("architecture/*.hy".to_string());
+    let fired = || {
+        let before = linting_runs(&log).len();
+        let got = doeff_linter::commit_hook::assess(&options);
+        (linting_runs(&log).len() - before, got.lines.join("\n"))
+    };
+    assert_eq!(fired().0, 2);
+    write(root, "notes/scratch.txt", "x\n");
+    assert_eq!(fired().0, 0);
+    let tool = std::fs::read_to_string(root.join("app/queue/tool.py")).unwrap();
+    write(root, "app/queue/tool.py", "y = 1\n");
+    assert_eq!(fired().0, 1, "reused the answer measured before the unstaged change");
+    write(root, "app/queue/tool.py", &tool);
+    write(root, "architecture/new.hy", "; new\n");
+    let (runs, lines) = fired();
+    assert_eq!(runs, 1, "{}", lines);
+    assert!(lines.contains("architecture/new.hy in the working tree differs from the stage"), "{}", lines);
+}
+
+/// A link in HEAD is judged as in a written tree: followed inside the commit, and for one that leaves the commit the tree is prepared and asked.
+#[test]
+fn a_link_in_head_is_followed_as_in_the_written_tree() {
+    let dir = baseline_repo();
+    let root = dir.path();
+    std::os::unix::fs::symlink("queue", root.join("app/inside")).unwrap();
+    std::os::unix::fs::symlink("../../nowhere", root.join("app/away")).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "links"]);
+    for name in ["inside", "away"] {
+        std::fs::remove_file(root.join("app").join(name)).unwrap();
+        write(root, &format!("app/{}/main.hy", name), "(defk cycle [] 2)\n");
+    }
+    git(root, &["add", "-A"]);
+    let side = tempfile::TempDir::new().unwrap();
+    let (linter, log) = recording_linter(side.path());
+    let got = doeff_linter::commit_hook::assess(&options_with(root, &linter, &side.path().join("cache"), 60));
+    let runs = linting_runs(&log);
+    assert_eq!(runs[0].1, vec!["app/inside/main.hy".to_string()], "{:?} {:?}", got, runs);
 }
 
 /// The runs of a recorded child linter that linted paths (not the `--version` asked for the build).

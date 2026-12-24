@@ -45,6 +45,12 @@
 //! (finding 2 of the design record project-health-ide). The blocking decision, exit code, and stderr sentences are the same as without the argument, and when it cannot be written the exit code does not
 //! change either (one line on stderr -- recording diagnostics does not stop a commit).
 
+mod kept_answers;
+
+pub use kept_answers::answer_key;
+
+use kept_answers::{file_digest, files_of_commit, keep_answer, kept_or_measured, linter_identity, outside_of, quick_keys, read_answer};
+
 use crate::commit_baseline::{baseline_of, removed_paths, staged_paths, CommitBaseline};
 use crate::config::{CommitHookSection, Config};
 use serde::Serialize;
@@ -732,7 +738,7 @@ fn unique_dir(base: &Path, prefix: &str) -> Result<PathBuf, String> {
 //   Lint-Baseline) are put in the record, and restored to the contents of the tree's sha when next advancing.
 //   Two at the same time: while using the tree (from the rewrite until the child linter finishes measuring the HEAD version -- or the whole-repo comparison of a declaration
 //   change), hold the exclusive lock of the slot's `lock`. A repo keeps up to TREE_SLOTS slots (`<name>`, `<name>.1` …, each a unit of the cap sweep of its own); a run takes
-//   the first free one (slot_order: already at HEAD, then holding a tree, then not made yet) instead of waiting for, or writing a whole tree beside, the one another run holds.
+//   the first free one (slot_order: already at HEAD, then the fewest files away from it, then not made yet) instead of waiting for, or writing a whole tree beside, the one another run holds.
 //   Only when every slot stays in use for LOCK_WAIT does it write the tree out into this run's temporary dir (the fact cache does not work, but it does not stop) -- that and
 //   every other whole write print their reason on stderr before starting (with one slot and a 30-second wait, 2 of 33 hooks on one busy machine in 30 minutes wrote
 //   a whole temporary tree, 72 CPU seconds each). There is no limit on the number of paths advanced by difference (git archive takes them in chunks of ARCHIVE_CHUNK) --
@@ -764,8 +770,13 @@ const PATH_RECORD: &str = "repo.path";
 const ANSWERS_DIR: &str = "answers";
 /// How many whole-repo answers are kept per repo (the oldest are removed when one is stored).
 const ANSWERS_KEPT: usize = 32;
-/// The dir, inside the repo's dir, of the staged run's answers (quick_keys -- apart from the whole-repo answers, so that the many small ones do not push those out).
+/// The dir, inside the dir of the repo's slot 0, of the staged run's answers (quick_keys -- apart from the whole-repo answers, so that the many small ones do not push
+/// those out). The runs of every slot share it: an answer is looked up before a slot is taken.
 const QUICK_ANSWERS_DIR: &str = "quick-answers";
+/// How many of the staged run's answers are kept per repo (32 for each of the slots).
+const QUICK_ANSWERS_KEPT: usize = 32 * TREE_SLOTS;
+/// The root the kept answers of the HEAD version are written under, whichever slot they were measured in.
+const HEAD_PLACE: &str = "/HEAD-tree";
 /// The upper limit of waiting when every slot of the repo is in use by other runs at the same time (only then; a free slot is taken at once). Waiting costs no CPU; the
 /// fallback after it (a whole tree written into this run's temporary dir) costs a full checkout's worth, so the wait is long and the fallback names itself before it starts.
 const LOCK_WAIT: Duration = Duration::from_secs(240);
@@ -950,17 +961,35 @@ fn acquire_lock(path: &Path, wait: Duration) -> Result<Option<std::fs::File>, St
 }
 
 /// Prepares the HEAD tree at one of the repo's fixed slots (`<name representing the repo>/tree`, `<name>.1/tree` … in the location home) and returns its root (the note above).
-/// A free slot is taken at once -- first one already at HEAD, then any slot that holds a tree, then a slot not made yet -- so a run never waits for, nor writes a whole tree
+/// A free slot is taken at once -- first one already at HEAD, then the slot whose tree differs from HEAD in the fewest files, then a slot not made yet -- so a run never waits for, nor writes a whole tree
 /// beside, a tree another run is using while a slot is free. In the slot taken, only the files whose git object differs between the tree's listing and HEAD's are rewritten;
 /// a whole tree is written only for a slot used for the first time or a tree left broken (no record, or no listing it can be diffed from). If every slot stays in use until
 /// wait, a temporary tree is written out under scratch. Every whole write names itself and its reason on stderr before it starts, and every run names how the tree was
 /// prepared after (tree_update_line). None if there is no HEAD (the first commit).
 pub fn head_tree(root: &Path, overlay: &[String], home: &Path, scratch: &Path, wait: Duration) -> Result<Option<HeadTree>, String> {
-    tree_at(root, "HEAD", overlay, home, scratch, wait)
+    repo_place(root, "HEAD", home)?.map(|repo| tree_at(root, &repo, overlay, scratch, wait)).transpose()
 }
 
-/// The same as head_tree for the commit `rev` the staged change is compared from (the baseline's rev -- HEAD, or the merged commit of a merge commit).
-fn tree_at(root: &Path, rev: &str, overlay: &[String], home: &Path, scratch: &Path, wait: Duration) -> Result<Option<HeadTree>, String> {
+/// Where the trees and answers of one repo are placed, for the commit the staged change is compared from.
+struct RepoPlace {
+    /// The commit's sha.
+    head: String,
+    home: PathBuf,
+    identity: String,
+    key: String,
+    /// The root's position below the working tree's root (root_prefix).
+    prefix: String,
+}
+
+impl RepoPlace {
+    fn slot_dir(&self, n: usize) -> PathBuf {
+        self.home.join(slot_name(&self.key, n))
+    }
+}
+
+/// Finds the repo's place in the location home for the commit `rev` (the baseline's rev -- HEAD, or the merged commit of a merge commit), and cleans up what older forms
+/// left there. No tree is prepared. None if there is no such commit (the first commit).
+fn repo_place(root: &Path, rev: &str, home: &Path) -> Result<Option<RepoPlace>, String> {
     let Ok(head) = git(root, &["rev-parse", "--verify", "-q", &format!("{}^{{commit}}", rev)]) else { return Ok(None) };
     let head = String::from_utf8_lossy(&head).trim().to_string();
     std::fs::create_dir_all(home).map_err(|e| format!("cannot create {}: {}", home.display(), e))?;
@@ -969,31 +998,39 @@ fn tree_at(root: &Path, rev: &str, overlay: &[String], home: &Path, scratch: &Pa
     retire_sha_trees(&home);
     // The tree is the contents of the root's dir, so even for the same repo a different root position gives a different tree (the position goes into the identity).
     let roots = git(root, &["rev-list", "--max-parents=0", "HEAD"])?;
-    let identity = repo_identity(&split_lines(&roots), &root_prefix(root)?);
+    let prefix = root_prefix(root)?;
+    let identity = repo_identity(&split_lines(&roots), &prefix);
     let key = repo_key(&identity);
     retire_vanished_repos(&home, &key);
-    let slots: Vec<PathBuf> = (0..TREE_SLOTS).map(|n| home.join(slot_name(&key, n))).collect();
-    let Some((slot, lock)) = take_slot(&slots, &head, wait)? else {
+    Ok(Some(RepoPlace { head, home, identity, key, prefix }))
+}
+
+/// The same as head_tree for a place already found.
+fn tree_at(root: &Path, repo: &RepoPlace, overlay: &[String], scratch: &Path, wait: Duration) -> Result<HeadTree, String> {
+    let RepoPlace { head, identity, .. } = repo;
+    let listing = HeadListing::new(root, head);
+    let slots: Vec<PathBuf> = (0..TREE_SLOTS).map(|n| repo.slot_dir(n)).collect();
+    let Some((slot, lock)) = take_slot(&slots, &listing, wait)? else {
         eprintln!("{}{}", PREFIX, slots_busy_line(TREE_SLOTS, wait));
         let path = scratch.join("head-tree");
         std::fs::create_dir_all(&path).map_err(|e| format!("cannot create {}: {}", path.display(), e))?;
-        write_whole_tree(root, &head, overlay, &path)?;
+        write_whole_tree(root, head, overlay, &path)?;
         eprintln!("{}{}", PREFIX, tree_update_line(&TreeUpdate::Temporary, ""));
-        return Ok(Some(HeadTree { path, update: TreeUpdate::Temporary, answers: None, lock: std::cell::RefCell::new(None) }));
+        return Ok(HeadTree { path, update: TreeUpdate::Temporary, answers: None, lock: std::cell::RefCell::new(None) });
     };
     let repo_dir = &slots[slot];
     crate::project::facts_cache::mark_used(repo_dir);
     if std::fs::read_to_string(repo_dir.join(REPO_RECORD)).ok().as_deref() != Some(identity.as_str()) {
-        std::fs::write(repo_dir.join(REPO_RECORD), &identity).map_err(|e| format!("cannot write {}: {}", REPO_RECORD, e))?;
+        std::fs::write(repo_dir.join(REPO_RECORD), identity).map_err(|e| format!("cannot write {}: {}", REPO_RECORD, e))?;
     }
     let place = Place { tree: repo_dir.join(TREE_DIR), record: repo_dir.join(TREE_RECORD), listing: repo_dir.join(TREE_LIST) };
     let record = std::fs::read_to_string(&place.record).ok().and_then(|text| parse_tree_record(&text)).filter(|_| place.tree.is_dir());
     let rebuild = |reason: String| {
         eprintln!("{}HEAD tree: writing the whole tree (slot {}) — {}", PREFIX, slot, reason);
-        rebuild_tree(root, &head, overlay, &place)
+        rebuild_tree(root, &listing, overlay, &place)
     };
     let update = match record {
-        Some(record) => match advance_tree(root, &record, &head, overlay, &place) {
+        Some(record) => match advance_tree(root, &record, &listing, overlay, &place) {
             Ok(update) => update,
             // A tree whose files cannot be listed or that failed midway through a rewrite is written out again in full (the record is gone).
             Err(reason) => rebuild(format!("the tree cannot be advanced by its difference: {}", reason))?,
@@ -1002,7 +1039,7 @@ fn tree_at(root: &Path, rev: &str, overlay: &[String], home: &Path, scratch: &Pa
         None => rebuild("first use of this slot on this machine".to_string())?,
     };
     eprintln!("{}{}", PREFIX, tree_update_line(&update, &slot.to_string()));
-    Ok(Some(HeadTree { path: place.tree, update, answers: Some(repo_dir.join(ANSWERS_DIR)), lock: std::cell::RefCell::new(Some(lock)) }))
+    Ok(HeadTree { path: place.tree, update, answers: Some(repo_dir.join(ANSWERS_DIR)), lock: std::cell::RefCell::new(Some(lock)) })
 }
 
 /// Pure: the dir name of slot n of the repo named key (slot 0 is the name itself -- the form before slots, so its tree stays in use).
@@ -1019,30 +1056,68 @@ pub fn slots_busy_line(slots: usize, wait: Duration) -> String {
     )
 }
 
-/// Pure: the order slots are tried in -- slots whose tree is at head first (nothing to write), then slots holding a tree (written by difference), then slots not made yet
-/// (written whole). state[n] = (whether slot n holds a tree, whether its record names head).
-pub fn slot_order(state: &[(bool, bool)]) -> Vec<usize> {
-    let rank = |&(present, at_head): &(bool, bool)| match (present, at_head) {
-        (true, true) => 0,
-        (true, false) => 1,
-        (false, true) | (false, false) => 2,
-    };
-    let mut order: Vec<usize> = (0..state.len()).collect();
-    order.sort_by_key(|&n| (rank(&state[n]), n));
+/// What it takes to bring a slot's tree to HEAD, the least work first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SlotState {
+    /// The tree is at HEAD (nothing to write).
+    AtHead,
+    /// The tree differs from HEAD in this many paths.
+    Behind(usize),
+    /// The slot holds a tree whose files are not listed beside it (how far it is from HEAD is not known).
+    Unlisted,
+    /// No tree, or one left broken (written whole).
+    Unwritten,
+}
+
+/// Pure: the order slots are tried in -- the least work first (SlotState), ties in the slots' order. Before, every tree not at HEAD counted the same and the lowest slot was
+/// taken, so commits of working trees on two bases in turn rewrote that one tree back and forth while another slot was a few files away.
+pub fn slot_order(states: &[SlotState]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..states.len()).collect();
+    order.sort_by_key(|&n| (states[n], n));
     order
 }
 
+/// The files of HEAD, listed by git at most once per run and only when something asks.
+struct HeadListing<'a> {
+    root: &'a Path,
+    head: &'a str,
+    listed: std::cell::OnceCell<(Vec<u8>, Listing)>,
+}
+
+impl<'a> HeadListing<'a> {
+    fn new(root: &'a Path, head: &'a str) -> Self {
+        HeadListing { root, head, listed: std::cell::OnceCell::new() }
+    }
+
+    /// Git's output and the files read from it.
+    fn read(&self) -> Result<&(Vec<u8>, Listing), String> {
+        if let Some(listed) = self.listed.get() {
+            return Ok(listed);
+        }
+        let out = listing_of(self.root, self.head)?;
+        let files = parse_listing(&out).ok_or("cannot read the listing of HEAD")?;
+        Ok(self.listed.get_or_init(|| (out, files)))
+    }
+}
+
+/// Reads how far a slot's tree is from HEAD (without its lock: another run may move it, so advance_tree reads the record again under the lock).
+fn slot_state(dir: &Path, listing: &HeadListing) -> SlotState {
+    let record = std::fs::read_to_string(dir.join(TREE_RECORD)).ok().and_then(|text| parse_tree_record(&text)).filter(|_| dir.join(TREE_DIR).is_dir());
+    let Some(record) = record else { return SlotState::Unwritten };
+    if record.sha == listing.head {
+        return if record.overlay.is_empty() { SlotState::AtHead } else { SlotState::Behind(record.overlay.len()) };
+    }
+    let kept = std::fs::read(dir.join(TREE_LIST)).ok().and_then(|contents| parse_listing_file(&contents, &record.sha));
+    match (kept, listing.read()) {
+        (Some(before), Ok((_, now))) => SlotState::Behind(differing_paths(&before, now).len() + record.overlay.len()),
+        _ => SlotState::Unlisted,
+    }
+}
+
 /// Takes the lock of the first free slot in slot_order, polling until wait while every slot is in use (one line on stderr when the waiting starts). None if none came free.
-fn take_slot(slots: &[PathBuf], head: &str, wait: Duration) -> Result<Option<(usize, std::fs::File)>, String> {
-    let state: Vec<(bool, bool)> = slots
-        .iter()
-        .map(|dir| {
-            let present = dir.join(TREE_DIR).is_dir();
-            let at_head = std::fs::read_to_string(dir.join(TREE_RECORD)).ok().and_then(|t| parse_tree_record(&t)).is_some_and(|r| r.sha == head && r.overlay.is_empty());
-            (present, at_head)
-        })
-        .collect();
-    let order = slot_order(&state);
+fn take_slot(slots: &[PathBuf], listing: &HeadListing, wait: Duration) -> Result<Option<(usize, std::fs::File)>, String> {
+    let states: Vec<SlotState> = slots.iter().map(|dir| slot_state(dir, listing)).collect();
+    let order = slot_order(&states);
     let deadline = Instant::now() + wait;
     let mut announced = false;
     loop {
@@ -1071,14 +1146,15 @@ struct Place {
 }
 
 /// Deletes the tree, writes out all of HEAD again, and places the listing and the record.
-fn rebuild_tree(root: &Path, head: &str, overlay: &[String], place: &Place) -> Result<TreeUpdate, String> {
+fn rebuild_tree(root: &Path, listing: &HeadListing, overlay: &[String], place: &Place) -> Result<TreeUpdate, String> {
+    let head = listing.head;
     remove_record(&place.record)?;
     if std::fs::symlink_metadata(&place.tree).is_ok() {
         std::fs::remove_dir_all(&place.tree).map_err(|e| format!("cannot delete {}: {}", place.tree.display(), e))?;
     }
     std::fs::create_dir_all(&place.tree).map_err(|e| format!("cannot create {}: {}", place.tree.display(), e))?;
     write_whole_tree(root, head, overlay, &place.tree)?;
-    write_listing(&place.listing, head, &listing_of(root, head)?)?;
+    write_listing(&place.listing, head, &listing.read()?.0)?;
     write_record(&place.record, &TreeRecord { sha: head.to_string(), overlay: overlay.to_vec() })?;
     Ok(TreeUpdate::Rebuilt)
 }
@@ -1092,7 +1168,8 @@ fn write_whole_tree(root: &Path, head: &str, overlay: &[String], tree: &Path) ->
 /// Rewrites to HEAD's contents only the paths whose git object differs between the tree's listing and HEAD's, plus the declaration files overlaid before and to be overlaid now (deleted
 /// paths are deleted). The record is removed during the rewrite. If the tree's files cannot be listed (no listing, and the recorded sha is not among this repo's objects), Err
 /// (the caller names the reason and writes everything out again).
-fn advance_tree(root: &Path, record: &TreeRecord, head: &str, overlay: &[String], place: &Place) -> Result<TreeUpdate, String> {
+fn advance_tree(root: &Path, record: &TreeRecord, listing: &HeadListing, overlay: &[String], place: &Place) -> Result<TreeUpdate, String> {
+    let head = listing.head;
     let kept = std::fs::read(&place.listing).ok().and_then(|contents| parse_listing_file(&contents, &record.sha));
     let listed_for_head = kept.is_some() && record.sha == head;
     if listed_for_head && record.overlay.is_empty() && overlay.is_empty() {
@@ -1104,9 +1181,8 @@ fn advance_tree(root: &Path, record: &TreeRecord, head: &str, overlay: &[String]
         Some(before) => before,
         None => parse_listing(&listing_of(root, &record.sha)?).ok_or("cannot read the listing of the tree's sha")?,
     };
-    let listed = listing_of(root, head)?;
-    let now = parse_listing(&listed).ok_or("cannot read the listing of HEAD")?;
-    let refresh: BTreeSet<String> = differing_paths(&before, &now).into_iter().chain(record.overlay.iter().cloned()).chain(overlay.iter().cloned()).collect();
+    let (listed, now) = listing.read()?;
+    let refresh: BTreeSet<String> = differing_paths(&before, now).into_iter().chain(record.overlay.iter().cloned()).chain(overlay.iter().cloned()).collect();
     if refresh.is_empty() && had_listing {
         return Ok(TreeUpdate::Unchanged);
     }
@@ -1120,7 +1196,7 @@ fn advance_tree(root: &Path, record: &TreeRecord, head: &str, overlay: &[String]
     }
     lay_overlay(root, overlay, &place.tree)?;
     if !listed_for_head {
-        write_listing(&place.listing, head, &listed)?;
+        write_listing(&place.listing, head, listed)?;
     }
     write_record(&place.record, &TreeRecord { sha: head.to_string(), overlay: overlay.to_vec() })?;
     Ok(match refresh.len() {
@@ -1492,78 +1568,6 @@ fn promotion_of(options: &CommitHookOptions, tree: &Path) -> Promotion {
     Promotion { promoted, newly, notes: vec![note] }
 }
 
-/// Pure: the key of a whole-repo answer -- the measured tree (its git tree id), the linter (its build), the rules, and what the run reads besides the tree (the tip
-/// declarations laid on the HEAD tree, the catalogs and dirs outside the root, the config's place). The same key answers the same, so it is not measured again: the HEAD
-/// version of the next commit is the tree this commit stages.
-pub fn answer_key(tree_id: &str, linter: &str, rules: &[String], overlay: &[(String, String)], outside: &[String]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut rules: Vec<&String> = rules.iter().collect();
-    rules.sort();
-    let mut hasher = Sha256::new();
-    for part in std::iter::once(tree_id.to_string())
-        .chain(std::iter::once(linter.to_string()))
-        .chain(rules.iter().map(|r| format!("rule {}", r)))
-        .chain(overlay.iter().map(|(path, digest)| format!("overlay {} {}", path, digest)))
-        .chain(outside.iter().map(|o| format!("outside {}", o)))
-    {
-        hasher.update(part.as_bytes());
-        hasher.update([0u8]);
-    }
-    hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect()
-}
-
-/// The build of the child linter (`--version`); a hand build (`+dirty`, `unknown`) adds the binary's size and mtime. None = cannot tell (answers are not kept).
-fn linter_identity(linter: &Path) -> Option<String> {
-    let output = Command::new(linter).arg("--version").stdin(Stdio::null()).output().ok().filter(|o| o.status.success())?;
-    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    // The first line names the commit; the second (`inputs: <key>`) says `unknown` for any build the entry did not pass a key to, a clean one included.
-    let commit_line = version.lines().next().unwrap_or("");
-    if !commit_line.contains("dirty") && !commit_line.contains("unknown") {
-        return Some(version);
-    }
-    let meta = std::fs::metadata(linter.canonicalize().ok()?).ok()?;
-    let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
-    Some(format!("{} {} {}", version, meta.len(), mtime))
-}
-
-/// What the runs read besides the tree (catalogs, dirs outside the root, the config's place) -- part of the answer key.
-fn outside_of(options: &CommitHookOptions) -> Vec<String> {
-    let rel = options.config.as_ref().map(|c| c.strip_prefix(&options.root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| c.to_string_lossy().into_owned()));
-    rel.into_iter()
-        .map(|r| format!("config {}", r))
-        .chain(options.world_catalogs.iter().map(|c| format!("catalog {}", c.display())))
-        .chain(options.import_roots.iter().map(|d| format!("import-root {}", d.display())))
-        .collect()
-}
-
-/// Reads a kept answer (None if absent or unreadable). Its paths are under the HEAD tree's path.
-fn read_answer(answers: &Path, key: &str) -> Option<Value> {
-    std::fs::read(answers.join(format!("{}.json", key))).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok())
-}
-
-/// Keeps an answer (paths under the HEAD tree's path) -- placed by rename, and the oldest beyond ANSWERS_KEPT removed. A failure to keep only loses the reuse.
-fn keep_answer(answers: &Path, key: &str, report: &Value) {
-    if std::fs::create_dir_all(answers).is_err() {
-        return;
-    }
-    let partial = answers.join(format!("{}.partial-{}", key, std::process::id()));
-    if std::fs::write(&partial, report.to_string()).is_err() || std::fs::rename(&partial, answers.join(format!("{}.json", key))).is_err() {
-        let _ = std::fs::remove_file(&partial);
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(answers) else { return };
-    let mut kept: Vec<(SystemTime, PathBuf)> = entries
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
-    kept.sort();
-    let surplus = kept.len().saturating_sub(ANSWERS_KEPT);
-    for (_, path) in kept.into_iter().take(surplus) {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
 /// The git tree id of the stage when the working tree is exactly the stage (no unstaged change, no untracked file -- the whole-repo run reads the working tree), else None.
 fn clean_stage_tree(root: &Path) -> Option<String> {
     let untracked = git(root, &["ls-files", "-z", "--others", "--exclude-standard"]).ok()?;
@@ -1572,73 +1576,6 @@ fn clean_stage_tree(root: &Path) -> Option<String> {
         return None;
     }
     git(root, &["write-tree"]).ok().map(|out| String::from_utf8_lossy(&out).trim().to_string())
-}
-
-/// The keys of the two kept answers of the staged run (the HEAD version and the staged files with the rules decided by one file).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QuickKeys {
-    pub head: String,
-    pub tip: String,
-}
-
-/// The keys of the staged run's answers: the HEAD tree and the stage's tree (git tree ids), the linter's build, the rules, the paths each child lints, and what the
-/// runs read besides the tree. The tip child reads the working tree, so the key is the stage only while the staged files and the declarations (config, architecture
-/// fragments, registry) in the working tree are what is staged -- otherwise Err names why (the run measures and keeps nothing).
-fn quick_keys(options: &CommitHookOptions, baseline: &CommitBaseline, staged: &[String], rules: &[String], head_paths: &[String], paths: &[String]) -> Result<QuickKeys, String> {
-    let root = &options.root;
-    let identity = linter_identity(&options.linter).ok_or("cannot tell the linter's build")?;
-    let unstaged = git(root, &["diff", "--name-only", "--relative", "-z"])?;
-    let untracked = git(root, &["ls-files", "-z", "--others", "--exclude-standard"])?;
-    let dirty: Vec<String> = split_nul(&unstaged).into_iter().chain(split_nul(&untracked)).collect();
-    let config = options.config.as_ref().and_then(|c| c.strip_prefix(root).ok()).map(|r| r.to_string_lossy().into_owned());
-    if let Some(path) = dirty.iter().find(|p| paths.contains(p) || config.as_ref() == Some(*p) || touches_declaration(std::slice::from_ref(*p), &options.declarations)) {
-        return Err(format!("{} in the working tree differs from the stage", path));
-    }
-    let tree_of = |what: &[&str]| git(root, what).map(|out| String::from_utf8_lossy(&out).trim().to_string());
-    let head_tree = tree_of(&["rev-parse", &format!("{}^{{tree}}", baseline.rev())])?;
-    let stage_tree = tree_of(&["write-tree"])?;
-    let outside = outside_of(options);
-    let overlay: Vec<(String, String)> = options.overlay.iter().map(|rel| (rel.clone(), file_digest(&root.join(rel)))).collect();
-    let listed = |side: &str, list: &[String]| list.iter().map(|p| format!("{} path {}", side, p)).collect::<Vec<_>>();
-    let head_outside: Vec<String> = outside.iter().cloned().chain(listed("head", head_paths)).collect();
-    let tip_root = root.canonicalize().unwrap_or_else(|_| root.clone());
-    let tip_outside: Vec<String> = outside
-        .iter()
-        .cloned()
-        .chain(std::iter::once(format!("root {}", tip_root.display())))
-        .chain(listed("head", head_paths))
-        .chain(listed("stage", paths))
-        .chain(staged.iter().map(|p| format!("staged {}", p)))
-        .collect();
-    Ok(QuickKeys {
-        head: answer_key(&format!("quick head {}", head_tree), &identity, rules, &overlay, &head_outside),
-        tip: answer_key(&format!("quick stage {} on {}", stage_tree, head_tree), &identity, rules, &overlay, &tip_outside),
-    })
-}
-
-/// The SHA-256 of a file's bytes (empty if it cannot be read).
-fn file_digest(path: &Path) -> String {
-    use sha2::{Digest, Sha256};
-    std::fs::read(path).map(|b| Sha256::digest(&b).iter().map(|x| format!("{:02x}", x)).collect::<String>()).unwrap_or_default()
-}
-
-/// The NUL-separated paths git printed.
-fn split_nul(out: &[u8]) -> Vec<String> {
-    out.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect()
-}
-
-/// The report kept under key (one line in notes: the answer was reused and no file linted), else measured and kept. The report is kept as the child printed it
-/// (its paths are under the HEAD tree's fixed place or the working tree's root, both stable for the same key). No answers dir or key = measured, nothing kept.
-fn kept_or_measured(answers: Option<&Path>, key: Option<&str>, notes: &mut Vec<String>, what: &str, files: usize, measure: impl FnOnce() -> Result<Value, Stop>) -> Result<Value, Stop> {
-    if let Some(report) = answers.zip(key).and_then(|(answers, key)| read_answer(answers, key)) {
-        notes.push(format!("reused the kept answer of {} ({} file(s), 0 linted again)", what, files));
-        return Ok(report);
-    }
-    let report = measure()?;
-    if let (Some(answers), Some(key)) = (answers, key) {
-        keep_answer(answers, key, &report);
-    }
-    Ok(report)
 }
 
 /// The whole-repo comparison of a declaration change: the promoted rules on the HEAD tree (without the newly enabled ones) and on the tip, each from a kept answer when
@@ -1655,24 +1592,16 @@ fn measure_whole(options: &CommitHookOptions, baseline: &CommitBaseline, held: &
     let tree_text = tree.to_string_lossy().into_owned();
     let tip_root = root.canonicalize().unwrap_or_else(|_| root.clone()).to_string_lossy().into_owned();
     let identity = held.answers.as_ref().and_then(|_| linter_identity(&options.linter));
-    let outside = outside_of(options);
+    let outside = outside_of(options).ok();
     let mut notes = Vec::new();
     let head_rules: Vec<String> = promotion.promoted.iter().filter(|r| !promotion.newly.contains(r)).cloned().collect();
     let head = if head_rules.is_empty() {
         empty_report()
     } else {
-        let overlay: Vec<(String, String)> = options
-            .overlay
-            .iter()
-            .map(|rel| {
-                use sha2::{Digest, Sha256};
-                let digest = std::fs::read(root.join(rel)).map(|b| Sha256::digest(&b).iter().map(|x| format!("{:02x}", x)).collect::<String>()).unwrap_or_default();
-                (rel.clone(), digest)
-            })
-            .collect();
+        let overlay: Vec<(String, String)> = options.overlay.iter().map(|rel| (rel.clone(), file_digest(&root.join(rel)))).collect();
         let head_tree_id = git(root, &["rev-parse", &format!("{}^{{tree}}", baseline.rev())]).ok().map(|out| String::from_utf8_lossy(&out).trim().to_string());
-        let key = match (&held.answers, &identity, head_tree_id) {
-            (Some(_), Some(identity), Some(tree_id)) => Some(answer_key(&tree_id, identity, &head_rules, &overlay, &outside)),
+        let key = match (&held.answers, &identity, head_tree_id, &outside) {
+            (Some(_), Some(identity), Some(tree_id), Some(outside)) => Some(answer_key(&tree_id, identity, &head_rules, &overlay, outside)),
             _ => None,
         };
         let kept = held.answers.as_deref().zip(key.as_deref()).and_then(|(answers, key)| read_answer(answers, key));
@@ -1687,7 +1616,7 @@ fn measure_whole(options: &CommitHookOptions, baseline: &CommitBaseline, held: &
                     "the HEAD version of the whole repo",
                 )?;
                 if let (Some(answers), Some(key)) = (&held.answers, &key) {
-                    keep_answer(answers, key, &report);
+                    keep_answer(answers, key, &report, ANSWERS_KEPT);
                 }
                 report
             }
@@ -1696,8 +1625,8 @@ fn measure_whole(options: &CommitHookOptions, baseline: &CommitBaseline, held: &
         report
     };
     let stage_tree = held.answers.as_ref().and(identity.as_ref()).and_then(|_| clean_stage_tree(root));
-    let key = match (&identity, &stage_tree) {
-        (Some(identity), Some(tree_id)) => Some(answer_key(tree_id, identity, &promotion.promoted, &[], &outside)),
+    let key = match (&identity, &stage_tree, &outside) {
+        (Some(identity), Some(tree_id), Some(outside)) => Some(answer_key(tree_id, identity, &promotion.promoted, &[], outside)),
         _ => None,
     };
     let kept = held.answers.as_deref().zip(key.as_deref()).and_then(|(answers, key)| read_answer(answers, key));
@@ -1715,7 +1644,7 @@ fn measure_whole(options: &CommitHookOptions, baseline: &CommitBaseline, held: &
             if let (Some(answers), Some(key)) = (&held.answers, &key) {
                 let mut stored = report.clone();
                 rebase_paths(&mut stored, &tip_root, &tree_text);
-                keep_answer(answers, key, &stored);
+                keep_answer(answers, key, &stored, ANSWERS_KEPT);
             }
             report
         }
@@ -1755,6 +1684,15 @@ fn joined(target: Side, paths: Vec<String>, first: Value, second: Option<(Vec<St
     measurement
 }
 
+/// The HEAD tree this run holds, prepared now if it does not hold one yet.
+fn held_or_prepared(held: &mut Option<HeadTree>, prepare: impl FnOnce() -> Result<HeadTree, Stop>) -> Result<&HeadTree, Stop> {
+    let tree = match held.take() {
+        Some(tree) => tree,
+        None => prepare()?,
+    };
+    Ok(held.insert(tree))
+}
+
 fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
     let root = &options.root;
     // What the change is compared from (decided here once; everything below reads it). Why a merge in progress is still compared from HEAD is said before the measuring starts.
@@ -1777,7 +1715,8 @@ fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
     let timeout = options.timeout;
     let mut blocking = Blocking::default();
     let scratch = Scratch::create().map_err(Stop::Failed)?;
-    // The HEAD tree is placed one per repo at commit-hook-tree/<name representing the repo>/tree under the fact cache's root and advanced by diff (head_tree, #3858).
+    // The HEAD tree is prepared only when something reads it: a declaration change (promotion_of), or no kept answer of the HEAD version (found from git alone).
+    // It is placed one per repo at commit-hook-tree/<name representing the repo>/tree under the fact cache's root and advanced by diff (head_tree, #3858).
     // The tree's lock is held until the child linter finishes measuring the tree (released right after the HEAD version unless a whole-repo comparison follows). A run that does not use the cache (DOEFF_LINTER_NO_CACHE)
     // uses this run's temporary dir as the location (deleted at the end). The tree for the one-time directive (Lint-Baseline) measures the HEAD tree with the current declarations -- existing hits
     // become present in the baseline, and only new hits stop (the overlaid declaration files are restored to HEAD's contents when next advancing).
@@ -1789,16 +1728,17 @@ fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
         }
         None => scratch.path.clone(),
     };
-    let held = tree_at(root, baseline.rev(), &options.overlay, &home, &scratch.path, LOCK_WAIT).map_err(Stop::Failed)?;
-    let tree = held.as_ref().map(|h| h.path.as_path());
-    if tree.is_some() && !options.overlay.is_empty() {
-        eprintln!("{}{} — measuring the HEAD tree with the current declarations ({}) (one time only)", PREFIX, BASELINE_TRAILER, options.overlay.join(", "));
-    }
-    let tip_root = root.canonicalize().unwrap_or_else(|_| root.clone());
-    let promotion = match (declaration_changed, tree) {
-        (true, Some(t)) => promotion_of(options, t),
-        _ => Promotion::default(),
+    let place = repo_place(root, baseline.rev(), &home).map_err(Stop::Failed)?;
+    let prepare = |place: &RepoPlace| -> Result<HeadTree, Stop> {
+        let held = tree_at(root, place, &options.overlay, &scratch.path, LOCK_WAIT).map_err(Stop::Failed)?;
+        if !options.overlay.is_empty() {
+            eprintln!("{}{} — measuring the HEAD tree with the current declarations ({}) (one time only)", PREFIX, BASELINE_TRAILER, options.overlay.join(", "));
+        }
+        Ok(held)
     };
+    let mut held = if declaration_changed { place.as_ref().map(&prepare).transpose()? } else { None };
+    let tip_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+    let promotion = held.as_ref().map(|held| promotion_of(options, &held.path)).unwrap_or_default();
     blocking.notes = promotion.notes.clone();
     let quick: Vec<String> = quick_all.into_iter().filter(|r| !promotion.promoted.contains(r)).collect();
 
@@ -1808,38 +1748,48 @@ fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
         (Vec::new(), empty_report(), empty_report(), Vec::new())
     } else {
         let removed = removed_paths(root, &baseline).map_err(Stop::Failed)?;
-        let head_paths: Vec<String> = tree
-            .map(|t| {
-                paths
-                    .iter()
-                    .chain(linted_paths(&removed, |p| t.join(p).is_file()).iter())
-                    .filter(|p| t.join(p).is_file())
-                    .cloned()
-                    .collect::<BTreeSet<String>>()
-                    .into_iter()
-                    .collect()
-            })
-            .unwrap_or_default();
-        // A second run of the same stage (the same HEAD, staged contents, linter build, rules and declarations) reads both answers kept by the first instead of linting
-        // the staged files again (quick_keys -- None = this run measures and keeps nothing; quick_answers_of names why in one line).
-        let answers = held.as_ref().and_then(|h| h.answers.as_ref()).map(|a| a.with_file_name(QUICK_ANSWERS_DIR));
-        let keys = answers.as_ref().map(|_| quick_keys(options, &baseline, &staged, &quick, &head_paths, &paths));
-        let keys = match keys {
-            Some(Ok(keys)) => Some(keys),
-            Some(Err(reason)) => {
-                blocking.notes.push(format!("not reusing a kept answer of the staged files: {} — linting the staged files only", reason));
-                None
+        let candidates: BTreeSet<String> = paths.iter().cloned().chain(linted_paths(&removed, |_| true)).collect();
+        let head_paths: Vec<String> = match &place {
+            None => Vec::new(),
+            Some(place) => {
+                let known = if held.is_some() { None } else { files_of_commit(root, &place.head, &place.prefix, &candidates).map_err(Stop::Failed)? };
+                match known {
+                    Some(files) => files,
+                    None => {
+                        let tree = &held_or_prepared(&mut held, || prepare(place))?.path;
+                        candidates.into_iter().filter(|p| tree.join(p).is_file()).collect()
+                    }
+                }
             }
-            None => None,
+        };
+        // A run whose key names an answer kept before (the same HEAD, linter build, rules, paths and declarations -- for the staged files also the same stage) reads it
+        // instead of linting the files again (quick_keys). A run that does not use the cache keeps none.
+        let answers_dir = place.as_ref().filter(|_| options.cache.is_some()).map(|place| {
+            let dir = place.slot_dir(0);
+            crate::project::facts_cache::mark_used(&dir);
+            dir.join(QUICK_ANSWERS_DIR)
+        });
+        let answers = answers_dir.as_deref().map(|dir| (dir, QUICK_ANSWERS_KEPT));
+        let (head_key, tip_key) = match answers.map(|_| quick_keys(options, &baseline, &staged, &quick, &head_paths, &paths)) {
+            None => (None, None),
+            Some(keys) => {
+                let (head, tip) = keys.map_or_else(|reason| (None, Err(reason)), |keys| (Some(keys.head), keys.tip));
+                if let Err(reason) = &tip {
+                    blocking.notes.push(format!("not reusing a kept answer of the staged files: {} — linting the staged files only", reason));
+                }
+                (head, tip.ok())
+            }
         };
         let tip_text = tip_root.to_string_lossy().into_owned();
-        let base = match tree {
-            Some(t) if !head_paths.is_empty() => {
-                let tree_text = t.to_string_lossy().into_owned();
-                let mut report = kept_or_measured(answers.as_deref(), keys.as_ref().map(|k| k.head.as_str()), &mut blocking.notes, "the HEAD version", head_paths.len(), || {
-                    measured(run_linter(&options.linter, t, &lint_args(options, Some(t), &quick, &[], &head_paths), timeout), "the HEAD version")
+        let base = match &place {
+            Some(place) if !head_paths.is_empty() => {
+                let mut report = kept_or_measured(answers, head_key.as_deref(), &mut blocking.notes, "the HEAD version", head_paths.len(), || {
+                    let tree = &held_or_prepared(&mut held, || prepare(place))?.path;
+                    let mut report = measured(run_linter(&options.linter, tree, &lint_args(options, Some(tree), &quick, &[], &head_paths), timeout), "the HEAD version")?;
+                    rebase_paths(&mut report, &tree.to_string_lossy(), HEAD_PLACE);
+                    Ok(report)
                 })?;
-                rebase_paths(&mut report, &tree_text, &tip_text);
+                rebase_paths(&mut report, HEAD_PLACE, &tip_text);
                 report
             }
             _ => empty_report(),
@@ -1854,7 +1804,7 @@ fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
         let baseline = scratch.path.join("baseline.json");
         std::fs::write(&baseline, base.to_string()).map_err(|e| Stop::Failed(format!("cannot write {}: {}", baseline.display(), e)))?;
         let extra = vec!["--baseline-report".to_string(), baseline.to_string_lossy().into_owned()];
-        let tip = kept_or_measured(answers.as_deref(), keys.as_ref().map(|k| k.tip.as_str()), &mut blocking.notes, "the staged files", paths.len(), || {
+        let tip = kept_or_measured(answers, tip_key.as_deref(), &mut blocking.notes, "the staged files", paths.len(), || {
             measured(run_linter(&options.linter, root, &lint_args(options, None, &quick, &extra, &paths), timeout), "the staged files")
         })?;
         blocking.staged = stopping_errors(&tip, &base, &staged);
