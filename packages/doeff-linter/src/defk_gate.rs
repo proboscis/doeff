@@ -115,7 +115,7 @@ pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs,
         Ok(work) => work,
         Err(reason) => return Outcome::Unjudgeable(reason).finish(),
     };
-    if let Some(said) = host.as_mut().and_then(|host| host.hand_over(Scope::of_this_run(root, base, paths), &asked)) {
+    if let Some(said) = host.as_mut().and_then(|host| host.hand_over(&asked)) {
         return outcome::print(&said);
     }
     let judge = || work.judge(named, counts_path, JudgedBy::Itself);
