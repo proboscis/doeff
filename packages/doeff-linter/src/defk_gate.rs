@@ -106,7 +106,7 @@ impl<'a> GateWork<'a> {
 /// The exit code of judging the changed files against the base's hits, after printing the outcome on stdout and stderr (a gate of the same change started beside this one shares its reads — `gate_share`).
 pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs, base: &str, counts_path: &Path, paths: &[String]) -> u8 {
     let asked = Asked { named: named.clone(), counts: std::path::absolute(counts_path).unwrap_or_else(|_| counts_path.to_path_buf()) };
-    let host = match gate_share::join(Scope::of_this_run(root, base, paths), &asked) {
+    let mut host = match gate_share::join(Scope::of_this_run(root, base, paths), &asked) {
         Role::Answered(said) => return outcome::print(&said),
         Role::Host(host) => Some(host),
         Role::Alone => None,
@@ -115,7 +115,14 @@ pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs,
         Ok(work) => work,
         Err(reason) => return Outcome::Unjudgeable(reason).finish(),
     };
-    let outcome = work.judge(named, counts_path, JudgedBy::Itself);
+    if let Some(said) = host.as_mut().and_then(|host| host.hand_over(Scope::of_this_run(root, base, paths), &asked)) {
+        return outcome::print(&said);
+    }
+    let judge = || work.judge(named, counts_path, JudgedBy::Itself);
+    let outcome = match &mut host {
+        Some(host) => host.watch_while(judge),
+        None => judge(),
+    };
     // A run that judged no file has no reads to share, nor a cost to tell a guest's by.
     let host = host.filter(|_| matches!(outcome, Outcome::Judged { .. }));
     let code = outcome.finish();

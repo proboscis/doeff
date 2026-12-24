@@ -28,6 +28,12 @@ impl CpuBudget {
         Self { used, limit: (read == 0 && limit.rlim_cur != libc::RLIM_INFINITY).then_some(limit.rlim_cur as f64) }
     }
 
+    /// The budget of a process that has used `used` of `limit` CPU seconds.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn spent(used: f64, limit: f64) -> Self {
+        Self { used, limit: Some(limit) }
+    }
+
     /// Whether a guest's judgment of the cost `guest` fits in what the limit leaves.
     pub(super) fn has_room(self, guest: GuestCost) -> bool {
         let with_guest = match guest {
