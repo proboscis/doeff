@@ -933,6 +933,44 @@ fn a_linter_slow_on_the_wall_clock_but_within_the_cpu_limit_is_measured() {
     assert!(got.lines.is_empty(), "{:?}", got);
 }
 
+/// Failure case: the HEAD version was linted for every commit, also when nothing in the staged files' answer is compared with it (110 of 115 past commits of agora-controllers).
+/// Such a commit lints the staged files only and writes no tree, and its report says HEAD was left out instead of showing it with no violations.
+#[test]
+fn a_stage_with_nothing_to_compare_is_judged_without_the_head_version() {
+    for (file, text, code) in [("app/queue/main.hy", "(defk cycle [] 2)\n", 0), ("app/queue/tool.py", "from . import main\n", 1)] {
+        let dir = baseline_repo();
+        let root = dir.path();
+        write(root, file, text);
+        git(root, &["add", file]);
+        let side = tempfile::TempDir::new().unwrap();
+        let (linter, log) = recording_linter(side.path());
+        let cache = side.path().join("cache");
+        let got = doeff_linter::commit_hook::assess(&options_with(root, &linter, &cache, 60));
+        assert_eq!(got.code, code, "{:?}", got);
+        assert_eq!(linting_runs(&log).len(), 1, "{:?}", linting_runs(&log));
+        assert!(placed_trees(&cache).is_empty(), "prepared a HEAD tree that nothing reads");
+        let report = doeff_linter::commit_hook::report_of(root, &got);
+        let targets: Vec<&str> = report["measurements"].as_array().unwrap().iter().map(|m| m["target"].as_str().unwrap()).collect();
+        assert_eq!(targets, vec!["stage"], "{}", report);
+        assert_eq!(report["omitted"][0]["target"], "HEAD", "{}", report);
+    }
+}
+
+/// Pair of the above: a major warning in the staged files is compared with HEAD, so both versions are linted and nothing is reported as left out.
+#[test]
+fn a_stage_with_a_major_warning_is_still_compared_with_the_head_version() {
+    let dir = warning_repo();
+    let root = dir.path();
+    write(root, "app/core/table.hy", &format!("; the same warning\n{}", ONE_MAP));
+    git(root, &["add", "app/core/table.hy"]);
+    let side = tempfile::TempDir::new().unwrap();
+    let (linter, log) = recording_linter(side.path());
+    let got = doeff_linter::commit_hook::assess(&options_with(root, &linter, &side.path().join("cache"), 60));
+    assert_eq!(got.code, 0, "{:?}", got);
+    assert_eq!(linting_runs(&log).len(), 2, "{:?}", linting_runs(&log));
+    assert_eq!(doeff_linter::commit_hook::report_of(root, &got)["omitted"], serde_json::json!([]));
+}
+
 /// Settings: only DOEFF172 (smell of a mapping location, a major warning; it does not change the exit code).
 const WARNING_PYPROJECT: &str = r#"[tool.doeff-linter]
 enable = ["DOEFF172"]
@@ -1668,10 +1706,10 @@ fn an_answer_is_not_reused_after_what_it_read_outside_the_repo_changed() {
     let root = dir.path();
     write(root, "app/queue/main.hy", "(defk cycle [] 2)\n");
     git(root, &["add", "-A"]);
-    // Answers with an empty report: only which runs are fired matters here.
+    // Answers with one major warning, so that the HEAD version is asked for too: only which runs are fired matters here.
     let linter = outer.path().join("empty-linter");
     let log = outer.path().join("runs.log");
-    let script = format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'linter 1'; exit 0; fi\necho run >> '{}'\necho '{{\"violations\": []}}'\n", log.display());
+    let script = format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'linter 1'; exit 0; fi\necho run >> '{}'\necho '{{\"violations\": [{{\"rule\": \"DOEFF172\", \"severity\": \"warning\", \"level\": \"major\", \"path\": \"a\", \"message\": \"m\"}}]}}'\n", log.display());
     std::fs::write(&linter, script).unwrap();
     std::fs::set_permissions(&linter, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut options = options_with(root, &linter, &outer.path().join("cache"), 60);

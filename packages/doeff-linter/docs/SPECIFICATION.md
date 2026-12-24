@@ -239,6 +239,8 @@ The hook compares the staged change from one baseline, decided in one place (`co
 
 The answers of the two child runs over the staged paths (the baseline version and the staged files) are kept per repo and looked up before the baseline tree is prepared; the tree is written only when no answer is kept, or for a declaration change. A key names everything an answer depends on: the git tree ids, the linter's build, the rules, the paths, the config's and the catalogs' contents, and the version of each dir read outside the root (the HEAD commit of its git checkout, or the mtime of a site-packages dir). When one of these cannot be told (a path dependency has uncommitted changes, or is in no git checkout), the run measures, keeps nothing, and says why. The staged files' answer is used only while the staged files and the declarations in the working tree are what is staged; other files with unstaged changes are in its key by their contents. Untracked files that are neither linted nor declarations are not in any key. A kept answer that is not a report is measured again.
 
+The staged files are measured first. The baseline version is measured (and its tree prepared) only when the staged files' answer has something that is compared with it: a critical, a major warning, or an error outside the staged paths (`stage_first::decided_without_head`). Otherwise no baseline version could change the judgment, and the report says it was left out (`omitted`, section 3 "Commit hook report"). A kept answer of the baseline version is read in any case, and a declaration change and the one-time directive `Lint-Baseline` always measure it. The hook compares the criticals itself (`commit_hook::criticals_to_stop`, the same functions as `--baseline-report`), so the order of the two runs does not matter.
+
 - A plain commit is compared from HEAD (the first commit has no baseline and is measured as the staged files only).
 - A merge commit of main into a branch (`git merge --no-commit`) is compared from the merged commit (`MERGE_HEAD`) when `MERGE_HEAD` names exactly one commit and that commit is an ancestor of `origin/main` (`kind` is `main_merge`). The staged paths are then the changes from that commit (the branch's own changes and the resolution of conflicts), so what main already has is not counted as new. The baseline is that one commit, not the two parents together: an error the branch committed earlier in a file the merged commit does not have is judged again.
 - Every other merge in progress is compared from HEAD, and the hook says why on stderr before it measures: a merge of a commit that is not on `origin/main`, an octopus merge (`MERGE_HEAD` names two or more commits), or no `origin/main` to tell by. The same rule applies when `MERGE_HEAD` cannot be read.
@@ -292,7 +294,8 @@ the current dir). A conversation's commit hook sends this report, with the conve
   "measurements": [
     { "target": "HEAD",  "paths": ["app/x.hy"], "violations": [ /* editor-json violations (section 2) */ ], "judged_rules": ["DOEFF016", "NOQA001"] },
     { "target": "stage", "paths": ["app/x.hy"], "violations": [ /* same */ ], "judged_rules": ["DOEFF016", "NOQA001"] }
-  ]
+  ],
+  "omitted": []                   // [{ "target": "HEAD", "reason": "…" }] when the HEAD version was not measured because it could not change the judgment; `measurements` then has stage only
 }
 ```
 
@@ -302,6 +305,7 @@ the current dir). A conversation's commit hook sends this report, with the conve
   `judged_rules` = the child linter's editor-json `judged_rules` (single-file rules on the staged paths; for a declaration change also the promoted rules, whose whole-repo run adds `.` to `paths`).
 - **Measurements that fire no child** (empty stage, no rules to apply, no paths the linter reads, the HEAD version of a first commit or only-new files): that measurement's
   `paths`, `violations`, and `judged_rules` are empty. There are still two measurements, HEAD and stage.
+- **A HEAD version left out** (`omitted`): not measured is not the same as no violations. `measurements` has no HEAD entry, so which violations of the stage are new, and which of HEAD's were removed, cannot be read from this report.
 - **When not judged**: when cut off at the limit (exit code 1) or when git or the linter did not run (exit code 2), `measurements` is empty and `baseline` is null.
 - **Unchanged**: the blocking decision, exit code, and stderr text (the same as when there are no arguments). The editor-json version (the child's output fields are carried as they are).
 - **When it cannot be written**: one line is added to stderr, `doeff-linter commit-hook: cannot write report <file> (exit code unchanged): <reason>`, and the exit code is

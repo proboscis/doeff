@@ -6,11 +6,14 @@
 //!
 //! There are 3 kinds of things that stop a commit (all within the staged paths):
 //! - Among the staged sources (.hy, .hyk, .hyp, .py), errors of non-critical rules that are outside the registry (the linter lowers registry-known ones to warnings).
-//! - Among the staged sources' criticals, those not in the HEAD version (`new_critical` of `--baseline-report`).
+//! - Among the staged sources' criticals, those not in the HEAD version (criticals_to_stop).
 //! - Those for which the number of major warnings in the staged sources increased over the HEAD version, per rule (warnings do not change the exit code, so
 //!   new warnings crept in and the count did not go down while fixing). The count is compared as a total over the set of staged files (the HEAD version of moved or deleted
 //!   files is also counted) -- comparing per file would also stop moves and splits that do not increase warnings. The baseline is the HEAD version itself, so
 //!   after a commit that reduced them, the next commit's baseline naturally goes down (no baseline file to keep, nothing to forget to lower).
+//!
+//! The staged files are measured first, and the HEAD version only when something it is compared with is there (stage_first::decided_without_head): of 115 past commits of
+//! agora-controllers with Hy files, 110 had nothing of the kind. A declaration change and the one-time directive (Lint-Baseline) always measure the HEAD version.
 //!
 //! The hook applies the rules decided from one file to the staged paths. A declaration change (config, any architecture fragment, or registry) adds a whole-repo
 //! comparison of only the rules that read what changed (promotion_of): the HEAD and tip declarations are read as the linter reads them and compared item by item
@@ -48,12 +51,14 @@
 mod answer_key;
 mod commit_files;
 mod kept_answer;
+mod stage_first;
 
 pub use answer_key::answer_key;
 
 use answer_key::{file_digest, linter_identity, outside_of, quick_keys};
 use commit_files::files_of_commit;
 use kept_answer::{Answered, KeptAnswer};
+use stage_first::{decided_without_head, HEAD_NOT_NEEDED};
 
 use crate::commit_baseline::{baseline_of, removed_paths, staged_paths, CommitBaseline};
 use crate::config::{CommitHookSection, Config};
@@ -1340,15 +1345,14 @@ fn config_args(options: &CommitHookOptions, tree: Option<&Path>) -> Vec<String> 
     vec!["--config".to_string(), chosen.to_string_lossy().into_owned()]
 }
 
-/// Builds a request to fire the child (config, rules, remaining arguments, paths). If a tree is given it is the HEAD tree, otherwise the tip tree.
-fn lint_args(options: &CommitHookOptions, tree: Option<&Path>, rules: &[String], extra: &[String], paths: &[String]) -> LintRun {
+/// Builds a request to fire the child (config, rules, paths). If a tree is given it is the HEAD tree, otherwise the tip tree.
+fn lint_args(options: &CommitHookOptions, tree: Option<&Path>, rules: &[String], paths: &[String]) -> LintRun {
     let args = config_args(options, tree)
         .into_iter()
         .chain(options.world_catalogs.iter().flat_map(|catalog| ["--world-catalog".to_string(), catalog.to_string_lossy().into_owned()]))
         // The tip derives these dirs from its own files; the HEAD tree placed elsewhere cannot (CommitHookOptions::import_roots).
         .chain(tree.into_iter().flat_map(|_| options.import_roots.iter()).flat_map(|dir| ["--import-root".to_string(), dir.to_string_lossy().into_owned()]))
         .chain(["--enable".to_string(), rules.join(",")])
-        .chain(extra.iter().cloned())
         .chain(std::iter::once("--".to_string()))
         .chain(paths.iter().cloned())
         .collect();
@@ -1425,11 +1429,19 @@ impl Measurement {
     }
 }
 
-/// Pure: the JSON written to the report output -- the tip's root (the root of the violations' paths), the hook's exit code, what the stage was compared from (`baseline`), and the list of measurements. The measurements are the 2 entries HEAD and stage when judging finished,
-/// and empty when cut off by the limit or when it could not be measured (exit codes 1 and 2 -- not judged). `baseline` says what the stage was compared from (`head`, or `main_merge` with the merged
+/// Pure: the JSON written to the report output -- the tip's root (the root of the violations' paths), the hook's exit code, what the stage was compared from (`baseline`), the list of measurements and what was left out of it (`omitted`). The measurements are the 2 entries HEAD and stage when judging finished,
+/// the 1 entry stage when the HEAD version was not needed (`omitted` then names HEAD and why), and empty when cut off by the limit or when it could not be measured (exit codes 1 and 2 -- not judged). `baseline` says what the stage was compared from (`head`, or `main_merge` with the merged
 /// commit's sha), null when the judgment stopped before it was decided.
 pub fn report_of(root: &Path, assessment: &Assessment) -> Value {
-    serde_json::json!({ "root": root.to_string_lossy(), "code": assessment.code, "baseline": assessment.baseline.as_ref().map_or(Value::Null, CommitBaseline::to_json), "measurements": assessment.measurements })
+    let head_left_out = !assessment.measurements.is_empty() && assessment.measurements.iter().all(|m| m.target != Side::Head);
+    let omitted: Vec<Value> = head_left_out.then(|| serde_json::json!({ "target": Side::Head, "reason": HEAD_NOT_NEEDED })).into_iter().collect();
+    serde_json::json!({
+        "root": root.to_string_lossy(),
+        "code": assessment.code,
+        "baseline": assessment.baseline.as_ref().map_or(Value::Null, CommitBaseline::to_json),
+        "measurements": assessment.measurements,
+        "omitted": omitted,
+    })
 }
 
 /// The read-only answer of `doeff-linter commit-baseline` (nothing is measured or written): one JSON of what the stage is compared from -- the same baseline_of the hook reads.
@@ -1614,7 +1626,7 @@ fn measure_whole(options: &CommitHookOptions, baseline: &CommitBaseline, held: &
         };
         let measure = || {
             measured(
-                run_linter(&options.linter, tree, &lint_args(options, Some(tree), &head_rules, &[], &[".".to_string()]), options.timeout),
+                run_linter(&options.linter, tree, &lint_args(options, Some(tree), &head_rules, &[".".to_string()]), options.timeout),
                 "the HEAD version of the whole repo",
             )
         };
@@ -1636,7 +1648,7 @@ fn measure_whole(options: &CommitHookOptions, baseline: &CommitBaseline, held: &
     // Kept with paths under the HEAD tree, as the HEAD version of a later commit reads it.
     let measure = || -> Result<Value, Stop> {
         let mut report = measured(
-            run_linter(&options.linter, root, &lint_args(options, None, &promotion.promoted, &[], &[".".to_string()]), options.timeout),
+            run_linter(&options.linter, root, &lint_args(options, None, &promotion.promoted, &[".".to_string()]), options.timeout),
             "the whole repo after the declaration change",
         )?;
         rebase_paths(&mut report, &tip_root, &tree_text);
@@ -1653,20 +1665,24 @@ fn measure_whole(options: &CommitHookOptions, baseline: &CommitBaseline, held: &
     Ok(Whole { head, tip, notes })
 }
 
-/// Pure: the identifiers of the criticals that stop in the whole-repo comparison -- those not in the HEAD version (baseline::new_criticals, a move counted as the same
-/// hit), and, in a staged path, every critical of a rule with no known list (the same as the staged run's new_critical -- baseline::blocks_regardless_of_baseline).
-pub fn whole_criticals(head: &Value, tip: &Value, staged: &[String]) -> Result<Vec<String>, String> {
+/// Pure: the identifiers of the criticals of `tip` that stop -- those not in the HEAD version (baseline::new_criticals, a move counted as the same hit), and every critical of a
+/// rule with no known list that `changed` says is in a changed file (baseline::blocks_regardless_of_baseline). Err names why a report cannot be read.
+fn criticals_to_stop(head: &Value, tip: &Value, changed: impl Fn(&Value) -> bool) -> Result<Vec<String>, String> {
     let fresh = crate::baseline::new_criticals(&crate::baseline::baseline_identities(head)?, &crate::baseline::baseline_identities(tip)?);
     let unlisted: Vec<Value> = violations(tip)
         .filter(|v| {
             let level = v["level"].as_str().and_then(crate::project::rule::RuleLevel::parse);
-            level.is_some_and(|level| crate::baseline::blocks_regardless_of_baseline(v["rule"].as_str().unwrap_or(""), level))
-                && staged.iter().any(|p| p == relative_to_root(tip, v["path"].as_str().unwrap_or("")))
+            level.is_some_and(|level| crate::baseline::blocks_regardless_of_baseline(v["rule"].as_str().unwrap_or(""), level)) && changed(v)
         })
         .cloned()
         .collect();
     let unlisted = crate::baseline::baseline_identities(&serde_json::json!({ "violations": unlisted }))?;
     Ok(fresh.into_iter().chain(unlisted).collect::<BTreeSet<String>>().into_iter().collect())
+}
+
+/// Pure: the criticals that stop in the whole-repo comparison (criticals_to_stop, where only a staged path is a changed file).
+pub fn whole_criticals(head: &Value, tip: &Value, staged: &[String]) -> Result<Vec<String>, String> {
+    criticals_to_stop(head, tip, |v| staged.iter().any(|p| p == relative_to_root(tip, v["path"].as_str().unwrap_or(""))))
 }
 
 /// Pure: one measurement made of two runs of the same tree with disjoint rules (the staged paths and the whole repo) -- paths, violations, and judged rules joined.
@@ -1750,8 +1766,8 @@ fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
 
     // Fire the HEAD version (only paths that exist in HEAD) with the same rules, and re-point it to the tip's root paths to make the baseline. The HEAD version of files deleted by the stage (including the old
     // side of a rename) is also fired -- so that the count of major warnings is compared including moved and deleted files.
-    let (head_paths, base, tip, paths) = if quick.is_empty() || paths.is_empty() {
-        (Vec::new(), empty_report(), empty_report(), Vec::new())
+    let (head_paths, base, tip, paths, head_left_out) = if quick.is_empty() || paths.is_empty() {
+        (Vec::new(), empty_report(), empty_report(), Vec::new(), false)
     } else {
         let removed = removed_paths(root, &baseline).map_err(Stop::Failed)?;
         let candidates: BTreeSet<String> = paths.iter().cloned().chain(linted_paths(&removed, |_| true)).collect();
@@ -1787,11 +1803,23 @@ fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
             }
         };
         let tip_text = tip_root.to_string_lossy().into_owned();
+        let measure_tip = || -> Result<Answered, Stop> {
+            let measure = || measured(run_linter(&options.linter, root, &lint_args(options, None, &quick, &paths), timeout), "the staged files");
+            match &tip_answer {
+                Some(kept) => kept.read_or_measure(measure),
+                None => Ok(Answered { report: measure()?, reused: false }),
+            }
+        };
+        // The staged files first, unless the HEAD version costs nothing (no path, a kept answer) or is always compared (a declaration change, the one-time directive).
+        let stage_first = !declaration_changed && options.overlay.is_empty() && !head_paths.is_empty() && !head_answer.as_ref().is_some_and(KeptAnswer::is_kept);
+        let early = if stage_first { Some(measure_tip()?) } else { None };
+        let unreadable = |reason: String| Stop::Failed(format!("cannot read the report of the staged files: {}", reason));
+        let head_left_out = early.as_ref().map(|early| decided_without_head(&early.report, &staged)).transpose().map_err(unreadable)?.unwrap_or(false);
         let base = match &place {
-            Some(place) if !head_paths.is_empty() => {
+            Some(place) if !head_paths.is_empty() && !head_left_out => {
                 let mut measure = || {
                     let tree = &held_or_prepared(&mut held, || prepare(place))?.path;
-                    let mut report = measured(run_linter(&options.linter, tree, &lint_args(options, Some(tree), &quick, &[], &head_paths), timeout), "the HEAD version")?;
+                    let mut report = measured(run_linter(&options.linter, tree, &lint_args(options, Some(tree), &quick, &head_paths), timeout), "the HEAD version")?;
                     rebase_paths(&mut report, &tree.to_string_lossy(), HEAD_PLACE);
                     Ok(report)
                 };
@@ -1814,13 +1842,9 @@ fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
                 held.release();
             }
         }
-        let baseline = scratch.path.join("baseline.json");
-        std::fs::write(&baseline, base.to_string()).map_err(|e| Stop::Failed(format!("cannot write {}: {}", baseline.display(), e)))?;
-        let extra = vec!["--baseline-report".to_string(), baseline.to_string_lossy().into_owned()];
-        let measure = || measured(run_linter(&options.linter, root, &lint_args(options, None, &quick, &extra, &paths), timeout), "the staged files");
-        let Answered { report: tip, reused } = match &tip_answer {
-            Some(kept) => kept.read_or_measure(measure)?,
-            None => Answered { report: measure()?, reused: false },
+        let Answered { report: tip, reused } = match early {
+            Some(early) => early,
+            None => measure_tip()?,
         };
         if reused {
             blocking.notes.push(reused_line("the staged files", paths.len()));
@@ -1828,11 +1852,10 @@ fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
         blocking.staged = stopping_errors(&tip, &base, &staged);
         // Read the identifiers of the HEAD version with the same spelling the child linter uses to read the baseline file (baseline::baseline_identities), and split the hits that stop.
         let head_criticals = crate::baseline::baseline_identities(&base).map_err(|reason| Stop::Failed(format!("cannot read the report of the HEAD version: {}", reason)))?;
-        blocking.fresh_critical =
-            split_by_head(&head_criticals, tip["new_critical"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)));
+        blocking.fresh_critical = split_by_head(&head_criticals, criticals_to_stop(&base, &tip, |_| true).map_err(unreadable)?);
         blocking.grown_warnings = grown_major_warnings(&base, &tip);
         blocking.out_of_scope = out_of_scope_of(&tip);
-        (head_paths, base, tip, paths)
+        (head_paths, base, tip, paths, head_left_out)
     };
 
     // The rules a declaration change promoted, over the whole repo on both trees (measure_whole -- a kept answer is read instead of measuring again).
@@ -1852,7 +1875,8 @@ fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
         blocking.grown_whole = grown_major_warnings(&whole.head, &whole.tip);
     }
     let second = |head: bool| whole.as_ref().map(|w| (vec![".".to_string()], if head { w.head.clone() } else { w.tip.clone() }));
-    let measurements = vec![joined(Side::Head, head_paths, base, second(true)), joined(Side::Tip, paths, tip, second(false))];
+    let head = (!head_left_out).then(|| joined(Side::Head, head_paths, base, second(true)));
+    let measurements = head.into_iter().chain(std::iter::once(joined(Side::Tip, paths, tip, second(false)))).collect();
     Ok(Judged { blocking, measurements, baseline })
 }
 
@@ -1995,7 +2019,7 @@ mod tests {
     #[test]
     fn commit_hook_report_carries_each_measurement_in_the_editor_json_shape() {
         let hit = v("k-error", "error", "major");
-        let tip = json!({ "root": "/r", "violations": [hit.clone()], "judged_rules": ["DOEFF016", "NOQA001"], "new_critical": [] });
+        let tip = json!({ "root": "/r", "violations": [hit.clone()], "judged_rules": ["DOEFF016", "NOQA001"] });
         let stage = Measurement::of(Side::Tip, ids(&["a.hy"]), tip);
         assert_eq!(stage.violations, vec![hit.clone()]);
         assert_eq!(stage.judged_rules, ids(&["DOEFF016", "NOQA001"]));
@@ -2008,7 +2032,7 @@ mod tests {
             json!({ "root": "/r", "code": 1, "baseline": { "kind": "head", "rev": "HEAD" }, "measurements": [
                 { "target": "HEAD", "paths": [], "violations": [], "judged_rules": [] },
                 { "target": "stage", "paths": ["a.hy"], "violations": [hit], "judged_rules": ["DOEFF016", "NOQA001"] },
-            ]})
+            ], "omitted": [] })
         );
         // A run that was cut off or could not be measured has empty measurements (declaring that the exit code did not judge).
         let cut = Assessment { code: 1, lines: Vec::new(), measurements: Vec::new(), baseline: None };

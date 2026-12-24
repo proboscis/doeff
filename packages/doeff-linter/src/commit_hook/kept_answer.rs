@@ -36,6 +36,11 @@ impl KeptAnswer {
         Ok(Answered { report, reused: false })
     }
 
+    /// Whether there is a kept report to read.
+    pub(super) fn is_kept(&self) -> bool {
+        self.read().is_some()
+    }
+
     /// Returns the kept report, None when there is none that can be read as one.
     ///
     /// JSON without a list of violations is not a report: read as an answer it would pass every hit.
