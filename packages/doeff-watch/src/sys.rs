@@ -157,6 +157,52 @@ pub fn getpid() -> libc::pid_t {
     unsafe { libc::getpid() }
 }
 
+/// Runs a body on a thread that a signal keeps hitting (tests only).
+#[cfg(test)]
+pub mod storm {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    extern "C" fn ignored(_signal: libc::c_int) {}
+
+    /// Runs `body` on its own thread while SIGUSR1 hits that thread every 200 microseconds, and answers what it answered. The signal is handled
+    /// as the watcher handles SIGCHLD (SA_RESTART): poll, and a read of a socket with a time limit, are interrupted all the same.
+    pub fn under_signals<T: Send>(body: impl FnOnce() -> T + Send) -> T {
+        // SAFETY: installs a handler that does nothing; the action struct is ours.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = ignored as extern "C" fn(libc::c_int) as usize;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            assert_eq!(libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()), 0);
+        }
+        let done = AtomicBool::new(false);
+        let (told, thread) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let running = scope.spawn(move || {
+                // SAFETY: the calling thread's own id.
+                told.send(unsafe { libc::pthread_self() }).unwrap();
+                body()
+            });
+            let thread = thread.recv().unwrap();
+            let done = &done;
+            let storm = scope.spawn(move || {
+                while !done.load(Ordering::SeqCst) {
+                    // SAFETY: the signalled thread is joined only after this loop ended, so its id stays valid.
+                    unsafe { libc::pthread_kill(thread, libc::SIGUSR1) };
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            });
+            while !running.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            done.store(true, Ordering::SeqCst);
+            storm.join().unwrap();
+            running.join().unwrap()
+        })
+    }
+}
+
 /// Whether this process leads its process group (only then may the group be signalled — otherwise the group is the starter's).
 pub fn leads_group() -> bool {
     // SAFETY: no pointers.

@@ -708,6 +708,8 @@ mod tests {
     enum Step {
         /// Reads the request and answers these bytes.
         Answer(&'static str),
+        /// Reads the request and answers these bytes only after 100 ms.
+        AnswerLate(&'static str),
         /// Reads the request and keeps silent until the sender gives up.
         Silent,
         /// Reads the request and closes the connection without an answer.
@@ -751,6 +753,10 @@ mod tests {
                     told.send((number, body)).unwrap();
                     match step {
                         Step::Answer(answer) => (&stream).write_all(answer.as_bytes()).unwrap(),
+                        Step::AnswerLate(answer) => {
+                            std::thread::sleep(Duration::from_millis(100));
+                            (&stream).write_all(answer.as_bytes()).unwrap();
+                        }
                         Step::Silent => {
                             let _ = reader.read(&mut [0u8; 1]);
                         }
@@ -791,6 +797,14 @@ mod tests {
             assert!(poster.posted(body.as_bytes(), POST));
         }
         assert_eq!(received(&requests), told(&[(0, "a"), (0, "b"), (0, "c")]));
+    }
+
+    #[test]
+    fn signals_that_hit_the_wait_for_an_answer_do_not_lose_the_batch() {
+        let (endpoint, requests) = collector(vec![vec![Step::AnswerLate("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")]]);
+        let mut poster = poster(endpoint);
+        assert!(crate::sys::storm::under_signals(|| poster.posted(b"a", POST)));
+        assert_eq!(received(&requests), told(&[(0, "a")]));
     }
 
     #[test]

@@ -289,46 +289,13 @@ mod tests {
         assert_eq!(end, None);
     }
 
-    extern "C" fn ignored(_signal: libc::c_int) {}
-
-    /// Handles SIGUSR1 as the watcher handles SIGCHLD (SA_RESTART — poll is interrupted all the same).
-    fn handle_the_test_signal() {
-        // SAFETY: installs a handler that does nothing; the action struct is ours.
-        unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = ignored as extern "C" fn(libc::c_int) as usize;
-            action.sa_flags = libc::SA_RESTART;
-            libc::sigemptyset(&mut action.sa_mask);
-            assert_eq!(libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()), 0);
-        }
-    }
-
     #[test]
     fn signals_that_keep_hitting_the_reader_do_not_end_it_before_the_end_signal() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        handle_the_test_signal();
         let (source, writer) = sys::pipe_cloexec().unwrap();
         let (stop_read, stop_write) = sys::pipe_cloexec().unwrap();
         let path = std::env::temp_dir().join(format!("doeff-watch-signals-{}", std::process::id()));
         let target = std::os::fd::IntoRawFd::into_raw_fd(std::fs::File::create(&path).unwrap());
-        let (told, thread) = std::sync::mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            // SAFETY: the calling thread's own id.
-            told.send(unsafe { libc::pthread_self() }).unwrap();
-            pumped(source, target, stop_read, Arc::new(Shipping::Off))
-        });
-        let thread = thread.recv().unwrap();
-        let storming = Arc::new(AtomicBool::new(true));
-        let storm = std::thread::spawn({
-            let storming = Arc::clone(&storming);
-            move || {
-                while storming.load(Ordering::SeqCst) {
-                    // SAFETY: the reader is joined only after this thread, so its id stays valid.
-                    unsafe { libc::pthread_kill(thread, libc::SIGUSR1) };
-                    std::thread::sleep(Duration::from_micros(200));
-                }
-            }
-        });
+        let reader = std::thread::spawn(move || sys::storm::under_signals(|| pumped(source, target, stop_read, Arc::new(Shipping::Off))));
         let lines: Vec<String> = (0..100).map(|n| format!("line {n}")).collect();
         for line in &lines {
             sys::write_all(writer, format!("{line}\n").as_bytes());
@@ -337,8 +304,6 @@ mod tests {
         let ended_early = reader.is_finished();
         sys::close(writer);
         sys::write_all(stop_write, b"\0");
-        storming.store(false, Ordering::SeqCst);
-        storm.join().unwrap();
         let end = reader.join().unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_file(&path);
