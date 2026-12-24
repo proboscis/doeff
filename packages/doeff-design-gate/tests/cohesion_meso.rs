@@ -3,7 +3,8 @@
 //!   * cutting `Doc` over `xml.rs` and a new `xml/scan.rs` (`use super::*;` and twelve `pub(super)` methods) gives `meso-split-impl` on both files and
 //!     `meso-use-super-glob` and `meso-depth-degraded` on `scan.rs`, read from the work tree and from a commit (`--head`);
 //!   * a change to a crate that already has that debt and does not deepen it gives no `meso-*` finding, and a test file's `use super::*;` is not one;
-//!   * a table of `pub const`s of one type gaining a row is not `meso-depth-degraded`, while a module of thin `pub fn`s gaining one still is.
+//!   * a table of `pub const`s of one type gaining a row is not `meso-depth-degraded`, while a module of thin `pub fn`s gaining one still is;
+//!   * a shallow module that only loses lines is not `meso-depth-degraded`, while one whose lines went to another file (of its crate or of another) is.
 
 use std::path::Path;
 use std::process::Command;
@@ -236,4 +237,99 @@ fn a_module_of_thin_pub_fns_gaining_one_more_is_still_a_shallower_boundary() {
     let module = |n: usize| rows("The paths of the service.\nconst ROOT: &str = \"/api\";", n, row);
     let at = |kind: &str, entity: &str| ("pkg/src/table.rs".to_string(), kind.to_string(), entity.to_string());
     assert_eq!(depth_findings_of_growing(&module(10), &module(11)), vec![at("meso-depth-degraded", "module:pkg/src/table.rs")]);
+}
+
+/// A shallow module of `count` `pub fn`s, each with `body_lines` lines of bindings before returning `x`.
+fn shallow_service(count: usize, body_lines: usize) -> String {
+    let body: String = (0..body_lines).map(|_| "    let x = x + 1;\n").collect();
+    let row = |i: usize| format!("pub fn op_{i}(x: i32) -> i32 {{\n{body}    x\n}}\n");
+    rows("The operations of the service.", count, row)
+}
+
+fn depth_findings_of_change(base: &[(&str, &str)], after: &[(&str, &str)], paths: &[&str]) -> Vec<(String, String, String)> {
+    let dir = repo_with(base);
+    let root = dir.path();
+    write(root, after);
+    let mut args = vec!["--base", "main", "--include-meso", "--paths"];
+    args.extend(paths);
+    let outcome = measure(root, &args);
+    meso_findings(&outcome).into_iter().filter(|(_, kind, _)| kind == "meso-depth-degraded").collect()
+}
+
+#[test]
+fn a_shallow_module_that_only_deletes_lines_without_growing_another_file_is_not_a_shallower_boundary() {
+    let lib = "//! The crate.\npub mod other;\npub mod service;\n";
+    let other_was = "//! Helper.\npub fn dead() -> i32 {\n    let a = 1;\n    let b = 2;\n    a + b\n}\n";
+    let other_now = "//! Helper.\npub fn dead() -> i32 {\n    0\n}\n";
+    let test_added = "//! Test helper.\n#[test]\nfn check() {\n    assert_eq!(1, 1);\n}\n";
+    let findings = depth_findings_of_change(
+        &[("pkg/src/lib.rs", lib), ("pkg/src/service.rs", &shallow_service(10, 4)), ("pkg/src/other.rs", other_was)],
+        &[("pkg/src/service.rs", &shallow_service(10, 2)), ("pkg/src/other.rs", other_now), ("pkg/src/other_test.rs", test_added)],
+        &["pkg/src/service.rs", "pkg/src/other.rs", "pkg/src/other_test.rs"],
+    );
+    assert_eq!(findings, vec![]);
+}
+
+#[test]
+fn moving_lines_to_another_file_in_the_same_crate_keeps_meso_depth_degraded() {
+    let lib = "//! The crate.\npub mod helper;\npub mod service;\n";
+    let helper_was = "//! Helper.\npub fn run() -> i32 {\n    1\n}\n";
+    let helper_now = "//! Helper.\npub fn run() -> i32 {\n    let a = 1;\n    a + 1\n}\n";
+    let findings = depth_findings_of_change(
+        &[("pkg/src/lib.rs", lib), ("pkg/src/service.rs", &shallow_service(10, 4)), ("pkg/src/helper.rs", helper_was)],
+        &[("pkg/src/service.rs", &shallow_service(10, 2)), ("pkg/src/helper.rs", helper_now)],
+        &["pkg/src/service.rs", "pkg/src/helper.rs"],
+    );
+    assert_eq!(findings, vec![("pkg/src/service.rs".to_string(), "meso-depth-degraded".to_string(), "module:pkg/src/service.rs".to_string())]);
+}
+
+#[test]
+fn moving_lines_to_a_new_file_in_the_same_crate_keeps_meso_depth_degraded() {
+    let lib = "//! The crate.\npub mod moved;\npub mod service;\n";
+    let moved_now = "//! Moved.\npub fn run() -> i32 {\n    1\n}\n";
+    let findings = depth_findings_of_change(
+        &[("pkg/src/lib.rs", lib), ("pkg/src/service.rs", &shallow_service(10, 4))],
+        &[("pkg/src/service.rs", &shallow_service(10, 2)), ("pkg/src/moved.rs", moved_now)],
+        &["pkg/src/service.rs", "pkg/src/moved.rs"],
+    );
+    assert_eq!(findings, vec![("pkg/src/service.rs".to_string(), "meso-depth-degraded".to_string(), "module:pkg/src/service.rs".to_string())]);
+}
+
+#[test]
+fn moving_lines_to_a_file_in_another_crate_keeps_meso_depth_degraded() {
+    let pkg_lib = "//! The crate.\npub mod service;\n";
+    let other_was = "//! Other crate.\npub fn work() -> i32 {\n    1\n}\n";
+    let other_now = "//! Other crate.\npub fn work() -> i32 {\n    let a = 1;\n    a + 1\n}\n";
+    let findings = depth_findings_of_change(
+        &[("pkg/src/lib.rs", pkg_lib), ("pkg/src/service.rs", &shallow_service(10, 4)), ("other/src/lib.rs", other_was)],
+        &[("pkg/src/service.rs", &shallow_service(10, 2)), ("other/src/lib.rs", other_now)],
+        &["pkg/src/service.rs", "other/src/lib.rs"],
+    );
+    assert_eq!(findings, vec![("pkg/src/service.rs".to_string(), "meso-depth-degraded".to_string(), "module:pkg/src/service.rs".to_string())]);
+}
+
+#[test]
+fn growing_exposed_items_without_growing_other_files_keeps_meso_depth_degraded() {
+    let lib = "//! The crate.\npub mod service;\n";
+    let was = shallow_service(10, 4);
+    let now = format!("{was}pub fn op_extra() -> i32 {{\n    0\n}}\n");
+    let findings = depth_findings_of_change(
+        &[("pkg/src/lib.rs", lib), ("pkg/src/service.rs", &was)],
+        &[("pkg/src/service.rs", &now)],
+        &["pkg/src/service.rs"],
+    );
+    assert_eq!(findings, vec![("pkg/src/service.rs".to_string(), "meso-depth-degraded".to_string(), "module:pkg/src/service.rs".to_string())]);
+}
+
+#[test]
+fn a_shallow_module_losing_lines_while_a_module_under_it_grows_is_not_a_shallower_boundary() {
+    let lib = "//! The crate.\npub mod service;\n";
+    let child_was = "//! Behind the service.\nfn step() -> i32 {\n    1\n}\n";
+    let child_now = "//! Behind the service.\nfn step() -> i32 {\n    let a = 1;\n    a + 1\n}\n";
+    let findings = depth_findings_of_change(
+        &[("pkg/src/lib.rs", lib), ("pkg/src/service.rs", &shallow_service(10, 4)), ("pkg/src/service/step.rs", child_was)],
+        &[("pkg/src/service.rs", &shallow_service(10, 2)), ("pkg/src/service/step.rs", child_now)],
+        &["pkg/src/service.rs", "pkg/src/service/step.rs"],
+    );
+    assert_eq!(findings, vec![]);
 }
