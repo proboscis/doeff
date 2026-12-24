@@ -26,8 +26,8 @@ pub(crate) struct Asked {
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Call {
     pub(super) asked: Asked,
-    /// Whether the guest holds the scope's second name, at which it can be called when it takes the host's place.
-    pub(super) can_host: bool,
+    /// The name the guest holds, at which it is called when it takes the host's place (None when it cannot).
+    pub(super) hosts_at: Option<String>,
 }
 
 /// What a host sends back.
@@ -35,7 +35,7 @@ pub(super) struct Call {
 pub(super) enum Reply {
     /// The answer to the question.
     Said(Said),
-    /// The guest reads more than the host. It is to judge for itself, then to answer the host, which calls it at the scope's second name.
+    /// The guest reads more than the host. It is to judge for itself, then to answer the host, which calls it at the name it gave.
     HostInstead,
 }
 

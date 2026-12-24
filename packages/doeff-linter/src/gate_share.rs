@@ -48,8 +48,6 @@ const WATCH_EVERY: Duration = Duration::from_millis(10);
 /// The run whose reads the guests share.
 pub(crate) struct Host {
     guests: Guests,
-    /// Where a guest that takes this host's place is called (None when this run took another's place itself, since it holds that name).
-    second: Option<SocketName>,
 }
 
 impl Host {
@@ -57,9 +55,8 @@ impl Host {
     ///
     /// To be called before the run judges, so that nothing is judged twice.
     pub(crate) fn hand_over(&mut self, asked: &Asked) -> Option<Said> {
-        let second = self.second.as_ref()?;
-        self.guests.give_place()?;
-        reply_of(second, &Call { asked: asked.clone(), can_host: false })?.said()
+        let host = self.guests.give_place()?;
+        reply_of(&host, &Call { asked: asked.clone(), hosts_at: None })?.said()
     }
 
     /// What `judge` returns, with the guests looked at every `WATCH_EVERY` meanwhile so that each is let go as soon as it is known to get no answer.
@@ -89,14 +86,15 @@ impl Host {
 /// It is the host when no other run holds the scope's first name or when the host that holds it gives its place to this run, else a guest answered by that host.
 pub(crate) fn join(scope: Option<Scope<'_>>, asked: &Asked) -> Role {
     let Some(names) = scope.and_then(|scope| scope.names()) else { return Role::Alone };
-    let guests_of = |listener| Guests::of(listener, asked.named.clone());
-    if let Some(listener) = names.first.hold() {
-        return Role::Host(Host { guests: guests_of(listener), second: Some(names.second) });
+    let Some(first) = SocketName::of(&names.first) else { return Role::Alone };
+    let host_at = |listener| Role::Host(Host { guests: Guests::of(listener, asked.named.clone()) });
+    if let Some(listener) = first.hold() {
+        return host_at(listener);
     }
-    let second = names.second.hold();
-    match (reply_of(&names.first, &Call { asked: asked.clone(), can_host: second.is_some() }), second) {
+    let second = SocketName::of(&names.second).and_then(|second| second.hold());
+    match (reply_of(&first, &Call { asked: asked.clone(), hosts_at: second.is_some().then_some(names.second) }), second) {
         (Some(Reply::Said(said)), _) => Role::Answered(said),
-        (Some(Reply::HostInstead), Some(listener)) => Role::Host(Host { guests: guests_of(listener), second: None }),
+        (Some(Reply::HostInstead), Some(listener)) => host_at(listener),
         _ => Role::Alone,
     }
 }

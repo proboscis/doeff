@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::socket::SocketName;
 use crate::build_info::{BUILD_COMMIT, INPUT_KEY};
 
 /// The process a run is, as far as runs that may share are alike.
@@ -50,16 +49,16 @@ impl<'a> Scope<'a> {
     pub(super) fn names(&self) -> Option<Names> {
         let spelled = serde_json::to_vec(self).ok()?;
         let first = format!("doeff-linter-gate-{}", Sha256::digest(spelled).iter().map(|byte| format!("{byte:02x}")).collect::<String>());
-        Some(Names { second: SocketName::of(&format!("{first}-2"))?, first: SocketName::of(&first)? })
+        Some(Names { second: format!("{first}-2"), first })
     }
 }
 
 /// The two socket names of a scope.
 pub(super) struct Names {
     /// Held by the run that came first.
-    pub(super) first: SocketName,
+    pub(super) first: String,
     /// Held by a guest while it waits, so that it can be called when it takes the host's place.
-    pub(super) second: SocketName,
+    pub(super) second: String,
 }
 
 /// What tells this build of the linter from another (None when the process cannot find its own file). The land gate gives each row its own copy of one binary, so a clean build is told by its commit; a build of a dirty tree only by its file.

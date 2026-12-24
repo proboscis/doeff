@@ -1,7 +1,7 @@
 //! The runs that wait for a host's answer.
 
 use super::cpu_budget::CpuBudget;
-use super::socket::{Caller, Listener};
+use super::socket::{Caller, Listener, SocketName};
 use super::wire::{Asked, Call, Reply, Said};
 use crate::path_dep_flag::PathDependencyDirs;
 
@@ -26,9 +26,10 @@ impl Guest {
         self.call.asked.named.reads_no_more_than(host)
     }
 
-    /// Whether the guest can take the place of a host told `host`: it reads all the host reads and more.
-    fn can_replace(&self, host: &PathDependencyDirs) -> bool {
-        self.call.can_host && !self.reads_within(host) && host.reads_no_more_than(&self.call.asked.named)
+    /// The name the guest is called at when it takes the place of a host told `host` (None when it cannot: it does not read all the host reads and more, or it holds no name).
+    fn as_host(&self, host: &PathDependencyDirs) -> Option<SocketName> {
+        let reads_more = !self.reads_within(host) && host.reads_no_more_than(&self.call.asked.named);
+        self.call.hosts_at.as_deref().filter(|_| reads_more).and_then(SocketName::of)
     }
 }
 
@@ -48,11 +49,13 @@ impl Guests {
         Self { listener, host, waiting: Vec::new(), budget: CpuBudget::of_this_process }
     }
 
-    /// Adds the guests that have called by now to those that wait.
-    fn take_in(&mut self) {
+    /// The guests that wait with those that have called by now, taken out of this record.
+    fn taken(&mut self) -> Vec<Guest> {
+        let mut guests = std::mem::take(&mut self.waiting);
         // A caller that cannot be understood is dropped: its connection is closed without an answer, by which it knows to judge for itself.
-        let callers = std::iter::from_fn(|| self.listener.next_caller()).take(MAX_GUESTS.saturating_sub(self.waiting.len()));
-        self.waiting.extend(callers.filter_map(Guest::of));
+        let callers = std::iter::from_fn(|| self.listener.next_caller()).take(MAX_GUESTS.saturating_sub(guests.len()));
+        guests.extend(callers.filter_map(Guest::of));
+        guests
     }
 
     /// Brings the guests that wait up to date with those that have called by now and those the host will answer.
@@ -60,16 +63,19 @@ impl Guests {
     /// The host answers a guest that reads nothing more than itself, as long as there is room for it. Any other is dropped at once, so that it judges beside the host and not after it: one that reads more
     /// would cost more than a run of its own saves.
     pub(super) fn look(&mut self) {
-        self.take_in();
+        let mut guests = self.taken();
         let room = (self.budget)().has_room_for_a_guest();
-        self.waiting.retain(|guest| room && guest.reads_within(&self.host));
+        guests.retain(|guest| room && guest.reads_within(&self.host));
+        self.waiting = guests;
     }
 
-    /// Tells a guest that has called by now and can take the host's place to do so (None when there is none or it could not be told).
-    pub(super) fn give_place(&mut self) -> Option<()> {
-        self.take_in();
-        let place = self.waiting.iter().position(|guest| guest.can_replace(&self.host))?;
-        self.waiting.remove(place).caller.reply(&serde_json::to_vec(&Reply::HostInstead).ok()?)
+    /// The name to call a guest at that has called by now and was told to take the host's place (None when none can take it or it could not be told).
+    pub(super) fn give_place(&mut self) -> Option<SocketName> {
+        let mut guests = self.taken();
+        let found = guests.iter().enumerate().find_map(|(place, guest)| Some((place, guest.as_host(&self.host)?)));
+        let told = found.and_then(|(place, name)| guests.remove(place).caller.reply(&serde_json::to_vec(&Reply::HostInstead).ok()?).map(|()| name));
+        self.waiting = guests;
+        told
     }
 
     /// Sends each guest what `answer` makes of its question, as long as there is room for it.
