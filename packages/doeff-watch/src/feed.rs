@@ -327,6 +327,43 @@ mod tests {
     }
 
     #[test]
+    fn a_loss_while_the_job_runs_reaches_the_collector_before_the_end() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let context = ["DOEFF_WORKER_NAME", "DOEFF_WORKER_JOB", "DOEFF_WORKER_ATTEMPT", "DOEFF_WORKER_INSTANCE"];
+        let mut environ: std::collections::HashMap<String, String> = context.map(|name| (name.into(), "x".into())).into();
+        environ.insert("DOEFF_JOB_LOG_OTLP".into(), base);
+        let shipping = Arc::new(Shipping::of(crate::ship::job_log_plan(&environ), crate::ship::SHIP_LIMITS));
+        shipping.begin();
+        let (stop_read, _stop_write) = sys::pipe_cloexec().unwrap();
+        let target = std::os::fd::IntoRawFd::into_raw_fd(std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap());
+        // A number no open file has: the wait on the pipe fails, and nothing signals the end.
+        assert_eq!(pumped(1 << 20, target, stop_read, Arc::clone(&shipping)), None);
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut request = BufReader::new(&stream);
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            request.read_line(&mut header).unwrap();
+            if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+            if header.trim().is_empty() {
+                break;
+            }
+        }
+        let mut body = vec![0u8; length];
+        request.read_exact(&mut body).unwrap();
+        (&stream).write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+        let body = String::from_utf8(body).unwrap();
+        // The collector counts lines that begin with the head, so the shipped line carries no stamp before it.
+        assert!(body.contains(&format!("\"stringValue\":\"{}", crate::loss::READER_LOSS_HEAD)), "{body}");
+        assert_eq!(shipping.end(), None);
+    }
+
+    #[test]
     fn a_writer_that_never_stops_is_followed_only_within_the_drain_limit() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let (source, writer) = sys::pipe_cloexec().unwrap();
