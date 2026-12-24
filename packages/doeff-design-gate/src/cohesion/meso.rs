@@ -58,7 +58,7 @@ pub(super) fn new_findings(tree: &BaseTree, changes: &[Change]) -> Result<BTreeM
 fn declaration_tables(modules: &[ModuleIr]) -> BTreeSet<String> {
     let table = |m: &ModuleIr| {
         let mut exposed = m.defs.iter().filter(|d| d.visibility.exposed()).peekable();
-        exposed.peek().is_some() && exposed.all(|d| d.kind == EntityKind::Value)
+        exposed.peek().is_some() && exposed.all(|d| d.content.kind() == EntityKind::Value)
     };
     modules.iter().filter(|m| table(m)).map(|m| m.rel.clone()).collect()
 }

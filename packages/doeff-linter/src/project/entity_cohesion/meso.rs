@@ -86,7 +86,7 @@ fn defining<'a>(modules: &'a [ModuleIr], stems: &'a [(&'a str, String)], name: &
     modules
         .iter()
         .zip(stems)
-        .filter(|(m, _)| m.defs.iter().any(|d| d.kind == EntityKind::Type && d.owner.is_none() && d.name == name))
+        .filter(|(m, _)| m.defs.iter().any(|d| d.content.kind() == EntityKind::Type && d.owner.is_none() && d.name == name))
         .map(|(_, (rel, own))| (*rel, own.as_str()))
         .collect()
 }

@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 rustpython-parser = "0.4.0"
-rustpython-ast = "0.4.0"
+rustpython-ast = { version = "0.4.0", features = ["visitor"] }
 clap = { version = "4.5", features = ["derive"] }
 toml = "0.8"
 serde = { version = "1.0", features = ["derive"] }

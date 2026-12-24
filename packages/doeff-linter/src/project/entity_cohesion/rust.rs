@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use super::super::design_evidence::{tokenize_rust, TokenKind};
 use super::format_captures::captured_names;
-use super::ir::{Def, EntityKind, FunctionBody, Language, MesoFacts, ModuleIr, TraitImpl, TraitOrigin, Visibility};
+use super::ir::{Content, Declaration, Def, FunctionBody, Language, MesoFacts, ModuleIr, TraitImpl, TraitOrigin, Visibility};
 use super::lines::Lines;
 use super::rust_body::{body_of, signature, Toks};
 
@@ -240,6 +240,11 @@ fn item_end(toks: &Toks<'_>, at: usize, to: usize) -> usize {
     to.saturating_sub(1)
 }
 
+/// Whether the tokens `[from, end]` of a constant write a function or a closure (every `|` is read as a closure's).
+fn writes_function(toks: &Toks<'_>, from: usize, end: usize) -> bool {
+    (from..=end).any(|j| toks.ident(j) == Some("fn") || toks.punct(j, '|'))
+}
+
 /// Where an item is: its keyword's token, its first token (`pub` included), its last token, and whether it is public.
 struct ItemAt<'a> {
     keyword: &'a str,
@@ -265,29 +270,28 @@ fn item(toks: &Toks<'_>, lines: &Lines, place: &ItemAt<'_>, owner: Option<&str>)
             names.extend(captured_names(toks, j).into_iter().map(str::to_string));
         }
     }
-    let kind = match keyword {
-        "fn" => EntityKind::Function,
-        "struct" | "enum" | "trait" | "type" | "union" => EntityKind::Type,
-        _ => EntityKind::Value,
-    };
-    let body: Option<FunctionBody> = (kind == EntityKind::Function).then(|| {
-        let (params, returns, open) = signature(toks, at + 2, end);
-        match open {
-            Some(open) => body_of(toks, lines, params, returns, open),
-            None => FunctionBody { params, returns, ..FunctionBody::default() },
+    let content = match keyword {
+        "fn" => {
+            let (params, returns, open) = signature(toks, at + 2, end);
+            Content::Function(match open {
+                Some(open) => body_of(toks, lines, params, returns, open),
+                None => FunctionBody { params, returns, ..FunctionBody::default() },
+            })
         }
-    });
+        "struct" | "enum" | "type" | "union" => Content::Type(Declaration { names: names.clone(), acts: false }),
+        "trait" => Content::Type(Declaration { names: names.clone(), acts: true }),
+        _ => Content::Value(Declaration { names: names.clone(), acts: writes_function(toks, at + 2, end) }),
+    };
     let start_byte = toks.tokens[start].start;
     Def {
         name,
-        kind,
+        content,
         line: lines.line(start_byte),
         private: !public,
         visibility,
         doc: doc_above(toks.source, start_byte),
         names,
         members,
-        body,
         owner: owner.map(str::to_string),
         implements: None,
         text: toks.source.get(start_byte..toks.tokens[end.min(toks.tokens.len() - 1)].end).unwrap_or("").to_string(),

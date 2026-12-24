@@ -4,6 +4,9 @@
 //! A method belongs to its type's node (an `impl` of a type defined elsewhere is a node of its own). A component of values only (constants nobody here reads)
 //! is not counted: like a function that touches no field in LCOM4, it says nothing about how the module's work clusters.
 //!
+//! A type is counted with its parts (`parts` — the types and values that only its field declarations read): they are one node under the type's name, so a
+//! record whose fields are gathered into record types measures as it did before. The parts are named beside the type in its component.
+//!
 //! A Bag Hub is a type or a value that at least `HUB_SHARE` of the module's other definitions (and at least `HUB_MIN_DEGREE`) read — one wide state record
 //! that every function takes. Through it every definition looks joined (k_mod = 1); k_mod* removes the hub and joins two of its readers only when they read a
 //! common field of it, so the islands it was hiding are counted. The same rule applies one level down: a field that at least `HUB_SHARE` of the hub's readers
@@ -15,7 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use super::graph::UnionFind;
-use super::ir::{EntityKind, ModuleIr};
+use super::ir::{Content, Declaration, EntityKind, ModuleIr};
+use super::parts::{counted_as, Candidate};
 
 const HUB_MIN_DEGREE: usize = 6;
 const HUB_SHARE: f64 = 0.25;
@@ -43,27 +47,71 @@ pub struct ModuleGraph {
     pub islands: Vec<Vec<String>>,
 }
 
+/// One definition of the module with its methods.
+struct Definition {
+    name: String,
+    kind: EntityKind,
+    names: BTreeSet<String>,
+    members: BTreeSet<String>,
+    /// What it says outside its functions (`acts` too when it is a function or has a method).
+    declaration: Declaration,
+}
+
+/// One node of the module graph: a definition with its parts.
 struct Node {
     name: String,
     kind: EntityKind,
     names: BTreeSet<String>,
     members: BTreeSet<String>,
+    /// The names of the parts counted as this type.
+    parts: Vec<String>,
 }
 
-fn nodes(ir: &ModuleIr) -> Vec<Node> {
-    let mut out: Vec<Node> = Vec::new();
+/// The definitions of the module in their order, a method and an item of an `impl` gathered into its type.
+fn definitions(ir: &ModuleIr) -> Vec<Definition> {
+    let mut out: Vec<Definition> = Vec::new();
     let mut at: BTreeMap<String, usize> = BTreeMap::new();
     for def in &ir.defs {
         let name = def.owner.clone().unwrap_or_else(|| def.name.clone());
-        let kind = if def.owner.is_some() { EntityKind::Type } else { def.kind };
+        let kind = if def.owner.is_some() { EntityKind::Type } else { def.content.kind() };
         let i = *at.entry(name.clone()).or_insert_with(|| {
-            out.push(Node { name, kind, names: BTreeSet::new(), members: BTreeSet::new() });
+            out.push(Definition { name, kind, names: BTreeSet::new(), members: BTreeSet::new(), declaration: Declaration::default() });
             out.len() - 1
         });
         out[i].names.extend(def.names.iter().cloned());
         out[i].members.extend(def.members.iter().cloned());
+        match (&def.content, &def.owner) {
+            (Content::Type(said) | Content::Value(said), None) => {
+                out[i].declaration.names.extend(said.names.iter().cloned());
+                out[i].declaration.acts |= said.acts;
+            }
+            // What a method or a constant of an `impl` reads is not read by the fields of its type.
+            _ => out[i].declaration.acts = true,
+        }
     }
     out
+}
+
+/// The nodes of the module graph: the definitions, each part gathered into the type it belongs to. A part reads nothing outside its type, so only its name
+/// is kept.
+fn nodes(definitions: Vec<Definition>, ir: &ModuleIr) -> Vec<Node> {
+    let with_fields: BTreeSet<&str> = ir.types.iter().filter(|t| !t.fields.is_empty()).map(|t| t.name.as_str()).collect();
+    let candidates: Vec<Candidate> = definitions
+        .iter()
+        .map(|d| Candidate {
+            name: &d.name,
+            names: &d.names,
+            declaration: &d.declaration,
+            has_fields: d.kind == EntityKind::Type && with_fields.contains(d.name.as_str()),
+        })
+        .collect();
+    let owners = counted_as(&candidates);
+    let mut parts: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for (i, &owner) in owners.iter().enumerate().filter(|(i, owner)| i != *owner) {
+        parts.entry(owner).or_default().push(definitions[i].name.clone());
+    }
+    let whole = definitions.into_iter().enumerate().filter(|(i, _)| owners[*i] == *i);
+    whole.map(|(i, Definition { name, kind, names, members, .. })| Node { name, kind, names, members, parts: parts.remove(&i).unwrap_or_default() }).collect()
 }
 
 fn counted(groups: Vec<Vec<usize>>, nodes: &[Node], skip: &BTreeSet<usize>) -> Vec<Vec<String>> {
@@ -71,7 +119,8 @@ fn counted(groups: Vec<Vec<usize>>, nodes: &[Node], skip: &BTreeSet<usize>) -> V
         .into_iter()
         .filter(|g| g.iter().any(|i| !skip.contains(i) && nodes[*i].kind != EntityKind::Value))
         .map(|g| {
-            let mut names: Vec<String> = g.iter().filter(|i| !skip.contains(i)).map(|&i| nodes[i].name.clone()).collect();
+            let held = g.iter().filter(|i| !skip.contains(i)).map(|&i| &nodes[i]);
+            let mut names: Vec<String> = held.flat_map(|n| std::iter::once(&n.name).chain(&n.parts)).cloned().collect();
             names.sort();
             names
         })
@@ -81,7 +130,9 @@ fn counted(groups: Vec<Vec<usize>>, nodes: &[Node], skip: &BTreeSet<usize>) -> V
 }
 
 pub(super) fn module_graph(ir: &ModuleIr) -> ModuleGraph {
-    let nodes = nodes(ir);
+    let written = definitions(ir);
+    let definitions = written.iter().filter(|d| d.kind != EntityKind::Value).count();
+    let nodes = nodes(written, ir);
     let index: BTreeMap<&str, usize> = nodes.iter().enumerate().map(|(i, n)| (n.name.as_str(), i)).collect();
     let mut adjacent: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nodes.len()];
     for (i, node) in nodes.iter().enumerate() {
@@ -129,7 +180,7 @@ pub(super) fn module_graph(ir: &ModuleIr) -> ModuleGraph {
     }
     let islands = counted(unpacked.groups(), &nodes, &hub_set);
     ModuleGraph {
-        definitions: nodes.iter().filter(|n| n.kind != EntityKind::Value).count(),
+        definitions,
         k_mod,
         k_mod_star: if hub_set.is_empty() { k_mod } else { islands.len() },
         hubs,

@@ -160,7 +160,7 @@ fn defined_of(def: &Def, head_name: &str, digest: String, above: Option<String>)
         (Some(_), ..) => Spec::Docstring,
         (None, ..) => Spec::Absent,
     };
-    let kind = match def.kind {
+    let kind = match def.content.kind() {
         EntityKind::Function | EntityKind::MainGuard => DefKind::Function,
         EntityKind::Type => DefKind::Type,
         EntityKind::Value => DefKind::Value,

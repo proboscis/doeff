@@ -23,8 +23,10 @@ pub mod ir;
 mod lines;
 pub mod meso;
 mod module;
+mod parts;
 mod python;
 mod python_expr;
+mod python_lambda;
 mod responsibility;
 mod rust;
 mod rust_body;
@@ -101,8 +103,8 @@ pub fn measure(ir: &ModuleIr) -> ModuleCohesion {
     let types: Vec<TypeCohesion> = ir.types.iter().map(types::type_cohesion).collect();
     let module = module::module_graph(ir);
     let mut responsibility = vec![responsibility::spec_of(EntityKind::Module, &ir.rel, 1, ir.doc.as_deref())];
-    for def in ir.defs.iter().filter(|d| matches!(d.kind, EntityKind::Function | EntityKind::Type)) {
-        responsibility.push(responsibility::spec_of(def.kind, &function::qualified(def), def.line, def.doc.as_deref()));
+    for def in ir.defs.iter().filter(|d| matches!(d.content.kind(), EntityKind::Function | EntityKind::Type)) {
+        responsibility.push(responsibility::spec_of(def.content.kind(), &function::qualified(def), def.line, def.doc.as_deref()));
     }
     let problems = |p: SpecProblem| responsibility.iter().filter(|r| r.problem == Some(p)).count();
     let counts = ViolationCounts {

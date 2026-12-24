@@ -168,11 +168,52 @@ pub struct FunctionBody {
     pub carriers: BTreeSet<String>,
 }
 
+/// What a type or a value says outside its functions.
+#[derive(Debug, Clone, Default)]
+pub struct Declaration {
+    /// The names it reads there: the types and the defaults of a type's fields, the text of a value (not the bases and decorators of a class).
+    pub names: BTreeSet<String>,
+    /// It holds a function (a method, a `lambda`, a closure) or declares an operation (a trait, an effect): more than data written down. Set too when the
+    /// reader cannot tell.
+    pub acts: bool,
+}
+
+/// What a definition is, with the reading only its kind has.
+#[derive(Debug, Clone)]
+pub enum Content {
+    Function(FunctionBody),
+    MainGuard(FunctionBody),
+    Type(Declaration),
+    Value(Declaration),
+}
+
+impl Content {
+    /// The kind of the definition.
+    pub fn kind(&self) -> EntityKind {
+        match self {
+            Content::Function(_) => EntityKind::Function,
+            Content::MainGuard(_) => EntityKind::MainGuard,
+            Content::Type(_) => EntityKind::Type,
+            Content::Value(_) => EntityKind::Value,
+        }
+    }
+
+    /// The body of a function or a main guard (None for a type and a value).
+    pub(super) fn body(&self) -> Option<&FunctionBody> {
+        match self {
+            Content::Function(body) => Some(body),
+            Content::MainGuard(body) => Some(body),
+            Content::Type(_) => None,
+            Content::Value(_) => None,
+        }
+    }
+}
+
 /// One top-level definition (or a method, which names its type in `owner`).
 #[derive(Debug, Clone)]
 pub struct Def {
     pub name: String,
-    pub kind: EntityKind,
+    pub content: Content,
     pub line: usize,
     /// Not part of the module's surface (`_name` in Python, no `pub` in Rust, `-name`/`_name` in Hy).
     pub private: bool,
@@ -183,7 +224,6 @@ pub struct Def {
     pub names: BTreeSet<String>,
     /// Every name it reads as a field (`x.f`, `:f`, `T { f }`).
     pub members: BTreeSet<String>,
-    pub body: Option<FunctionBody>,
     /// The type a method belongs to (Python class body, Rust `impl T`).
     pub owner: Option<String>,
     /// The trait a method of `impl Trait for T` implements (Rust only) — the trait's definition, not the method, decides the signature.

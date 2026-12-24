@@ -8,9 +8,10 @@ use std::collections::BTreeSet;
 use rustpython_ast::{Constant, Expr, Mod, Ranged, Stmt};
 use rustpython_parser::{parse, Mode};
 
-use super::ir::{Access, Def, DefaultValue, EntityKind, FunctionBody, Language, MesoFacts, Method, ModuleIr, Param, TypeShape, Unit, UnitKind, Visibility};
+use super::ir::{Access, Content, Declaration, Def, DefaultValue, FunctionBody, Language, MesoFacts, Method, ModuleIr, Param, TypeShape, Unit, UnitKind, Visibility};
 use super::lines::Lines;
 use super::python_expr::{is_carrier_source, reads, Mentions, Reads};
+use super::python_lambda::holds_lambda;
 
 /// Reads one Python module (Err = it does not parse).
 pub(crate) fn read(rel: &str, source: &str) -> Result<ModuleIr, String> {
@@ -56,17 +57,15 @@ fn read_top_level(stmt: &Stmt, source: &str, lines: &Lines, ir: &mut ModuleIr) {
         Stmt::If(s) if is_main_guard(&s.test) => {
             let mut mentions = Mentions::default();
             mentions.stmts(&s.body);
-            let body = Some(body_of(&[], None, &s.body, lines));
             ir.defs.push(Def {
                 name: "__main__".to_string(),
-                kind: EntityKind::MainGuard,
+                content: Content::MainGuard(body_of(&[], None, &s.body, lines)),
                 line,
                 private: false,
                 visibility: Visibility::Pub,
                 doc: None,
                 names: mentions.names,
                 members: mentions.members,
-                body,
                 owner: None,
                 implements: None,
                 text: String::new(),
@@ -90,17 +89,17 @@ fn value_defs(target: &Expr, value: Option<&Expr>, annotation: Option<&Expr>, li
     };
     let mut mentions = Mentions::default();
     value.iter().chain(annotation.iter()).for_each(|e| mentions.expr(e));
+    let declaration = Declaration { names: mentions.names.clone(), acts: value.is_some_and(|v| holds_lambda(v)) };
     for name in names.into_iter().filter(|n| n != "__all__") {
         ir.defs.push(Def {
             private: name.starts_with('_'),
             visibility: Visibility::of_private(name.starts_with('_')),
             name,
-            kind: EntityKind::Value,
+            content: Content::Value(declaration.clone()),
             line,
             doc: None,
             names: mentions.names.clone(),
             members: mentions.members.clone(),
-            body: None,
             owner: None,
             implements: None,
             text: String::new(),
@@ -160,14 +159,13 @@ fn function(syntax: &FnSyntax<'_>, line: usize, source: &str, lines: &Lines, own
     let params = params(syntax.args, source);
     Def {
         name: name.to_string(),
-        kind: EntityKind::Function,
+        content: Content::Function(body_of(&params, returns.map(|r| expr_text(source, r)), body, lines)),
         line,
         private: name.starts_with('_') && !name.ends_with("__"),
         visibility: Visibility::of_private(name.starts_with('_') && !name.ends_with("__")),
         doc: docstring(body),
         names: mentions.names,
         members: mentions.members,
-        body: Some(body_of(&params, returns.map(|r| expr_text(source, r)), body, lines)),
         owner: owner.map(str::to_string),
         implements: None,
         text: syntax.text.to_string(),
@@ -192,6 +190,27 @@ fn params(args: &rustpython_ast::Arguments, source: &str) -> Vec<Param> {
             }),
         })
         .collect()
+}
+
+/// What a class body says outside its methods: the annotations and the values of its fields. A statement other than a field, a docstring, or `pass` acts.
+fn class_declaration(body: &[Stmt]) -> Declaration {
+    let mut mentions = Mentions::default();
+    let mut acts = false;
+    for stmt in body {
+        let exprs: Vec<&Expr> = match stmt {
+            Stmt::AnnAssign(s) => std::iter::once(s.annotation.as_ref()).chain(s.value.as_deref()).collect(),
+            Stmt::Assign(s) => vec![s.value.as_ref()],
+            Stmt::Expr(s) if matches!(s.value.as_ref(), Expr::Constant(_)) => Vec::new(),
+            Stmt::Pass(_) => Vec::new(),
+            _ => {
+                acts = true;
+                Vec::new()
+            }
+        };
+        acts |= exprs.iter().any(|e| holds_lambda(e));
+        exprs.into_iter().for_each(|e| mentions.expr(e));
+    }
+    Declaration { names: mentions.names, acts }
 }
 
 fn class_def(stmt: &Stmt, class: &rustpython_ast::StmtClassDef, line: usize, source: &str, lines: &Lines, ir: &mut ModuleIr) {
@@ -219,7 +238,7 @@ fn class_def(stmt: &Stmt, class: &rustpython_ast::StmtClassDef, line: usize, sou
     }
     // The fields the methods assign through `self`.
     for method in &methods {
-        for unit in method.body.iter().flat_map(|b| &b.units) {
+        for unit in method.content.body().iter().flat_map(|b| &b.units) {
             if unit.kind == UnitKind::Effect {
                 for access in unit.uses.iter().filter(|a| a.root == "self") {
                     if let Some(field) = &access.field {
@@ -236,7 +255,7 @@ fn class_def(stmt: &Stmt, class: &rustpython_ast::StmtClassDef, line: usize, sou
     let shape_methods = methods
         .iter()
         .map(|m| {
-            let selfish: Vec<&Access> = m.body.iter().flat_map(|b| b.units.iter()).flat_map(unit_reads).filter(|a| a.root == "self").collect();
+            let selfish: Vec<&Access> = m.content.body().iter().flat_map(|b| b.units.iter()).flat_map(unit_reads).filter(|a| a.root == "self").collect();
             Method {
                 name: m.name.clone(),
                 fields: selfish.iter().filter_map(|a| a.field.clone()).filter(|f| field_set.contains(f.as_str())).collect(),
@@ -251,12 +270,11 @@ fn class_def(stmt: &Stmt, class: &rustpython_ast::StmtClassDef, line: usize, sou
         private: name.starts_with('_'),
         visibility: Visibility::of_private(name.starts_with('_')),
         name,
-        kind: EntityKind::Type,
+        content: Content::Type(class_declaration(&class.body)),
         line,
         doc: docstring(&class.body),
         names: mentions.names,
         members: mentions.members,
-        body: None,
         owner: None,
         implements: None,
         text: String::new(),
@@ -273,7 +291,7 @@ fn push_new(fields: &mut Vec<String>, name: &str) {
 /// Whether the method writes `self.<field>` (the writes are kept as the binds of its Effect units, spelled `self.<field>`).
 fn assigned_through_self(method: &Def, field: &str) -> bool {
     let spelled = format!("self.{}", field);
-    method.body.iter().flat_map(|b| &b.units).any(|u| u.binds.iter().any(|b| *b == spelled))
+    method.content.body().iter().flat_map(|b| &b.units).any(|u| u.binds.iter().any(|b| *b == spelled))
 }
 
 fn unit_reads(unit: &Unit) -> impl Iterator<Item = &Access> {

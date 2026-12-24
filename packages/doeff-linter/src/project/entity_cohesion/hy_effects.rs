@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use doeff_indexer::hy_index::reader::{Delim, Form, Node};
 
 use super::hy_expr::{head, live, normal, text, Mentions};
-use super::ir::{Def, EffectDecl, EntityKind};
+use super::ir::{Content, Declaration, Def, EffectDecl, EntityKind};
 
 const EFFECT_HEAD: &str = "defeffect";
 const CLASS_HEAD: &str = "defclass";
@@ -175,7 +175,7 @@ pub(super) fn effect_joins(sites: &[EffectSite], failures: &BTreeSet<String>, ba
 
 /// Whether `def` is a top-level type definition.
 fn is_type_def(def: &Def) -> bool {
-    def.kind == EntityKind::Type && def.owner.is_none()
+    def.content.kind() == EntityKind::Type && def.owner.is_none()
 }
 
 /// Rewrites each effect entry in `defs` so its `names` hold only its joined `:answer` types.
@@ -184,6 +184,7 @@ pub(super) fn join_effects(defs: &mut [Def], joins: &[EffectJoin]) {
         let Some(def) = defs.iter_mut().find(|d| is_type_def(d) && d.name == join.name) else { continue };
         def.members.clear();
         def.names = join.joined.clone();
+        def.content = Content::Type(Declaration { names: def.names.clone(), acts: true });
     }
 }
 

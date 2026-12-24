@@ -11,10 +11,12 @@ use doeff_indexer::hy_index::reader::{Delim, Form, Node, Reader};
 
 use super::hy_effects::{effect_decls, effect_joins, effect_of, failure_record, join_effects, listing};
 use super::hy_expr::{head, is_carrier_source, live, normal, reads, text, Mentions, Reads};
-use super::ir::{Access, Branch, Def, DefaultValue, EntityKind, FunctionBody, Language, MesoFacts, ModuleIr, Param, Unit, UnitKind, Visibility};
+use super::ir::{Access, Branch, Content, Declaration, Def, DefaultValue, EntityKind, FunctionBody, Language, MesoFacts, ModuleIr, Param, Unit, UnitKind, Visibility};
 use super::lines::Lines;
 
 pub(super) const FUNCTION_HEADS: &[&str] = &["defn", "defn/a", "defk", "deff", "defp", "defh", "defhandler"];
+/// The heads of a function without a name.
+const ANONYMOUS_HEADS: &[&str] = &["fn", "fn/a", "fnk"];
 const TYPE_HEADS: &[&str] = &["defrecord", "defclass", "defdataclass", "defeffect"];
 const VALUE_HEADS: &[&str] = &["val", "var", "setv"];
 
@@ -115,17 +117,20 @@ fn top_level(source: &str, lines: &Lines, form: &Form) -> Option<Def> {
         EntityKind::Type => type_doc(source, rest),
         _ => None,
     };
-    let body = (kind == EntityKind::Function).then(|| function_body(source, lines, rest, returns));
+    let content = match kind {
+        EntityKind::Function => Content::Function(function_body(source, lines, rest, returns)),
+        EntityKind::Type => Content::Type(declaration(source, &rest[bases_len(rest)..])),
+        _ => Content::Value(declaration(source, rest)),
+    };
     Some(Def {
         name: normal(name),
-        kind,
+        content,
         line: lines.line(form.span.start),
         private: name.starts_with('-') || name.starts_with('_'),
         visibility: Visibility::of_private(name.starts_with('-') || name.starts_with('_')),
         doc: docstring.or_else(|| comment_above(source, form.span.start)),
         names: mentions.names,
         members: mentions.members,
-        body,
         owner: None,
         implements: None,
         text: text(source, form).to_string(),
@@ -139,10 +144,41 @@ fn string_of(source: &str, form: &Form) -> Option<String> {
     }
 }
 
+/// The number of forms the bases `[…]` of a class take at the head of `rest` (the forms after its name — `defrecord` has no bases).
+fn bases_len(rest: &[&Form]) -> usize {
+    usize::from(rest.first().is_some_and(|f| matches!(f.node, Node::Seq { delim: Delim::Bracket, .. })))
+}
+
+/// What the forms of a class body or of a value say outside the methods.
+fn declaration(source: &str, forms: &[&Form]) -> Declaration {
+    let mut mentions = Mentions::default();
+    for form in forms.iter().filter(|f| !head(source, f).is_some_and(|(name, _)| makes_function(name))) {
+        mentions.form(source, form);
+    }
+    Declaration { names: mentions.names, acts: forms.iter().any(|f| holds_function(source, f)) }
+}
+
+/// Whether a form with this head makes a function: a named one, or a `fn`.
+fn makes_function(name: &str) -> bool {
+    FUNCTION_HEADS.contains(&name) || ANONYMOUS_HEADS.contains(&name)
+}
+
+/// Whether `form` or a form in it makes a function.
+fn holds_function(source: &str, form: &Form) -> bool {
+    if head(source, form).is_some_and(|(name, _)| makes_function(name)) {
+        return true;
+    }
+    match &form.node {
+        Node::Seq { items, .. } => live(items).into_iter().any(|f| holds_function(source, f)),
+        Node::Prefixed { inner, .. } | Node::Tagged { inner } => inner.as_ref().is_some_and(|f| holds_function(source, f)),
+        Node::Annotated { annotation, target } => [annotation, target].into_iter().flatten().any(|f| holds_function(source, f)),
+        Node::Symbol | Node::Keyword | Node::Str { .. } | Node::Number | Node::Discarded => false,
+    }
+}
+
 /// The docstring of a type: the first string after the name, past the bases `[…]` of a `defclass` (`defrecord` has no bases).
 fn type_doc(source: &str, rest: &[&Form]) -> Option<String> {
-    let bases = usize::from(rest.first().is_some_and(|f| matches!(f.node, Node::Seq { delim: Delim::Bracket, .. })));
-    rest.get(bases).and_then(|f| string_of(source, f))
+    rest.get(bases_len(rest)).and_then(|f| string_of(source, f))
 }
 
 /// The docstring of a function: the string after its parameters and its `{…}` contract, when more forms follow it.

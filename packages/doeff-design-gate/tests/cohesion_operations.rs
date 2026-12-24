@@ -264,6 +264,18 @@ fn an_added_type_a_bag_hub_hides_from_the_components_is_named_unplaced() {
 }
 
 #[test]
+fn an_added_part_of_a_bag_hub_is_named_unplaced() {
+    // Turn is a Bag Hub of eight functions, and Swap is written only in its field: the reading counts Swap as Turn, so no component holds it, and the change
+    // still names it for the review.
+    let functions: String = (0..8).map(|i| format!("(defn tell-{i} [#^ Turn turn]\n  \"Tells {i}.\"\n  (str turn))\n\n")).collect();
+    let turn = |field: &str| format!("(defrecord Turn\n  \"A turn.\"\n  #^ str name\n  #^ {field})\n\n{functions}");
+    let part = "(defrecord Swap\n  \"The swap of a turn.\"\n  #^ float swap-at)\n\n";
+    let entry = changed(&turn("float swap-at"), &(part.to_string() + &turn("Swap swap")));
+    assert_eq!(entry["island_shift"], json!({"added": [], "removed": [], "unplaced": ["Swap"]}));
+    assert_eq!(entry["after"]["module"]["k_mod_star"], entry["before"]["k_mod_star"]);
+}
+
+#[test]
 fn the_outcome_names_the_version_of_the_reading() {
     let outcome = outcome_of(BASE, &(BASE.to_string() + AUTHORIZE));
     assert_eq!(outcome["measure_version"], json!(1));

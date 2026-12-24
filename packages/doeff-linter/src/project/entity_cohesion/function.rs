@@ -111,18 +111,18 @@ fn is_optional(annotation: &str) -> bool {
 impl<'a> Context<'a> {
     pub(super) fn new(ir: &'a ModuleIr) -> Context<'a> {
         let wide = ir.types.iter().filter(|t| t.fields.len() > WIDE_FIELDS).map(|t| t.name.clone()).collect();
-        let values = ir.defs.iter().filter(|d| d.kind == EntityKind::Value).map(|d| d.name.clone()).collect();
+        let values = ir.defs.iter().filter(|d| d.content.kind() == EntityKind::Value).map(|d| d.name.clone()).collect();
         // A helper is a private function called from exactly one place in the module (and not by itself).
         let mut calls: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for def in &ir.defs {
-            for unit in def.body.iter().flat_map(|b| &b.units) {
+            for unit in def.content.body().iter().flat_map(|b| &b.units) {
                 for call in &unit.calls {
                     calls.entry(call.callee.as_str()).or_default().push(def.name.as_str());
                 }
             }
         }
         let mut named: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-        for (i, def) in ir.defs.iter().enumerate().filter(|(_, d)| matches!(d.kind, EntityKind::Function | EntityKind::MainGuard)) {
+        for (i, def) in ir.defs.iter().enumerate().filter(|(_, d)| matches!(d.content.kind(), EntityKind::Function | EntityKind::MainGuard)) {
             named.entry(def.name.as_str()).or_default().push(i);
         }
         let (mut helpers, mut caller_of) = (BTreeMap::new(), BTreeMap::new());
@@ -143,7 +143,7 @@ impl<'a> Context<'a> {
     fn bags(&self, def: &Def) -> BTreeSet<String> {
         let mut out = self.carriers(def);
         out.insert("self".to_string());
-        if let Some(body) = &def.body {
+        if let Some(body) = def.content.body() {
             for param in &body.params {
                 if param.annotation.as_deref().is_some_and(|a| self.wide.iter().any(|w| is_word_in(a, w))) {
                     out.insert(param.name.clone());
@@ -156,7 +156,7 @@ impl<'a> Context<'a> {
     /// The untransformed carriers of a function: its parameters of a carrier type, its locals bound from a carrier source, and the environment.
     fn carriers(&self, def: &Def) -> BTreeSet<String> {
         let mut out: BTreeSet<String> = ENVIRONMENT.iter().map(|s| s.to_string()).collect();
-        if let Some(body) = &def.body {
+        if let Some(body) = def.content.body() {
             out.extend(body.carriers.iter().cloned());
             out.extend(body.params.iter().filter(|p| p.annotation.as_deref().is_some_and(is_carrier_type)).map(|p| p.name.clone()));
         }
@@ -193,7 +193,7 @@ fn parse_spelled(spelled: &str) -> Access {
 
 /// The reads a call contributes in the caller: the arguments flattened, or — for a folded helper — what the helper does with each argument.
 fn mapped(call: &CallSite, parts: &[Part], helper: &Def) -> (Vec<Access>, Vec<Vec<Access>>) {
-    let params = helper.body.as_ref().map(|b| b.params.as_slice()).unwrap_or(&[]);
+    let params = helper.content.body().map(|b| b.params.as_slice()).unwrap_or(&[]);
     let skip = usize::from(helper.owner.is_some() && params.first().is_some_and(|p| p.name == "self" || p.name == "cls"));
     let positional: Vec<&Vec<Access>> = call.args.iter().filter(|(k, _)| k.is_none()).map(|(_, r)| r).collect();
     let arg_of = |index: usize| -> Vec<Access> {
@@ -254,7 +254,7 @@ impl Measurer<'_, '_> {
         let ctx = self.ctx;
         let def = &ctx.ir.defs[*ctx.helpers.get(name)?];
         let (slices, _) = self.slices(def);
-        let params: Vec<&str> = def.body.iter().flat_map(|b| b.params.iter().map(|p| p.name.as_str())).collect();
+        let params: Vec<&str> = def.content.body().iter().flat_map(|b| b.params.iter().map(|p| p.name.as_str())).collect();
         let parts = slices
             .groups
             .iter()
@@ -288,7 +288,7 @@ impl Measurer<'_, '_> {
 
     /// The slice graph of a function: node `i < unit_count` is an output (a unit or a folded effect), the rest are name keys. Also the helpers folded in.
     fn slices(&mut self, def: &Def) -> (Slices, Vec<String>) {
-        let Some(body) = &def.body else {
+        let Some(body) = def.content.body() else {
             return (Slices { outputs: Vec::new(), groups: Vec::new(), keys: BTreeMap::new(), unit_count: 0 }, Vec::new());
         };
         let bags = self.ctx.bags(def);
@@ -399,7 +399,7 @@ pub(super) fn qualified(def: &Def) -> String {
 
 /// Whether the function is a boundary parser: it reads a carrier, only returns or refuses, and declares a non-carrier result (or is named `parse…`).
 fn is_boundary(def: &Def, carriers: &BTreeSet<String>, slices: &Slices) -> bool {
-    let Some(body) = &def.body else { return false };
+    let Some(body) = def.content.body() else { return false };
     let reads_carrier = body.units.iter().any(|u| {
         u.uses.iter().chain(&u.conds).chain(u.calls.iter().flat_map(|c| c.args.iter().flat_map(|(_, r)| r))).any(|a| carriers.contains(&a.root))
     });
@@ -413,7 +413,7 @@ fn is_boundary(def: &Def, carriers: &BTreeSet<String>, slices: &Slices) -> bool 
 
 fn carrier_branches(def: &Def, carriers: &BTreeSet<String>) -> Vec<CarrierBranch> {
     let mut out: Vec<CarrierBranch> = Vec::new();
-    for branch in def.body.iter().flat_map(|b| &b.branches) {
+    for branch in def.content.body().iter().flat_map(|b| &b.branches) {
         for access in branch.reads.iter().filter(|a| a.field.is_some() && carriers.contains(&a.root)) {
             let found = CarrierBranch { line: branch.line, read: access.spelled() };
             if !out.contains(&found) {
@@ -427,7 +427,7 @@ fn carrier_branches(def: &Def, carriers: &BTreeSet<String>) -> Vec<CarrierBranch
 /// The bool and optional parameters the body branches on. A method of another crate's trait is not judged: the trait decides its signature (as Clippy's
 /// `fn_params_excessive_bools` skips trait impls); a trait of the same crate is the author's to change, so its implementations still are.
 fn mode_params(def: &Def) -> Vec<ModeParam> {
-    let Some(body) = &def.body else { return Vec::new() };
+    let Some(body) = def.content.body() else { return Vec::new() };
     if def.implements.as_ref().is_some_and(|t| t.origin == TraitOrigin::Foreign) {
         return Vec::new();
     }
@@ -451,5 +451,5 @@ fn mode_params(def: &Def) -> Vec<ModeParam> {
 /// The function granularity of every function of the module (methods named `Type.method`).
 pub(super) fn functions(ctx: &Context<'_>) -> Vec<FunctionCohesion> {
     let mut measurer = Measurer { ctx, summaries: BTreeMap::new() };
-    ctx.ir.defs.iter().filter(|d| matches!(d.kind, EntityKind::Function | EntityKind::MainGuard) && d.body.is_some()).map(|d| measurer.measure(d)).collect()
+    ctx.ir.defs.iter().filter(|d| matches!(d.content.kind(), EntityKind::Function | EntityKind::MainGuard)).map(|d| measurer.measure(d)).collect()
 }

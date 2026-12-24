@@ -299,13 +299,13 @@ fn added(old: &[(Finding, Option<usize>)], finding: &Finding, count: Option<usiz
 fn entity_texts(ir: &ModuleIr) -> BTreeMap<String, String> {
     ir.defs
         .iter()
-        .filter(|d| matches!(d.kind, EntityKind::Function | EntityKind::Type))
+        .filter(|d| matches!(d.content.kind(), EntityKind::Function | EntityKind::Type))
         .map(|d| {
             let name = match &d.owner {
                 Some(owner) => format!("{}.{}", owner, d.name),
                 None => d.name.clone(),
             };
-            (format!("{}:{}", kind_name(d.kind), name), d.text.split_whitespace().collect::<Vec<_>>().join(" "))
+            (format!("{}:{}", kind_name(d.content.kind()), name), d.text.split_whitespace().collect::<Vec<_>>().join(" "))
         })
         .collect()
 }
@@ -404,7 +404,7 @@ fn operations(base: Option<&[String]>, after: &ModuleIr) -> Vec<Operation> {
 
 /// The names of the definitions of `ir` that are not values (a method stands for its type) — the nodes the components are made of.
 fn definitions(ir: &ModuleIr) -> BTreeSet<String> {
-    ir.defs.iter().filter(|d| d.owner.is_some() || d.kind != EntityKind::Value).map(|d| d.owner.clone().unwrap_or_else(|| d.name.clone())).collect()
+    ir.defs.iter().filter(|d| d.owner.is_some() || d.content.kind() != EntityKind::Value).map(|d| d.owner.clone().unwrap_or_else(|| d.name.clone())).collect()
 }
 
 /// How the components behind k_mod* shifted from `base` (None = no base) to `after` (None when nothing changed).
