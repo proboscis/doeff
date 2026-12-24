@@ -1,20 +1,19 @@
-//! The answers of the child linter the commit hook keeps, and the keys they are kept under.
+//! Names what an answer of the commit hook's child linter depends on, as the key it is kept under.
 //!
-//! A key names everything the answer depends on: the measured tree (git tree ids), the linter's build, the rules, the paths, and the contents of what the run reads outside
-//! the tree. All of it is read from git and from the checkout, so a kept answer is looked up before the HEAD tree is prepared, and a hit never touches that tree.
+//! The measured tree (git tree ids), the linter's build, the rules, the paths, the contents of what the run reads outside the tree: all of it is read from git and from the checkout, so a
+//! key is known before the HEAD tree is prepared.
 
 use super::{git, touches_declaration, CommitHookOptions};
 use crate::commit_baseline::CommitBaseline;
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
-/// Pure: the key of an answer -- the measured tree (its git tree id), the linter (its build), the rules, and what the run reads besides the tree (the tip
-/// declarations laid on the HEAD tree, and outside_of). The same key answers the same, so it is not measured again: in a whole-repo comparison the HEAD
-/// version of the next commit is the tree this commit stages.
+/// Pure: the key of one answer, a digest of everything the answer depends on.
+///
+/// That is the measured tree (its git tree id), the linter's build, the rules in any order, the tip declarations laid on the HEAD tree (`overlay`), what else the run reads (`outside`).
+/// The same key answers the same, so it is not measured again: in a whole-repo comparison the HEAD version of the next commit is the tree this commit stages.
 pub fn answer_key(tree_id: &str, linter: &str, rules: &[String], overlay: &[(String, String)], outside: &[String]) -> String {
     use sha2::{Digest, Sha256};
     let mut rules: Vec<&String> = rules.iter().collect();
@@ -32,7 +31,9 @@ pub fn answer_key(tree_id: &str, linter: &str, rules: &[String], overlay: &[(Str
     hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-/// The build of the child linter (`--version`); a hand build (`+dirty`, `unknown`) adds the binary's size and mtime. None = cannot tell (answers are not kept).
+/// Returns the build of the child linter as its `--version` names it, None when it does not answer.
+///
+/// A hand build (`+dirty`, `unknown`) adds the binary's size and mtime.
 pub(super) fn linter_identity(linter: &Path) -> Option<String> {
     let output = Command::new(linter).arg("--version").stdin(Stdio::null()).output().ok().filter(|o| o.status.success())?;
     let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -46,8 +47,9 @@ pub(super) fn linter_identity(linter: &Path) -> Option<String> {
     Some(format!("{} {} {}", version, meta.len(), mtime))
 }
 
-/// What the runs read besides the tree -- part of the answer key: the config's place and contents (the HEAD run reads the tip's file when HEAD has none), the contents of the
-/// catalogs, and the dirs outside the root with the version of what is in them. Err names what has no version (an answer read from it is neither kept nor reused).
+/// Returns one line for each thing the runs read besides the tree, or as Err the one whose version cannot be told.
+///
+/// These are the config by place and contents (the HEAD run reads the tip's file when HEAD has none), the catalogs by contents, the dirs outside the root by version (versions_of).
 pub(super) fn outside_of(options: &CommitHookOptions) -> Result<Vec<String>, String> {
     let config = options.config.iter().map(|c| format!("config {} {}", c.strip_prefix(&options.root).unwrap_or(c).display(), file_digest(c)));
     let catalogs = options.world_catalogs.iter().map(|c| format!("catalog {} {}", c.display(), file_digest(c)));
@@ -55,8 +57,10 @@ pub(super) fn outside_of(options: &CommitHookOptions) -> Result<Vec<String>, Str
     Ok(config.chain(catalogs).chain(roots).chain(versions_of(&options.import_roots)?).collect())
 }
 
-/// The versions of the dirs outside the root: for a dir of a git checkout, the checkout's HEAD (Err when a tracked file under the dir has uncommitted changes); for a
-/// site-packages dir, its mtime (installing or removing a package changes it). Err for any other dir.
+/// Returns the versions of dirs outside the root, or as Err the dir that has none.
+///
+/// A dir of a git checkout has the checkout's HEAD, unless a tracked file under the dir has uncommitted changes. A site-packages dir has its mtime (installing or removing a package
+/// changes it). Any other dir has none.
 fn versions_of(dirs: &[PathBuf]) -> Result<Vec<String>, String> {
     let mut versions = Vec::new();
     let mut checkouts: BTreeMap<&Path, Vec<&PathBuf>> = BTreeMap::new();
@@ -79,7 +83,9 @@ fn versions_of(dirs: &[PathBuf]) -> Result<Vec<String>, String> {
     Ok(versions)
 }
 
-/// Fires git at another repo's checkout. Env `GIT_*` is removed: git runs the hook with the committing repo's GIT_DIR and GIT_INDEX_FILE, which would win over the current dir.
+/// Returns the trimmed output of git fired at another repo's checkout, or why it failed as Err.
+///
+/// Env `GIT_*` is removed: git runs the hook with the committing repo's GIT_DIR and GIT_INDEX_FILE, which would win over the current dir.
 fn git_elsewhere(top: &Path, args: &[&str], paths: &[&PathBuf]) -> Result<String, String> {
     let mut command = Command::new("git");
     for (name, _) in std::env::vars_os().filter(|(name, _)| name.to_string_lossy().starts_with("GIT_")) {
@@ -92,35 +98,6 @@ fn git_elsewhere(top: &Path, args: &[&str], paths: &[&PathBuf]) -> Result<String
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// Reads a kept answer. None if absent, unreadable, or not a report (no list of violations -- read as an answer it would pass every hit), so the run measures again.
-pub(super) fn read_answer(answers: &Path, key: &str) -> Option<Value> {
-    let bytes = std::fs::read(answers.join(format!("{}.json", key))).ok()?;
-    serde_json::from_slice(&bytes).ok().filter(|report: &Value| report["violations"].is_array())
-}
-
-/// Keeps an answer -- placed by rename, and the oldest beyond `limit` removed. A failure to keep only loses the reuse.
-pub(super) fn keep_answer(answers: &Path, key: &str, report: &Value, limit: usize) {
-    if std::fs::create_dir_all(answers).is_err() {
-        return;
-    }
-    let partial = answers.join(format!("{}.partial-{}", key, std::process::id()));
-    if std::fs::write(&partial, report.to_string()).is_err() || std::fs::rename(&partial, answers.join(format!("{}.json", key))).is_err() {
-        let _ = std::fs::remove_file(&partial);
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(answers) else { return };
-    let mut kept: Vec<(SystemTime, PathBuf)> = entries
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
-    kept.sort();
-    let surplus = kept.len().saturating_sub(limit);
-    for (_, path) in kept.into_iter().take(surplus) {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
 /// The keys of the two answers of the staged run (the rules decided by one file, on the HEAD version and on the staged files).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct QuickKeys {
@@ -129,7 +106,9 @@ pub(super) struct QuickKeys {
     pub(super) tip: Result<String, String>,
 }
 
-/// The keys of the staged run's answers. Err names what cannot be told (the run measures and keeps nothing). The tip child reads the working tree, so its key is the
+/// Returns the keys of the staged run's answers, or as Err what cannot be told of them.
+///
+/// The tip child reads the working tree, so its key is the
 /// stage only while the staged files and the declarations (config, architecture fragments, registry) in the working tree are what is staged; the contents of the other
 /// files with unstaged changes are part of the key.
 pub(super) fn quick_keys(options: &CommitHookOptions, baseline: &CommitBaseline, staged: &[String], rules: &[String], head_paths: &[String], paths: &[String]) -> Result<QuickKeys, String> {
@@ -164,7 +143,9 @@ pub(super) fn quick_keys(options: &CommitHookOptions, baseline: &CommitBaseline,
     Ok(QuickKeys { head: answer_key(&format!("quick head {}", head_tree), &identity, rules, &overlay, &common), tip: tip() })
 }
 
-/// The untracked files at or under the watched paths (from the root; a glob is watched from the dir before its first `*`). Only those places are walked: walking the
+/// Returns the untracked files at or under the watched paths, or git's failure as Err.
+///
+/// Paths are from the root (a glob is watched from the dir before its first `*`). Only those places are walked: walking the
 /// whole working tree of agora-controllers cost 1.1 CPU seconds a run, and what it found elsewhere was not looked at.
 fn untracked_under<'a>(root: &Path, watched: impl Iterator<Item = &'a String>) -> Result<Vec<String>, String> {
     let places: BTreeSet<&str> = watched.map(|path| watched_place(path)).filter(|place| !place.starts_with("../") && !place.starts_with('/')).collect();
@@ -183,45 +164,6 @@ fn watched_place(path: &str) -> &str {
     }
 }
 
-/// Which of `candidates` (from the root, `prefix` below the working tree's root) are files of the commit, as `is_file` would answer in a written tree: links are followed
-/// inside the commit. None when git alone cannot tell (a link that leaves the commit or loops, a line break in a name) -- the caller asks the written tree.
-pub(super) fn files_of_commit(root: &Path, sha: &str, prefix: &str, candidates: &BTreeSet<String>) -> Result<Option<Vec<String>>, String> {
-    if candidates.is_empty() {
-        return Ok(Some(Vec::new()));
-    }
-    if candidates.iter().any(|path| path.contains('\n')) {
-        return Ok(None);
-    }
-    let asked: String = candidates.iter().map(|path| format!("{}:{}{}\n", sha, prefix, path)).collect();
-    let mut child = Command::new("git")
-        .args(["cat-file", "--batch-check=%(objecttype)", "--follow-symlinks"])
-        .current_dir(root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot start git: {}", e))?;
-    let mut input = child.stdin.take().ok_or("cannot write to git cat-file")?;
-    // Written beside the reading, so neither pipe fills while the other waits.
-    let writer = std::thread::spawn(move || input.write_all(asked.as_bytes()));
-    let output = child.wait_with_output().map_err(|e| format!("cannot wait for git cat-file: {}", e))?;
-    let written = writer.join().is_ok_and(|result| result.is_ok());
-    if !output.status.success() || !written {
-        return Err(format!("git cat-file failed ({})", output.status));
-    }
-    let is_file: Option<Vec<bool>> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(|line| match line {
-            "blob" => Some(true),
-            "tree" | "commit" => Some(false),
-            missing if missing.ends_with(" missing") => Some(false),
-            _ => None,
-        })
-        .collect();
-    Ok(is_file
-        .filter(|answers| answers.len() == candidates.len())
-        .map(|answers| candidates.iter().zip(answers).filter(|(_, is_file)| *is_file).map(|(path, _)| path.clone()).collect()))
-}
-
 /// The SHA-256 of a file's bytes (empty if it cannot be read).
 pub(super) fn file_digest(path: &Path) -> String {
     use sha2::{Digest, Sha256};
@@ -231,28 +173,6 @@ pub(super) fn file_digest(path: &Path) -> String {
 /// The NUL-separated paths git printed.
 fn split_nul(out: &[u8]) -> Vec<String> {
     out.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect()
-}
-
-/// The report kept under key (one line in notes: the answer was reused and no file linted), else measured and kept (at most the given number of answers in the dir).
-/// No answers dir or key = measured, nothing kept.
-pub(super) fn kept_or_measured<E>(
-    answers: Option<(&Path, usize)>,
-    key: Option<&str>,
-    notes: &mut Vec<String>,
-    what: &str,
-    files: usize,
-    measure: impl FnOnce() -> Result<Value, E>,
-) -> Result<Value, E> {
-    let kept = answers.zip(key);
-    if let Some(report) = kept.and_then(|((dir, _), key)| read_answer(dir, key)) {
-        notes.push(format!("reused the kept answer of {} ({} file(s), 0 linted again)", what, files));
-        return Ok(report);
-    }
-    let report = measure()?;
-    if let Some(((dir, limit), key)) = kept {
-        keep_answer(dir, key, &report, limit);
-    }
-    Ok(report)
 }
 
 #[cfg(test)]

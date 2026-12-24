@@ -45,11 +45,15 @@
 //! (finding 2 of the design record project-health-ide). The blocking decision, exit code, and stderr sentences are the same as without the argument, and when it cannot be written the exit code does not
 //! change either (one line on stderr -- recording diagnostics does not stop a commit).
 
-mod kept_answers;
+mod answer_key;
+mod commit_files;
+mod kept_answer;
 
-pub use kept_answers::answer_key;
+pub use answer_key::answer_key;
 
-use kept_answers::{file_digest, files_of_commit, keep_answer, kept_or_measured, linter_identity, outside_of, quick_keys, read_answer};
+use answer_key::{file_digest, linter_identity, outside_of, quick_keys};
+use commit_files::files_of_commit;
+use kept_answer::{Answered, KeptAnswer};
 
 use crate::commit_baseline::{baseline_of, removed_paths, staged_paths, CommitBaseline};
 use crate::config::{CommitHookSection, Config};
@@ -982,13 +986,16 @@ struct RepoPlace {
 }
 
 impl RepoPlace {
+    /// The dir of the repo's slot n.
     fn slot_dir(&self, n: usize) -> PathBuf {
         self.home.join(slot_name(&self.key, n))
     }
 }
 
-/// Finds the repo's place in the location home for the commit `rev` (the baseline's rev -- HEAD, or the merged commit of a merge commit), and cleans up what older forms
-/// left there. No tree is prepared. None if there is no such commit (the first commit).
+/// Makes the location home ready for the commit `rev`, returning the repo's place in it, None when there is no such commit, or as Err why the location cannot be used.
+///
+/// `rev` is the baseline's rev (HEAD, or the merged commit of a merge commit). Without HEAD (the first commit) nothing is made. What older forms left in the location is removed. No tree is
+/// prepared.
 fn repo_place(root: &Path, rev: &str, home: &Path) -> Result<Option<RepoPlace>, String> {
     let Ok(head) = git(root, &["rev-parse", "--verify", "-q", &format!("{}^{{commit}}", rev)]) else { return Ok(None) };
     let head = String::from_utf8_lossy(&head).trim().to_string();
@@ -1085,11 +1092,12 @@ struct HeadListing<'a> {
 }
 
 impl<'a> HeadListing<'a> {
+    /// Names the commit to list, firing no git yet.
     fn new(root: &'a Path, head: &'a str) -> Self {
         HeadListing { root, head, listed: std::cell::OnceCell::new() }
     }
 
-    /// Git's output and the files read from it.
+    /// Returns git's output with the files read from it, or why they cannot be listed as Err.
     fn read(&self) -> Result<&(Vec<u8>, Listing), String> {
         if let Some(listed) = self.listed.get() {
             return Ok(listed);
@@ -1604,23 +1612,19 @@ fn measure_whole(options: &CommitHookOptions, baseline: &CommitBaseline, held: &
             (Some(_), Some(identity), Some(tree_id), Some(outside)) => Some(answer_key(&tree_id, identity, &head_rules, &overlay, outside)),
             _ => None,
         };
-        let kept = held.answers.as_deref().zip(key.as_deref()).and_then(|(answers, key)| read_answer(answers, key));
-        let mut report = match kept {
-            Some(report) => {
-                notes.push(format!("reused the kept whole-repo answer of the HEAD version for {}", head_rules.join(",")));
-                report
-            }
-            None => {
-                let report = measured(
-                    run_linter(&options.linter, tree, &lint_args(options, Some(tree), &head_rules, &[], &[".".to_string()]), options.timeout),
-                    "the HEAD version of the whole repo",
-                )?;
-                if let (Some(answers), Some(key)) = (&held.answers, &key) {
-                    keep_answer(answers, key, &report, ANSWERS_KEPT);
-                }
-                report
-            }
+        let measure = || {
+            measured(
+                run_linter(&options.linter, tree, &lint_args(options, Some(tree), &head_rules, &[], &[".".to_string()]), options.timeout),
+                "the HEAD version of the whole repo",
+            )
         };
+        let Answered { mut report, reused } = match held.answers.as_deref().zip(key) {
+            Some((dir, key)) => KeptAnswer::new(dir, key, ANSWERS_KEPT).read_or_measure(measure)?,
+            None => Answered { report: measure()?, reused: false },
+        };
+        if reused {
+            notes.push(format!("reused the kept whole-repo answer of the HEAD version for {}", head_rules.join(",")));
+        }
         rebase_paths(&mut report, &tree_text, &tip_root);
         report
     };
@@ -1629,26 +1633,23 @@ fn measure_whole(options: &CommitHookOptions, baseline: &CommitBaseline, held: &
         (Some(identity), Some(tree_id), Some(outside)) => Some(answer_key(tree_id, identity, &promotion.promoted, &[], outside)),
         _ => None,
     };
-    let kept = held.answers.as_deref().zip(key.as_deref()).and_then(|(answers, key)| read_answer(answers, key));
-    let tip = match kept {
-        Some(mut report) => {
-            notes.push(format!("reused the kept whole-repo answer of the staged tree for {}", promotion.promoted.join(",")));
-            rebase_paths(&mut report, &tree_text, &tip_root);
-            report
-        }
-        None => {
-            let report = measured(
-                run_linter(&options.linter, root, &lint_args(options, None, &promotion.promoted, &[], &[".".to_string()]), options.timeout),
-                "the whole repo after the declaration change",
-            )?;
-            if let (Some(answers), Some(key)) = (&held.answers, &key) {
-                let mut stored = report.clone();
-                rebase_paths(&mut stored, &tip_root, &tree_text);
-                keep_answer(answers, key, &stored, ANSWERS_KEPT);
-            }
-            report
-        }
+    // Kept with paths under the HEAD tree, as the HEAD version of a later commit reads it.
+    let measure = || -> Result<Value, Stop> {
+        let mut report = measured(
+            run_linter(&options.linter, root, &lint_args(options, None, &promotion.promoted, &[], &[".".to_string()]), options.timeout),
+            "the whole repo after the declaration change",
+        )?;
+        rebase_paths(&mut report, &tip_root, &tree_text);
+        Ok(report)
     };
+    let Answered { report: mut tip, reused } = match held.answers.as_deref().zip(key) {
+        Some((dir, key)) => KeptAnswer::new(dir, key, ANSWERS_KEPT).read_or_measure(measure)?,
+        None => Answered { report: measure()?, reused: false },
+    };
+    rebase_paths(&mut tip, &tree_text, &tip_root);
+    if reused {
+        notes.push(format!("reused the kept whole-repo answer of the staged tree for {}", promotion.promoted.join(",")));
+    }
     Ok(Whole { head, tip, notes })
 }
 
@@ -1684,7 +1685,12 @@ fn joined(target: Side, paths: Vec<String>, first: Value, second: Option<(Vec<St
     measurement
 }
 
-/// The HEAD tree this run holds, prepared now if it does not hold one yet.
+/// Pure: the line naming that a kept answer was read instead of linting.
+fn reused_line(what: &str, files: usize) -> String {
+    format!("reused the kept answer of {} ({} file(s), 0 linted again)", what, files)
+}
+
+/// Returns the HEAD tree this run holds after preparing one if it held none, or the failure of `prepare` as Err.
 fn held_or_prepared(held: &mut Option<HeadTree>, prepare: impl FnOnce() -> Result<HeadTree, Stop>) -> Result<&HeadTree, Stop> {
     let tree = match held.take() {
         Some(tree) => tree,
@@ -1769,26 +1775,33 @@ fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
             crate::project::facts_cache::mark_used(&dir);
             dir.join(QUICK_ANSWERS_DIR)
         });
-        let answers = answers_dir.as_deref().map(|dir| (dir, QUICK_ANSWERS_KEPT));
-        let (head_key, tip_key) = match answers.map(|_| quick_keys(options, &baseline, &staged, &quick, &head_paths, &paths)) {
+        let (head_answer, tip_answer) = match answers_dir.as_deref().zip(answers_dir.as_ref().map(|_| quick_keys(options, &baseline, &staged, &quick, &head_paths, &paths))) {
             None => (None, None),
-            Some(keys) => {
+            Some((dir, keys)) => {
                 let (head, tip) = keys.map_or_else(|reason| (None, Err(reason)), |keys| (Some(keys.head), keys.tip));
                 if let Err(reason) = &tip {
                     blocking.notes.push(format!("not reusing a kept answer of the staged files: {} — linting the staged files only", reason));
                 }
-                (head, tip.ok())
+                let place = |key: String| KeptAnswer::new(dir, key, QUICK_ANSWERS_KEPT);
+                (head.map(place), tip.ok().map(place))
             }
         };
         let tip_text = tip_root.to_string_lossy().into_owned();
         let base = match &place {
             Some(place) if !head_paths.is_empty() => {
-                let mut report = kept_or_measured(answers, head_key.as_deref(), &mut blocking.notes, "the HEAD version", head_paths.len(), || {
+                let mut measure = || {
                     let tree = &held_or_prepared(&mut held, || prepare(place))?.path;
                     let mut report = measured(run_linter(&options.linter, tree, &lint_args(options, Some(tree), &quick, &[], &head_paths), timeout), "the HEAD version")?;
                     rebase_paths(&mut report, &tree.to_string_lossy(), HEAD_PLACE);
                     Ok(report)
-                })?;
+                };
+                let Answered { mut report, reused } = match &head_answer {
+                    Some(kept) => kept.read_or_measure(measure)?,
+                    None => Answered { report: measure()?, reused: false },
+                };
+                if reused {
+                    blocking.notes.push(reused_line("the HEAD version", head_paths.len()));
+                }
                 rebase_paths(&mut report, HEAD_PLACE, &tip_text);
                 report
             }
@@ -1804,9 +1817,14 @@ fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
         let baseline = scratch.path.join("baseline.json");
         std::fs::write(&baseline, base.to_string()).map_err(|e| Stop::Failed(format!("cannot write {}: {}", baseline.display(), e)))?;
         let extra = vec!["--baseline-report".to_string(), baseline.to_string_lossy().into_owned()];
-        let tip = kept_or_measured(answers, tip_key.as_deref(), &mut blocking.notes, "the staged files", paths.len(), || {
-            measured(run_linter(&options.linter, root, &lint_args(options, None, &quick, &extra, &paths), timeout), "the staged files")
-        })?;
+        let measure = || measured(run_linter(&options.linter, root, &lint_args(options, None, &quick, &extra, &paths), timeout), "the staged files");
+        let Answered { report: tip, reused } = match &tip_answer {
+            Some(kept) => kept.read_or_measure(measure)?,
+            None => Answered { report: measure()?, reused: false },
+        };
+        if reused {
+            blocking.notes.push(reused_line("the staged files", paths.len()));
+        }
         blocking.staged = stopping_errors(&tip, &base, &staged);
         // Read the identifiers of the HEAD version with the same spelling the child linter uses to read the baseline file (baseline::baseline_identities), and split the hits that stop.
         let head_criticals = crate::baseline::baseline_identities(&base).map_err(|reason| Stop::Failed(format!("cannot read the report of the HEAD version: {}", reason)))?;
