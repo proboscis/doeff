@@ -26,7 +26,7 @@ impl Answers {
     }
 }
 
-/// Counts `hits` facts of `kind` found in the cache with the `misses` that were made (each one is made when the cache is off).
+/// Adds to the answers of this process the `hits` facts of `kind` found in the cache with the `misses` that were made, told to `timing` under the name of the kind (each one is made when the cache is off).
 pub(super) fn count(kind: &str, hits: usize, misses: usize) {
     crate::timing::count(&format!("facts-cache.{kind}"), "hits", hits);
     crate::timing::count(&format!("facts-cache.{kind}"), "misses", misses);

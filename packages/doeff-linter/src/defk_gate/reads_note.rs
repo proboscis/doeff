@@ -39,7 +39,7 @@ fn line(counts: ReadCounts, answers: Option<Answers>, by: JudgedBy) -> String {
 }
 
 impl<'a> ReadsSince<'a> {
-    /// The start of a judgment whose reads `reads` counts from zero.
+    /// The start of a judgment, made by setting the counts of `reads` back to zero.
     pub(super) fn now(reads: &'a ReadTally) -> Self {
         reads.restart();
         Self { reads, answers: Answers::so_far() }

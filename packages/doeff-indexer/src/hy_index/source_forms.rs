@@ -74,7 +74,7 @@ impl KeptForms {
         forms.get_or_init(|| SourceForms::parsed(source)).clone()
     }
 
-    /// Where the forms of `source` are kept, counted as one question.
+    /// Where the forms of `source` are kept, made for a text not asked for before, with one question added to the tally.
     fn slot(&self, source: &str) -> Arc<OnceLock<SourceForms>> {
         let mut slots = locked(&self.slots);
         let next = slots.len();
