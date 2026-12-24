@@ -94,6 +94,9 @@
   with its parts: the types and values without a function that only the type's field declarations read. Gathering the
   fields of a wide record into record types of the same file no longer makes a Bag Hub of the record or raises `k_mod*`.
   The parts are named in the island of their type, and in `island_shift.unplaced` when that type is a Bag Hub.
+- **doeff-design-gate:** `cohesion --include-meso` no longer reports `meso-depth-degraded` for a change that only deletes
+  code from a shallow module: the module exposes no more definitions than at the base, and no changed non-test `.rs` file
+  outside it and the modules under it has more code lines. A move of the lines to another file is still reported.
 - **doeff-linter, doeff-design-gate:** `DOEFF215` (a type is at most 5 fields wide) no longer refuses a change that only
   moves fields of an existing wide record into new part types of the same file. It passes when the record ends with fewer
   fields, every field it gained is exactly one new part type of at least two fields, and the parts together hold exactly
