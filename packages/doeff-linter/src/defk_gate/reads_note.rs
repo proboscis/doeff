@@ -1,8 +1,9 @@
-//! The line a judgment leaves in the land gate's log: how many files it read, how often it parsed them, and what it took from what was kept.
+//! The line about its own reads that a judgment leaves in the land gate's log.
 //!
-//! The land gate drops the output of a linter that passes, except the lines that start with `charter-gate-note: `. Without this line nobody can tell from a land's log that a source was parsed twice.
+//! The land gate drops the output of a linter that passes, except the lines that start with `charter-gate-note: `. The line tells how many files were read,
+//! how often they were parsed and what was taken from what was kept: without it nobody can tell from a land's log that a source was parsed twice.
 
-use doeff_indexer::hy_index::source_forms::{KeptForms, ReadCounts};
+use doeff_indexer::hy_index::read_tally::{ReadCounts, ReadTally};
 
 use crate::project::facts_cache::{self, Answers};
 
@@ -17,7 +18,7 @@ pub(super) enum JudgedBy {
 
 /// What was read up to the start of one judgment.
 pub(super) struct ReadsSince<'a> {
-    forms: &'a KeptForms,
+    reads: &'a ReadTally,
     answers: Answers,
 }
 
@@ -38,15 +39,15 @@ fn line(counts: ReadCounts, answers: Option<Answers>, by: JudgedBy) -> String {
 }
 
 impl<'a> ReadsSince<'a> {
-    /// The start of a judgment that reads through `forms`.
-    pub(super) fn now(forms: &'a KeptForms) -> Self {
-        forms.start_counting();
-        Self { forms, answers: Answers::so_far() }
+    /// The start of a judgment whose reads `reads` counts from zero.
+    pub(super) fn now(reads: &'a ReadTally) -> Self {
+        reads.restart();
+        Self { reads, answers: Answers::so_far() }
     }
 
     /// The line that tells what was read since, in a judgment made by `by`.
     pub(super) fn note(&self, by: JudgedBy) -> String {
-        line(self.forms.counts(), facts_cache::cache_base().map(|_| Answers::so_far().since(self.answers)), by)
+        line(self.reads.counts(), facts_cache::cache_base().map(|_| Answers::so_far().since(self.answers)), by)
     }
 }
 

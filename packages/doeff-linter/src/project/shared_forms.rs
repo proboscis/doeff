@@ -1,4 +1,4 @@
-//! The one place a Hy source is parsed into its top-level forms, with the number of places the reader could not close.
+//! The answer of `source_forms::read` in the shape most rules ask for: the forms of a Hy source with the number of places the reader could not close.
 
 use std::sync::Arc;
 

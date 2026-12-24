@@ -70,7 +70,7 @@ impl<'a> GateWork<'a> {
 
     /// The outcome of a judgment that could be made, or the reason it could not.
     fn judged(&self, named: &PathDependencyDirs, counts_path: &Path, by: JudgedBy) -> Result<Outcome, String> {
-        let since = ReadsSince::now(&self.forms);
+        let since = ReadsSince::now(self.forms.reads());
         let counts = self.counts.at(counts_path)?;
         if self.change.files.is_empty() {
             return Ok(Outcome::Passed(vec![format!("{PREFIX}nothing to judge — none of the {} given path(s) is a changed .hy file that still exists", self.change.given)]));

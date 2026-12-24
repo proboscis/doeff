@@ -51,6 +51,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod answers;
 mod store;
 mod sweep;
 
@@ -59,6 +60,7 @@ use super::file_stamp::{self, stamp_of, Stamp};
 use store::{object_key, read_object, write_object, Format, LeakGuard, ObjectKey, OBJECTS_DIR};
 use sweep::{note_object_bytes, tend_roots};
 
+pub use answers::Answers;
 pub use sweep::{mark_units, mark_used, run_handed_sweep, SWEEP_COMMAND, SWEEP_INLINE_ENV, UNIT_LOCK};
 
 const NO_CACHE_ENV: &str = "DOEFF_LINTER_NO_CACHE";
@@ -495,7 +497,7 @@ where
         None => compute(rel, path),
         Some(place) => {
             let (value, written, hit) = resolve_by_content(place, &identity, rel, path, &compute, Format::Json);
-            count_answers(kind, usize::from(hit), usize::from(!hit));
+            answers::count(kind, usize::from(hit), usize::from(!hit));
             note_object_bytes(written);
             value
         }
@@ -524,38 +526,6 @@ where
     B: Fn(&mut T, &str, &Path) + Sync,
 {
     per_file_named_at(place(root, kind, Format::Compact).as_ref(), &format!("{}/", identity(kind)), files, compute, bind, Format::Compact)
-}
-
-/// The facts this process found in the cache, and those it had to make.
-static ANSWERS: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
-
-/// How often the cache had the fact that was asked for.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Answers {
-    pub found: usize,
-    pub made: usize,
-}
-
-impl Answers {
-    /// The answers of this process up to now.
-    pub fn so_far() -> Self {
-        let [found, made] = &ANSWERS;
-        Self { found: found.load(std::sync::atomic::Ordering::Relaxed), made: made.load(std::sync::atomic::Ordering::Relaxed) }
-    }
-
-    /// The answers of these that came after `earlier`.
-    pub fn since(self, earlier: Self) -> Self {
-        Self { found: self.found - earlier.found, made: self.made - earlier.made }
-    }
-}
-
-/// Counts `hits` facts of `kind` found in the cache and `misses` made (each one is made when the cache is off).
-fn count_answers(kind: &str, hits: usize, misses: usize) {
-    crate::timing::count(&format!("facts-cache.{kind}"), "hits", hits);
-    crate::timing::count(&format!("facts-cache.{kind}"), "misses", misses);
-    for (total, more) in ANSWERS.iter().zip([hits, misses]) {
-        total.fetch_add(more, std::sync::atomic::Ordering::Relaxed);
-    }
 }
 
 /// Looks up one file's fact by the hash of its contents (the half of `resolve` that does not use table rows). If the store has it, reads it; otherwise builds it with `compute` and stores it.
@@ -604,14 +574,14 @@ where
     };
     let kind = identity.split('/').next().unwrap_or("facts");
     let Some(place) = place else {
-        count_answers(kind, 0, files.len());
+        answers::count(kind, 0, files.len());
         return files.par_iter().filter_map(|(rel, path)| bound(rel, path, compute(rel, path))).collect();
     };
     let resolved: Vec<(Option<T>, u64, bool)> = crate::timing::timed("facts-cache.named", || {
         files.par_iter().map(|(rel, path)| resolve_by_content(place, identity, rel, path, &compute, format)).collect()
     });
     let hits = resolved.iter().filter(|(_, _, hit)| *hit).count();
-    count_answers(kind, hits, resolved.len() - hits);
+    answers::count(kind, hits, resolved.len() - hits);
     note_object_bytes(resolved.iter().map(|(_, written, _)| *written).sum());
     files.iter().zip(resolved).filter_map(|((rel, path), (value, _, _))| bound(rel, path, value)).collect()
 }
@@ -776,7 +746,7 @@ where
 {
     let kind = identity.split('/').next().unwrap_or("facts");
     let Some(place) = place else {
-        count_answers(kind, 0, files.len());
+        answers::count(kind, 0, files.len());
         return files.par_iter().filter_map(|(rel, path)| compute(rel, path).map(|value| finish(value, rel, path))).collect();
     };
     let known: HashMap<String, Row> = crate::timing::timed("facts-cache.load", || load_index(&place.index, identity));
@@ -790,7 +760,7 @@ where
             .collect()
     });
     let hits = resolved.iter().filter(|r| r.hit).count();
-    count_answers(kind, hits, resolved.len() - hits);
+    answers::count(kind, hits, resolved.len() - hits);
     note_object_bytes(resolved.iter().map(|r| r.written).sum());
     // Chunks to rewrite = the chunks of files whose rows changed, plus the chunks of files that were in the table but are now absent (vanished or unreadable).
     let mut dirty = [false; SHARDS];
