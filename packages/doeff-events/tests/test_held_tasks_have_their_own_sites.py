@@ -85,7 +85,9 @@ def _tallied(body: "Program[None]") -> "EffectGenerator[StepTally]":
 @pytest.mark.parametrize("implementation", ["python", "rust"])
 def test_the_body_is_counted_under_its_own_name(implementation: str) -> None:
     """With two wrappers nested, the innermost task runs the body: its site has the body's name and that wrapper's
-    source. The outer wrapper's task runs the inner wrapper. The heavy step belongs to the first."""
+    source. The outer wrapper's task runs the inner wrapper: its site has the name of the program the inner wrapper
+    answers, and the outer source. The heavy step belongs to the first."""
+    inner = with_handlers([notice_events_handler("inner", _reads("inner-channel"))], _busy_body())
     body = with_handlers(
         [
             step_tally_handler,
@@ -97,16 +99,19 @@ def test_the_body_is_counted_under_its_own_name(implementation: str) -> None:
                 [
                     subscribed_event_handler(EventBus(), "body", (Told,)),
                     notice_events_handler("outer", _reads("outer-channel")),
-                    notice_events_handler("inner", _reads("inner-channel")),
                 ],
-                _busy_body(),
+                inner,
             )
         ),
     )
     tally: StepTally = run(scheduled(body, implementation=implementation))
-    sites = {row.site for row in tally.sites if row.site is not None}
-    assert {"_busy_body  notice:inner", "_run  notice:outer"} <= sites, tally.sites
-    assert not any("_claimed_tasks.py" in site for site in sites), tally.sites
+    named = {row.site for row in tally.sites if row.site is not None and "  notice:" in row.site}
+    assert named == {"_busy_body  notice:inner", f"{program_qualname(inner)}  notice:outer"}, (
+        tally.sites
+    )
+    assert not any("_busy_body" in site for site in named if site.endswith("  notice:outer")), (
+        tally.sites
+    )
     assert tally.longest_site == "_busy_body  notice:inner", tally
 
 
