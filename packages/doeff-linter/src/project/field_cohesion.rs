@@ -84,9 +84,11 @@ fn past_the_limit(shape: &RecordShape, was: Option<&RecordShape>) -> (usize, Vec
     }
 }
 
-/// Whether the change to an existing record only moves fields it had into part types: the record has fewer fields than at the base (`was`), each field it gained is spelled
-/// exactly as a type the change added to the same file (`shapes` = the file now, `base_shapes` = the file at the base) and is the only field of that type, each part has
-/// at least two fields, and the parts' fields together are exactly the fields the record lost (`same_fact`) — none missing, none added, none in two parts.
+/// Whether the change to an existing record only moves fields it had into part types.
+///
+/// The record has fewer fields than at the base (`was`). Each field it gained is spelled exactly as a type the change added to the same file (`shapes` = the file now,
+/// `base_shapes` = the file at the base) and is the only field of that type. Each part has at least two fields. The parts' fields together are exactly the fields the
+/// record lost (`same_fact`): none missing, none added, none in two parts.
 fn splits_into_parts(shape: &RecordShape, was: &RecordShape, shapes: &[RecordShape], base_shapes: &[RecordShape]) -> bool {
     if shape.kind == ShapeKind::Enum || shape.fields.len() >= was.fields.len() {
         return false;
@@ -105,8 +107,10 @@ fn splits_into_parts(shape: &RecordShape, was: &RecordShape, shapes: &[RecordSha
     distinct && !held.is_empty() && held.len() == lost.len() && lost.iter().all(|l| held.iter().filter(|h| same_fact(l, h)).count() == 1)
 }
 
-/// Whether two fields state the same fact: the same name, the same spelled type, and the same admission of an absent value. An untyped field and a positional one (the
-/// members of a tuple struct are named `0`, `1`, …) cannot be shown to be the same fact, so neither matches.
+/// Whether two fields state the same fact.
+///
+/// They have the same name, the same spelled type, and the same admission of an absent value. An untyped field cannot be shown to be the same fact, so it never matches.
+/// Neither does a positional one (the members of a tuple struct are named `0`, `1`, …).
 fn same_fact(a: &FieldShape, b: &FieldShape) -> bool {
     let positional = a.name.chars().all(|c| c.is_ascii_digit());
     !positional && a.name == b.name && a.type_text.is_some() && a.type_text == b.type_text && a.optional == b.optional
