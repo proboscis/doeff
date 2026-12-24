@@ -60,7 +60,11 @@ fn each_argument<'s>(source: &'s str, rel: &str, scope: Scope<'_>, wants: &dyn F
     let (shared, _) = super::shared_forms::read(source);
     let forms: &Vec<Form> = &shared;
     let hy = Hy { src: source };
-    for (definition, form) in top_definitions(&hy, &forms) {
+    for top in top_forms(&hy, &forms) {
+        let (definition, form) = match &top {
+            TopForm::Function { name, form } => (name.as_str(), *form),
+            TopForm::Other(form) => ("<module>", *form),
+        };
         let caller = format!("{} in {}", rel, definition);
         arguments_in(&hy, form, scope, wants, &caller, visit);
     }
@@ -236,17 +240,25 @@ impl ParamCall {
     }
 }
 
-/// What a top-level form that defines no function (a class, a constant) is named by. No symbol is read as this name, so nothing calls it.
-const NO_FUNCTION: &str = "<module>";
+/// One top-level form, by whether it defines a function: only a function has a name callers call it by and arguments they pass.
+enum TopForm<'f> {
+    /// A definition of a function, with its name mangled.
+    Function { name: String, form: &'f Form },
+    /// Any other form (a class, a constant).
+    Other(&'f Form),
+}
 
-/// The names and forms of top-level function definitions (including inside `do` and `eval-and-compile`), with the other forms under `NO_FUNCTION`.
-fn top_definitions<'f>(hy: &Hy<'_>, forms: &'f [Form]) -> Vec<(String, &'f Form)> {
+/// The top-level forms that have a head, in order (including those inside `do` and `eval-and-compile`).
+fn top_forms<'f>(hy: &Hy<'_>, forms: &'f [Form]) -> Vec<TopForm<'f>> {
     let mut out = Vec::new();
     let mut pending: Vec<&Form> = forms.iter().rev().collect();
     while let Some(form) = pending.pop() {
         match hy.head(form) {
             Some("do" | "eval-and-compile" | "eval-when-compile") => pending.extend(live(form).unwrap_or_default().into_iter().skip(1).rev()),
-            Some(_) => out.push((definition_name(hy, form).map(hy_mangle).unwrap_or_else(|| NO_FUNCTION.to_string()), form)),
+            Some(_) => out.push(match definition_name(hy, form) {
+                Some(name) => TopForm::Function { name: hy_mangle(name), form },
+                None => TopForm::Other(form),
+            }),
             None => {}
         }
     }
@@ -258,7 +270,11 @@ pub fn definition_names_in(source: &str) -> Vec<String> {
     let (shared, _) = super::shared_forms::read(source);
     let forms: &Vec<Form> = &shared;
     let hy = Hy { src: source };
-    top_definitions(&hy, &forms).into_iter().map(|(name, _)| name).filter(|name| name != NO_FUNCTION).collect()
+    let name_of = |top: TopForm<'_>| match top {
+        TopForm::Function { name, .. } => Some(name),
+        TopForm::Other(_) => None,
+    };
+    top_forms(&hy, &forms).into_iter().filter_map(name_of).collect()
 }
 
 /// The name of a definition form (`(defk [decorators]? name …)`, `#^ T name`). None if it is not a definition.
@@ -326,9 +342,9 @@ struct Asking<'a, 'f> {
 /// Definitions that call some of their own arguments bare outside a Program position — definitions that look up the caller's facts.
 fn asking_definitions<'a, 'f>(hy: &Hy<'a>, forms: &'f [Form], scope: Scope<'_>, defks: &DefkNames) -> Vec<Asking<'a, 'f>> {
     let mut asking = Vec::new();
-    // A form that defines no function has no caller to look up. The bases of a class stand where a definition has its parameters, so a class that calls a base bare was looked up by a name no index has,
-    // and the gate read the whole repo for it (5.7 CPU seconds over 7 changed files).
-    for (definition, form) in top_definitions(hy, forms).into_iter().filter(|(definition, _)| definition != NO_FUNCTION) {
+    for top in top_forms(hy, forms) {
+        // The bases of a class stand where a function has its parameters, but no caller passes them.
+        let TopForm::Function { name: definition, form } = top else { continue };
         let items = live(form).unwrap_or_default();
         let container = items.first().and_then(|h| hy.symbol(h)).unwrap_or("").to_string();
         let list_at = match items.get(1) {

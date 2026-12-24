@@ -59,16 +59,14 @@ impl Host {
         reply_of(&host, &Call { asked: asked.clone(), hosts_at: None })?.said()
     }
 
-    /// What `judge` returns, with the guests looked at every `WATCH_EVERY` meanwhile so that each is let go as soon as it is known to get no answer.
+    /// What `judge` returns, with the guests looked at every `WATCH_EVERY` meanwhile so that each is let go as soon as it is known to get no answer (up to when there is none to look at any more).
     pub(crate) fn watch_while<T>(&mut self, judge: impl FnOnce() -> T) -> T {
         let guests = &mut self.guests;
         std::thread::scope(|threads| {
             // Dropped however `judge` ends, also when it panics: the watcher ends by it, for which the scope waits.
             let (_judging, over) = channel::<()>();
             threads.spawn(move || {
-                while over.recv_timeout(WATCH_EVERY) == Err(RecvTimeoutError::Timeout) {
-                    guests.look();
-                }
+                while over.recv_timeout(WATCH_EVERY) == Err(RecvTimeoutError::Timeout) && guests.look() {}
             });
             judge()
         })
@@ -217,8 +215,35 @@ mod tests {
             let (let_go, gone) = std::sync::mpsc::channel();
             let (dir, paths) = (&dir, &paths);
             threads.spawn(move || let_go.send(matches!(join(scope(dir.path(), paths), &asked("second")), Role::Alone)).unwrap());
+            // The guest calls before the host first looks: with no room the host lets the name go at once, and a run that comes after that is a host itself.
+            std::thread::sleep(Duration::from_millis(200));
             // The judgment lasts until the guest is on its own (a host that looks only at the end never lets it go).
             assert_eq!(host.watch_while(|| gone.recv_timeout(Duration::from_secs(10))), Ok(true));
+        });
+    }
+
+    /// Reading a caller costs the host, so it takes in a fixed number of them over its whole run, also when it lets each go at once. After that the name is free.
+    #[test]
+    fn a_host_takes_in_a_fixed_number_of_callers_however_many_it_lets_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vec!["a.hy".to_string()];
+        let (narrow, wide) = narrow_and_wide(dir.path());
+        let Role::Host(mut host) = join(scope(dir.path(), &paths), &told(&narrow, "narrow")) else { panic!("the first run is not the host") };
+        let let_go = host.watch_while(|| (0..20).take_while(|_| matches!(join(scope(dir.path(), &paths), &told(&wide, "wide")), Role::Alone)).count());
+        assert_eq!(let_go, 8);
+    }
+
+    /// The last guest the host has a place for is answered like the first, though no more are taken in after it.
+    #[test]
+    fn guests_that_took_the_last_places_are_still_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vec!["a.hy".to_string()];
+        let Role::Host(mut host) = join(scope(dir.path(), &paths), &asked("first")) else { panic!("the first run is not the host") };
+        std::thread::scope(|threads| {
+            let guests: Vec<_> = (0..8).map(|_| threads.spawn(|| join(scope(dir.path(), &paths), &asked("guest")))).collect();
+            host.watch_while(|| std::thread::sleep(Duration::from_millis(300)));
+            host.serve(|asked| Said { code: 0, out: asked.counts.display().to_string(), err: String::new() });
+            assert!(guests.into_iter().all(|guest| matches!(guest.join().unwrap(), Role::Answered(said) if said.out == "guest")));
         });
     }
 }
