@@ -6,7 +6,7 @@
 //! here is the number DOEFF217 judges. Alongside, the facts `meso` reads across files: each definition's visibility, the types of inherent `impl` blocks, the
 //! `use super::*;`, and the code lines (all outside inline modules).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::design_evidence::{tokenize_rust, TokenKind};
 use super::format_captures::captured_names;
@@ -24,15 +24,22 @@ pub(crate) fn read(rel: &str, source: &str) -> Result<ModuleIr, String> {
     let doc = module_doc(source);
     let mut ir = ModuleIr { rel: rel.to_string(), language: Language::Rust, doc, defs: Vec::new(), types: Vec::new(), effects: Vec::new(), meso: MesoFacts::default() };
     items(&toks, &lines, 0, tokens.len(), None, &mut ir);
-    let (use_super_globs, impl_lines) = outside_inline_modules(&toks, &lines);
+    let (use_super_globs, held) = outside_inline_modules(&toks, &lines);
     ir.meso.use_super_globs = use_super_globs;
-    ir.meso.impl_lines = impl_lines;
+    ir.meso.impl_lines = held.len();
     Ok(ir)
 }
 
-/// The `use super::*;` and the lines holding a token, outside inline modules (`mod tests { … }`).
-fn outside_inline_modules(toks: &Toks<'_>, lines: &Lines) -> (usize, usize) {
-    let (mut globs, mut held) = (0, BTreeSet::new());
+/// The code lines of a Rust source, each as the texts of its tokens: the lines `MesoFacts::impl_lines` counts.
+pub fn code_lines(source: &str) -> Vec<Vec<&str>> {
+    let tokens = tokenize_rust(source);
+    let (_, held) = outside_inline_modules(&Toks { tokens: &tokens, source }, &Lines::new(source));
+    held.into_values().map(|line| line.into_iter().map(|i| &source[tokens[i].start..tokens[i].end]).collect()).collect()
+}
+
+/// The `use super::*;` and the tokens of each line holding one, outside inline modules (`mod tests { … }`).
+fn outside_inline_modules(toks: &Toks<'_>, lines: &Lines) -> (usize, BTreeMap<usize, Vec<usize>>) {
+    let (mut globs, mut held) = (0, BTreeMap::<usize, Vec<usize>>::new());
     let mut i = 0;
     while i < toks.tokens.len() {
         if toks.ident(i) == Some("mod") && toks.ident(i + 1).is_some() && toks.punct(i + 2, '{') {
@@ -43,10 +50,10 @@ fn outside_inline_modules(toks: &Toks<'_>, lines: &Lines) -> (usize, usize) {
         if toks.ident(i) == Some("use") && toks.ident(i + 1) == Some("super") && glob {
             globs += 1;
         }
-        held.insert(lines.line(toks.tokens[i].start));
+        held.entry(lines.line(toks.tokens[i].start)).or_default().push(i);
         i += 1;
     }
-    (globs, held.len())
+    (globs, held)
 }
 
 /// The `//!` lines at the top of the file.

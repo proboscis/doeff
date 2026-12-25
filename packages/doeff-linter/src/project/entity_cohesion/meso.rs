@@ -48,7 +48,7 @@ pub fn measure_meso(modules: &[ModuleIr]) -> MesoCohesion {
         .zip(&stems)
         .map(|(module, (path, own))| {
             let exposed_items = module.defs.iter().filter(|d| d.visibility.exposed()).count();
-            let subtree_impl_lines = modules.iter().zip(&stems).filter(|(_, (rel, _))| rel == path || under(rel, own)).map(|(m, _)| m.meso.impl_lines).sum();
+            let subtree_impl_lines = modules.iter().filter(|m| holds((path, own), &m.rel)).map(|m| m.meso.impl_lines).sum();
             let effective_depth = subtree_impl_lines as f64 / exposed_items.max(1) as f64;
             ModuleBoundaryDepth { path: path.to_string(), exposed_items, subtree_impl_lines, effective_depth }
         })
@@ -100,6 +100,16 @@ fn stem(rel: &str) -> String {
         _ if dir.is_empty() => name.to_string(),
         _ => format!("{}/{}", dir, name),
     }
+}
+
+/// Whether the file `rel` is the module `path` or a module under it: what `subtree_impl_lines` reads.
+pub fn in_subtree(path: &str, rel: &str) -> bool {
+    holds((path, &stem(path)), rel)
+}
+
+/// `in_subtree` of the module `path` whose children are under `own`.
+fn holds((path, own): (&str, &str), rel: &str) -> bool {
+    rel == path || under(rel, own)
 }
 
 /// Whether the file `rel` is under the directory `stem` (every file is under the root's empty stem).

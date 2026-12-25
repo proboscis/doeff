@@ -37,9 +37,10 @@ use serde::Serialize;
 pub use function::{CarrierBranch, FunctionCohesion, ModeKind, ModeParam};
 pub use forward::{forwards, Forward};
 pub use ir::{EffectDecl, EntityKind, Language, MesoFacts, ModuleIr, Visibility};
-pub use meso::{measure_meso, MesoCohesion, ModuleBoundaryDepth, SplitImpl};
+pub use meso::{in_subtree, measure_meso, MesoCohesion, ModuleBoundaryDepth, SplitImpl};
 pub use module::{BagHub, ModuleGraph};
 pub use responsibility::{ResponsibilitySpec, SpecProblem};
+pub use rust::code_lines;
 pub use types::TypeCohesion;
 
 /// The counts of what the measures find in one module (a k of 2 or more, a branch, a parameter, a spec).

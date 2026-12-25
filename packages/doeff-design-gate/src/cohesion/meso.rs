@@ -6,9 +6,8 @@
 //!   and lower than at the base (or the module is new) — a small module, or a shallow one the change did not make shallower, is not a finding; nor is a
 //!   declaration table, a module whose every exposed definition is a value (`const` or `static` — doeff-linter's `EntityKind::Value`): the depth measures
 //!   a boundary hiding behaviour, and a table of values hides none, so each row it gains would lower its depth by construction. Nor is a module that
-//!   only lost code: it exposes no more definitions than at the base, and no changed file outside it and the modules under it (of any crate) has more code
-//!   lines than at the base (a new file had none). Its boundary has the shape it had, with less behind it. Where such a file did grow, the lines may
-//!   have moved there and left a thin shell, which the counts cannot tell from an unrelated addition, so the finding stays.
+//!   exposes no more definitions than at the base and whose lines went nowhere (`moved`): its boundary has the shape it had, with less behind it. Where they
+//!   went to a file outside it, they may have left a thin shell.
 //!
 //! A crate is the `.rs` files under the first `src/` of a changed `.rs` path; test files (`tests.rs`, `test.rs`, `*_tests.rs`, `*_test.rs`, under a `tests/`
 //! dir) are not read. The files the change does not name are read once, at the base, for both sides; a file no reader can parse is left out of its side.
@@ -19,6 +18,10 @@ use doeff_linter::project::entity_cohesion::{self, measure_meso, EntityKind, Mes
 
 use super::{Change, Finding};
 use crate::git::{BaseTree, FileRead};
+
+mod moved;
+
+use moved::Moves;
 
 /// A module exposing fewer definitions than this is too small for its depth to say anything.
 const MIN_EXPOSED: usize = 10;
@@ -34,7 +37,7 @@ pub(super) fn new_findings(tree: &BaseTree, changes: &[Change]) -> Result<BTreeM
     }
     let base_paths = tree.paths()?;
     let sides: BTreeMap<&str, Sides> = changes.iter().filter(|c| is_code(&c.rel)).map(|c| (c.rel.as_str(), Sides::of(c))).collect();
-    let growth = Growth::of(sides.values());
+    let moves = Moves::of(changes.iter().filter(|c| is_code(&c.rel)));
     for root in roots {
         let changed: BTreeMap<&str, &Change> = changes.iter().filter(|c| crate_root(&c.rel) == Some(root)).map(|c| (c.rel.as_str(), c)).collect();
         let (mut before, mut after) = (Vec::new(), Vec::new());
@@ -51,7 +54,7 @@ pub(super) fn new_findings(tree: &BaseTree, changes: &[Change]) -> Result<BTreeM
             after.extend(side.now.clone());
         }
         let tables = declaration_tables(&after);
-        for (rel, finding) in compare(&measure_meso(&before), &measure_meso(&after), &changed, &tables, &growth) {
+        for (rel, finding) in compare(&measure_meso(&before), &measure_meso(&after), &changed, &tables, &moves) {
             out.entry(rel).or_default().push(finding);
         }
     }
@@ -72,35 +75,6 @@ impl Sides {
     }
 }
 
-/// The code lines the change added, file by file: where the lines a module lost may have gone.
-struct Growth {
-    total: usize,
-    /// By changed module: the lines added to it and to the modules under it.
-    within: BTreeMap<String, usize>,
-}
-
-impl Growth {
-    /// The changed files with the lines each gained as their code lines, measured as a module tree — so "under a module" is what the depth reads.
-    fn of<'a>(sides: impl Iterator<Item = &'a Sides>) -> Growth {
-        let gained: Vec<ModuleIr> = sides
-            .filter_map(|side| {
-                let mut gained = side.now.clone()?;
-                gained.meso.impl_lines = gained.meso.impl_lines.saturating_sub(side.was.as_ref().map_or(0, |was| was.meso.impl_lines));
-                Some(gained)
-            })
-            .collect();
-        Growth {
-            total: gained.iter().map(|m| m.meso.impl_lines).sum(),
-            within: measure_meso(&gained).boundaries.into_iter().map(|b| (b.path, b.subtree_impl_lines)).collect(),
-        }
-    }
-
-    /// Whether a changed file outside the changed module `path` and the modules under it gained code lines.
-    fn outside(&self, path: &str) -> bool {
-        self.within.get(path).is_none_or(|within| *within < self.total)
-    }
-}
-
 /// The modules whose every exposed definition is a value (`const`, `static`): tables of declarations, which expose no behaviour for a depth to hide.
 fn declaration_tables(modules: &[ModuleIr]) -> BTreeSet<String> {
     let table = |m: &ModuleIr| {
@@ -111,8 +85,8 @@ fn declaration_tables(modules: &[ModuleIr]) -> BTreeSet<String> {
 }
 
 /// The findings of `now` that `was` did not have, each with the changed path it is added to (`tables` = the declaration tables after the change, whose
-/// depth is not judged; `growth` = where the whole change added code lines).
-fn compare(was: &MesoCohesion, now: &MesoCohesion, changed: &BTreeMap<&str, &Change>, tables: &BTreeSet<String>, growth: &Growth) -> Vec<(String, Finding)> {
+/// depth is not judged; `moves` = the lines the whole change moved between files).
+fn compare(was: &MesoCohesion, now: &MesoCohesion, changed: &BTreeMap<&str, &Change>, tables: &BTreeSet<String>, moves: &Moves) -> Vec<(String, Finding)> {
     let mut out = Vec::new();
     for split in &now.split_impl_types {
         // Matched by the type's name alone, so a change moving the definition between the files of an old split is not a new one.
@@ -135,8 +109,8 @@ fn compare(was: &MesoCohesion, now: &MesoCohesion, changed: &BTreeMap<&str, &Cha
     });
     for b in shallow {
         let old = was.boundaries.iter().find(|o| o.path == b.path);
-        let only_lost_code = |o: &ModuleBoundaryDepth| b.exposed_items <= o.exposed_items && !growth.outside(&b.path);
-        if old.is_some_and(|o| o.effective_depth <= b.effective_depth || only_lost_code(o)) {
+        let kept_its_shape = |o: &ModuleBoundaryDepth| b.exposed_items <= o.exposed_items && !moves.out_of(&b.path);
+        if old.is_some_and(|o| o.effective_depth <= b.effective_depth || kept_its_shape(o)) {
             continue;
         }
         let detail = depth_detail(old, b);
