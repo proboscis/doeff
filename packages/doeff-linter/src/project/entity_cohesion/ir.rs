@@ -121,13 +121,6 @@ pub enum UnitKind {
     Raise,
 }
 
-impl UnitKind {
-    /// Whether a unit of this kind only gives a value its name, and so is no output.
-    pub fn is_binding(self) -> bool {
-        matches!(self, UnitKind::Bind | UnitKind::Caught)
-    }
-}
-
 /// One unit of a function body.
 #[derive(Debug, Clone)]
 pub struct Unit {

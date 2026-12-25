@@ -246,6 +246,11 @@ struct Measurer<'a, 'c> {
     summaries: BTreeMap<String, Option<Vec<Part>>>,
 }
 
+/// Whether a unit of this kind only gives a value its name: it is no output.
+fn is_binding(kind: UnitKind) -> bool {
+    matches!(kind, UnitKind::Bind | UnitKind::Caught)
+}
+
 impl Measurer<'_, '_> {
     fn summary(&mut self, name: &str) -> Option<Vec<Part>> {
         if let Some(known) = self.summaries.get(name) {
@@ -294,7 +299,7 @@ impl Measurer<'_, '_> {
         };
         let bags = self.ctx.bags(def);
         let mut allowed: BTreeSet<String> = body.params.iter().map(|p| p.name.clone()).collect();
-        allowed.extend(body.units.iter().filter(|u| u.kind.is_binding()).flat_map(|u| u.binds.iter().cloned()));
+        allowed.extend(body.units.iter().filter(|u| is_binding(u.kind)).flat_map(|u| u.binds.iter().cloned()));
         allowed.extend(body.carriers.iter().cloned());
         allowed.extend(self.ctx.values.iter().cloned());
         allowed.extend(ENVIRONMENT.iter().map(|s| s.to_string()));
@@ -319,7 +324,7 @@ impl Measurer<'_, '_> {
                 }
             }
             let binds = match unit.kind {
-                kind if kind.is_binding() => unit.binds.clone(),
+                kind if is_binding(kind) => unit.binds.clone(),
                 _ => unit.binds.iter().filter_map(|b| key_of(&parse_spelled(b), &allowed, &bags)).collect(),
             };
             nodes.push((unit.line, unit.kind, reads, binds));
@@ -329,7 +334,7 @@ impl Measurer<'_, '_> {
             .map(|(line, kind, reads, binds)| (line, kind, reads.iter().filter_map(|a| key_of(a, &allowed, &bags)).collect(), binds))
             .collect();
         let caught: BTreeSet<&String> = body.units.iter().filter(|u| u.kind == UnitKind::Caught).flat_map(|u| &u.binds).collect();
-        let is_output = |kind: UnitKind, reads: &BTreeSet<String>| !kind.is_binding() && reads.iter().any(|read| !caught.contains(read));
+        let is_output = |kind: UnitKind, reads: &BTreeSet<String>| !is_binding(kind) && reads.iter().any(|read| !caught.contains(read));
         // Nodes: the outputs first, then the binding units, then the keys (offset by unit_count).
         let out_count = analyzed.iter().filter(|(_, kind, reads, _)| is_output(*kind, reads)).count();
         let (mut next_output, mut next_binder) = (0, out_count);
