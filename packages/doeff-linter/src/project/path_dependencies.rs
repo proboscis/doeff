@@ -1,6 +1,6 @@
 //! DOEFF126's note for a path dependency that is not beside the checkout.
 //!
-//! The defks of a package the repo imports (`doeff_hy._wire.dump-json`) are found by `bare_calls::DependencyDefks`, which reads the package's files from the path dependencies of
+//! The defks of a package the repo imports (`doeff_hy._wire.dump-json`) are found by `called_defks::DefkFinder`, which reads the package's files from the path dependencies of
 //! `[tool.uv.sources]` and from `.venv`. When such a dependency's directory is missing (a checkout without its sibling — a merge gate's worktree), that lookup finds nothing and the run
 //! would report 0 hits as if the package had no defks. This returns one note per missing path dependency, so the report says what the index did not see (not a silent 0).
 //!

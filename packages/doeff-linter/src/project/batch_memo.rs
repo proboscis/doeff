@@ -25,8 +25,6 @@ pub enum MemoKey {
     Labels { root: PathBuf, lists: Option<(Vec<String>, Vec<String>)> },
     /// The Python files under a source root.
     PyModuleFiles(PathBuf),
-    /// The Hy file that defines a module, looked up in the dirs outside the project.
-    OutsideFile { roots: DirList, module: String },
     /// The names the import forms of a Hy file of the project spell, as it was when read.
     ImportedNames { file: PathBuf, stamp: Stamp },
     /// The defks of an outside file as it was when read.
