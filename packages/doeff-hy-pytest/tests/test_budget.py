@@ -8,6 +8,7 @@ the exceeding side spins for 0.3 s, leaving a margin so machine jitter does not 
 from __future__ import annotations
 
 from pathlib import Path
+from types import BuiltinFunctionType
 
 import pytest
 from doeff_hy_pytest._budget import (
@@ -858,6 +859,15 @@ MANY_STEPS = """\
 STEPS_FAIL_INI = 'doeff_test_budget_mode = "fail"\ndoeff_test_call_budget_steps = "1000"\n'
 
 
+@pytest.mark.parametrize("turn", ["first", "second"])
+def test_a_replaced_vm_counter_is_the_real_one_again_in_the_next_test(turn: str) -> None:
+    """Each turn finds the compiled counter and leaves a replaced one behind, as the projects here do (conftest.py puts it back)."""
+    from doeff._vm import native as vm_ext
+
+    assert isinstance(vm_ext._vm_work_counts, BuiltinFunctionType), turn
+    vm_ext._vm_work_counts = lambda: (0, 0)
+
+
 def _steps_project(pytester: pytest.Pytester, ini: str, files: dict[str, str], *, fake: bool = True) -> None:
     pytester.makepyfile(fake_work=FAKE_WORK)
     pytester.makeconftest(CONFTEST + PIN_UNCHECKED_VM_BUILD + (PIN_FAKE_WORK if fake else ""))
@@ -1089,6 +1099,30 @@ def test_a_spin_that_never_ends_fails_by_name_while_it_runs(pytester: pytest.Pyt
     result.stdout.fnmatch_lines(
         [f"*StepBudgetExceeded: step budget exceeded: * steps since the budget was armed, limit {1000 * DEFAULT_RUNAWAY_STEPS_MULTIPLIER} *"]
     )
+
+
+ENDLESS_RECURSION_HY = """\
+(require doeff-hy.macros [defk deftest <-])
+(import doeff [run])
+
+(defk endless [level]
+  {:pre [(: level int)] :post [(: % int)]}
+  "Calls itself without an end."
+  (<- deeper int (endless (+ level 1)))
+  deeper)
+
+(deftest test-endless-recursion
+  (assert (= (run (endless 0)) 0)))
+"""
+
+
+def test_a_recursion_that_never_ends_fails_by_name_before_it_fills_the_memory(pytester: pytest.Pytester) -> None:
+    """A program that keeps calling itself wakes no task, so the step budget never sees it; the recursion limit armed with the budget does.
+    The failure names the function and the file of the innermost call."""
+    _steps_project(pytester, STEPS_FAIL_INI, {"test_endless": ENDLESS_RECURSION_HY}, fake=False)
+    result = pytester.runpytest_subprocess("-q", "-p", "no:cacheprovider")
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(["*RecursionDepthExceeded: recursion depth exceeded: 100001 program frames * limit 100000, innermost call endless at *test_endless.hy:*"])
 
 
 def test_the_runaway_multiplier_is_read_from_the_ini(pytester: pytest.Pytester) -> None:
