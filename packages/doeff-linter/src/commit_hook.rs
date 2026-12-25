@@ -1859,6 +1859,8 @@ fn judge(options: &CommitHookOptions) -> Result<Judged, Stop> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use crate::place_program::place_program;
     use super::*;
     use serde_json::json;
 
@@ -2096,11 +2098,9 @@ mod tests {
     /// Writes an executable child script into a fresh dir.
     #[cfg(target_os = "linux")]
     fn child_script(name: &str, body: &str) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = unique_dir(&std::env::temp_dir(), name).unwrap();
         let script = dir.join("child.sh");
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        place_program(&script, body);
         (dir, script)
     }
 
@@ -2167,14 +2167,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn commit_hook_run_linter_gives_the_child_a_small_thread_pool() {
-        use std::os::unix::fs::PermissionsExt;
         if std::env::var_os("RAYON_NUM_THREADS").is_some() {
             return; // the caller chose a count, which child_threads keeps (the pure test above covers that)
         }
         let dir = unique_dir(&std::env::temp_dir(), "doeff-linter-child-threads").unwrap();
         let script = dir.join("child.sh");
-        std::fs::write(&script, "#!/bin/sh\nprintf '{\"threads\": \"%s\"}' \"$RAYON_NUM_THREADS\"\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        place_program(&script, "#!/bin/sh\nprintf '{\"threads\": \"%s\"}' \"$RAYON_NUM_THREADS\"\n");
         let run = LintRun { side: Side::Tip, rules: ids(&["DOEFF016"]), args: Vec::new() };
         let measured = run_linter(&script, &dir, &run, None);
         let _ = std::fs::remove_dir_all(&dir);

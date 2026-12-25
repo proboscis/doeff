@@ -797,6 +797,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::place_program::place_program;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::SystemTime;
 
@@ -827,7 +828,7 @@ mod tests {
     }
 
     fn set_mtime(path: &Path, at: SystemTime) {
-        std::fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+        std::fs::File::open(path).unwrap().set_modified(at).unwrap();
     }
 
     /// Only changed files are re-read and the answer does not change; the same scenario regardless of form (JSON or binary).
@@ -1150,8 +1151,9 @@ mod tests {
         let bin_b = dir.path().join("venv_b").join("test_bin");
         std::fs::create_dir_all(bin_a.parent().unwrap()).unwrap();
         std::fs::create_dir_all(bin_b.parent().unwrap()).unwrap();
-        std::fs::copy(&current, &bin_a).unwrap();
-        std::fs::copy(&current, &bin_b).unwrap();
+        let binary = std::fs::read(&current).unwrap();
+        place_program(&bin_a, &binary);
+        place_program(&bin_b, &binary);
         set_mtime(&bin_b, SystemTime::now() + std::time::Duration::from_secs(120));
 
         let read_id = |bin: &Path| -> String {

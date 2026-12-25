@@ -4,6 +4,10 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
+#[path = "support/place_program.rs"]
+mod place_program;
+use place_program::place_program;
+
 const CONFIG: &str = r#"
 [tool.doeff-linter]
 architecture = "architecture.hy"
@@ -125,11 +129,10 @@ fn copied_binary_with_different_mtime_hits_shared_objects_for_all_new_stages() {
     let bin_b = dir.path().join("venv_b/doeff-linter");
     std::fs::create_dir_all(bin_a.parent().unwrap()).unwrap();
     std::fs::create_dir_all(bin_b.parent().unwrap()).unwrap();
-    std::fs::copy(orig, &bin_a).unwrap();
-    std::fs::copy(orig, &bin_b).unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&bin_b)
+    let binary = std::fs::read(orig).unwrap();
+    place_program(&bin_a, &binary);
+    place_program(&bin_b, &binary);
+    std::fs::File::open(&bin_b)
         .unwrap()
         .set_modified(SystemTime::now() + Duration::from_secs(120))
         .unwrap();

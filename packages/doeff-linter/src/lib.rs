@@ -33,6 +33,10 @@ pub mod timing;
 pub mod stats;
 pub mod utils;
 
+#[cfg(test)]
+#[path = "../tests/support/place_program.rs"]
+mod place_program;
+
 use models::{LintResult, RuleContext, Severity, Violation};
 use noqa::{offset_to_line, NoqaDirectives};
 use rayon::prelude::*;
