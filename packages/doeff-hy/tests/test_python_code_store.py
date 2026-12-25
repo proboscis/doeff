@@ -132,6 +132,17 @@ def test_a_second_tree_with_the_same_source_does_not_compile_and_names_its_own_f
     assert _files(tmp_path / "store")
 
 
+@pytest.mark.parametrize("last_lines", ['names = ("a", "b")\n', "def flagged(flag=True):\n    return flag\n", "from os import path\n"])
+def test_a_source_whose_last_constant_is_a_tuple_is_compiled_once(tmp_path: Path, last_lines: str) -> None:
+    """A tuple at the end of a Python source's constants is not a macro record: the code is found again under the one name of code without a record."""
+    settings = _no_write(tmp_path / "store")
+    for name in ("a", "b"):
+        source = _tree(tmp_path / name, 1)
+        source.write_text("nothing = None\n" + source.read_text() + last_lines)
+    assert isinstance(compile(source.read_text(), "mod.py", "exec").co_consts[-1], tuple)
+    assert [_run(tmp_path / name, **settings).compiled for name in ("a", "b", "a")] == [1, 0, 0]
+
+
 def test_a_store_that_cannot_be_written_does_not_stop_the_import(tmp_path: Path) -> None:
     (tmp_path / "file").write_text("")  # the store's parent is a file: no directory can be made below it
     _tree(tmp_path / "a", 1)
@@ -185,7 +196,7 @@ def _test_tree(root: Path, expected: int) -> None:
     """Make a tree with one test that passes only when expected is 1 (same size and time for every expected)."""
     root.mkdir()
     source = root / "test_mod.py"
-    source.write_text(f"def test_value():\n    assert {expected} == 1\n")
+    source.write_text(f"nothing = None\n\n\ndef test_value():\n    assert {expected} == 1\n\n\nnames = ('a', 'b')\n")
     os.utime(source, (STAMP, STAMP))
 
 
@@ -210,8 +221,12 @@ def test_code_rewritten_under_another_setting_is_not_reused(tmp_path: Path) -> N
     assert _collect(tmp_path / "tree", "-o", "enable_assertion_pass_hook=true", **settings) == _Collected(0, 1)
 
 
-def test_the_entry_of_code_without_a_record_has_the_name_the_store_writes() -> None:
-    """The lookup opens this name directly: it must stay the name add_code gives to the code of a Python source."""
-    from doeff_hy_bytecode_guard import _code_store as code_store
-
-    assert code_store.code_fingerprint(compile("x = 1", "m.py", "exec")) == code_store.UNRECORDED_NAME
+def test_a_process_that_writes_bytecode_does_not_load_the_lookup() -> None:
+    """The guard loads at the start of every Python of the environment: without the no-write setting it does not load the lookup."""
+    probe = (
+        f"import sys; sys.path.insert(0, {str(GUARD_ROOT)!r}); sys.pycache_prefix = '/dev/null'\n"
+        "import doeff_hy_bytecode_guard\n"
+        "print('doeff_hy_bytecode_guard._python_code' in sys.modules)"
+    )
+    done = subprocess.run([sys.executable, "-S", "-c", probe], env={}, capture_output=True, text=True, timeout=60, check=False)
+    assert (done.returncode, done.stdout.strip()) == (0, "False"), done.stderr

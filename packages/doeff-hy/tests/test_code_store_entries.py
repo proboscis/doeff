@@ -88,7 +88,8 @@ def test_a_code_without_a_record_has_one_fixed_entry(tmp_path: Path) -> None:
     """Code whose trailing constant is not record-shaped (code from Python source -- the end may be a function's code) gets one entry even if the trees differ."""
     store, key = str(tmp_path), _key()
     for tree in ("/tree-a", "/tree-b"):
-        code_store.add_code(store, key, compile("x = None\ndef f():\n    pass\n", f"{tree}/plain.py", "exec"))
+        for source in ("x = None\ndef f():\n    pass\n", 'x = None\ny = ("a", "b")\n'):
+            code_store.add_code(store, key, compile(source, f"{tree}/plain.py", "exec"))
     assert len(code_store.code_entries(store, key)) == 1
 
 
