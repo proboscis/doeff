@@ -24,7 +24,10 @@ import sys
 import importlib.machinery as machinery
 sys.path.insert(0, {guard_root!r})
 if {guard!r}:
+    # The guard lies inside the checkout: its own .pyc must not be written there, also when mod's is.
+    no_write, sys.dont_write_bytecode = sys.dont_write_bytecode, True
     import doeff_hy_bytecode_guard
+    sys.dont_write_bytecode = no_write
 compiled = []
 previous = machinery.SourceFileLoader.source_to_code
 def counting(self, data, path, *args, **kwargs):
