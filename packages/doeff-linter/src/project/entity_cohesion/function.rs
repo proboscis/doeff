@@ -414,7 +414,7 @@ fn is_boundary(def: &Def, carriers: &BTreeSet<String>, slices: &Slices) -> bool 
 fn carrier_branches(def: &Def, carriers: &BTreeSet<String>) -> Vec<CarrierBranch> {
     let mut out: Vec<CarrierBranch> = Vec::new();
     for branch in def.content.body().iter().flat_map(|b| &b.branches) {
-        for access in branch.reads.iter().filter(|a| a.field.is_some() && carriers.contains(&a.root)) {
+        for access in branch.reads().filter(|a| a.field.is_some() && carriers.contains(&a.root)) {
             let found = CarrierBranch { line: branch.line, read: access.spelled() };
             if !out.contains(&found) {
                 out.push(found);
@@ -424,7 +424,8 @@ fn carrier_branches(def: &Def, carriers: &BTreeSet<String>) -> Vec<CarrierBranch
     out
 }
 
-/// The bool and optional parameters the body branches on. A method of another crate's trait is not judged: the trait decides its signature (as Clippy's
+/// The bool and optional parameters the conditions of the body read themselves. One only handed to a function whose answer a condition tests is not: the
+/// callee decides on it. A method of another crate's trait is not judged: the trait decides its signature (as Clippy's
 /// `fn_params_excessive_bools` skips trait impls); a trait of the same crate is the author's to change, so its implementations still are.
 fn mode_params(def: &Def) -> Vec<ModeParam> {
     let Some(body) = def.content.body() else { return Vec::new() };
@@ -441,7 +442,7 @@ fn mode_params(def: &Def) -> Vec<ModeParam> {
         } else {
             continue;
         };
-        if let Some(branch) = body.branches.iter().find(|b| b.reads.iter().any(|a| a.root == param.name)) {
+        if let Some(branch) = body.branches.iter().find(|b| b.uses.iter().any(|a| a.root == param.name)) {
             out.push(ModeParam { name: param.name.clone(), kind, line: branch.line });
         }
     }

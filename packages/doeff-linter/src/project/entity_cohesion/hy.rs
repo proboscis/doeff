@@ -289,9 +289,10 @@ impl BodyReader<'_> {
     }
 
     fn branch(&mut self, form: &Form, test: &Form) -> Vec<Access> {
-        let found = reads(self.source, test).flat();
-        self.out.branches.push(Branch { line: self.lines.line(form.span.start), reads: found.clone() });
-        found
+        let found = reads(self.source, test);
+        let flat = found.flat();
+        self.out.branches.push(Branch { line: self.lines.line(form.span.start), uses: found.uses, calls: found.calls });
+        flat
     }
 
     /// Reads a sequence of body forms; the last is in tail position when the sequence is.

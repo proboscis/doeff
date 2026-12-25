@@ -265,8 +265,8 @@ impl BodyReader<'_, '_> {
         for i in from..to {
             if matches!(self.toks.ident(i), Some("if" | "while" | "match")) {
                 let end = self.cond_end(i + 1, to);
-                let found = reads(self.toks, i + 1, end).flat();
-                self.out.branches.push(Branch { line: self.line(i), reads: found });
+                let found = reads(self.toks, i + 1, end);
+                self.out.branches.push(Branch { line: self.line(i), uses: found.uses, calls: found.calls });
             }
         }
     }

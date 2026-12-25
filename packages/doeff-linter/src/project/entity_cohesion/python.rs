@@ -336,9 +336,10 @@ impl BodyReader<'_> {
     }
 
     fn branch(&mut self, line: usize, test: &Expr) -> Vec<Access> {
-        let found = reads(test).flat();
-        self.out.branches.push(super::ir::Branch { line, reads: found.clone() });
-        found
+        let found = reads(test);
+        let flat = found.flat();
+        self.out.branches.push(super::ir::Branch { line, uses: found.uses, calls: found.calls });
+        flat
     }
 
     fn block(&mut self, stmts: &[Stmt], conds: &[Access]) {
