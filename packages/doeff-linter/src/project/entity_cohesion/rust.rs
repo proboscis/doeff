@@ -132,10 +132,54 @@ fn items(toks: &Toks<'_>, lines: &Lines, from: usize, to: usize, owner: Option<&
                 ir.defs.push(item(toks, lines, &at, owner));
                 i = end + 1;
             }
+            Some(name) if name != "macro_rules" && toks.punct(i + 1, '!') && is_open(toks, i + 2) => {
+                let (end, first) = (toks.close(i + 2), ir.defs.len());
+                items(toks, lines, i + 3, end, owner, ir);
+                if let (None, Some(declared)) = (owner, only_type(toks, i + 3, end)) {
+                    ir.defs[first..].iter_mut().filter(|def| takes_self(def)).for_each(|method| own(method, declared));
+                }
+                i = end + 1;
+            }
             _ => i += 1,
         }
         public_at = None;
         visibility = Visibility::Private;
+    }
+}
+
+/// Whether the token `i` opens the arguments of a macro call.
+fn is_open(toks: &Toks<'_>, i: usize) -> bool {
+    ['{', '(', '['].into_iter().any(|open| toks.punct(i, open))
+}
+
+/// The type the macro arguments `[from, to)` declare, when they declare exactly one.
+fn only_type<'a>(toks: &'a Toks<'_>, from: usize, to: usize) -> Option<&'a str> {
+    let (mut found, mut i) = (None, from);
+    while i < to {
+        if is_open(toks, i) {
+            i = toks.close(i) + 1;
+            continue;
+        }
+        if let (Some("enum" | "struct" | "union"), Some(name)) = (toks.ident(i), toks.ident(i + 1)) {
+            if found.replace(name).is_some() {
+                return None;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Whether a definition of no type is a function taking `self`.
+fn takes_self(def: &Def) -> bool {
+    def.owner.is_none() && def.content.body().is_some_and(|body| body.params.first().is_some_and(|param| param.name == "self"))
+}
+
+/// Makes `method` a method of the type `declared`.
+fn own(method: &mut Def, declared: &str) {
+    method.owner = Some(declared.to_string());
+    if method.names.remove("Self") {
+        method.names.insert(declared.to_string());
     }
 }
 
