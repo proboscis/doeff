@@ -428,8 +428,9 @@ impl BodyReader<'_> {
             Stmt::Try(s) => {
                 self.block(&s.body, conds);
                 for rustpython_ast::ExceptHandler::ExceptHandler(h) in &s.handlers {
-                    // The name a handler gives the exception is not recorded: it holds no input of the function, so an output that reads it alone is, like a
-                    // constant one, no work of its own.
+                    if let Some(name) = &h.name {
+                        self.push(UnitKind::Caught, line, vec![name.to_string()], Reads::default(), conds);
+                    }
                     self.block(&h.body, conds);
                 }
                 self.block(&s.orelse, conds);

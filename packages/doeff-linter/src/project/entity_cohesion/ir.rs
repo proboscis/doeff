@@ -111,12 +111,21 @@ pub struct CallSite {
 pub enum UnitKind {
     /// Binds local names (`x = …`, `(setv x …)`, `let x = …;`) — not an output.
     Bind,
+    /// Binds the exception a handler caught to the name the handler gives it — not an output, and no input of the function either.
+    Caught,
     /// One part of what the function returns (a returned tuple or dict literal is one unit per element).
     Return,
     /// An effect the function causes (a call whose value is dropped, a write to a field or a subscript, a yield).
     Effect,
     /// A refusal the function raises — an output like a return, and not an effect (a converter that refuses a bad input is still pure).
     Raise,
+}
+
+impl UnitKind {
+    /// Whether a unit of this kind only gives a value its name, and so is no output.
+    pub fn is_binding(self) -> bool {
+        matches!(self, UnitKind::Bind | UnitKind::Caught)
+    }
 }
 
 /// One unit of a function body.

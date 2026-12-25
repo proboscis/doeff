@@ -344,6 +344,8 @@ impl BodyReader<'_, '_> {
         }
         let toks = self.toks;
         match toks.ident(a) {
+            // The value of a `static` or a `const` is fixed when the program is compiled: declaring one runs nothing where it stands.
+            Some("static" | "const") if !toks.punct(a + 1, '{') => {}
             Some("let") => {
                 let eq = (a..b).find(|&j| toks.punct(j, '=') && !toks.punct(j + 1, '=') && !toks.punct(j.wrapping_sub(1), '='));
                 let pattern_end = (a + 1..eq.unwrap_or(b)).find(|&j| toks.punct(j, ':') && !toks.punct(j + 1, ':')).or(eq).unwrap_or(b);

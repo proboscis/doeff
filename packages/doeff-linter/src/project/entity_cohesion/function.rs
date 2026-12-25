@@ -7,7 +7,8 @@
 //!   `WIDE_FIELDS` — is a node of its own (`args.dry_run`), so two outputs that only share the bag are not joined by it;
 //! - Helper Folding: a call to a private function of the module called from exactly one place is replaced by what the helper does with each argument (its
 //!   returned parts feed the call's value, its effects become the caller's outputs), so cutting a function into single-use helpers does not lower k_fn.
-//! A constant output (it reads no name) says nothing about which inputs it serves and is not counted.
+//! A constant output (it reads no name) says nothing about which inputs it serves and is not counted; nor is one that reads only the exception its handler
+//! caught (the log of a failure).
 //!
 //! A boundary parser is a function that reads a carrier and only returns or refuses, with a non-carrier declared result (`parse_cli(ns) -> RunMode`): it is
 //! where branching on the carrier belongs. Outside it, a branch whose condition reads a carrier's field is an untransformed-carrier branch, and a branch on a
@@ -293,7 +294,7 @@ impl Measurer<'_, '_> {
         };
         let bags = self.ctx.bags(def);
         let mut allowed: BTreeSet<String> = body.params.iter().map(|p| p.name.clone()).collect();
-        allowed.extend(body.units.iter().filter(|u| u.kind == UnitKind::Bind).flat_map(|u| u.binds.iter().cloned()));
+        allowed.extend(body.units.iter().filter(|u| u.kind.is_binding()).flat_map(|u| u.binds.iter().cloned()));
         allowed.extend(body.carriers.iter().cloned());
         allowed.extend(self.ctx.values.iter().cloned());
         allowed.extend(ENVIRONMENT.iter().map(|s| s.to_string()));
@@ -318,7 +319,7 @@ impl Measurer<'_, '_> {
                 }
             }
             let binds = match unit.kind {
-                UnitKind::Bind => unit.binds.clone(),
+                kind if kind.is_binding() => unit.binds.clone(),
                 _ => unit.binds.iter().filter_map(|b| key_of(&parse_spelled(b), &allowed, &bags)).collect(),
             };
             nodes.push((unit.line, unit.kind, reads, binds));
@@ -327,7 +328,8 @@ impl Measurer<'_, '_> {
             .into_iter()
             .map(|(line, kind, reads, binds)| (line, kind, reads.iter().filter_map(|a| key_of(a, &allowed, &bags)).collect(), binds))
             .collect();
-        let is_output = |kind: UnitKind, reads: &BTreeSet<String>| kind != UnitKind::Bind && !reads.is_empty();
+        let caught: BTreeSet<&String> = body.units.iter().filter(|u| u.kind == UnitKind::Caught).flat_map(|u| &u.binds).collect();
+        let is_output = |kind: UnitKind, reads: &BTreeSet<String>| !kind.is_binding() && reads.iter().any(|read| !caught.contains(read));
         // Nodes: the outputs first, then the binding units, then the keys (offset by unit_count).
         let out_count = analyzed.iter().filter(|(_, kind, reads, _)| is_output(*kind, reads)).count();
         let (mut next_output, mut next_binder) = (0, out_count);

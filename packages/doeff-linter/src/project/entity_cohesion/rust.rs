@@ -136,7 +136,7 @@ fn items(toks: &Toks<'_>, lines: &Lines, from: usize, to: usize, owner: Option<&
                 let (end, first) = (toks.close(i + 2), ir.defs.len());
                 items(toks, lines, i + 3, end, owner, ir);
                 if let (None, Some(declared)) = (owner, only_type(toks, i + 3, end)) {
-                    ir.defs[first..].iter_mut().filter(|def| takes_self(def)).for_each(|method| own(method, declared));
+                    ir.defs[first..].iter_mut().filter(|def| names_its_type(def)).for_each(|method| own(method, declared));
                 }
                 i = end + 1;
             }
@@ -152,13 +152,16 @@ fn is_open(toks: &Toks<'_>, i: usize) -> bool {
     ['{', '(', '['].into_iter().any(|open| toks.punct(i, open))
 }
 
-/// The type the macro arguments `[from, to)` declare, when they declare exactly one.
+/// The type the macro arguments `[from, to)` declare, when they declare exactly one and no trait (whose functions may name `Self` too).
 fn only_type<'a>(toks: &'a Toks<'_>, from: usize, to: usize) -> Option<&'a str> {
     let (mut found, mut i) = (None, from);
     while i < to {
         if is_open(toks, i) {
             i = toks.close(i) + 1;
             continue;
+        }
+        if toks.ident(i) == Some("trait") {
+            return None;
         }
         if let (Some("enum" | "struct" | "union"), Some(name)) = (toks.ident(i), toks.ident(i + 1)) {
             if found.replace(name).is_some() {
@@ -170,9 +173,13 @@ fn only_type<'a>(toks: &'a Toks<'_>, from: usize, to: usize) -> Option<&'a str> 
     found
 }
 
-/// Whether a definition of no type is a function taking `self`.
-fn takes_self(def: &Def) -> bool {
-    def.owner.is_none() && def.content.body().is_some_and(|body| body.params.first().is_some_and(|param| param.name == "self"))
+/// Whether a definition of no type is a function whose signature says it belongs to one: it takes `self`, or writes `Self` in the type of a parameter or of its
+/// answer. A `Self` in the body alone says nothing.
+fn names_its_type(def: &Def) -> bool {
+    let Some(body) = def.content.body().filter(|_| def.owner.is_none()) else { return false };
+    let takes_self = body.params.first().is_some_and(|param| param.name == "self");
+    let mut types = body.params.iter().filter_map(|param| param.annotation.as_deref()).chain(body.returns.as_deref());
+    takes_self || types.any(|spelled| spelled.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| word == "Self"))
 }
 
 /// Makes `method` a method of the type `declared`.
