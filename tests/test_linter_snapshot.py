@@ -74,6 +74,8 @@ def environ(tmp_path: Path, suffix: str) -> list[str]:
         f"XDG_CACHE_HOME={tmp_path / 'cache'}",
         f"FAKE_CARGO_COUNT={tmp_path / 'count'}",
         f"FAKE_CARGO_SUFFIX={suffix}",
+        # A shell whose uv names a real off-machine builder must not hand a test's fake tree to it (away_environ names the fake one after this).
+        "DOEFF_WHEEL_BUILDER=",
     ]
 
 
@@ -353,14 +355,14 @@ def away_environ(tmp_path: Path, *extra: str) -> list[str]:
 
 
 def worktrees(repo: Path) -> list[str]:
-    """The repo's worktree paths (the main one first) -- a worktree the script added must be gone afterwards."""
+    """The repo's worktree paths (the main one first) -- the script adds none."""
     listed = subprocess.run(["git", "-C", str(repo), "worktree", "list", "--porcelain"], capture_output=True, text=True, check=True).stdout
     return [line.removeprefix("worktree ") for line in listed.splitlines() if line.startswith("worktree ")]
 
 
 def test_a_machine_with_a_builder_places_the_builders_linter_without_compiling(tmp_path: Path) -> None:
-    # A machine that names an off-machine builder hands it the sha (a clean, sparse, detached worktree at the sha holding only the
-    # cross-section's dirs) and places the executable from the wheel it leaves; the fake cargo is never called and the worktree is gone afterwards.
+    # A machine that names an off-machine builder hands it the sha (a clean, sparse, detached working tree at the sha holding only the
+    # cross-section's dirs) and places the executable from the wheel it leaves; the fake cargo is never called and the checkout gains no worktree.
     # Counterexample: before this change the script ran cargo here (the fake cargo's count file exists) and this test is red.
     repo = stage(tmp_path)
     (repo / "tools").mkdir()
@@ -383,6 +385,32 @@ def test_a_machine_with_a_builder_places_the_builders_linter_without_compiling(t
     again = snapshot(repo, away_environ(tmp_path)).communicate(timeout=50)[0].strip()
     assert again == out.strip()
     assert len((tmp_path / "builder.log").read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_a_read_only_checkout_is_handed_to_the_builder_without_a_write(tmp_path: Path) -> None:
+    # A conversation's Pod mounts the sibling doeff read-only. The sha is checked out in a repository of its own that borrows the checkout's objects and carries its origin.
+    # Counterexample: `git worktree add` in the checkout failed with "could not create leading directories of '.git/worktrees/tree': Read-only file system".
+    repo = stage(tmp_path)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "https://github.com/o/doeff.git"], check=True)
+    origin_log = tmp_path / "origin.log"
+    env = away_environ(tmp_path)
+    builder = tmp_path / "bin" / "builder"
+    builder.write_text(
+        builder.read_text(encoding="utf-8") + f"open({str(origin_log)!r}, 'w').write(git('remote', 'get-url', 'origin'))\n", encoding="utf-8"
+    )
+    git_dirs = [repo, *(path for path in repo.rglob("*") if path.is_dir())]
+    for path in git_dirs:
+        path.chmod(0o555)
+    try:
+        proc = snapshot(repo, env)
+        out, err = proc.communicate(timeout=50)
+    finally:
+        for path in git_dirs:
+            path.chmod(0o755)
+    assert proc.returncode == 0, err
+    assert out.strip().endswith("/doeff-linter")
+    assert origin_log.read_text(encoding="utf-8") == "https://github.com/o/doeff.git"
+    assert not (tmp_path / "count").exists()
 
 
 def test_a_linter_naming_an_ancestor_of_the_sha_is_placed(tmp_path: Path) -> None:

@@ -49,7 +49,8 @@ Lookup only (`--lookup`): a commit hook runs inside a caller's time limit (a con
   (a shared-checkout owner job, after doeff's main or a pin moves), with the plain (building) form.
 Off-machine builder (env DOEFF_WHEEL_BUILDER — the same JSON argv tools/doeff_cargo_backend.py reads, called as `<argv> <package dir> <slot> <out dir>`):
   a machine that must not compile hands the build of a sha whose input is new to the builder instead of cargo. The builder reads a git working tree, so the sha is
-  checked out as a sparse, detached worktree of the checkout holding only the cross-section's dirs (git objects only), and removed afterwards. The builder leaves
+  checked out in a temporary repository that borrows the checkout's objects (objects/info/alternates) and holds only the cross-section's dirs, and removed afterwards.
+  Nothing is written into the checkout: it may be mounted read-only (a conversation's Pod), where `git worktree add` fails on .git/worktrees. The builder leaves
   doeff-linter's wheel (maturin `bindings = "bin"`); its executable is placed like a built one. Its `--version` names the last commit that changed the linter's
   inputs (the backend's build commit), so it is accepted when that commit is the sha or an ancestor of it, without +dirty. When the builder fails, or the value
   of the env is malformed, the reason is answered and nothing is built on this machine — there is no fallback to cargo.
@@ -276,22 +277,43 @@ def _git(argv: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[st
     return subprocess.run(["git", *argv], capture_output=True, text=True, check=False, env=env)
 
 
+def borrowed_tree(checkout: Path, sha: str, tree: Path, env: dict[str, str]) -> str | None:
+    """Check the sha's cross-section out into tree, a new repository whose HEAD is the sha and whose objects are the checkout's (borrowed through
+    objects/info/alternates, not copied) — the checkout is only read. The origin and the shallow boundary are carried over, because the builder names the
+    commit to the other machine by its origin. Returns the failure reason (None = checked out)."""
+    common = _git(["-C", str(checkout), "rev-parse", "--path-format=absolute", "--git-common-dir"], env)
+    if common.returncode != 0:
+        return "git rev-parse failed: " + (common.stderr.strip().splitlines() or [""])[-1]
+    source = Path(common.stdout.strip())
+    origin = _git(["-C", str(checkout), "config", "--get", "remote.origin.url"], env).stdout.strip()
+    made = _git(["init", "--quiet", str(tree)], env)
+    if made.returncode != 0:
+        return "git init failed: " + (made.stderr.strip().splitlines() or [""])[-1]
+    (tree / ".git" / "objects" / "info" / "alternates").write_text(str(source / "objects") + "\n", encoding="utf-8")
+    if (source / "shallow").is_file():
+        shutil.copyfile(source / "shallow", tree / ".git" / "shallow")
+    for argv in (
+        *([["remote", "add", "origin", origin]] if origin else []),
+        ["sparse-checkout", "set", *input_dirs(checkout, sha, env)],
+        ["update-ref", "--no-deref", "HEAD", sha],
+        ["read-tree", "-mu", "HEAD"],
+    ):
+        done = _git(["-C", str(tree), *argv], env)
+        if done.returncode != 0:
+            return "git " + argv[0] + " failed: " + (done.stderr.strip().splitlines() or [""])[-1]
+    return None
+
+
 def away_into(checkout: Path, sha: str, builder: list[str], target: Path, env: dict[str, str]) -> str | None:
     """Have the off-machine builder build the linter's wheel at sha and copy its executable to target (a temporary name) — nothing is compiled on this machine.
-    Returns the failure reason (None = placed). The builder reads a git working tree, so the sha is checked out as a sparse, detached worktree of the checkout
-    holding only INPUT_DIRS (git objects only — no build), removed afterwards."""
-    dirs = input_dirs(checkout, sha, env)
+    Returns the failure reason (None = placed). The builder reads a git working tree, so the sha is checked out in a temporary repository (borrowed_tree)
+    holding only the cross-section's dirs, removed afterwards."""
     work = Path(tempfile.mkdtemp(prefix="doeff-linter-away-" + sha[:12] + "-"))
     tree = work / "tree"
     try:
-        for argv in (
-            ["-C", str(checkout), "worktree", "add", "--quiet", "--detach", "--no-checkout", str(tree), sha],
-            ["-C", str(tree), "sparse-checkout", "set", *dirs],
-            ["-C", str(tree), "read-tree", "-mu", "HEAD"],
-        ):
-            done = _git(argv, env)
-            if done.returncode != 0:
-                return "git " + argv[2] + " failed: " + (done.stderr.strip().splitlines() or [""])[-1]
+        unprepared = borrowed_tree(checkout, sha, tree, env)
+        if unprepared:
+            return unprepared
         out = work / "out"
         out.mkdir()
         try:
@@ -317,7 +339,6 @@ def away_into(checkout: Path, sha: str, builder: list[str], target: Path, env: d
                 shutil.copyfileobj(source, dest)
         target.chmod(0o755)
     finally:
-        _git(["-C", str(checkout), "worktree", "remove", "--force", str(tree)], env)
         shutil.rmtree(work, ignore_errors=True)
     printed = subprocess.run([str(target), "--version"], capture_output=True, text=True, check=False).stdout or ""
     found = COMMIT_PATTERN.search(printed)
