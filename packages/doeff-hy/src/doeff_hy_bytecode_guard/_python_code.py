@@ -49,15 +49,20 @@ def is_looked_up(loader: importlib.machinery.SourceFileLoader, path: str) -> boo
 
 
 def python_code(loader: importlib.machinery.SourceFileLoader, fullname: str, path: str) -> CodeType:
-    """The code of the Python source at path, from the store or compiled and added to it."""
+    """The code of the Python source at path (:func:`_code_by_content`), with this thread marked as looking up until it returns."""
     thread = get_ident()
     _looking_up.add(thread)
     try:
-        source = loader.get_data(path)
-        key = code_store.code_key(path, source, fullname, "", sys.implementation.cache_tag or "", sys.flags.optimize)
-        return _stored(key, path) or _added(key, loader.source_to_code(source, path))
+        return _code_by_content(loader, fullname, path)
     finally:
         _looking_up.discard(thread)
+
+
+def _code_by_content(loader: importlib.machinery.SourceFileLoader, fullname: str, path: str) -> CodeType:
+    """The code of the Python source at path, from the store or compiled and added to it."""
+    source = loader.get_data(path)
+    key = code_store.code_key(path, source, fullname, "", sys.implementation.cache_tag or "", sys.flags.optimize)
+    return _stored(key, path) or _added(key, loader.source_to_code(source, path))
 
 
 def keep_rewritten_code(rewriter: ModuleType) -> None:
