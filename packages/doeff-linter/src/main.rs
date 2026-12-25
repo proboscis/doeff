@@ -549,6 +549,13 @@ fn prepare_with(args: &Args, strictness: Strictness) -> Result<Setup, String> {
         notices.extend(settings.unknown_rules.iter().map(|unknown| project::notice::rule_notice(path, text, unknown)));
     }
     let (enabled_rules, exclude_patterns) = config::merge_config(config.as_ref(), &args.enable, &args.disable, &args.exclude);
+    // A rule named by its ID that would judge no file stops the run (exit code 2): 0 findings would read as "protected".
+    let named = if args.enable.is_empty() { config.as_ref().map(|c| c.enable.clone()).unwrap_or_default() } else { args.enable.clone() };
+    if project::enabled_rules(enabled_rules.as_deref()).contains(&ProjectRule::DefkCalledBare) {
+        if let Some(problem) = project::named_population::bare_calls_without_files(&named, settings.definitions.as_ref(), &root) {
+            return Err(config_errors(vec![problem]));
+        }
+    }
     let notice_id = ProjectRule::UnknownConfigKey.id();
     let silenced = args.disable.iter().chain(config.iter().flat_map(|c| c.disable.iter())).any(|id| id.eq_ignore_ascii_case(notice_id));
     if silenced {

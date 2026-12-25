@@ -27,6 +27,7 @@ pub mod macro_reach;
 mod module_index;
 pub mod module_probe;
 pub mod named_modules;
+pub mod named_population;
 pub mod names;
 pub mod param_calls;
 pub mod spell_index;
