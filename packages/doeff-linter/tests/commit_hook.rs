@@ -848,14 +848,15 @@ fn slow_head_linter(dir: &Path, secs: u64) -> std::path::PathBuf {
     path
 }
 
-/// A slow stand-in linter that uses CPU: only when run on the HEAD tree, it keeps spinning the CPU for secs seconds (wall) (busy-looping with only bash builtins:
+/// A slow stand-in linter that uses CPU: only when run on the HEAD tree, it spins until this process itself has used secs CPU seconds (busy-looping with only bash builtins:
 /// the same process's CPU seconds accumulate) and then runs the real one. The limit is measured in the child's CPU seconds, so the case that exceeds the limit is made with this stand-in
-/// rather than a sleeping one.
+/// rather than a sleeping one. It counts CPU seconds, not wall seconds: on a busy machine 6 wall seconds gave the process less CPU than the limit of 2, and nothing was cut.
+/// Where /proc cannot be read, the hook measures the limit by wall, and so does this stand-in.
 fn burning_head_linter(dir: &Path, secs: u64) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join("burning-doeff-linter");
     let script = format!(
-        "#!/bin/bash\ncase \"$(pwd -P)\" in\n  */commit-hook-tree/*) SECONDS=0; while [ $SECONDS -lt {} ]; do :; done ;;\nesac\nexec '{}' \"$@\"\n",
+        "#!/bin/bash\ncase \"$(pwd -P)\" in\n  */commit-hook-tree/*)\n    SECONDS=0; used=0\n    while [ $used -lt {} ]; do\n      if read -r stat 2>/dev/null < /proc/$$/stat; then fields=(${{stat##*) }}); used=$(( (fields[11] + fields[12]) / 100 )); else used=$SECONDS; fi\n    done ;;\nesac\nexec '{}' \"$@\"\n",
         secs,
         env!("CARGO_BIN_EXE_doeff-linter")
     );
