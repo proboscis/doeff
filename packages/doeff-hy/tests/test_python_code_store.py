@@ -1,4 +1,4 @@
-"""Python sources under a configuration that writes no bytecode and names the store (doeff_hy_bytecode_guard._loader_hooks._python_code).
+"""Python sources under a configuration that writes no bytecode and names the store (doeff_hy_bytecode_guard._python_code).
 
 The tree the sources live in may be on a disk where writes are expensive and may be removed and made again at the same path. Python's own .pyc check compares only the source's
 time (seconds) and size, so a .pyc kept outside the tree could be run for a different source of the same time and size. The store is keyed by the source content.
@@ -46,6 +46,14 @@ class _Ran:
     value: int
     compiled: int
     where: Path
+
+
+@dataclass(frozen=True)
+class _Collected:
+    """What one new pytest process did: its exit code and how many times it rewrote the test file."""
+
+    code: int
+    rewritten: int
 
 
 def _tree(root: Path, value: int) -> Path:
@@ -138,3 +146,62 @@ def test_without_a_named_store_or_when_bytecode_is_written_python_decides(tmp_pa
     written = "PYTHONDONTWRITEBYTECODE" not in settings
     assert (tmp_path / "a" / "__pycache__").exists() is written
     assert not (tmp_path / "cache").exists()
+
+
+#: Install the guard, collect the tree with pytest, and print how many files pytest rewrote.
+_COLLECT = """\
+import sys
+sys.path.insert(0, {guard_root!r})
+import doeff_hy_bytecode_guard
+doeff_hy_bytecode_guard.install()
+import ast
+import pytest
+parsed = []
+previous = ast.parse
+def counting(source, filename="<unknown>", *args, **kwargs):
+    parsed.append(str(filename))
+    return previous(source, filename, *args, **kwargs)
+ast.parse = counting
+code = pytest.main(["-q", "-p", "no:cacheprovider", "-c", {config!r}, "--rootdir", {tree!r}, *{options!r}, {tree!r}])
+print()
+print(int(code), sum(path.endswith("test_mod.py") for path in parsed))
+"""
+
+
+def _collect(tree: Path, *options: str, **settings: str) -> _Collected:
+    """Run the tests of tree with pytest in a new process and answer its exit code and how many times it rewrote the test file."""
+    probe = _COLLECT.format(guard_root=str(GUARD_ROOT), tree=str(tree), config=os.devnull, options=options)
+    settings = settings | {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+    done = subprocess.run([sys.executable, "-c", probe], env=settings, capture_output=True, text=True, timeout=60, check=False)
+    assert done.returncode == 0, done.stderr
+    code, rewritten = done.stdout.split()[-2:]
+    return _Collected(int(code), int(rewritten))
+
+
+def _test_tree(root: Path, expected: int) -> None:
+    """Make a tree with one test that passes only when expected is 1 (same size and time for every expected)."""
+    root.mkdir()
+    source = root / "test_mod.py"
+    source.write_text(f"def test_value():\n    assert {expected} == 1\n")
+    os.utime(source, (STAMP, STAMP))
+
+
+def test_pytest_rewrites_a_file_once_and_never_runs_the_previous_trees_test(tmp_path: Path) -> None:
+    """The second run takes the rewritten code from the store, and a tree made again at the same path runs its own test."""
+    tree, settings = tmp_path / "tree", _no_write(tmp_path / "store")
+    _test_tree(tree, 1)
+    assert _collect(tree, **settings) == _Collected(0, 1)
+    assert _collect(tree, **settings) == _Collected(0, 0)
+    assert _files(tree) == [tree / "test_mod.py"]
+    (tree / "test_mod.py").unlink()
+    tree.rmdir()
+    _test_tree(tree, 2)
+    assert _collect(tree, **settings) == _Collected(1, 1)
+
+
+def test_code_rewritten_under_another_setting_is_not_reused(tmp_path: Path) -> None:
+    """The setting enable_assertion_pass_hook changes the rewritten code, so it is part of the key."""
+    settings = _no_write(tmp_path / "store")
+    _test_tree(tmp_path / "tree", 1)
+    assert _collect(tmp_path / "tree", **settings) == _Collected(0, 1)
+    assert _collect(tmp_path / "tree", "-o", "enable_assertion_pass_hook=true", **settings) == _Collected(0, 1)
