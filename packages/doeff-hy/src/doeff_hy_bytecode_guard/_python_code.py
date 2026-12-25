@@ -1,4 +1,4 @@
-"""Code of Python sources for a process that writes no bytecode (``PYTHONDONTWRITEBYTECODE``) while the store is named (``DOEFF_HY_CODE_STORE``).
+"""Code of Python sources for a process that writes no bytecode (``PYTHONDONTWRITEBYTECODE``, or ``DOEFF_HY_TREE_BYTECODE=off``) while the store is named (``DOEFF_HY_CODE_STORE``).
 
 Such a process already took its Hy code from the store (:mod:`doeff_hy_bytecode_guard._loader_hooks`), but compiled every Python source that has no .pyc, and pytest rewrote the
 asserts of every plugin module, again in each process: the second collection of one test file took 1.66 times the CPU of a process that writes .pyc (2026-12-26).
@@ -21,6 +21,10 @@ from types import CodeType, ModuleType
 
 from doeff_hy_bytecode_guard import _code_store as code_store
 
+#: ``off`` = a Python with this guard and a named store writes no .pyc. Unlike ``PYTHONDONTWRITEBYTECODE`` in the environment, it leaves alone every Python that cannot take its code from
+#: the store (no guard, an earlier guard, no named store): those would compile their libraries again in each process.
+TREE_BYTECODE_ENV = "DOEFF_HY_TREE_BYTECODE"
+
 #: The pytest module that rewrites asserts, the function in it that rewrites one file, and the setting that changes what it writes.
 REWRITER_MODULE = "_pytest.assertion.rewrite"
 _REWRITE_FUNCTION = "_rewrite_test"
@@ -39,8 +43,11 @@ def _kept_instead_of_written() -> bool:
 
 
 def install() -> None:
-    """Put the lookup in place on ``SourceFileLoader`` (Python sources) and, once it is loaded, on pytest's rewriter. Called once, when the package loads. A process that writes
-    bytecode, or names no store, is left as it is: its loader is not touched."""
+    """Put the lookup in place on ``SourceFileLoader`` (Python sources) and, once it is loaded, on pytest's rewriter. Called once, when the package loads. Under
+    :data:`TREE_BYTECODE_ENV` ``off`` a process that names a store stops writing bytecode here. A process that writes bytecode, or names no store, is left as it is: its loader is not
+    touched."""
+    if code_store.store_is_named() and os.environ.get(TREE_BYTECODE_ENV, "").strip() == "off":
+        sys.dont_write_bytecode = True
     if not _kept_instead_of_written():
         return
     loader = importlib.machinery.SourceFileLoader

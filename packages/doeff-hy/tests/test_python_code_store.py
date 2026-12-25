@@ -25,9 +25,9 @@ import importlib.machinery as machinery
 sys.path.insert(0, {guard_root!r})
 if {guard!r}:
     # The guard lies inside the checkout: its own .pyc must not be written there, also when mod's is.
-    no_write, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    prefix, sys.pycache_prefix = sys.pycache_prefix, "/dev/null"
     import doeff_hy_bytecode_guard, doeff_hy_bytecode_guard._dataclass_code  # the latter is imported by install()
-    sys.dont_write_bytecode = no_write
+    sys.pycache_prefix = prefix
 compiled = []
 previous = machinery.SourceFileLoader.source_to_code
 def counting(self, data, path, *args, **kwargs):
@@ -161,7 +161,18 @@ def test_a_store_that_cannot_be_written_does_not_stop_the_import(tmp_path: Path)
     assert _run(tmp_path / "a", **settings) == _Ran(1, 1, tmp_path / "a" / "mod.py")
 
 
-@pytest.mark.parametrize("settings", [{"PYTHONDONTWRITEBYTECODE": "1"}, {"PYTHONDONTWRITEBYTECODE": "1", "DOEFF_HY_CODE_STORE": "off"}, {}])
+def test_the_tree_setting_stops_the_writes_of_a_process_with_a_named_store(tmp_path: Path) -> None:
+    """DOEFF_HY_TREE_BYTECODE=off alone: nothing is written next to the source, and the second process takes the code from the store."""
+    settings = {"DOEFF_HY_TREE_BYTECODE": "off", "DOEFF_HY_CODE_STORE": str(tmp_path / "store")}
+    _tree(tmp_path / "a", 1)
+    assert [_run(tmp_path / "a", **settings).compiled for _ in range(2)] == [1, 0]
+    assert _files(tmp_path / "a") == [tmp_path / "a" / "mod.py"]
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{"PYTHONDONTWRITEBYTECODE": "1"}, {"PYTHONDONTWRITEBYTECODE": "1", "DOEFF_HY_CODE_STORE": "off"}, {}, {"DOEFF_HY_TREE_BYTECODE": "off"}],
+)
 def test_without_a_named_store_or_when_bytecode_is_written_python_decides(tmp_path: Path, settings: dict[str, str]) -> None:
     """No named store, or a configuration that writes bytecode: the standard behaviour is unchanged (the user's cache is not filled either)."""
     _tree(tmp_path / "a", 1)
@@ -229,14 +240,3 @@ def test_code_rewritten_under_another_setting_is_not_reused(tmp_path: Path) -> N
     _test_tree(tmp_path / "tree", 1)
     assert _collect(tmp_path / "tree", **settings) == _Collected(0, 1)
     assert _collect(tmp_path / "tree", "-o", "enable_assertion_pass_hook=true", **settings) == _Collected(0, 1)
-
-
-def test_a_process_that_writes_bytecode_does_not_load_the_lookup() -> None:
-    """The guard loads at the start of every Python of the environment: without the no-write setting it does not load the lookup."""
-    probe = (
-        f"import sys; sys.path.insert(0, {str(GUARD_ROOT)!r}); sys.pycache_prefix = '/dev/null'\n"
-        "import doeff_hy_bytecode_guard\n"
-        "print('doeff_hy_bytecode_guard._python_code' in sys.modules)"
-    )
-    done = subprocess.run([sys.executable, "-S", "-c", probe], env={}, capture_output=True, text=True, timeout=60, check=False)
-    assert (done.returncode, done.stdout.strip()) == (0, "False"), done.stderr
