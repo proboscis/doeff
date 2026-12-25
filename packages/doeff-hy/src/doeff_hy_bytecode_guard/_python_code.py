@@ -48,21 +48,22 @@ def is_looked_up(loader: importlib.machinery.SourceFileLoader, path: str) -> boo
     )
 
 
+class _LookingUp:
+    """Marks this thread as looking code up while its body runs (:data:`_looking_up`)."""
+
+    def __enter__(self) -> None:
+        _looking_up.add(get_ident())
+
+    def __exit__(self, *_exc_info: object) -> None:
+        _looking_up.discard(get_ident())
+
+
 def python_code(loader: importlib.machinery.SourceFileLoader, fullname: str, path: str) -> CodeType:
-    """The code of the Python source at path (:func:`_code_by_content`), with this thread marked as looking up until it returns."""
-    thread = get_ident()
-    _looking_up.add(thread)
-    try:
-        return _code_by_content(loader, fullname, path)
-    finally:
-        _looking_up.discard(thread)
-
-
-def _code_by_content(loader: importlib.machinery.SourceFileLoader, fullname: str, path: str) -> CodeType:
     """The code of the Python source at path, from the store or compiled and added to it."""
-    source = loader.get_data(path)
-    key = code_store.code_key(path, source, fullname, "", sys.implementation.cache_tag or "", sys.flags.optimize)
-    return _stored(key, path) or _added(key, loader.source_to_code(source, path))
+    with _LookingUp():
+        source = loader.get_data(path)
+        key = code_store.code_key(path, source, fullname, "", sys.implementation.cache_tag or "", sys.flags.optimize)
+        return _stored(key, path) or _added(key, loader.source_to_code(source, path))
 
 
 def keep_rewritten_code(rewriter: ModuleType) -> None:
