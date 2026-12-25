@@ -15,6 +15,10 @@ use std::time::{Duration, Instant};
 
 use doeff_linter::project::design_evidence::{shapes_of, ExistingShapes};
 
+#[path = "support/counting_git.rs"]
+mod counting_git;
+use counting_git::counting_git;
+
 const DECLARATION: &str = r#"
 (defarchitecture sample
   :root "app"
@@ -183,22 +187,6 @@ fn the_index_and_a_commit_of_265_paths_take_under_a_second() {
         assert_eq!(code, 0, "{}", out);
         assert!(took < Duration::from_secs(1), "{:?} over {} paths took {:?}", extra, paths.len(), took);
     }
-}
-
-/// A `git` first on PATH that logs each process it starts (its first argument) to `<dir>/started` and what `cat-file --batch` is asked to `<dir>/asked`.
-fn counting_git(dir: &Path) -> std::path::PathBuf {
-    let real = Command::new("sh").args(["-c", "command -v git"]).output().unwrap();
-    let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
-    let bin = dir.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let script = format!(
-        "#!/bin/sh\necho \"$1\" >> '{log}/started'\nif [ \"$1\" = cat-file ]; then tee -a '{log}/asked' | '{real}' \"$@\"; else exec '{real}' \"$@\"; fi\n",
-        log = dir.display(),
-        real = real
-    );
-    std::fs::write(bin.join("git"), script).unwrap();
-    Command::new("chmod").args(["755"]).arg(bin.join("git")).status().unwrap();
-    bin
 }
 
 #[test]
