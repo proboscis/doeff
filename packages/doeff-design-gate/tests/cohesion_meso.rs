@@ -283,6 +283,20 @@ fn a_changed_module_with_a_char_literal_outside_ascii_is_measured() {
     assert_eq!(findings, vec![]);
 }
 
+#[test]
+fn a_changed_module_with_escaped_char_literals_and_lifetimes_is_measured() {
+    // The multi byte literals reach the measured source as chars; the last four stay escapes in it.
+    let marks = "pub fn mark<'a>(c: char, s: &'a str) -> &'a str {\n    \
+        if matches!(c, '\u{2014}' | '\u{30fc}' | '\u{ff1a}' | '\\'' | '\\\\' | '\\n' | '\\u{2014}') { s } else { \"\" }\n}\n";
+    let service = |count: usize| format!("{}{marks}", shallow_service(count, 4));
+    let findings = depth_findings_of_change(
+        &[("pkg/src/lib.rs", "//! The crate.\npub mod service;\n"), ("pkg/src/service.rs", &service(11))],
+        &[("pkg/src/service.rs", &service(10))],
+        &["pkg/src/service.rs"],
+    );
+    assert_eq!(findings, vec![]);
+}
+
 /// A shallow module of ten `pub fn`s, each with the lines `body` before returning `x`.
 fn service_of(body: &str) -> String {
     rows("The operations of the service.", 10, |i| format!("pub fn op_{i}(x: i32) -> i32 {{\n{body}    x\n}}\n"))
