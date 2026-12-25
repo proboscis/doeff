@@ -69,6 +69,7 @@ from importlib import import_module
 # (compiling them took about 35 ms in every process).
 from doeff_hy_bytecode_guard import _python_code
 
+_python_code.obey_tree_setting()
 _python_code.install()
 
 from doeff_hy_bytecode_guard._loader_hooks import install as install  # noqa: E402 -- after the lookup above

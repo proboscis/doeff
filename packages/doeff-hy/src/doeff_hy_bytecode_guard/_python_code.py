@@ -42,12 +42,15 @@ def _kept_instead_of_written() -> bool:
     return sys.dont_write_bytecode and code_store.store_is_named()
 
 
-def install() -> None:
-    """Put the lookup in place on ``SourceFileLoader`` (Python sources) and, once it is loaded, on pytest's rewriter. Called once, when the package loads. Under
-    :data:`TREE_BYTECODE_ENV` ``off`` a process that names a store stops writing bytecode here. A process that writes bytecode, or names no store, is left as it is: its loader is not
-    touched."""
+def obey_tree_setting() -> None:
+    """Stop this process writing bytecode (``sys.dont_write_bytecode``) when :data:`TREE_BYTECODE_ENV` is ``off`` and a store is named. Called once, when the package loads."""
     if code_store.store_is_named() and os.environ.get(TREE_BYTECODE_ENV, "").strip() == "off":
         sys.dont_write_bytecode = True
+
+
+def install() -> None:
+    """Put the lookup in place on ``SourceFileLoader`` (Python sources) and, once it is loaded, on pytest's rewriter. Called once, when the package loads. A process that writes
+    bytecode, or names no store, is left as it is: its loader is not touched."""
     if not _kept_instead_of_written():
         return
     loader = importlib.machinery.SourceFileLoader
