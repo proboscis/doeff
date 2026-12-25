@@ -246,11 +246,6 @@ struct Measurer<'a, 'c> {
     summaries: BTreeMap<String, Option<Vec<Part>>>,
 }
 
-/// Whether a unit of this kind only gives a value its name: it is no output.
-fn is_binding(kind: UnitKind) -> bool {
-    matches!(kind, UnitKind::Bind | UnitKind::Caught)
-}
-
 impl Measurer<'_, '_> {
     fn summary(&mut self, name: &str) -> Option<Vec<Part>> {
         if let Some(known) = self.summaries.get(name) {
@@ -297,6 +292,8 @@ impl Measurer<'_, '_> {
         let Some(body) = def.content.body() else {
             return (Slices { outputs: Vec::new(), groups: Vec::new(), keys: BTreeMap::new(), unit_count: 0 }, Vec::new());
         };
+        // These units only give a value its name: they are no outputs.
+        let is_binding = |kind: UnitKind| matches!(kind, UnitKind::Bind | UnitKind::Caught);
         let bags = self.ctx.bags(def);
         let mut allowed: BTreeSet<String> = body.params.iter().map(|p| p.name.clone()).collect();
         allowed.extend(body.units.iter().filter(|u| is_binding(u.kind)).flat_map(|u| u.binds.iter().cloned()));
