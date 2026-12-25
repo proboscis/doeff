@@ -8,7 +8,7 @@
 //! move of fewer than `SHOWN` letters and digits, and lines rewritten as they moved. A common run that left the module and was written elsewhere in the
 //! same change reads as moved.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use doeff_linter::project::entity_cohesion::{code_lines, in_subtree};
 
@@ -23,55 +23,75 @@ const KEYWORDS: &[&str] = &[
     "struct", "super", "trait", "true", "type", "u128", "u16", "u32", "u64", "u8", "union", "unsafe", "use", "usize", "where", "while",
 ];
 
-/// The runs of a source, each with the times the source holds it.
-type Runs = BTreeMap<String, usize>;
+/// Runs, each with how many more times it is held after the change than at the base (below 0: fewer). A run held as often as before is not kept.
+type Shifts = HashMap<String, i64>;
 
-/// The runs of one changed file at the base and after the change (none on a side it is not there).
-struct FileRuns {
+/// The shifts of one changed file.
+struct FileShifts {
     rel: String,
-    was: Runs,
-    now: Runs,
+    shifts: Shifts,
 }
 
-/// The runs of every changed code file.
+/// The shifts of every changed code file, and their sums over the whole change.
 pub(super) struct Moves {
-    files: Vec<FileRuns>,
+    files: Vec<FileShifts>,
+    total: Shifts,
 }
 
 impl Moves {
-    /// Reads the runs of the changed code files.
+    /// Reads the shifts of the changed code files.
     pub(super) fn of<'a>(changes: impl Iterator<Item = &'a Change>) -> Moves {
-        let runs = |text: Option<&str>| text.map(runs_of).unwrap_or_default();
-        Moves { files: changes.map(|c| FileRuns { rel: c.rel.clone(), was: runs(c.was.as_deref()), now: runs(c.now.text()) }).collect() }
+        let files: Vec<FileShifts> = changes.map(|c| FileShifts { rel: c.rel.clone(), shifts: shifts(c.was.as_deref(), c.now.text()) }).collect();
+        let total = summed(files.iter()).into_iter().map(|(run, by)| (run.to_string(), by)).collect();
+        Moves { files, total }
     }
 
     /// Whether a run moved out of the module `path` and the modules under it.
     pub(super) fn out_of(&self, path: &str) -> bool {
-        let (inside, outside): (Vec<&FileRuns>, Vec<&FileRuns>) = self.files.iter().partition(|file| in_subtree(path, &file.rel));
-        let fewer = |run: &str| times(&inside, run, |f| &f.now) < times(&inside, run, |f| &f.was);
-        let more = |run: &str| times(&outside, run, |f| &f.now) > times(&outside, run, |f| &f.was);
-        inside.iter().flat_map(|file| file.was.keys()).any(|run| fewer(run) && more(run))
+        let inside = summed(self.files.iter().filter(|file| in_subtree(path, &file.rel)));
+        // The files outside hold a run more times when the whole change shifts it by more than the files inside do.
+        inside.into_iter().any(|(run, by)| by < 0 && self.total.get(run).is_some_and(|total| *total > by))
     }
 }
 
-/// The times `files` hold `run` on the side `side`.
-fn times(files: &[&FileRuns], run: &str, side: impl Fn(&FileRuns) -> &Runs) -> usize {
-    files.iter().filter_map(|file| side(file).get(run)).sum()
+/// The shifts of `files` added up run by run.
+fn summed<'a>(files: impl Iterator<Item = &'a FileShifts>) -> HashMap<&'a str, i64> {
+    let mut sums = HashMap::new();
+    for (run, by) in files.flat_map(|file| &file.shifts) {
+        *sums.entry(run.as_str()).or_default() += by;
+    }
+    sums
+}
+
+/// The shifts between two texts of a file (None on a side it is not there).
+fn shifts(was: Option<&str>, now: Option<&str>) -> Shifts {
+    let mut shifts = Shifts::new();
+    for (text, by) in [(was, -1), (now, 1)] {
+        for run in text.map(runs_of).unwrap_or_default() {
+            *shifts.entry(run).or_default() += by;
+        }
+    }
+    shifts.retain(|_, by| *by != 0);
+    shifts
 }
 
 /// The runs of a source: one from each line on that enough lines follow.
-fn runs_of(source: &str) -> Runs {
+fn runs_of(source: &str) -> Vec<String> {
     let lines: Vec<String> = without_uses(code_lines(source)).iter().map(|line| shape(line)).collect();
-    let mut runs = Runs::new();
+    let shown: Vec<usize> = lines.iter().map(|line| line.chars().filter(|c| c.is_alphanumeric()).count()).collect();
+    let mut runs = Vec::new();
+    // `held` is what the lines `from..to` show; the end of a run is never before the end of the run one line up.
+    let (mut to, mut held) = (0, 0);
     for from in 0..lines.len() {
-        let mut shown = 0;
-        let end = lines[from..].iter().position(|line| {
-            shown += line.chars().filter(|c| c.is_alphanumeric()).count();
-            shown >= SHOWN
-        });
-        if let Some(more) = end {
-            *runs.entry(lines[from..=from + more].join("\n")).or_default() += 1;
+        while held < SHOWN && to < lines.len() {
+            held += shown[to];
+            to += 1;
         }
+        if held < SHOWN {
+            break;
+        }
+        runs.push(lines[from..to].join("\n"));
+        held -= shown[from];
     }
     runs
 }
