@@ -13,6 +13,10 @@ use std::process::Command;
 
 use serde_json::Value;
 
+#[path = "support/counting_git.rs"]
+mod counting_git;
+use counting_git::counting_git;
+
 const KEPT: &str = "(defrecord Kept\n  (#^ str card))\n";
 const NOTE: &str = "\n(defrecord Note\n  (#^ str card))\n";
 
@@ -212,22 +216,6 @@ fn gate_env(root: &Path, flags: &[&str], env: &[(&str, &Path)], paths: &[&str]) 
     }
     let output = command.output().unwrap();
     (output.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)))
-}
-
-/// A `git` first on PATH that logs each process it starts (its first argument) to `<dir>/started` and what `cat-file --batch` is asked to `<dir>/asked`.
-fn counting_git(dir: &Path) -> std::path::PathBuf {
-    let real = Command::new("sh").args(["-c", "command -v git"]).output().unwrap();
-    let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
-    let bin = dir.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let script = format!(
-        "#!/bin/sh\necho \"$1\" >> '{log}/started'\nif [ \"$1\" = cat-file ]; then tee -a '{log}/asked' | '{real}' \"$@\"; else exec '{real}' \"$@\"; fi\n",
-        log = dir.display(),
-        real = real
-    );
-    std::fs::write(bin.join("git"), script).unwrap();
-    Command::new("chmod").args(["755"]).arg(bin.join("git")).status().unwrap();
-    bin
 }
 
 fn timings_of(out: &str) -> Value {

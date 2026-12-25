@@ -6,6 +6,10 @@ use serde_json::Value;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+#[path = "support/place_program.rs"]
+mod place_program;
+use place_program::place_program;
+
 const JUDGED: &str = "{:pre [(: writes tuple)] :post [(: % tuple)] :tags {:context \"lease\" :role \"judgment\"}}";
 
 /// The test repo's architecture.hy (`queue` is a service that declares :entry-modules and :invariants).
@@ -440,12 +444,10 @@ fn split_rules_tells_the_gate_the_same_split_as_the_hook() {
 
 /// A stand-in linter that records: for each run of the child linter, it writes the arguments one per line to a log, adds a separator line `===`, and then runs the real one.
 fn recording_linter(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join("recording-doeff-linter");
     let log = dir.join("runs.log");
     let script = format!("#!/bin/sh\nprintf '%s\\n' \"$@\" '===' >> '{}'\nexec '{}' \"$@\"\n", log.display(), env!("CARGO_BIN_EXE_doeff-linter"));
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    place_program(&path, &script);
     (path, log)
 }
 
@@ -836,22 +838,19 @@ fn run_rerun(root: &Path, command: &str) -> (i32, String) {
 /// A slow stand-in linter: only when run on the HEAD tree (which the hook places at cache `commit-hook-tree/<name for the repo>/tree`)
 /// does it sleep secs seconds and then run the real one (a stand-in for the case where measuring the HEAD version with a cold facts cache once exceeds the limit).
 fn slow_head_linter(dir: &Path, secs: u64) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join("slow-doeff-linter");
     let script = format!(
         "#!/bin/sh\ncase \"$(pwd -P)\" in\n  */commit-hook-tree/*) sleep {} ;;\nesac\nexec '{}' \"$@\"\n",
         secs,
         env!("CARGO_BIN_EXE_doeff-linter")
     );
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    place_program(&path, &script);
     path
 }
 
 /// A slow stand-in linter that uses CPU: only when run on the HEAD tree, it spins the CPU until its own CPU seconds (bash's `times`) reach cpu_secs and then runs the
 /// real one. The limit is measured in the child's CPU seconds, so a stand-in that spins for wall seconds instead stays within the limit on a busy machine.
 fn burning_head_linter(dir: &Path, cpu_secs: u64) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join("burning-doeff-linter");
     // `times` in a `$(...)` would answer for the subshell, so its answer goes through a file. Its first line starts with the user time, `<minutes>m<seconds>.<ms>s`.
     let script = format!(
@@ -870,8 +869,7 @@ exec '{linter}' "$@"
 "#,
         linter = env!("CARGO_BIN_EXE_doeff-linter")
     );
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    place_program(&path, &script);
     path
 }
 
@@ -1244,7 +1242,6 @@ fn the_hook_names_how_the_head_tree_was_prepared_and_writes_it_once() {
 /// not hold it (before, the lock was held to the end of the run, so a concurrent commit waited on it or wrote a whole tree of its own).
 #[test]
 fn the_tree_is_free_while_the_staged_files_are_linted() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = baseline_repo();
     let root = dir.path();
     let side = tempfile::TempDir::new().unwrap();
@@ -1258,8 +1255,7 @@ fn the_tree_is_free_while_the_staged_files_are_linted() {
         log = log.display(),
         bin = env!("CARGO_BIN_EXE_doeff-linter")
     );
-    std::fs::write(&linter, script).unwrap();
-    std::fs::set_permissions(&linter, std::fs::Permissions::from_mode(0o755)).unwrap();
+    place_program(&linter, &script);
     write(root, "app/queue/main.hy", "(defk cycle [] 2)\n");
     git(root, &["add", "app/queue/main.hy"]);
     let got = doeff_linter::commit_hook::assess(&options_with(root, &linter, &cache, 60));
@@ -1666,7 +1662,6 @@ fn a_broken_kept_answer_is_measured_again_and_still_stops() {
 /// is measured again, and with uncommitted changes there nothing is reused and the line names it.
 #[test]
 fn an_answer_is_not_reused_after_what_it_read_outside_the_repo_changed() {
-    use std::os::unix::fs::PermissionsExt;
     let outer = tempfile::TempDir::new().unwrap();
     let dependency = outer.path().join("dependency");
     write(&dependency, "src/lib.py", "x = 1\n");
@@ -1683,8 +1678,7 @@ fn an_answer_is_not_reused_after_what_it_read_outside_the_repo_changed() {
     let linter = outer.path().join("empty-linter");
     let log = outer.path().join("runs.log");
     let script = format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'linter 1'; exit 0; fi\necho run >> '{}'\necho '{{\"violations\": []}}'\n", log.display());
-    std::fs::write(&linter, script).unwrap();
-    std::fs::set_permissions(&linter, std::fs::Permissions::from_mode(0o755)).unwrap();
+    place_program(&linter, &script);
     let mut options = options_with(root, &linter, &outer.path().join("cache"), 60);
     options.import_roots = vec![dependency.join("src").canonicalize().unwrap()];
     options.world_catalogs = vec![catalog.clone()];
