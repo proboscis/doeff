@@ -103,10 +103,6 @@ impl VMError {
     pub fn uncaught_exception(exception: Value) -> Self {
         VMError::UncaughtException { exception }
     }
-
-    pub fn recursion_depth_exceeded(depth: usize, limit: usize) -> Self {
-        VMError::RecursionDepthExceeded { depth, limit }
-    }
 }
 
 #[cfg(test)]

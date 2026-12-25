@@ -484,7 +484,7 @@ impl VM {
                         let depth = seg.frames.len();
                         if let Some(limit) = crate::recursion_limit::limit_passed_by(depth) {
                             return error_result(
-                                VMError::recursion_depth_exceeded(depth, limit),
+                                VMError::RecursionDepthExceeded { depth, limit },
                                 None,
                             );
                         }

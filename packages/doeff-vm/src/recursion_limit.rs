@@ -1,4 +1,4 @@
-//! The recursion limit's Python side: the switch, and the exception a run past the limit ends with.
+//! The Python side of the VM's recursion limit.
 //!
 //! The exception type is Python's (`doeff_core_effects._scheduler.RecursionDepthExceeded`), so
 //! whoever sets the limit hands the type over with it: this crate does not import the package
@@ -13,19 +13,20 @@ use doeff_vm_core::value::Value;
 
 static ERROR_TYPE: Mutex<Option<Py<PyType>>> = Mutex::new(None);
 
-/// Set the most program frames a fiber may hold in this process and the exception type raised
-/// past it, or remove the limit (`limit=None`).
+/// Set the recursion limit of this process from `armed`, the most program frames a fiber may hold
+/// paired with the exception type raised past it, or remove the limit (`None`).
 ///
 /// The type is built as `error_type(depth, limit, place)`, where `place` is the innermost call as
 /// `(function, file, line)`, or `None` when no frame has a source location. The only callers are
 /// `arm_step_budget` and `disarm_step_budget`.
 #[pyfunction]
 #[pyo3(name = "_set_recursion_depth_limit")]
-pub(crate) fn set_recursion_depth_limit(limit: Option<usize>, error_type: Py<PyType>) {
-    let replaced = ERROR_TYPE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .replace(error_type);
+pub(crate) fn set_recursion_depth_limit(armed: Option<(usize, Py<PyType>)>) {
+    let (limit, error_type) = armed.unzip();
+    let replaced = std::mem::replace(
+        &mut *ERROR_TYPE.lock().unwrap_or_else(PoisonError::into_inner),
+        error_type,
+    );
     // Dropped with the lock released: dropping a type may run Python code.
     drop(replaced);
     doeff_vm_core::set_recursion_depth_limit(limit);

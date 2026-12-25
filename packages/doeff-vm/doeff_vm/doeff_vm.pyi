@@ -56,9 +56,9 @@ def _set_scheduler_step_budget_armed(armed: bool) -> None:
     (STEP_BUDGET_ARMED in src/scheduler.rs)."""
     ...
 
-def _set_recursion_depth_limit(limit: int | None, error_type: type[BaseException]) -> None:
-    """Set how many program frames a fiber may hold in this process (None: no limit) and the exception built past it as
-    error_type(depth, limit, place) - the only callers are doeff_core_effects._scheduler.arm_step_budget and disarm_step_budget
+def _set_recursion_depth_limit(armed: tuple[int, type[BaseException]] | None) -> None:
+    """Set how many program frames a fiber may hold in this process, paired with the exception built past it as
+    error_type(depth, limit, place), or remove the limit (None) - the only callers are doeff_core_effects._scheduler.arm_step_budget and disarm_step_budget
     (src/recursion_limit.rs)."""
     ...
 
