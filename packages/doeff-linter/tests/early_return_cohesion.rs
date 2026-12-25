@@ -42,3 +42,14 @@ fn two_effects_no_condition_joins_stay_apart() {
     let inner_block = "    {\n        if late {\n            return 0;\n        }\n        left(first);\n    }\n    right(second);\n    0";
     assert!(parts(inner_block) > 1);
 }
+
+/// An item declared after an `if` that leaves is no effect under its condition, so a function that only returns stays the parser of the environment it reads.
+#[test]
+fn an_item_declared_among_the_statements_is_no_effect() {
+    for item in ["static HELD: Cell = Cell::new();", "const MOST: u32 = 3;", "use crate::shelf::MOST;"] {
+        let source = format!("//! Turns.\n\n/// The address.\npub fn address(port: u16) -> String {{\n    if let Ok(given) = env::var(\"ADDRESS\") {{\n        return given;\n    }}\n    {item}\n    format!(\"{{port}}\")\n}}\n");
+        let module = analyze("sample.rs", &source).expect("a Rust source");
+        let address = module.functions.iter().find(|f| f.name == "address").expect("the function address");
+        assert_eq!((address.k_fn, address.boundary), (1, true), "{item}");
+    }
+}
