@@ -26,7 +26,7 @@ sys.path.insert(0, {guard_root!r})
 if {guard!r}:
     # The guard lies inside the checkout: its own .pyc must not be written there, also when mod's is.
     no_write, sys.dont_write_bytecode = sys.dont_write_bytecode, True
-    import doeff_hy_bytecode_guard
+    import doeff_hy_bytecode_guard, doeff_hy_bytecode_guard._dataclass_code  # the latter is imported by install()
     sys.dont_write_bytecode = no_write
 compiled = []
 previous = machinery.SourceFileLoader.source_to_code
