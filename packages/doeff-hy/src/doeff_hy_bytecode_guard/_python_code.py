@@ -21,10 +21,6 @@ from types import CodeType, ModuleType
 
 from doeff_hy_bytecode_guard import _code_store as code_store
 
-#: ``off`` = a Python with this guard and a named store writes no .pyc. Unlike ``PYTHONDONTWRITEBYTECODE`` in the environment, it leaves alone every Python that cannot take its code from
-#: the store (no guard, an earlier guard, no named store): those would compile their libraries again in each process.
-TREE_BYTECODE_ENV = "DOEFF_HY_TREE_BYTECODE"
-
 #: The pytest module that rewrites asserts, the function in it that rewrites one file, and the setting that changes what it writes.
 REWRITER_MODULE = "_pytest.assertion.rewrite"
 _REWRITE_FUNCTION = "_rewrite_test"
@@ -40,12 +36,6 @@ _looking_up: set[int] = set()
 def _kept_instead_of_written() -> bool:
     """Whether this process writes no bytecode and names the store — the same condition as adding Hy code (an unnamed default store is not filled)."""
     return sys.dont_write_bytecode and code_store.store_is_named()
-
-
-def obey_tree_setting() -> None:
-    """Stop this process writing bytecode (``sys.dont_write_bytecode``) when :data:`TREE_BYTECODE_ENV` is ``off`` and a store is named. Called once, when the package loads."""
-    if code_store.store_is_named() and os.environ.get(TREE_BYTECODE_ENV, "").strip() == "off":
-        sys.dont_write_bytecode = True
 
 
 def install() -> None:

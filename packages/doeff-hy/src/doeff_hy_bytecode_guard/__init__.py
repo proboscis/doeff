@@ -67,14 +67,14 @@ from importlib import import_module
 # made at install time that is not rewritten when doeff is upgraded).
 # In a process that writes no bytecode, the lookup of Python code is put in place first, so that the modules loaded below come from the store too
 # (compiling them took about 35 ms in every process).
-from doeff_hy_bytecode_guard import _python_code
+from doeff_hy_bytecode_guard import _python_code, _tree_bytecode
 
-_python_code.obey_tree_setting()
+_tree_bytecode.obey()
 _python_code.install()
 
 from doeff_hy_bytecode_guard._loader_hooks import install as install  # noqa: E402 -- after the lookup above
 
-del _python_code  # do not make it an entry-point name
+del _python_code, _tree_bytecode  # do not make them entry-point names
 
 TYPE_CHECKING = False  # do not load typing and records at startup -- type checkers read the branch on this name as true
 
