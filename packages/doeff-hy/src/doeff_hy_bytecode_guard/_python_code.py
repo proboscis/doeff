@@ -1,4 +1,4 @@
-"""Code of Python sources for a process that writes no bytecode (``PYTHONDONTWRITEBYTECODE``) while the store is named (``DOEFF_HY_CODE_STORE``).
+"""Code of Python sources for a process that writes no bytecode (``PYTHONDONTWRITEBYTECODE``, or ``DOEFF_HY_TREE_BYTECODE=off``) while the store is named (``DOEFF_HY_CODE_STORE``).
 
 Such a process already took its Hy code from the store (:mod:`doeff_hy_bytecode_guard._loader_hooks`), but compiled every Python source that has no .pyc, and pytest rewrote the
 asserts of every plugin module, again in each process: the second collection of one test file took 1.66 times the CPU of a process that writes .pyc (2026-12-26).

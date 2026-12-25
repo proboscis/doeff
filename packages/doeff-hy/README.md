@@ -366,7 +366,9 @@ checked. What it does not catch yet (effect result types, env / effect sets) and
   (`~/.cache/doeff-hy/code-store`). Set `DOEFF_HY_CODE_STORE=off` to turn it off. When
   `DOEFF_HY_CODE_STORE` names the directory, the macro-expanded syntax tree of every module
   that gets compiled is kept there too (compressed, next to its code), so that
-  doeff-effect-analyzer does not expand the same source again.
+  doeff-effect-analyzer does not expand the same source again. With a named directory,
+  `DOEFF_HY_TREE_BYTECODE=off` stops writing `.pyc` files next to the sources: Hy and Python
+  code comes from the directory instead. A Python without this hook is not affected.
 - **Partial Hy type stubs** (`hy-stubs`), so that pyright in strict mode accepts the
   `import hy` lines that Hy's expansion always emits.
 
