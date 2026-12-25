@@ -8,6 +8,8 @@
   runaway guard arms, takes `recursion_depth` (default 100,000): a program that keeps calling itself now ends the run
   with `RecursionDepthExceeded` — the depth, the limit and the innermost call in the message — instead of growing until
   the process is out of memory. With no budget armed (production) nothing is limited.
+- **doeff-hy-pytest:** the end of a run counts the tests that ran without all of the runaway limits, by reason (not a Hy
+  test, judged by a marker's seconds, a doeff too old to carry a limit). A run in which every test had them says nothing.
 - **doeff-core-effects:** `SqlIndex` takes `where`, the condition of a partial index (default `None`: every row).
   sqlite and PostgreSQL create the partial index; ClickHouse refuses it with `SqlFailed` (`0A000`).
 - **doeff-core-effects:** `ReadTexts(paths)` reads the text of many files in one effect. The answer is a tuple of the

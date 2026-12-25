@@ -1171,6 +1171,69 @@ def test_no_steps_setting_arms_no_runaway_budget(pytester: pytest.Pytester) -> N
     result.assert_outcomes(passed=1)
 
 
+STEP_CAP_ONLY_PLUGIN = """\
+from doeff_core_effects import _scheduler
+
+arm = _scheduler.arm_step_budget
+
+
+def arm_steps_only(limit_steps):
+    arm(limit_steps)
+    return object()
+
+
+_scheduler.arm_step_budget = arm_steps_only
+"""
+
+NO_STEP_CAP_PLUGIN = """\
+from doeff_core_effects import _scheduler
+
+del _scheduler.arm_step_budget
+"""
+
+ONE_HY_TEST = "(require doeff-hy.macros [deftest])\n(deftest test-ok (assert True))\n"
+
+
+def test_the_end_of_the_run_counts_the_tests_without_the_runaway_limits_by_reason(pytester: pytest.Pytester) -> None:
+    """A Python test and a test judged by a marker's seconds are not armed; the Hy test judged by steps is, and is not counted."""
+    marked = "(import pytest)\n(require doeff-hy.macros [deftest])\n(setv pytestmark pytest.mark.real-world)\n(deftest test-marked (assert True))\n"
+    ini = STEPS_FAIL_INI + 'doeff_test_call_budget_by_marker = ["real_world=10"]\nmarkers = ["real_world: real I/O"]\n'
+    _steps_project(pytester, ini, {"test_ok": ONE_HY_TEST, "test_marked": marked}, fake=False)
+    pytester.makepyfile(test_python="def test_one():\n    pass\n\n\ndef test_two():\n    pass\n")
+    result = pytester.runpytest_subprocess("-q", "-p", "no:cacheprovider")
+    result.assert_outcomes(passed=4)
+    result.stdout.fnmatch_lines(
+        ["tests that ran without all runaway limits: 3: not a Hy test (2); judged by the seconds of marker real_world (1)"]
+    )
+
+
+def test_a_run_whose_tests_all_have_the_runaway_limits_says_nothing_of_them(pytester: pytest.Pytester) -> None:
+    """No line when there is nothing to tell."""
+    _steps_project(pytester, STEPS_FAIL_INI, {"test_ok": ONE_HY_TEST}, fake=False)
+    result = pytester.runpytest_subprocess("-q", "-p", "no:cacheprovider")
+    result.assert_outcomes(passed=1)
+    result.stdout.no_fnmatch_line("*runaway limits*")
+
+
+@pytest.mark.parametrize(
+    ("plugin", "reason"),
+    [
+        (NO_STEP_CAP_PLUGIN, "doeff_core_effects._scheduler has no arm_step_budget (version older than the step-cap hook)"),
+        (STEP_CAP_ONLY_PLUGIN, "only the step cap is armed (doeff older than the recursion limit)"),
+    ],
+    ids=["no-step-cap", "step-cap-only"],
+)
+def test_an_older_doeff_without_a_limit_is_named_at_the_end_of_the_run(
+    pytester: pytest.Pytester, plugin: str, reason: str
+) -> None:
+    """The test itself passes; the run tells that a runaway would not have been stopped, and why."""
+    _steps_project(pytester, STEPS_FAIL_INI, {"test_ok": ONE_HY_TEST}, fake=False)
+    pytester.makepyfile(older_doeff=plugin)
+    result = pytester.runpytest_subprocess("-q", "-p", "no:cacheprovider", "-p", "older_doeff")
+    result.assert_outcomes(passed=1)
+    result.stdout.fnmatch_lines([f"tests that ran without all runaway limits: 1: {reason} (1)"])
+
+
 # ── Per-test declarations (decision of the Mac coordinator, 2026-10-03 21:5x) ───────────────────────────────────────────────
 # The default budget does not change; only a test that cannot be shrunk declares, next to the test definition, the steps it needs and the reason. A test with a declaration is judged by the declared value,
 # and a test without one is judged by the default budget as before.

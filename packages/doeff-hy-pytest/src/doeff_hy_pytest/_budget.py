@@ -21,7 +21,7 @@ Settings to put in the consumer repo's ``[tool.pytest.ini_options]``:
   For a Hy test judged by steps, only during the call, a step cap (this value × ``step_budget_multiplier`` (default ``DEFAULT_RUNAWAY_STEPS_MULTIPLIER`` = 20)) is set on the doeff scheduler
   (#3143). A spin that keeps waking tasks at the same virtual time never finishes, so it never reaches the post-run judgment — when it tries to
   wake a task past the cap, the scheduler raises ``StepBudgetExceeded`` and that test turns red on the spot. It is not set in a repo with no setting or
-  with a scheduler version that has no hook for it (same as before).
+  with a scheduler version that has no hook for it; the end of the run counts the tests that ran without it, by reason (``doeff_hy_pytest._runaway``).
 - Per-test declaration ``declare_step_budget(test, steps, reason)`` — the default budget is unchanged; only a test whose assertions depend on the scale of its scenario and so cannot be shrunk
   declares the steps it needs and a one-line reason next to the test definition (decision of the Mac coordinator, 2026-10-03 21:5x — in place of a
   registry in a separate file). When judging by steps, a test with a declaration is judged by the declared value: exceeding it is red; finishing at or below `STALE_RATIO` (half) of the declaration
@@ -109,6 +109,7 @@ import sys
 import time
 import types
 import warnings
+from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -126,6 +127,17 @@ from doeff_hy_pytest._python_calls import (
     called_test_line,
     summary_line,
     unmeasurable_line,
+)
+from doeff_hy_pytest._runaway import (
+    ArmedCall,
+    CallArming,
+    MissingLimit,
+    NoSchedulerStepGuard,
+    SchedulerStepGuard,
+    StepGuard,
+    UnarmedCall,
+    missing_limits_line,
+    read_step_guard,
 )
 from doeff_hy_pytest._tree_cpu import TreeCpu, TreeCpuSampler, TreeCpuUnmeasured
 
@@ -261,38 +273,6 @@ def read_work_source() -> WorkSource:
     except ImportError as exc:  # vm_probe_handler refused by name a doeff-vm extension older than doeff
         return NoWorkReader(str(exc))
     return WorkReader(read)
-
-
-@dataclass(frozen=True)
-class SchedulerStepGuard:
-    """Hook for the doeff scheduler's step cap (``arm_step_budget`` /
-    ``disarm_step_budget`` in ``doeff_core_effects._scheduler`` — #3143). While armed, a run that tries to wake a task past the cap is dropped with ``StepBudgetExceeded``."""
-
-    arm: Callable[[int], object]
-    disarm: Callable[[], None]
-
-
-@dataclass(frozen=True)
-class NoSchedulerStepGuard:
-    """The scheduler has no step-cap hook (with a reason — cannot import, or a version older than the hook). The in-flight cap is not armed."""
-
-    reason: str
-
-
-StepGuard = SchedulerStepGuard | NoSchedulerStepGuard
-
-
-def read_step_guard() -> StepGuard:
-    """Look up the scheduler step-cap hook once at session start (this plugin does not depend on doeff, so if absent it simply does not arm)."""
-    try:
-        import doeff_core_effects._scheduler as scheduler
-    except ImportError as exc:
-        return NoSchedulerStepGuard(f"cannot import doeff_core_effects._scheduler: {exc}")
-    arm = getattr(scheduler, "arm_step_budget", None)
-    disarm = getattr(scheduler, "disarm_step_budget", None)
-    if arm is None or disarm is None:
-        return NoSchedulerStepGuard("doeff_core_effects._scheduler has no arm_step_budget (version older than the step-cap hook)")
-    return SchedulerStepGuard(arm, disarm)
 
 
 class PhaseMarkRead(Protocol):
@@ -638,14 +618,21 @@ class Budgets:
     runaway_multiplier: int = DEFAULT_RUNAWAY_STEPS_MULTIPLIER
     phase_log: PhaseLogSource = NoWorldPhaseLog("not looked up")
 
-    def runaway_steps_for(self, markers: Sequence[str], declared_steps: int | None = None) -> int | None:
-        """The step cap to arm on the scheduler during that test's call (#3143) — only for a test judged by steps: the larger of the step budget (the declared value if declared) and
-        the default, × the multiplier. A test hitting a per-marker seconds budget (real I/O) is judged by seconds, so it is not armed."""
+    def arming_for(self, suffix: str, markers: Sequence[str], declared_steps: int | None = None) -> CallArming:
+        """The step cap to arm on the scheduler during the call of a test in a file with ``suffix`` (#3143), or why there is none — only a Hy test judged by steps has one:
+        the larger of the step budget (the declared value if declared) and the default, × the multiplier. A test hitting a per-marker seconds budget (real I/O) is judged by seconds, so it is not armed."""
+        if suffix != ".hy":
+            return UnarmedCall("not a Hy test")
         if self.call_steps is None:
-            return None
-        if any(name in self.call_seconds_by_marker for name in markers):
-            return None
-        return max(self.call_steps, declared_steps or 0) * self.runaway_multiplier
+            return UnarmedCall("no step limit is configured")
+        by_seconds = sorted({name for name in markers if name in self.call_seconds_by_marker})
+        if by_seconds:
+            return UnarmedCall(f"judged by the seconds of marker {', '.join(by_seconds)}")
+        match self.step_guard:
+            case NoSchedulerStepGuard(reason=reason):
+                return UnarmedCall(reason)
+            case SchedulerStepGuard() as guard:
+                return ArmedCall(guard, max(self.call_steps, declared_steps or 0) * self.runaway_multiplier)
 
     @property
     def fails_over_budget(self) -> bool:
@@ -1346,6 +1333,8 @@ _BUDGETS_KEY = pytest.StashKey[Budgets]()
 _COUNTER_KEY = pytest.StashKey[CompileCounter]()
 _VERDICTS_KEY = pytest.StashKey[list[Verdict]]()
 _CALL_MEASURED_KEY = pytest.StashKey[CallMeasured]()
+# How many tests ran without all of the runaway limits, by reason.
+_MISSING_LIMITS_KEY = pytest.StashKey[Counter[MissingLimit]]()
 # Counts of a run with the --doeff-python-calls marker (no entry is kept for a run without the marker).
 _PYTHON_CALLS_KEY = pytest.StashKey[CallCounting]()
 # Steps by handler in a run with the --doeff-handler-steps flag (no entry is kept for a run without the flag).
@@ -1545,6 +1534,7 @@ def pytest_configure(config: pytest.Config) -> None:
     counter.install()
     config.stash[_COUNTER_KEY] = counter
     config.stash[_VERDICTS_KEY] = []
+    config.stash[_MISSING_LIMITS_KEY] = Counter()
     if counts_python_calls:
         config.stash[_PYTHON_CALLS_KEY] = (
             CallCounter.acquire()
@@ -1665,15 +1655,11 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, None, None]:
         return (yield)
     budgets = item.config.stash[_BUDGETS_KEY]
     source = budgets.work_source
-    guard = budgets.step_guard
     declaration = declared_steps_of(getattr(item, "obj", None))
-    runaway_steps = (
-        budgets.runaway_steps_for(
-            [marker.name for marker in item.iter_markers()],
-            declaration.steps if declaration is not None else None,
-        )
-        if item.path.suffix == ".hy" and isinstance(guard, SchedulerStepGuard)
-        else None
+    arming = budgets.arming_for(
+        item.path.suffix,
+        [marker.name for marker in item.iter_markers()],
+        declaration.steps if declaration is not None else None,
     )
     phase_log = budgets.phase_log if isinstance(source, WorkReader) else NoWorldPhaseLog("steps are not measured")
     tracking = phase_log.tracking(
@@ -1686,8 +1672,9 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, None, None]:
     cpu_started = time.process_time()
     wall_started = time.perf_counter()
     opened = tracking.open()
-    if isinstance(guard, SchedulerStepGuard) and runaway_steps is not None:
-        guard.arm(runaway_steps)
+    missing = arming.arm()
+    if missing is not None:
+        item.config.stash[_MISSING_LIMITS_KEY][missing] += 1
     python_calls = item.config.stash.get(_PYTHON_CALLS_KEY, None)
     calls_counter = python_calls if isinstance(python_calls, CallCounter) and declaration is not None else None
     if calls_counter is not None:
@@ -1710,8 +1697,7 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, None, None]:
             else (tree_sampler.stop() if tree_sampler is not None else None)
         )
         calls = calls_counter.stop() if calls_counter is not None else None
-        if isinstance(guard, SchedulerStepGuard) and runaway_steps is not None:
-            guard.disarm()
+        arming.disarm()
         closed = opened.close()
         cpu_seconds = time.process_time() - cpu_started
         wall_seconds = time.perf_counter() - wall_started
@@ -1987,9 +1973,13 @@ def pytest_terminal_summary(
     """At the end, list tests that exceeded the limit, overruns listed in the registry, and registry entries that can be deleted, and print the total steps of tests whose steps could be measured (per test with -v),
     as material for deciding the step limit (#2852, #2853). If any test's steps could be measured, also print the one line of per-test CPU seconds / steps ratio
     (step_cost_line: report only, not part of the verdict, #2854). A run with the --doeff-python-calls marker also prints one line for Python calls,
-    and a run with the --doeff-handler-steps flag prints each world test's running steps by handler (handler_steps_summary)."""
+    and a run with the --doeff-handler-steps flag prints each world test's running steps by handler (handler_steps_summary).
+    Tests that ran without the runaway limits are counted in one line with the reasons (missing_limits_line)."""
     python_calls_summary(terminalreporter, config)
     handler_steps_summary(terminalreporter, config)
+    missing_limits = missing_limits_line(config.stash.get(_MISSING_LIMITS_KEY, Counter()))
+    if missing_limits is not None:
+        terminalreporter.line(missing_limits)
     verdicts = config.stash.get(_VERDICTS_KEY, None)
     if not verdicts:
         return
