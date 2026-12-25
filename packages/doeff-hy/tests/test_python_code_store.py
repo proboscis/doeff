@@ -143,6 +143,17 @@ def test_a_source_whose_last_constant_is_a_tuple_is_compiled_once(tmp_path: Path
     assert [_run(tmp_path / name, **settings).compiled for name in ("a", "b", "a")] == [1, 0, 0]
 
 
+def test_a_pyc_python_takes_is_used_and_a_stale_one_is_replaced_by_the_store(tmp_path: Path) -> None:
+    """The .pyc of an earlier source stays in a tree nobody writes bytecode to: the new source is compiled once, not in every process."""
+    source, settings = _tree(tmp_path / "a", 1), _no_write(tmp_path / "store")
+    assert _run(tmp_path / "a").compiled == 1  # this process writes the .pyc
+    assert _run(tmp_path / "a", **settings).compiled == 0
+    assert not (tmp_path / "store").exists()
+    source.write_text(source.read_text().replace("value = 1", "value = 22"))
+    ran = [_run(tmp_path / "a", **settings) for _ in range(2)]
+    assert [(one.value, one.compiled) for one in ran] == [(22, 1), (22, 0)]
+
+
 def test_a_store_that_cannot_be_written_does_not_stop_the_import(tmp_path: Path) -> None:
     (tmp_path / "file").write_text("")  # the store's parent is a file: no directory can be made below it
     _tree(tmp_path / "a", 1)
