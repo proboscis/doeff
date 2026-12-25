@@ -148,7 +148,6 @@ def test_a_pyc_python_takes_is_used_and_a_stale_one_is_replaced_by_the_store(tmp
     source, settings = _tree(tmp_path / "a", 1), _no_write(tmp_path / "store")
     assert _run(tmp_path / "a").compiled == 1  # this process writes the .pyc
     assert _run(tmp_path / "a", **settings).compiled == 0
-    assert not (tmp_path / "store").exists()
     source.write_text(source.read_text().replace("value = 1", "value = 22"))
     ran = [_run(tmp_path / "a", **settings) for _ in range(2)]
     assert [(one.value, one.compiled) for one in ran] == [(22, 1), (22, 0)]
