@@ -43,8 +43,11 @@ pub struct RepoDefks<'a> {
 }
 
 impl<'a> RepoDefks<'a> {
-    /// The defks of `files`, looked up together (a whole run).
+    /// The defks of `files`, looked up together (a whole run). With no files the facts cache is not opened.
     pub fn listed(root: &'a Path, files: &[(String, PathBuf)]) -> Self {
+        if files.is_empty() {
+            return Self::asked_for(root, Reads::Alone);
+        }
         let none = Arc::new(DefkNames::default());
         let mut listed: BTreeMap<String, Arc<DefkNames>> = files.iter().map(|(rel, _)| (rel.clone(), Arc::clone(&none))).collect();
         let compute = |rel: &str, path: &Path| defk_names_at(root, rel, path);
@@ -64,12 +67,12 @@ impl<'a> RepoDefks<'a> {
         all
     }
 
-    /// The defks of the file `rel` (at `path`).
-    pub(super) fn of_file(&self, rel: &str, path: &Path) -> Arc<DefkNames> {
-        if let Some(names) = self.listed.get(rel) {
-            return Arc::clone(names);
-        }
-        let single = self.single.get_or_init(|| NamedFacts::open(self.reads, self.root, KIND, ""));
-        single.of(rel, path, |rel, path| defk_names_at(self.root, rel, path)).unwrap_or_default()
+    /// The defks of the file `rel` (at `path`), after the module name that their full names start with.
+    pub(super) fn of_file(&self, rel: &str, path: &Path) -> (String, Arc<DefkNames>) {
+        let names = self.listed.get(rel).cloned().unwrap_or_else(|| {
+            let single = self.single.get_or_init(|| NamedFacts::open(self.reads, self.root, KIND, ""));
+            single.of(rel, path, |rel, path| defk_names_at(self.root, rel, path)).unwrap_or_default()
+        });
+        (module_name(self.root, rel), names)
     }
 }

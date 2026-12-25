@@ -6033,7 +6033,7 @@ fn defk_finder<'a>(root: &'a Path, repo: repo_defks::RepoDefks<'a>, settings: &P
         || batch_memo::MemoKey::StartingDirs { root: root.to_path_buf(), named: named.clone(), added: roots.clone() },
         || crate::origins::StartingDirs::of(root, named, &roots),
     );
-    defk_finder::DefkFinder::new(root, repo, crate::origins::Origins::starting_from(starting, hy, reads), reads)
+    defk_finder::DefkFinder::new(repo, crate::origins::Origins::starting_from(starting, hy, reads), reads)
 }
 
 /// Material for the second form of DOEFF126 — among all calls in the repo, those that pass a defk or fnk as an argument (only when the rule is enabled).

@@ -17,9 +17,9 @@ mod module_files;
 mod python_module;
 mod starting_dirs;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use doeff_indexer::hy_index::{self, HyFileIndex};
 use rustpython_parser::{parse, Mode};
@@ -81,15 +81,16 @@ impl Steps {
 }
 
 /// Resolves a name of an effect and the like (full name `<module>.<name>`) to the canonical name of its definition. Resolved once per name and per file within one judgment.
+/// It is asked from many threads at once: a table is locked to look an answer up or to put one in, never while a file is read or a name is followed.
 pub(crate) struct Origins<'a> {
     search: SearchRoots<'a>,
     /// The index of the project's Hy files (path from root -> index) — used without re-reading.
     project_hy: &'a HashMap<String, HyFileIndex>,
     /// The modules of the project's Hy files (index name — `-` in a dir becomes `_`) -> paths from root, sorted. Packages of one repo that each hold `tests/interpreters.hy` share one module name.
     project_modules: HashMap<String, Vec<String>>,
-    files: HashMap<PathBuf, Arc<Facts>>,
+    files: Mutex<HashMap<PathBuf, Arc<Facts>>>,
     /// (The dir of the file where the name was written, name) -> where it is defined.
-    names: HashMap<(Option<PathBuf>, String), Option<Definition>>,
+    names: Mutex<HashMap<(Option<PathBuf>, String), Option<Definition>>>,
 }
 
 impl<'a> Origins<'a> {
@@ -110,46 +111,63 @@ impl<'a> Origins<'a> {
             search: SearchRoots::new(starting.project_root, starting.dirs, if project_hy.is_empty() { reads } else { Reads::Alone }),
             project_hy,
             project_modules,
-            files: HashMap::new(),
-            names: HashMap::new(),
+            files: Mutex::default(),
+            names: Mutex::default(),
         }
     }
 
     /// The canonical name of the definition of the full name `name` (the defining module + name). None when the module's file is not found, or the name's definition is not found and no traceable re-export exists.
     #[cfg(test)]
-    fn origin(&mut self, name: &str) -> Option<String> {
+    fn origin(&self, name: &str) -> Option<String> {
         self.origin_from(name, None)
     }
 
     /// The same as `origin` — also looks up the import starting dirs above the file where the name was written (path from the project root) (packages in nested dirs).
-    pub(crate) fn origin_from(&mut self, name: &str, written_in: Option<&str>) -> Option<String> {
+    pub(crate) fn origin_from(&self, name: &str, written_in: Option<&str>) -> Option<String> {
         self.definition_from(name, written_in).map(|found| format!("{}.{}", found.module, found.name))
     }
 
     /// Where the full name `name` written in `written_in` is defined (the walk whose name `origin_from` gives).
-    pub(crate) fn definition_from(&mut self, name: &str, written_in: Option<&str>) -> Option<Definition> {
+    pub(crate) fn definition_from(&self, name: &str, written_in: Option<&str>) -> Option<Definition> {
         let from = written_in.map(|rel| self.search.project_root.join(rel));
         let dir = from.as_ref().and_then(|f| f.parent().map(Path::to_path_buf));
         let key = (dir.clone(), name.to_string());
-        if let Some(hit) = self.names.get(&key) {
+        if let Some(hit) = locked(&self.names).get(&key) {
             return hit.clone();
         }
         let shared = self.search.keyed(|| SearchLookup::Origin { from: dir.clone(), name: name.to_string() });
         let found = shared.once(|| self.resolve(name, from.as_deref()));
-        self.names.insert(key, found.clone());
+        locked(&self.names).insert(key, found.clone());
         found
     }
 
-    /// Where the call head `head` written in the Hy file `rel`, whose module is `module`, leads (`hy_imports::first_step`), with each module it goes through as an absolute name.
-    /// A file that cannot be read as Hy leads nowhere.
-    pub(crate) fn first_step(&mut self, module: &str, rel: &str, head: &str) -> FirstStep {
+    /// Where each of the call heads `heads` written in `source`, the text of the Hy file `rel` whose module is `module`, leads (`hy_imports::first_step`), with each module it goes through as an absolute name.
+    pub(crate) fn first_steps(&self, module: &str, rel: &str, source: &str, heads: BTreeSet<String>) -> Vec<(String, FirstStep)> {
         let file = self.search.project_root.join(rel);
-        let facts = self.facts(&file);
-        let Facts::Hy(index) = facts.as_ref() else { return FirstStep::Through(Vec::new()) };
-        match hy_imports::first_step(index, head) {
+        let index = self.index_of_text(&file, source);
+        let absolute_hop = |hop: Hop| Some(Hop { module: absolute(module, &file, &hop)?, level: 0, name: hop.name });
+        let step = |head: &str| match hy_imports::first_step(&index, head) {
             FirstStep::Here => FirstStep::Here,
-            FirstStep::Through(hops) => FirstStep::Through(hops.into_iter().filter_map(|hop| Some(Hop { module: absolute(module, &file, &hop)?, level: 0, name: hop.name })).collect()),
+            FirstStep::Through(hops) => FirstStep::Through(hops.into_iter().filter_map(absolute_hop).collect()),
+        };
+        heads.into_iter().map(|head| (step(&head), head)).map(|(step, head)| (head, step)).collect()
+    }
+
+    /// The index of the Hy file `file` whose text `source` is at hand, kept for the names that lead back to the file.
+    fn index_of_text(&self, file: &Path, source: &str) -> Arc<HyFileIndex> {
+        let known = locked(&self.files).get(file).cloned();
+        if let Some(Facts::Hy(index)) = known.or_else(|| self.project_facts(file)).as_deref() {
+            return Arc::clone(index);
         }
+        let index = Arc::new(hy_index::index_source(file.parent().unwrap_or(file), file, source));
+        locked(&self.files).insert(file.to_path_buf(), Arc::new(Facts::Hy(Arc::clone(&index))));
+        index
+    }
+
+    /// The reading of the project's Hy file `file` that the caller's index already holds, or None.
+    fn project_facts(&self, file: &Path) -> Option<Arc<Facts>> {
+        let rel = file.strip_prefix(&self.search.project_root).ok()?.to_string_lossy().replace('\\', "/");
+        self.project_hy.get(&rel).map(|index| Arc::new(Facts::Hy(Arc::new(index.clone()))))
     }
 
     /// The file of `module` as named from the project file `written_in`.
@@ -163,7 +181,7 @@ impl<'a> Origins<'a> {
     }
 
     /// Where `name` is defined (the walk of `definition_from`, without the answers kept).
-    fn resolve(&mut self, name: &str, from: Option<&Path>) -> Option<Definition> {
+    fn resolve(&self, name: &str, from: Option<&Path>) -> Option<Definition> {
         name.rsplit_once('.').and_then(|(module, short)| self.walk(module, short, from, &mut Steps::default()))
     }
 
@@ -195,7 +213,7 @@ impl<'a> Origins<'a> {
     }
 
     /// Where `name` of `module`, as named from the file `from`, is defined, following re-exports from the step `steps` is at. None when no definition is reached within `MAX_REEXPORT_DEPTH` steps.
-    fn walk(&mut self, module: &str, name: &str, from: Option<&Path>, steps: &mut Steps) -> Option<Definition> {
+    fn walk(&self, module: &str, name: &str, from: Option<&Path>, steps: &mut Steps) -> Option<Definition> {
         let file = self.module_file(module, from)?;
         if !steps.enter(&file, name) {
             return None;
@@ -206,7 +224,7 @@ impl<'a> Origins<'a> {
     }
 
     /// The part of `walk` after the module's file was found.
-    fn walk_on(&mut self, module: &str, name: &str, file: PathBuf, steps: &mut Steps) -> Option<Definition> {
+    fn walk_on(&self, module: &str, name: &str, file: PathBuf, steps: &mut Steps) -> Option<Definition> {
         let facts = self.facts(&file);
         let next = match facts.as_ref() {
             Facts::Python(python) => {
@@ -240,17 +258,15 @@ impl<'a> Origins<'a> {
         self.walk(&target, &next.name, Some(&file), steps)
     }
 
-    fn facts(&mut self, file: &Path) -> Arc<Facts> {
-        if let Some(hit) = self.files.get(file) {
+    /// The reading of the module file `file`, made once (twice when two threads ask for it at the same time).
+    fn facts(&self, file: &Path) -> Arc<Facts> {
+        if let Some(hit) = locked(&self.files).get(file) {
             return Arc::clone(hit);
         }
         let hy_file = file.extension().is_some_and(|ext| ext == "hy");
         let facts = if hy_file {
-            let rel = file.strip_prefix(&self.search.project_root).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"));
-            match rel.and_then(|rel| self.project_hy.get(&rel)) {
-                Some(index) => Arc::new(Facts::Hy(Arc::new(index.clone()))),
-                None => self.kept_by_contents(file, || Facts::Hy(Arc::new(hy_index::index_file(file.parent().unwrap_or(file), file)))),
-            }
+            self.project_facts(file)
+                .unwrap_or_else(|| self.kept_by_contents(file, || Facts::Hy(Arc::new(hy_index::index_file(file.parent().unwrap_or(file), file)))))
         } else {
             self.kept_by_contents(file, || {
                 std::fs::read_to_string(file)
@@ -259,8 +275,7 @@ impl<'a> Origins<'a> {
                     .map_or(Facts::Unreadable, |ast| Facts::Python(PythonModule::from(&ast)))
             })
         };
-        self.files.insert(file.to_path_buf(), Arc::clone(&facts));
-        facts
+        Arc::clone(locked(&self.files).entry(file.to_path_buf()).or_insert(facts))
     }
 
     /// The reading of `file` made by `read`, kept in the gate's memo by the file's identity when there is one, so a module every file's names lead to is parsed once.
@@ -270,6 +285,11 @@ impl<'a> Origins<'a> {
             None => Arc::new(read()),
         }
     }
+}
+
+/// The table behind `mutex`, even after a thread that held it panicked (every value here is a table of finished answers).
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Adds starting dirs after the derived ones (for the checks, for other locations the caller knows); a dir already there is not added twice.
@@ -307,7 +327,7 @@ mod tests {
             ("pkg/_shared/model.hy", "(defeffect Op [name])\n"),
         ]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
+        let origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("pkg.Op").as_deref(), Some("pkg._shared.model.Op"));
         assert_eq!(origins.origin("pkg._shared.model.Op").as_deref(), Some("pkg._shared.model.Op"));
     }
@@ -323,7 +343,7 @@ mod tests {
             ("pkg/_model.py", "class Op:\n    pass\n"),
         ]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
+        let origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("pkg.Op").as_deref(), Some("pkg._model.Op"));
     }
 
@@ -331,7 +351,7 @@ mod tests {
     fn a_relative_reexport_climbs_from_the_package() {
         let dir = tree(&[("pkg/__init__.py", "from .sub.model import Op\n"), ("pkg/sub/model.py", "Op = object()\n")]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
+        let origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("pkg.Op").as_deref(), Some("pkg.sub.model.Op"));
     }
 
@@ -343,7 +363,7 @@ mod tests {
             ("lib/src/lib/_effects.py", "class Op:\n    pass\n"),
         ]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(&dir.path().join("project"), &empty, &PathDependencyDirs::default());
+        let origins = Origins::new(&dir.path().join("project"), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("lib.Op").as_deref(), Some("lib._effects.Op"));
     }
 
@@ -357,7 +377,7 @@ mod tests {
             ("pkg/_new.hy", "(defeffect Op [name])\n"),
         ]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
+        let origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("pkg.old.Op").as_deref(), Some("pkg._new.Op"));
     }
 
@@ -365,7 +385,7 @@ mod tests {
     fn a_package_under_a_nested_import_root_is_found_from_the_file_that_names_it() {
         let dir = tree(&[("tool/cli/app/__init__.py", ""), ("tool/cli/app/model.py", "class Op:\n    pass\n")]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
+        let origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("app.model.Op"), None);
         assert_eq!(origins.origin_from("app.model.Op", Some("tool/cli/app/user.hy")).as_deref(), Some("app.model.Op"));
     }
@@ -374,7 +394,7 @@ mod tests {
     fn a_name_that_cannot_be_traced_is_none_not_its_spelling() {
         let dir = tree(&[("pkg/__init__.py", "")]);
         let empty = HashMap::new();
-        let mut origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
+        let origins = Origins::new(dir.path(), &empty, &PathDependencyDirs::default());
         assert_eq!(origins.origin("pkg.Missing"), None);
         assert_eq!(origins.origin("nowhere.Op"), None);
     }

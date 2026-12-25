@@ -5,11 +5,10 @@
 //! Before, the text of the import alone was made into a name and looked up among all the defks of the repo by module name. A merge-queue window imported `spot-queue-wait` from a module that had itself imported it,
 //! compared the Program with a number, and thirty tests failed after the merge (2026-12-09); two packages that each have `tests/interpreters.hy` lent each other's defks to plain functions.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::affected_tests::module_name;
 use super::bare_calls::{defk_names_in, DefkNames, ValueParams};
 use super::batch_memo::{MemoKey, Reads};
 use super::called_defks::{call_heads, CalledDefks};
@@ -22,9 +21,8 @@ use crate::origins::{FirstStep, Origins};
 
 /// Finds the defks that the call heads of the project's Hy files reach. Each defining file is read once per run.
 pub struct DefkFinder<'a> {
-    root: &'a Path,
     repo: RepoDefks<'a>,
-    origins: Mutex<Origins<'a>>,
+    origins: Origins<'a>,
     reads: Reads<'a>,
     /// (Defining file, module it is imported as) -> its top-level defks by bare name.
     files: Mutex<BTreeMap<(PathBuf, String), Arc<FileDefks>>>,
@@ -54,20 +52,21 @@ struct Judged<'s> {
 }
 
 impl<'a> DefkFinder<'a> {
-    /// A finder for the project at `root` that follows names with `origins` and asks `repo` for the defks of the project's files. With shared `reads` each file is looked up and read once for all the files a
+    /// A finder that follows names with `origins` and asks `repo` for the defks of the project's files. With shared `reads` each file is looked up and read once for all the files a
     /// gate judges.
-    pub fn new(root: &'a Path, repo: RepoDefks<'a>, origins: Origins<'a>, reads: Reads<'a>) -> Self {
-        DefkFinder { root, repo, origins: Mutex::new(origins), reads, files: Mutex::default(), imported: HyImportedNames::new(reads) }
+    pub fn new(repo: RepoDefks<'a>, origins: Origins<'a>, reads: Reads<'a>) -> Self {
+        DefkFinder { repo, origins, reads, files: Mutex::default(), imported: HyImportedNames::new(reads) }
     }
 
     /// The defks that the call heads of `source` (the text of the file `rel`) reach.
     pub fn called_by(&self, source: &str, scope: Scope<'_>, rel: &str) -> CalledDefks {
         let judged = Judged {
             rel,
-            path: locked(&self.origins).project_root().join(rel),
+            path: self.origins.project_root().join(rel),
             defks: FileDefks { module: scope.module.to_string(), names: if source.contains("(defk") { defk_names_in(source, scope.module) } else { DefkNames::default() } },
         };
-        self.first_steps(&judged, call_heads(source))
+        self.origins
+            .first_steps(&judged.defks.module, rel, source, call_heads(source))
             .into_iter()
             .filter_map(|(head, step)| {
                 let params = match step {
@@ -79,16 +78,10 @@ impl<'a> DefkFinder<'a> {
             .collect()
     }
 
-    /// Where each of `heads` leads from the judged file. All of them are asked for under one lock: most heads (built-ins, forms, the file's own names) end here, and the files of a whole run are judged side by side.
-    fn first_steps(&self, judged: &Judged<'_>, heads: BTreeSet<String>) -> Vec<(String, FirstStep)> {
-        let mut origins = locked(&self.origins);
-        heads.into_iter().map(|head| (origins.first_step(&judged.defks.module, judged.rel, &head), head)).map(|(step, head)| (head, step)).collect()
-    }
-
     /// The defk `name` of `module` as named from the judged file. The definition is searched for beyond the module's own defks only when the module can hand the name on
     /// (it is not a Hy file, or its import forms spell the name): most calls are of names that end in the module, and their answer needs no index of its definitions.
     fn defk_in(&self, judged: &Judged<'_>, module: &str, name: &str) -> Option<ValueParams> {
-        let file = locked(&self.origins).file_of(module, judged.rel)?;
+        let file = self.origins.file_of(module, judged.rel)?;
         if Self::is_hy(&file) {
             if let Some(found) = self.defks_of(judged, &file, module).get(name) {
                 return Some(found);
@@ -97,7 +90,7 @@ impl<'a> DefkFinder<'a> {
                 return None;
             }
         }
-        let defined = locked(&self.origins).definition_from(&format!("{module}.{name}"), Some(judged.rel))?;
+        let defined = self.origins.definition_from(&format!("{module}.{name}"), Some(judged.rel))?;
         if Self::is_hy(&defined.file) { self.defks_of(judged, &defined.file, &defined.module).get(&defined.name) } else { None }
     }
 
@@ -110,9 +103,12 @@ impl<'a> DefkFinder<'a> {
         if let Some(hit) = locked(&self.files).get(&key) {
             return Arc::clone(hit);
         }
-        let inside = file.strip_prefix(locked(&self.origins).project_root()).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"));
+        let inside = file.strip_prefix(self.origins.project_root()).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"));
         let found = Arc::new(match inside {
-            Some(rel) => FileDefks { module: module_name(self.root, &rel), names: DefkNames::clone(&self.repo.of_file(&rel, file)) },
+            Some(rel) => {
+                let (module, names) = self.repo.of_file(&rel, file);
+                FileDefks { module, names: DefkNames::clone(&names) }
+            }
             None => FileDefks { module: module.to_string(), names: self.outside_defks(file, module) },
         });
         Arc::clone(locked(&self.files).entry(key).or_insert(found))
