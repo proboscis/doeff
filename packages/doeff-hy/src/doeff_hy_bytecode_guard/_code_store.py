@@ -115,8 +115,9 @@ TREE_ENTRIES_PER_KEY = 4
 
 #: Suffix for the entry kind.
 CODE_SUFFIX = ".code"
-#: Name of the entry of code without a macro record (a Python source): what :func:`code_fingerprint` answers for it, the first 32 characters of the sha256 of nothing.
-UNRECORDED_NAME = "e3b0c44298fc1c149afbf4c8996fb924"
+#: Start of the tag that is the first field of every macro record, whatever its version (:data:`doeff_hy_bytecode_guard._records.RECORD_TAG`) — tells a record from a tuple that a
+#: Python source happens to leave as its last constant.
+RECORD_TAG_START = "doeff-hy/macro-dependencies/"
 #: The tree expanded by import-time compilation and the record of the macros that expansion depended on (doeff_hy_bytecode_guard._expansion_trees — it owns the content shape).
 TREE_SUFFIX = ".tree"
 IMPORTS_SUFFIX = ".imports"
@@ -215,12 +216,25 @@ def code_fingerprint(code: CodeType) -> str:
     The record covers everything that decides whether the entry can be used (Hy version, macros used and digests, ...), so code with the same record gets the same name
     (the path of the compiled tree is not in the record) and code with a different record gets a different name. The meaning of the record fields is not read (any value of the :func:`_plain` shape is built the same way) —
     the worker tools name the root-version record with this file of the worker version, so the same naming works for records of versions with a different record tag (RECORD_TAG).
-    Code whose tail constant is not of that shape (code with no record — Python sources) gets one fixed name."""
-    import hashlib  # loaded only when adding to the store
-
+    Code whose tail constant is not a record (Python sources, also those whose last constant is a tuple of their own) gets one fixed name, the one :func:`python_code` opens."""
     last = code.co_consts[-1] if code.co_consts else None
-    text = repr(last) if isinstance(last, tuple) and _plain(last) else ""
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
+    return _record_name(repr(last) if _is_record(last) else "")
+
+
+def _is_record(value: object) -> bool:
+    """Whether value is a macro record of any version: a tuple of the :func:`_plain` shape whose first field starts with :data:`RECORD_TAG_START`."""
+    match value:
+        case (str() as tag, *_):
+            return tag.startswith(RECORD_TAG_START) and _plain(value)
+        case _:
+            return False
+
+
+def _record_name(record: str) -> str:
+    """Name of the entry of code with this record (its repr; empty = no record)."""
+    import hashlib  # loaded only when the store is used
+
+    return hashlib.sha256(record.encode("utf-8")).hexdigest()[:32]
 
 
 def _code_dir(store: str, key: str) -> str:
@@ -266,9 +280,9 @@ def tree_entries(store: str, key: str, mark: str) -> tuple[str, ...]:
 
 
 def python_code(store: str, key: str) -> CodeType | None:
-    """The code of a Python source under key (None if absent). Such code has no macro record, so a key has one entry, of the name :func:`code_fingerprint` gives to code without a
-    record, and it is opened without listing the key's directory. The used mark and a broken entry are handled as in :func:`stored_code`."""
-    return stored_code(os.path.join(_code_dir(store, key), UNRECORDED_NAME + CODE_SUFFIX))
+    """The code of a Python source under key (None if absent). Such code has no macro record, so :func:`add_code` gives it the one name of code without a
+    record (:func:`code_fingerprint`), and that entry is opened without listing the key's directory. The used mark and a broken entry are handled as in :func:`stored_code`."""
+    return stored_code(os.path.join(_code_dir(store, key), _record_name("") + CODE_SUFFIX))
 
 
 def current_code(store: str, key: str, is_current: Callable[[CodeType], bool]) -> CodeType | None:
