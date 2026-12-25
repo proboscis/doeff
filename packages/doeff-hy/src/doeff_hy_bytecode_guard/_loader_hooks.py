@@ -12,6 +12,7 @@ import importlib.util
 import io
 import os
 import sys
+from _thread import get_ident
 from collections.abc import Callable, Iterable
 from types import CodeType, ModuleType
 
@@ -82,6 +83,9 @@ _executed: dict[str, tuple[int, int]] = {}
 #: So that the record cache for Hy test-file items (doeff-adr item_cache) can look up the macros used in the expansion of an imported test file
 #: without re-reading the file (:func:`loaded_record`).
 _loaded_records: dict[str, "MacroRecord"] = {}
+
+#: Threads that are looking up the code of a Python source in the store (:func:`_python_code_is_looked_up`).
+_python_lookups: set[int] = set()
 
 #: The code whose record was read last and its record (key "entry" -> (code, record or None)) -- so :func:`_record_of` does not rebuild the record of the same code.
 _last_record: dict[str, "tuple[CodeType, MacroRecord | None]"] = {}
@@ -434,6 +438,8 @@ def _checking_get_code(previous: GetCode):
     def get_code(self: importlib.machinery.SourceFileLoader, fullname: str) -> CodeType | None:
         path = self.get_filename(fullname)
         if not is_hy_source(path):
+            if _python_code_is_looked_up(self, path):
+                return _python_code(self, fullname, path)
             return previous(self, fullname)
         _remember_dataclass_code()  # after a Hy import, dataclasses is already loaded
         tree_rebuild.install_if_hy_loaded()  # likewise Hy's models -- in place before this module's first expansion
@@ -493,6 +499,51 @@ def _checking_get_code(previous: GetCode):
         return _replacing_stale_pyc(self, fullname, path, header)
 
     return get_code
+
+
+def _python_code_is_looked_up(loader: importlib.machinery.SourceFileLoader, path: str) -> bool:
+    """Whether the code of the Python source at path comes from the store (:func:`_python_code`) — only when the configuration writes no bytecode, the store is named
+    explicitly (the same condition as adding Hy code — :func:`_to_shared_store`) and no .pyc lies where Python looks for one (an existing .pyc is left to Python's own
+    check — the standard library's). Otherwise every process compiled such a source again: with nothing written, collecting one test file took 1.66 times the CPU.
+
+    Only the standard loader class itself: a subclass may turn the same source into different code (instrumenting loaders override ``source_to_code``), and the store's key is the
+    source content. Not while this thread is already looking one up: the store loads hashlib, marshal and tempfile on first use, and those loads must not wait for themselves."""
+    from doeff_hy_bytecode_guard import _code_store as code_store  # already loaded at startup (HY_SOURCE_SUFFIXES)
+
+    return (
+        sys.dont_write_bytecode
+        and type(loader) is importlib.machinery.SourceFileLoader
+        and get_ident() not in _python_lookups
+        and code_store.store_is_named()
+        and not os.path.exists(importlib.util.cache_from_source(path))
+    )
+
+
+def _python_code(loader: importlib.machinery.SourceFileLoader, fullname: str, path: str) -> CodeType:
+    """The code of a Python source looked up in the store by its content; when absent, compiled and added. Nothing is written next to the source, and code of other contents
+    is never returned: the key is the sha256 of the bytes read here, not the file's time and size, so a tree made again at the same path cannot meet the code of the previous
+    one. When the store cannot be written, the compiled code is used all the same (as for Hy — :func:`_to_shared_store`)."""
+    from doeff_hy_bytecode_guard import _code_store as code_store  # already loaded at startup (HY_SOURCE_SUFFIXES)
+
+    thread = get_ident()
+    _python_lookups.add(thread)
+    try:
+        source = loader.get_data(path)
+        store = code_store.store_dir()
+        if store is None:
+            return loader.source_to_code(source, path)
+        key = code_store.code_key(path, source, fullname, "", sys.implementation.cache_tag or "", sys.flags.optimize)
+        code = code_store.current_code(store, key, lambda _code: True)
+        if code is None:
+            code = loader.source_to_code(source, path)
+            code_store.add_code(store, key, code)
+            return code
+    finally:
+        _python_lookups.discard(thread)
+    import _imp  # rewrite the code's file name to the current source path, through the same entry as the standard _compile_bytecode
+
+    _imp._fix_co_filename(code, path)
+    return code
 
 
 def _replacing_stale_pyc(
