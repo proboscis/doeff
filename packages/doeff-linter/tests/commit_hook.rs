@@ -848,16 +848,27 @@ fn slow_head_linter(dir: &Path, secs: u64) -> std::path::PathBuf {
     path
 }
 
-/// A slow stand-in linter that uses CPU: only when run on the HEAD tree, it keeps spinning the CPU for secs seconds (wall) (busy-looping with only bash builtins:
-/// the same process's CPU seconds accumulate) and then runs the real one. The limit is measured in the child's CPU seconds, so the case that exceeds the limit is made with this stand-in
-/// rather than a sleeping one.
-fn burning_head_linter(dir: &Path, secs: u64) -> std::path::PathBuf {
+/// A slow stand-in linter that uses CPU: only when run on the HEAD tree, it spins the CPU until its own CPU seconds (bash's `times`) reach cpu_secs and then runs the
+/// real one. The limit is measured in the child's CPU seconds, so a stand-in that spins for wall seconds instead stays within the limit on a busy machine.
+fn burning_head_linter(dir: &Path, cpu_secs: u64) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join("burning-doeff-linter");
+    // `times` in a `$(...)` would answer for the subshell, so its answer goes through a file. Its first line starts with the user time, `<minutes>m<seconds>.<ms>s`.
     let script = format!(
-        "#!/bin/bash\ncase \"$(pwd -P)\" in\n  */commit-hook-tree/*) SECONDS=0; while [ $SECONDS -lt {} ]; do :; done ;;\nesac\nexec '{}' \"$@\"\n",
-        secs,
-        env!("CARGO_BIN_EXE_doeff-linter")
+        r#"#!/bin/bash
+case "$(pwd -P)" in
+  */commit-hook-tree/*)
+    used=0
+    while [ "$used" -lt {cpu_secs} ]; do
+      for ((i = 0; i < 20000; i++)); do :; done
+      times > "$0.times.$$"
+      IFS='ms. ' read -r minutes seconds _ < "$0.times.$$"
+      used=$((minutes * 60 + seconds))
+    done ;;
+esac
+exec '{linter}' "$@"
+"#,
+        linter = env!("CARGO_BIN_EXE_doeff-linter")
     );
     std::fs::write(&path, script).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -884,7 +895,7 @@ fn a_cut_comparison_blocks_and_names_the_command_to_rerun_without_a_limit() {
     let dir = baseline_repo();
     let root = dir.path();
     let side = tempfile::TempDir::new().unwrap();
-    let linter = burning_head_linter(side.path(), 6);
+    let linter = burning_head_linter(side.path(), 4);
     write(root, "app/queue/tool.py", "from . import main\n");
     git(root, &["add", "app/queue/tool.py"]);
     let got = doeff_linter::commit_hook::assess(&options_with(root, &linter, &root.join(".git").join("doeff-linter-cache"), 2));
