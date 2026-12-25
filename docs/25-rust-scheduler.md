@@ -202,7 +202,13 @@ implementations, with the same `StepBudgetExceeded` (a `BaseException`) and the 
   `arm_step_budget(N, recursion_depth=100_000)` therefore also limits how many program frames may nest on
   one fiber. The VM compares the count each time it nests a program, and past the limit the run ends with
   `RecursionDepthExceeded` (a `BaseException` that no program is given to catch), whose message has the
-  depth, the limit and the innermost call. `disarm_step_budget` removes both limits together.
+  depth, the limit and the innermost call.
+- A program that calls itself under a handler of its own starts new fibers at every level, so none of
+  them gets deep; tasks that are started and never end hold their fibers in the same way.
+  `arm_step_budget(N, live_fibers=200_000)` limits how many fibers a run may hold at a time, the ones in a
+  captured continuation included. The VM compares the count each time it enters the body of an installed
+  handler, and past the limit the run ends with `LiveFibersExceeded`, a `BaseException` like the one above.
+- `disarm_step_budget` removes all of these limits together.
 
 Behavior inherited from the Python implementation (unchanged): when the root body finishes, the
 continuations of tasks left behind (daemon listeners and the like) are not released after the run, and

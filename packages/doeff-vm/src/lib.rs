@@ -15,7 +15,7 @@ pub mod gc;
 pub mod untrack;
 pub mod python_generator_stream;
 pub mod pyvm;
-pub mod recursion_limit;
+pub mod run_limits;
 pub mod result;
 pub mod scheduler;
 pub mod state_handler;
@@ -145,7 +145,7 @@ fn doeff_vm(m: &Bound<'_, PyModule>) -> PyResult<()> {
     bind_internal(m, pyo3::wrap_pyfunction!(set_invariant_checks, m)?)?;
     bind_internal(
         m,
-        pyo3::wrap_pyfunction!(recursion_limit::set_recursion_depth_limit, m)?,
+        pyo3::wrap_pyfunction!(run_limits::set_run_limits, m)?,
     )?;
 
     /// Conformance oracle for the GC traverse invariant (see the `gc` module docs):

@@ -15,6 +15,7 @@ use crate::error::VMError;
 use crate::frame::{EvalReturnContinuation, Frame};
 use crate::ids::FiberId;
 use crate::ir_stream::StreamStep;
+use crate::run_limits::{exceeded, RunLimit};
 use crate::segment::Fiber;
 use crate::value::Value;
 use crate::vm::VM;
@@ -482,11 +483,8 @@ impl VM {
                             handler_label,
                         ));
                         let depth = seg.frames.len();
-                        if let Some(limit) = crate::recursion_limit::limit_passed_by(depth) {
-                            return error_result(
-                                VMError::RecursionDepthExceeded { depth, limit },
-                                None,
-                            );
+                        if let Some(error) = exceeded(RunLimit::FramesOnOneFiber, depth) {
+                            return error_result(error, None);
                         }
                         return continue_send(Value::Unit, error_context);
                     }
@@ -758,11 +756,7 @@ impl VM {
         );
         let boundary_fid = self.match_with(handler);
 
-        let body_fiber = Fiber::new(Some(boundary_fid));
-        let body_fid = self.alloc_segment(body_fiber);
-
-        self.current_segment = Some(body_fid);
-        continue_eval(body, error_context)
+        self.enter_body(Some(boundary_fid), body, error_context)
     }
 
     /// Evaluate Pass: inner handler doesn't handle, forward to outer handler.
@@ -952,13 +946,8 @@ impl VM {
         let handler_obj = crate::segment::Handler::prompt(marker, marker, handler_callable, None);
         let boundary_fid = self.match_with(handler_obj);
 
-        // 2. Create a SEPARATE body fiber whose parent is the boundary
-        let body_fiber = Fiber::new(Some(boundary_fid));
-        let body_fid = self.alloc_segment(body_fiber);
-
-        // 3. Switch to body fiber and evaluate body DoExpr
-        self.current_segment = Some(body_fid);
-        continue_eval(body, error_context)
+        // 2. Evaluate the body on a SEPARATE fiber whose parent is the boundary
+        self.enter_body(Some(boundary_fid), body, error_context)
     }
 
     /// Install a whole boundary stack around `body` in one step, so a task
@@ -1019,10 +1008,26 @@ impl VM {
             self.match_with(boundary);
         }
 
-        let body_fiber = Fiber::new(self.current_segment);
-        let body_fid = self.alloc_segment(body_fiber);
-        self.current_segment = Some(body_fid);
-        continue_eval(body, error_context)
+        self.enter_body(self.current_segment, body, error_context)
+    }
+
+    /// Evaluate `body` on a new fiber under `parent`.
+    ///
+    /// The one way into the body of an installed boundary, so a run that keeps installing them
+    /// ends here when it passes the limit on live fibers.
+    fn enter_body(
+        &mut self,
+        parent: Option<FiberId>,
+        body: DoCtrl,
+        error_context: Option<Vec<Value>>,
+    ) -> StepResult {
+        match self.segments.alloc_within_limit(Fiber::new(parent)) {
+            Ok(body_fid) => {
+                self.current_segment = Some(body_fid);
+                continue_eval(body, error_context)
+            }
+            Err(error) => error_result(error, None),
+        }
     }
 
     /// Process an EvalReturn frame with the delivered value.

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use crate::continuation::{DetachedFiber, DetachedFiberChain};
 use crate::error::VMError;
 use crate::ids::FiberId;
+use crate::run_limits::{exceeded, RunLimit};
 use crate::segment::Fiber;
 
 /// Channel through which a dropped `DetachedFiberChain` returns its arena
@@ -76,6 +77,18 @@ impl FiberArena {
             self.fibers.push(Some(fiber));
             self.on_free_list.push(false);
             id
+        }
+    }
+
+    /// `alloc` unless the arena would hold more fibers than the limit on live fibers.
+    ///
+    /// The slots of fibers that a live continuation took out count too: they stay reserved.
+    pub(crate) fn alloc_within_limit(&mut self, fiber: Fiber) -> Result<FiberId, VMError> {
+        self.reclaim_dropped_chain_slots();
+        let held = self.fibers.len() - self.free_list.len();
+        match exceeded(RunLimit::LiveFibers, held + 1) {
+            Some(error) => Err(error),
+            None => Ok(self.alloc(fiber)),
         }
     }
 
@@ -180,13 +193,6 @@ impl FiberArena {
             .iter()
             .enumerate()
             .filter_map(|(idx, slot)| slot.as_ref().map(|fiber| (FiberId::from_index(idx), fiber)))
-    }
-
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (FiberId, &mut Fiber)> {
-        self.fibers
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(idx, slot)| slot.as_mut().map(|fiber| (FiberId::from_index(idx), fiber)))
     }
 
     /// Rewire children that currently point at `old_parent` so they point to `new_parent`.

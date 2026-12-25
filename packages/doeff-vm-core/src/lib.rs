@@ -34,7 +34,7 @@ pub mod memory_stats;
 #[cfg(feature = "python_bridge")]
 pub mod py_key;
 #[cfg(feature = "python_bridge")]
-pub mod recursion_limit;
+pub mod run_limits;
 #[cfg(feature = "python_bridge")]
 pub mod scope_store;
 #[cfg(feature = "python_bridge")]
@@ -74,7 +74,7 @@ pub use ids::{FiberId, Marker, SegmentId, VarId};
 #[cfg(feature = "python_bridge")]
 pub use ir_stream::{IRStream, IRStreamRef, StreamSourceLocation, StreamStep};
 #[cfg(feature = "python_bridge")]
-pub use recursion_limit::set_recursion_depth_limit;
+pub use run_limits::{set_run_limits, RunLimit, RunLimits};
 #[cfg(feature = "python_bridge")]
 pub use segment::Fiber;
 #[cfg(feature = "python_bridge")]

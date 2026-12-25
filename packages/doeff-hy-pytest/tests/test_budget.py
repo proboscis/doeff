@@ -1185,6 +1185,10 @@ def arm_steps_only(limit_steps):
 _scheduler.arm_step_budget = arm_steps_only
 """
 
+NO_FIBER_LIMIT_PLUGIN = STEP_CAP_ONLY_PLUGIN.replace("return object()", "return types.SimpleNamespace(recursion_depth=1)").replace(
+    "from doeff_core_effects", "import types\n\nfrom doeff_core_effects", 1
+)
+
 NO_STEP_CAP_PLUGIN = """\
 from doeff_core_effects import _scheduler
 
@@ -1220,8 +1224,9 @@ def test_a_run_whose_tests_all_have_the_runaway_limits_says_nothing_of_them(pyte
     [
         (NO_STEP_CAP_PLUGIN, "doeff_core_effects._scheduler has no arm_step_budget (version older than the step-cap hook)"),
         (STEP_CAP_ONLY_PLUGIN, "only the step cap is armed (doeff older than the recursion limit)"),
+        (NO_FIBER_LIMIT_PLUGIN, "no limit on live fibers is armed (doeff older than that limit)"),
     ],
-    ids=["no-step-cap", "step-cap-only"],
+    ids=["no-step-cap", "step-cap-only", "no-fiber-limit"],
 )
 def test_an_older_doeff_without_a_limit_is_named_at_the_end_of_the_run(
     pytester: pytest.Pytester, plugin: str, reason: str

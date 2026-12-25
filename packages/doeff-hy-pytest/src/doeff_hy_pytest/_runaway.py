@@ -65,6 +65,8 @@ class ArmedCall:
         budget = self.guard.arm(self.steps)
         if not hasattr(budget, "recursion_depth"):
             return MissingLimit("only the step cap is armed (doeff older than the recursion limit)")
+        if not hasattr(budget, "live_fibers"):
+            return MissingLimit("no limit on live fibers is armed (doeff older than that limit)")
         return None
 
     def disarm(self) -> None:

@@ -11,7 +11,7 @@ use doeff_vm_core::value::Value;
 use doeff_vm_core::VM;
 
 use crate::python_generator_stream::{classify_python_object, value_to_python, PythonCallable};
-use crate::recursion_limit::recursion_depth_error;
+use crate::run_limits::run_limit_error;
 use crate::unhandled_hint::{skipped_by_annotation, unhandled_hint};
 
 create_exception!(
@@ -134,9 +134,13 @@ impl PyVM {
             doeff_vm_core::VMError::TypeError { message } => {
                 pyo3::exceptions::PyRuntimeError::new_err(format!("type error: {}", message))
             }
-            doeff_vm_core::VMError::RecursionDepthExceeded { depth, limit } => {
+            doeff_vm_core::VMError::RunLimitExceeded {
+                counted,
+                count,
+                limit,
+            } => {
                 let frames = context.unwrap_or_default();
-                let err = recursion_depth_error(py, depth, limit, &frames);
+                let err = run_limit_error(py, counted, count, limit, &frames);
                 attach_traceback(py, err.value(py), frames);
                 err
             }

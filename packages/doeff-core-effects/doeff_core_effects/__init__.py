@@ -408,6 +408,7 @@ if TYPE_CHECKING:
     from doeff_core_effects._python_bytecode import compiled_pyc as compiled_pyc
     from doeff_core_effects._random_effects import RandomBytes as RandomBytes
     from doeff_core_effects._rooted_file import rooted_file_handler as rooted_file_handler
+    from doeff_core_effects._scheduler import LiveFibersExceeded as LiveFibersExceeded
     from doeff_core_effects._scheduler import RecursionDepthExceeded as RecursionDepthExceeded
     from doeff_core_effects._scheduler import SchedulerImplementation as SchedulerImplementation
     from doeff_core_effects._scheduler import SchedulerIndexDriftError as SchedulerIndexDriftError
@@ -570,6 +571,7 @@ _LAZY_EXPORTS = {
     "SchedulerImplementation": "doeff_core_effects._scheduler",
     "SchedulerIndexDriftError": "doeff_core_effects._scheduler",
     "SchedulerIntrospection": "doeff_core_effects._scheduler",
+    "LiveFibersExceeded": "doeff_core_effects._scheduler",
     "RecursionDepthExceeded": "doeff_core_effects._scheduler",
     "StepBudgetExceeded": "doeff_core_effects._scheduler",
     "TaskCompleted": "doeff_core_effects._scheduler",

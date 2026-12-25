@@ -2,6 +2,7 @@
 
 use crate::effect::DispatchEffect;
 use crate::ids::{FiberId, Marker};
+use crate::run_limits::RunLimit;
 use crate::value::Value;
 
 #[derive(Debug, Clone)]
@@ -16,9 +17,13 @@ pub enum VMError {
     InternalError { message: String },
     TypeError { message: String },
     UncaughtException { exception: Value },
-    /// Programs nested `depth` deep on one fiber, past the `limit` in force
-    /// (`recursion_limit::set_recursion_depth_limit`).
-    RecursionDepthExceeded { depth: usize, limit: usize },
+    /// A run holds `count` of what `counted` counts, past the `limit` in force
+    /// (`run_limits::set_run_limits`).
+    RunLimitExceeded {
+        counted: RunLimit,
+        count: usize,
+        limit: usize,
+    },
 }
 
 impl std::fmt::Display for VMError {
@@ -46,8 +51,12 @@ impl std::fmt::Display for VMError {
             VMError::InternalError { message } => write!(f, "internal error: {}", message),
             VMError::TypeError { message } => write!(f, "type error: {}", message),
             VMError::UncaughtException { .. } => write!(f, "uncaught exception"),
-            VMError::RecursionDepthExceeded { depth, limit } => {
-                write!(f, "recursion depth exceeded: {depth} program frames, limit {limit}")
+            VMError::RunLimitExceeded {
+                counted,
+                count,
+                limit,
+            } => {
+                write!(f, "run limit exceeded: {counted:?} {count}, limit {limit}")
             }
         }
     }
