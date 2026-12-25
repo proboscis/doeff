@@ -27,6 +27,7 @@ pub mod macro_reach;
 mod module_index;
 pub mod module_probe;
 pub mod named_modules;
+pub mod named_population;
 pub mod names;
 pub mod param_calls;
 pub mod spell_index;
@@ -38,6 +39,9 @@ pub mod notice;
 pub mod notice_findings;
 pub mod rule;
 pub mod bare_calls;
+mod called_defks;
+mod defk_finder;
+mod hy_imported_names;
 pub mod path_dependencies;
 pub mod defn_to_defk;
 pub mod semantic;
@@ -785,7 +789,7 @@ fn run_pairing(
                     }
                     let program_params = crate::timing::timed("program-params", || program_params_for(root, enabled, &defks));
                     let program_fields = crate::timing::timed("program-fields", || program_fields_for(root, enabled));
-                    let dependency_defks = dependency_defks(root, settings, hy, named, batch_memo::Reads::Alone);
+                    let finder = defk_finder(root, settings, hy, named, batch_memo::Reads::Alone);
                     // The range walked (under the root plus the settings' include — also test dirs outside the root).
                     let files: Vec<SourceFile> = crate::timing::timed("walk-definition-files", || hy_files::walked(root, &settings.include)
                         .into_iter()
@@ -813,7 +817,7 @@ fn run_pairing(
                                     // A repo with no defk matches neither bare calls nor argument calls (the set is empty — a single-file run has a set of only the named modules,
                                     // so even if empty, other modules may have defks. Only a whole run is excluded here).
                                     if !defks.is_empty() {
-                                        found.extend(judge_bare_calls(root, file, &source, definitions, enabled, &defks, &dependency_defks, &program_params, &program_fields));
+                                        found.extend(judge_bare_calls(root, file, &source, definitions, enabled, &finder, &program_params, &program_fields));
                                     }
                                     if enabled.contains(&ProjectRule::EffectsDisagreeWithInference) && !only_bare_calls {
                                         found.extend(judge_effect_mismatches(file, &source, definitions, effect_world.as_ref()));
@@ -1002,7 +1006,6 @@ fn run_pairing(
                         found.extend(crate::timing::timed("single.smells", || judge_smells(&file, source, settings, definitions, enabled, &failure)));
                         found.extend(crate::timing::timed("single.stale-branches", || judge_stale_branches(&file, source, definitions, enabled, &failure)));
                     }
-                    let mut defks = crate::timing::timed("defk-names", || bare_calls::defk_names_over(root, enabled, facts_cache::Reach::Named, &named_files, reads));
                     if enabled.contains(&ProjectRule::DefkCalledBare) {
                         let missing = || batch_memo::MemoKey::MissingDependencies { root: root.to_path_buf(), named: named.clone() };
                         report.notes.extend(reads.once(missing, || path_dependencies::missing_notes(root, named)));
@@ -1011,8 +1014,8 @@ fn run_pairing(
                         let files: Vec<(String, PathBuf)> = named_files.iter().chain(&named_py_files).cloned().collect();
                         program_fields_over(root, enabled, facts_cache::Reach::Named, &files, reads)
                     });
-                    let dependency_defks = crate::timing::timed("dependency-defks-new", || dependency_defks(root, settings, &indexes, named, reads));
-                    found.extend(crate::timing::timed("single.bare-calls", || judge_bare_calls(root, &file, source, definitions, enabled, &defks, &dependency_defks, &program_params, &program_fields)));
+                    let finder = crate::timing::timed("defk-finder-new", || defk_finder(root, settings, &indexes, named, reads));
+                    found.extend(crate::timing::timed("single.bare-calls", || judge_bare_calls(root, &file, source, definitions, enabled, &finder, &program_params, &program_fields)));
                     if enabled.contains(&ProjectRule::EffectsDisagreeWithInference) && !only_bare_calls {
                         found.extend(crate::timing::timed("single.effect-mismatches", || judge_effect_mismatches(&file, source, definitions, effect_world.as_ref())));
                     }
@@ -5974,8 +5977,7 @@ fn judge_bare_calls(
     source: &str,
     definitions: &settings::DefinitionSettings,
     enabled: &BTreeSet<ProjectRule>,
-    defks: &bare_calls::DefkNames,
-    dependency_defks: &bare_calls::DependencyDefks<'_>,
+    finder: &defk_finder::DefkFinder<'_>,
     program_params: &dyn param_calls::ProgramParamsLookup,
     program_fields: &bare_calls::ProgramFields,
 ) -> Vec<Draft> {
@@ -5987,11 +5989,9 @@ fn judge_bare_calls(
     let module = affected_tests::module_name(root, &file.rel);
     let facts = crate::timing::timed("bare.read-facts", || read_facts(Language::Hy, source, &module, &definitions.tags));
     let scope = smells::Scope { module: &module, bindings: &facts.bindings };
-    // The repo's defks plus those of path dependencies and `.venv` that this file's calls name (doeff_hy's `dump-json` …).
-    let defks = crate::timing::timed("bare.dependency-over", || dependency_defks.over(source, scope, &file.rel, defks));
-    let defks: &bare_calls::DefkNames = &defks;
+    let called = crate::timing::timed("bare.called-defks", || finder.called_by(source, scope, &file.rel));
     // Bare calls placed in a record field whose declared type names Program or EffectBase are not counted.
-    let mut drafts: Vec<Draft> = crate::timing::timed("bare.calls-with", || bare_calls::bare_calls_with(source, scope, defks, program_fields))
+    let mut drafts: Vec<Draft> = crate::timing::timed("bare.calls-with", || bare_calls::bare_calls_of(source, scope, &called, program_fields))
         .into_iter()
         .map(|call| Draft {
             rule: ProjectRule::DefkCalledBare,
@@ -6006,7 +6006,7 @@ fn judge_bare_calls(
         })
         .collect();
     // Forms that call bare a function received as an argument — only when the caller passes a defk or fnk as that argument.
-    drafts.extend(crate::timing::timed("bare.param-calls", || param_calls::param_calls_in(source, scope, defks, program_params)).into_iter().map(|call| Draft {
+    drafts.extend(crate::timing::timed("bare.param-calls", || param_calls::param_calls_in(source, scope, &called.names(scope), program_params)).into_iter().map(|call| Draft {
         rule: ProjectRule::DefkCalledBare,
         layer: None,
         rel: file.rel.clone(),
@@ -6023,15 +6023,14 @@ fn judge_bare_calls(
     drafts
 }
 
-/// The resolver of outside defks for DOEFF126 — the same `origins::Origins` (and `architecture.import_roots`, the commit hook's `--import-root`) the effect rules use, with the path dependencies in `named` taken from their named dirs.
-fn dependency_defks<'a>(root: &Path, settings: &ProjectSettings, hy: &'a HashMap<String, HyFileIndex>, named: &PathDependencyDirs, reads: batch_memo::Reads<'a>) -> bare_calls::DependencyDefks<'a> {
+/// The finder of the defks that call heads reach for DOEFF126 — the same `origins::Origins` (and `architecture.import_roots`, the commit hook's `--import-root`) the effect rules use, with the path dependencies in `named` taken from their named dirs.
+fn defk_finder<'a>(root: &'a Path, settings: &ProjectSettings, hy: &'a HashMap<String, HyFileIndex>, named: &PathDependencyDirs, reads: batch_memo::Reads<'a>) -> defk_finder::DefkFinder<'a> {
     let roots = settings.architecture.as_ref().map(|architecture| architecture.import_roots.clone()).unwrap_or_default();
     let starting = reads.once(
         || batch_memo::MemoKey::StartingDirs { root: root.to_path_buf(), named: named.clone(), added: roots.clone() },
         || crate::origins::StartingDirs::of(root, named, &roots),
     );
-    let outside = starting.outside.clone();
-    bare_calls::DependencyDefks::new(crate::origins::Origins::starting_from(starting, hy, reads), outside, reads)
+    defk_finder::DefkFinder::new(root, crate::origins::Origins::starting_from(starting, hy, reads), reads)
 }
 
 /// Material for the second form of DOEFF126 — among all calls in the repo, those that pass a defk or fnk as an argument (only when the rule is enabled).

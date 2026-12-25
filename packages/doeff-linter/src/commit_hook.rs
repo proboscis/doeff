@@ -811,7 +811,7 @@ pub struct HeadTree {
     pub update: TreeUpdate,
     /// Where the whole-repo answers of this repo are kept (`<name representing the repo>/answers` -- None for a temporary tree, whose path is not stable).
     pub answers: Option<PathBuf>,
-    lock: std::cell::RefCell<Option<std::fs::File>>,
+    lock: std::cell::RefCell<Option<HeldLock>>,
 }
 
 impl HeadTree {
@@ -945,8 +945,21 @@ pub fn retire_vanished_repos(home: &Path, keep: &str) -> usize {
         .count()
 }
 
+/// An exclusive lock held on an open lock file, released when this value is dropped. The release is an explicit unlock, not only the close: a child process another
+/// thread is starting holds a copy of the descriptor from its fork to its exec, and closing this one alone would leave the lock taken until that copy is gone.
+#[derive(Debug)]
+struct HeldLock(std::fs::File);
+
+impl Drop for HeldLock {
+    /// Unlocks the file, so the lock is free even while another process still holds a copy of the descriptor.
+    fn drop(&mut self) {
+        // If the unlock fails, the close that follows still releases the lock (once no copy of the descriptor is left).
+        let _ = self.0.unlock();
+    }
+}
+
 /// Opens the lock file and takes the exclusive lock, waiting up to wait. None if it cannot be taken.
-fn acquire_lock(path: &Path, wait: Duration) -> Result<Option<std::fs::File>, String> {
+fn acquire_lock(path: &Path, wait: Duration) -> Result<Option<HeldLock>, String> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -956,7 +969,7 @@ fn acquire_lock(path: &Path, wait: Duration) -> Result<Option<std::fs::File>, St
     let deadline = Instant::now() + wait;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(Some(file)),
+            Ok(()) => return Ok(Some(HeldLock(file))),
             Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
             Err(std::fs::TryLockError::Error(error)) => return Err(format!("cannot take the lock on {}: {}", path.display(), error)),
@@ -1123,7 +1136,7 @@ fn slot_state(dir: &Path, listing: &HeadListing) -> SlotState {
 }
 
 /// Takes the lock of the first free slot in slot_order, polling until wait while every slot is in use (one line on stderr when the waiting starts). None if none came free.
-fn take_slot(slots: &[PathBuf], listing: &HeadListing, wait: Duration) -> Result<Option<(usize, std::fs::File)>, String> {
+fn take_slot(slots: &[PathBuf], listing: &HeadListing, wait: Duration) -> Result<Option<(usize, HeldLock)>, String> {
     let states: Vec<SlotState> = slots.iter().map(|dir| slot_state(dir, listing)).collect();
     let order = slot_order(&states);
     let deadline = Instant::now() + wait;
@@ -2127,12 +2140,12 @@ mod tests {
         let _ = busy.kill();
         let _ = busy.wait();
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(wall >= limit * WALL_BACKSTOP_FACTOR * 2, "the child ran only {:?}, not past twice the backstop", wall);
         match measured {
             Measured::Report(report) => assert_eq!(report["done"], true),
             Measured::TimedOut(cut) => panic!("a child waiting for a CPU was cut off by {:?} after {:?}", cut.measure, wall),
             Measured::Failed(reason) => panic!("the child failed: {}", reason),
         }
+        assert!(wall >= limit * WALL_BACKSTOP_FACTOR * 2, "the child ran only {:?}, not past twice the backstop", wall);
     }
 
     /// A stopped child (sleeping, no thread in R) is still cut off by the backstop -- with a 250 ms CPU limit, at about 1 s of stalled wall time.
@@ -2180,6 +2193,19 @@ mod tests {
             Measured::Report(report) => assert_eq!(report["threads"], "4"),
             _ => panic!("the child script did not report"),
         }
+    }
+
+    /// Failure case: a copy of the lock's descriptor that outlives the holder (what a child started by another thread has between its fork and its exec) kept a released
+    /// lock taken, so the next run saw the slot as in use and wrote a whole tree beside it.
+    #[test]
+    fn a_released_lock_is_free_while_a_copy_of_its_descriptor_is_still_open() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(TREE_LOCK);
+        let held = acquire_lock(&path, Duration::ZERO).unwrap().unwrap();
+        let _inherited = held.0.try_clone().unwrap();
+        assert!(acquire_lock(&path, Duration::ZERO).unwrap().is_none(), "the lock was not held");
+        drop(held);
+        assert!(acquire_lock(&path, Duration::ZERO).unwrap().is_some(), "the released lock was still taken");
     }
 
     /// Reads the sum of utime, stime, cutime, and cstime of /proc/<pid>/stat (the 14th to 17th; 1/100 second). Not confused by ')' and spaces in the name field.
