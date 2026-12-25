@@ -6,6 +6,12 @@ use doeff_complexity::counts::CountsFile;
 use doeff_complexity::measure::{is_prod_hy, measure_source};
 use tempfile::TempDir;
 
+#[cfg(unix)]
+#[path = "../../doeff-design-gate/tests/support/counting_git.rs"]
+mod counting_git;
+#[cfg(unix)]
+use counting_git::counting_git;
+
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_doeff-complexity")
 }
@@ -461,25 +467,6 @@ fn symlinks_are_not_double_counted_in_count_or_rev() {
     assert_eq!(parsed.summary.modules.sum, 10);
     assert!(parsed.modules.contains_key("pkg/real.hy"));
     assert!(!parsed.modules.contains_key("pkg/alias.hy"));
-}
-
-/// A `git` first on PATH that logs each process it starts (its first argument) to `<dir>/started` and what `cat-file --batch` is
-/// asked to `<dir>/asked`.
-#[cfg(unix)]
-fn counting_git(dir: &Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let real = Command::new("sh").args(["-c", "command -v git"]).output().unwrap();
-    let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
-    let bin = dir.join("bin");
-    fs::create_dir_all(&bin).unwrap();
-    let script = format!(
-        "#!/bin/sh\necho \"$1\" >> '{log}/started'\nif [ \"$1\" = cat-file ]; then tee -a '{log}/asked' | '{real}' \"$@\"; else exec '{real}' \"$@\"; fi\n",
-        log = dir.display(),
-        real = real
-    );
-    fs::write(bin.join("git"), script).unwrap();
-    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
-    bin
 }
 
 /// Runs the gate with the counting git first on PATH: (exit code, stdout, stderr, processes started, objects asked).
