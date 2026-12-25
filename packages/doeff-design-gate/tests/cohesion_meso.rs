@@ -4,7 +4,8 @@
 //!     `meso-use-super-glob` and `meso-depth-degraded` on `scan.rs`, read from the work tree and from a commit (`--head`);
 //!   * a change to a crate that already has that debt and does not deepen it gives no `meso-*` finding, and a test file's `use super::*;` is not one;
 //!   * a table of `pub const`s of one type gaining a row is not `meso-depth-degraded`, while a module of thin `pub fn`s gaining one still is;
-//!   * a shallow module that only loses lines is not `meso-depth-degraded`, while one whose lines went to another file (of its crate or of another) is.
+//!   * a shallow module that lost lines is not `meso-depth-degraded`, whatever another file gained, while one whose lines went to another file (of its crate
+//!     or of another, under other names too) is.
 
 use std::path::Path;
 use std::process::Command;
@@ -270,42 +271,89 @@ fn a_shallow_module_that_only_deletes_lines_without_growing_another_file_is_not_
     assert_eq!(findings, vec![]);
 }
 
+/// A shallow module of ten `pub fn`s, each with the lines `body` before returning `x`.
+fn service_of(body: &str) -> String {
+    rows("The operations of the service.", 10, |i| format!("pub fn op_{i}(x: i32) -> i32 {{\n{body}    x\n}}\n"))
+}
+
+/// The depth findings of a change of `pkg/src/service.rs` from `was` to `now` that also gives the file `to` the text `gained`, from `held` (None = a new file).
+fn depth_findings_beside((was, now): (&str, &str), to: &str, (held, gained): (Option<&str>, &str)) -> Vec<(String, String, String)> {
+    let mut base = vec![("pkg/src/lib.rs", "//! The crate.\npub mod service;\n"), ("pkg/src/service.rs", was)];
+    base.extend(held.map(|text| (to, text)));
+    depth_findings_of_change(&base, &[("pkg/src/service.rs", now), (to, gained)], &["pkg/src/service.rs", to])
+}
+
+/// The one finding of a `pkg/src/service.rs` made shallower.
+fn service_is_shallower() -> Vec<(String, String, String)> {
+    vec![("pkg/src/service.rs".to_string(), "meso-depth-degraded".to_string(), "module:pkg/src/service.rs".to_string())]
+}
+
+const HELPER: &str = "//! Helper.\npub fn run() -> i32 {\n    1\n}\n";
+/// The lines the moves below take out of the service.
+const STEPS: &str = "    let x = x.checked_mul(3).unwrap_or(i32::MAX);\n    let x = x.rotate_left(2);\n";
+const HELPER_WITH_STEPS: &str = "//! Helper.\npub fn run(x: i32) -> i32 {\n    let x = x.checked_mul(3).unwrap_or(i32::MAX);\n    let x = x.rotate_left(2);\n    x\n}\n";
+
 #[test]
 fn moving_lines_to_another_file_in_the_same_crate_keeps_meso_depth_degraded() {
-    let lib = "//! The crate.\npub mod helper;\npub mod service;\n";
-    let helper_was = "//! Helper.\npub fn run() -> i32 {\n    1\n}\n";
-    let helper_now = "//! Helper.\npub fn run() -> i32 {\n    let a = 1;\n    a + 1\n}\n";
-    let findings = depth_findings_of_change(
-        &[("pkg/src/lib.rs", lib), ("pkg/src/service.rs", &shallow_service(10, 4)), ("pkg/src/helper.rs", helper_was)],
-        &[("pkg/src/service.rs", &shallow_service(10, 2)), ("pkg/src/helper.rs", helper_now)],
-        &["pkg/src/service.rs", "pkg/src/helper.rs"],
-    );
-    assert_eq!(findings, vec![("pkg/src/service.rs".to_string(), "meso-depth-degraded".to_string(), "module:pkg/src/service.rs".to_string())]);
+    let found = depth_findings_beside((&service_of(STEPS), &service_of("")), "pkg/src/helper.rs", (Some(HELPER), HELPER_WITH_STEPS));
+    assert_eq!(found, service_is_shallower());
 }
 
 #[test]
 fn moving_lines_to_a_new_file_in_the_same_crate_keeps_meso_depth_degraded() {
-    let lib = "//! The crate.\npub mod moved;\npub mod service;\n";
-    let moved_now = "//! Moved.\npub fn run() -> i32 {\n    1\n}\n";
-    let findings = depth_findings_of_change(
-        &[("pkg/src/lib.rs", lib), ("pkg/src/service.rs", &shallow_service(10, 4))],
-        &[("pkg/src/service.rs", &shallow_service(10, 2)), ("pkg/src/moved.rs", moved_now)],
-        &["pkg/src/service.rs", "pkg/src/moved.rs"],
-    );
-    assert_eq!(findings, vec![("pkg/src/service.rs".to_string(), "meso-depth-degraded".to_string(), "module:pkg/src/service.rs".to_string())]);
+    let found = depth_findings_beside((&service_of(STEPS), &service_of("")), "pkg/src/moved.rs", (None, HELPER_WITH_STEPS));
+    assert_eq!(found, service_is_shallower());
 }
 
 #[test]
 fn moving_lines_to_a_file_in_another_crate_keeps_meso_depth_degraded() {
-    let pkg_lib = "//! The crate.\npub mod service;\n";
-    let other_was = "//! Other crate.\npub fn work() -> i32 {\n    1\n}\n";
-    let other_now = "//! Other crate.\npub fn work() -> i32 {\n    let a = 1;\n    a + 1\n}\n";
-    let findings = depth_findings_of_change(
-        &[("pkg/src/lib.rs", pkg_lib), ("pkg/src/service.rs", &shallow_service(10, 4)), ("other/src/lib.rs", other_was)],
-        &[("pkg/src/service.rs", &shallow_service(10, 2)), ("other/src/lib.rs", other_now)],
-        &["pkg/src/service.rs", "other/src/lib.rs"],
-    );
-    assert_eq!(findings, vec![("pkg/src/service.rs".to_string(), "meso-depth-degraded".to_string(), "module:pkg/src/service.rs".to_string())]);
+    let found = depth_findings_beside((&service_of(STEPS), &service_of("")), "other/src/lib.rs", (Some(HELPER), HELPER_WITH_STEPS));
+    assert_eq!(found, service_is_shallower());
+}
+
+#[test]
+fn moving_lines_under_other_names_and_indentation_keeps_meso_depth_degraded() {
+    let renamed = "//! Helper.\npub fn run(count: i32) -> i32 {\n    if count > 0 {\n        let total = count.checked_mul(3).unwrap_or(i32::MAX);\n        return total;\n    }\n    0\n}\n";
+    let found = depth_findings_beside((&service_of(STEPS), &service_of("")), "pkg/src/helper.rs", (Some(HELPER), renamed));
+    assert_eq!(found, service_is_shallower());
+}
+
+#[test]
+fn unrelated_lines_added_to_another_file_do_not_make_a_module_that_lost_lines_shallower() {
+    let (was, now) = (shallow_service(10, 4), shallow_service(10, 2));
+    let adding = "//! Helper.\npub fn run() -> i32 {\n    let a = 1;\n    a + 1\n}\n";
+    for (to, held, gained) in [("pkg/src/helper.rs", Some(HELPER), adding), ("pkg/src/moved.rs", None, HELPER), ("other/src/lib.rs", Some(HELPER), adding)] {
+        assert_eq!(depth_findings_beside((&was, &now), to, (held, gained)), vec![], "{to}");
+    }
+}
+
+/// The budget type the rewrites below take, in a file the same change grows.
+const BUDGET: &str = "//! Budget.\npub struct Spending {\n    left: usize,\n}\n\nimpl Spending {\n    pub fn take(&mut self, rows: usize) -> bool {\n        self.left = self.left.saturating_sub(rows);\n        self.left > 0\n    }\n}\n";
+
+/// A shallow module of nine `pub fn`s and the item `last`.
+fn store_with(last: &str) -> String {
+    rows("The rows of the store.", 9, |i| format!("pub fn count_{i}(txn: &Txn) -> usize {{\n    txn.rows(TABLE_{i}).count()\n}}\n")) + last
+}
+
+#[test]
+fn a_function_rewritten_in_place_with_fewer_parameters_is_not_a_shallower_boundary() {
+    let page = "pub fn below_page(txn: &Txn, after: Option<&Key>, limit: usize) -> Page {\n    let from = txn.seek(BELOW, after);\n    let rows = from.take(limit).collect::<Vec<_>>();\n    let next = rows.last().cloned();\n    Page { rows, next }\n}\n";
+    let whole = "pub fn below(txn: &Txn, spending: &mut Spending) -> Vec<Row> {\n    let from = txn.seek(BELOW, None);\n    from.take_while(|_| spending.take(1)).collect()\n}\n";
+    assert_eq!(depth_findings_beside((&store_with(page), &store_with(whole)), "pkg/src/budget.rs", (None, BUDGET)), vec![]);
+}
+
+#[test]
+fn a_parameter_replaced_in_place_is_not_a_shallower_boundary() {
+    let was = "pub fn late(\n    txn: &Txn,\n    rows: usize,\n    spending: Spending,\n) -> Vec<Row> {\n    txn.late_rows(rows, spending)\n}\n";
+    let now = "pub fn late(\n    txn: &Txn,\n    spending: &mut Spending,\n) -> Vec<Row> {\n    txn.late_rows(spending)\n}\n";
+    assert_eq!(depth_findings_beside((&store_with(was), &store_with(now)), "pkg/src/budget.rs", (None, BUDGET)), vec![]);
+}
+
+#[test]
+fn a_field_dropped_in_place_is_not_a_shallower_boundary() {
+    let was = "pub struct LateRequest {\n    pub after: Vec<u8>,\n    pub limit: u64,\n}\n";
+    let now = "pub struct LateRequest {\n    pub after: Vec<u8>,\n}\n";
+    assert_eq!(depth_findings_beside((&store_with(was), &store_with(now)), "wire/src/last_used.rs", (None, BUDGET)), vec![]);
 }
 
 #[test]
