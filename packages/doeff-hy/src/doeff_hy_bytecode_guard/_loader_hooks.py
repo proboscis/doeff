@@ -27,9 +27,6 @@ from doeff_hy_bytecode_guard import _import_gc as import_gc
 
 # The one-walk rebuild of the tree after macro expansion, put in place once Hy is loaded (a light module that reads only sys -- fine to load at startup).
 from doeff_hy_bytecode_guard import _tree_rebuild as tree_rebuild
-
-# Code of Python sources when no bytecode is written (a light module -- fine to load at startup, and it must be loaded before the wrap that asks it about every Python source).
-from doeff_hy_bytecode_guard import _python_code as python_code
 from doeff_hy_bytecode_guard import _rust_read as rust_read
 from doeff_hy_bytecode_guard._rust_read import reader_counts as reader_counts
 
@@ -381,11 +378,9 @@ def _scoped_exec_module(previous: ExecModule):
         # type-checking expansion caused this load (_expansion.import_expansion).
         expansion = import_expansion()
         try:
-            _scoped(self, module)
+            return _scoped(self, module)
         finally:
             end_import_expansion(expansion)
-        if module.__name__ == python_code.REWRITER_MODULE:
-            python_code.keep_rewritten_code(module)
 
     def _scoped(self: importlib.machinery.SourceFileLoader, module: ModuleType) -> None:
         """Run the body inside the outermost load's memory (a nested load uses the outer one)."""
@@ -439,8 +434,6 @@ def _checking_get_code(previous: GetCode):
     def get_code(self: importlib.machinery.SourceFileLoader, fullname: str) -> CodeType | None:
         path = self.get_filename(fullname)
         if not is_hy_source(path):
-            if python_code.is_looked_up(self, path):
-                return python_code.python_code(self, fullname, path)
             return previous(self, fullname)
         _remember_dataclass_code()  # after a Hy import, dataclasses is already loaded
         tree_rebuild.install_if_hy_loaded()  # likewise Hy's models -- in place before this module's first expansion

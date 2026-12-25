@@ -115,6 +115,8 @@ TREE_ENTRIES_PER_KEY = 4
 
 #: Suffix for the entry kind.
 CODE_SUFFIX = ".code"
+#: Name of the entry of code without a macro record (a Python source): what :func:`code_fingerprint` answers for it, the first 32 characters of the sha256 of nothing.
+UNRECORDED_NAME = "e3b0c44298fc1c149afbf4c8996fb924"
 #: The tree expanded by import-time compilation and the record of the macros that expansion depended on (doeff_hy_bytecode_guard._expansion_trees — it owns the content shape).
 TREE_SUFFIX = ".tree"
 IMPORTS_SUFFIX = ".imports"
@@ -261,6 +263,12 @@ def tree_entries(store: str, key: str, mark: str) -> tuple[str, ...]:
     directory of its code, so whatever keeps that directory keeps them too), and the format mark and the content shape are owned by doeff_hy_bytecode_guard._expansion_trees;
     readers check the macro record in this order and use it."""
     return tuple(path for _, path in _stamped_entries(store, key, mark + TREE_SUFFIX))
+
+
+def python_code(store: str, key: str) -> CodeType | None:
+    """The code of a Python source under key (None if absent). Such code has no macro record, so a key has one entry, of the name :func:`code_fingerprint` gives to code without a
+    record, and it is opened without listing the key's directory. The used mark and a broken entry are handled as in :func:`stored_code`."""
+    return stored_code(os.path.join(_code_dir(store, key), UNRECORDED_NAME + CODE_SUFFIX))
 
 
 def current_code(store: str, key: str, is_current: Callable[[CodeType], bool]) -> CodeType | None:
