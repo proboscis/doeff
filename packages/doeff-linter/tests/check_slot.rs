@@ -1,10 +1,15 @@
 //! Test of the machine's check-slot gate — doeff-linter in heavy mode passes itself to the command wrapper `run` of the canonical source under HOME
 //! (`dotfiles/agent/tests/machine_check_slots.py`), and runs after taking a slot.
 //!
-//! The tests that copy the real canonical source point HOME at a temporary dir, place a copy of the canonical module and a declaration of K = 1 and store = a temporary dir next to it, and fire
-//! (they do not touch the running machine's slots /tmp/agora-check-slots — same form as dotfiles' agent/tests/test_machine_check_slots.py).
-//! The canonical source is copied from the dotfiles under the HOME of the machine that fires — on a machine without it, the test goes red stating what cannot be verified (an unrun test is not passed).
-//! The shape of the gate path (which modes go through the canonical source, the same arguments, the re-entry marker) is checked with a fake canonical source that records arguments and env and execs the command.
+//! Every test makes its own HOME with a stand-in at the canonical source's place, so the answer is the same on every machine and no slot of the running machine is touched.
+//! Two stand-ins: FAKE_CANON records its arguments and execs the command (which modes go through, with which arguments, how often); ONE_SLOT_CANON holds one slot
+//! while the command runs (what the linter does when the slot is full). What ONE_SLOT_CANON keeps of the canonical source:
+//!   * the arguments are `run --label <name> -- <command>`;
+//!   * while the slot is full it names the holder (pid and name) and the waiter on stderr;
+//!   * when the slot is free it runs the command as a child and returns its exit code;
+//!   * at the wait limit it returns 75 and does not run the command;
+//!   * an inherited holder marker in the environment does not let a command through.
+//! That the canonical source itself does this is tested next to it, in its own repo.
 
 use std::fs;
 use std::io::Write;
@@ -15,18 +20,6 @@ use std::time::{Duration, Instant};
 const LINTER: &str = env!("CARGO_BIN_EXE_doeff-linter");
 /// Upper bound for waiting on a child process.
 const DONE: Duration = Duration::from_secs(60);
-
-/// The canonical source of the firing machine (under HOME). If missing, red, stating what cannot be verified.
-fn real_canon() -> PathBuf {
-    let home = std::env::var_os("HOME").expect("HOME is not set");
-    let canon = Path::new(&home).join("dotfiles/agent/tests/machine_check_slots.py");
-    assert!(
-        canon.is_file(),
-        "canonical source {} is missing — this test runs on a machine that placed the machine check-slot canonical source (dotfiles) under HOME (cannot verify the linter that waits for a slot)",
-        canon.display()
-    );
-    canon
-}
 
 /// The python of the firing machine (same `uv python find` as when the linter runs the canonical source).
 fn python() -> PathBuf {
@@ -82,19 +75,58 @@ fn finish(mut child: Child, what: &str) -> std::process::ExitStatus {
     }
 }
 
-/// A HOME with a copy of the canonical source and a declaration of K = 1, 1 process per slot, store = a temporary dir, wait limit = wait_s, plus that canonical source and
-/// the file for slot 0. The declaration's keys write everything the canonical source needs (without processesPerSlot the canonical source cannot read the declaration and runs without taking a slot).
-fn canon_home(root: &Path, wait_s: u64) -> (PathBuf, PathBuf, PathBuf) {
+/// A stand-in for the canonical source with one slot, the file `the-slot` next to it, and the wait limit in seconds in the file `wait-limit`.
+const ONE_SLOT_CANON: &str = r#"import fcntl, os, subprocess, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+if args[:2] != ["run", "--label"] or args[3:4] != ["--"] or len(args) < 5:
+    sys.exit(f"one-slot: unknown arguments {args}")
+label, command = args[2], args[4:]
+def say(text):
+    print("one-slot:", text, file=sys.stderr, flush=True)
+with open(os.path.join(here, "wait-limit")) as declared:
+    limit = float(declared.read())
+slot = os.open(os.path.join(here, "the-slot"), os.O_RDWR | os.O_CREAT, 0o666)
+started, named = time.monotonic(), False
+while True:
+    try:
+        fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        pass
+    if not named:
+        say(f"full, held by {os.pread(slot, 4096, 0).decode()}, waiting: {label}")
+        named = True
+    if time.monotonic() - started >= limit:
+        say(f"the wait limit passed, not run: {label}")
+        sys.exit(75)
+    time.sleep(0.05)
+os.pwrite(slot, f"pid {os.getpid()} {label}".encode(), 0)
+say(f"taken: {label}")
+code = subprocess.call(command)
+os.ftruncate(slot, 0)
+sys.exit(code)
+"#;
+
+/// The name under which the canonical source tells the children of a slot holder that they are inside.
+const HOLDER_ENV: &str = "AI_CHECK_SLOT_HOLDER";
+
+/// A HOME whose canonical source is `program`: (HOME, the canonical source).
+fn home_with(root: &Path, program: &str) -> (PathBuf, PathBuf) {
     let home = root.join("home");
     let tests_dir = home.join("dotfiles/agent/tests");
     fs::create_dir_all(&tests_dir).unwrap();
     let canon = tests_dir.join("machine_check_slots.py");
-    fs::copy(real_canon(), &canon).unwrap();
-    let slots = root.join("slots");
-    let declaration =
-        serde_json::json!({"slots": 1, "processesPerSlot": 1, "dir": slots.to_string_lossy(), "waitLimitSeconds": wait_s});
-    fs::write(tests_dir.join("machine_check_slots.json"), declaration.to_string()).unwrap();
-    (home, canon, slots.join("slot-0.lock"))
+    fs::write(&canon, program).unwrap();
+    (home, canon)
+}
+
+/// A HOME with ONE_SLOT_CANON and the wait limit `wait_s`: (HOME, the canonical source, the file of the slot).
+fn one_slot_home(root: &Path, wait_s: u64) -> (PathBuf, PathBuf, PathBuf) {
+    let (home, canon) = home_with(root, ONE_SLOT_CANON);
+    fs::write(canon.with_file_name("wait-limit"), wait_s.to_string()).unwrap();
+    let slot = canon.with_file_name("the-slot");
+    (home, canon, slot)
 }
 
 /// Holder = a command that takes 1 slot via the canonical source's wrapper and holds it until stdin is closed (returns after seeing the slot taken).
@@ -114,17 +146,10 @@ fn holding(home: &Path, canon: &Path, slot: &Path) -> Child {
     holder
 }
 
-/// The internal marker (env name) the canonical source passes down to children of the process holding a slot — read from `HOLDER_ENV = "…"` in the canonical source's source (the name is not copied into this test).
-fn canon_holder_env() -> String {
-    let text = read(&real_canon());
-    let line = text.lines().find(|line| line.starts_with("HOLDER_ENV = ")).expect("no HOLDER_ENV line in the canonical source");
-    line.split('"').nth(1).expect("value of HOLDER_ENV").to_string()
-}
-
 #[test]
 fn a_linter_beyond_the_slots_waits_names_the_holder_and_runs_when_one_frees() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let (home, canon, slot) = canon_home(tmp.path(), 60);
+    let (home, canon, slot) = one_slot_home(tmp.path(), 60);
     let repo = small_repo(tmp.path());
     let mut holder = holding(&home, &canon, &slot);
 
@@ -136,10 +161,10 @@ fn a_linter_beyond_the_slots_waits_names_the_holder_and_runs_when_one_frees() {
         .stderr(fs::File::create(&err_path).unwrap())
         .spawn()
         .unwrap();
-    wait_until("the linter does not announce that it waits", || read(&err_path).contains("埋まっているので待つ"));
+    wait_until("the linter does not announce that it waits", || read(&err_path).contains("full, held by"));
     let waiting = read(&err_path);
     assert!(
-        waiting.contains(&format!("保持 pid {} long-check", holder.id())) && waiting.contains("待つのは doeff-linter lint repo"),
+        waiting.contains(&format!("held by pid {} long-check", holder.id())) && waiting.contains("waiting: doeff-linter lint repo"),
         "{waiting}"
     );
     assert!(linter.try_wait().unwrap().is_none(), "the linter finished although the slot was full");
@@ -153,7 +178,7 @@ fn a_linter_beyond_the_slots_waits_names_the_holder_and_runs_when_one_frees() {
     let err = read(&err_path);
     assert_eq!(output.status.code(), Some(1), "should be 1 from a hit (DOEFF016): {stdout}\n{err}");
     assert!(stdout.contains("DOEFF016"), "{stdout}");
-    assert!(err.contains("を取った") && err.contains("— doeff-linter lint repo"), "{err}");
+    assert!(err.contains("taken: doeff-linter lint repo"), "{err}");
     assert_eq!(read(&slot), "", "the slot announcement remained after the linter finished");
 }
 
@@ -163,12 +188,12 @@ fn a_stale_holder_marker_does_not_let_the_linter_skip_a_full_slot_and_the_expiry
     // if the pid the marker points to does not hold a slot (a child left after the holder left, a background child — blind review B).
     // If the slot stays full, it ends at the wait limit without linting and returns the linter's public exit code 75 (not run).
     let tmp = tempfile::TempDir::new().unwrap();
-    let (home, canon, slot) = canon_home(tmp.path(), 2);
+    let (home, canon, slot) = one_slot_home(tmp.path(), 2);
     let repo = small_repo(tmp.path());
     let mut holder = holding(&home, &canon, &slot);
     let output = linter_under(&home, &repo)
         .args(["--no-log", "."])
-        .env(canon_holder_env(), std::process::id().to_string())
+        .env(HOLDER_ENV, std::process::id().to_string())
         .env_remove("AGORA_CONVERSATION_ID")
         .output()
         .unwrap();
@@ -178,7 +203,7 @@ fn a_stale_holder_marker_does_not_let_the_linter_skip_a_full_slot_and_the_expiry
     let err = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(75), "a linter that merely inherited the marker ran outside a slot: {stdout}\n{err}");
     assert!(!stdout.contains("DOEFF016"), "it was supposed to be not run but it linted: {stdout}");
-    assert!(err.contains("埋まっているので待つ") && err.contains("doeff-linter lint repo は未実行"), "{err}");
+    assert!(err.contains("full, held by") && err.contains("not run: doeff-linter lint repo"), "{err}");
 }
 
 /// A fake canonical source — records arguments and the re-entry marker one line each, and execs the command after `--` (takes no slot).
@@ -190,11 +215,8 @@ os.execv(rest[0], rest)
 "#;
 
 fn fake_home(root: &Path) -> (PathBuf, PathBuf) {
-    let home = root.join("home");
-    let tests_dir = home.join("dotfiles/agent/tests");
-    fs::create_dir_all(&tests_dir).unwrap();
-    fs::write(tests_dir.join("machine_check_slots.py"), FAKE_CANON).unwrap();
-    (home, tests_dir.join("calls.jsonl"))
+    let (home, canon) = home_with(root, FAKE_CANON);
+    (home, canon.with_file_name("calls.jsonl"))
 }
 
 fn calls(log: &Path) -> Vec<serde_json::Value> {
@@ -321,42 +343,35 @@ fn rust_sources(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The words of the declaration next to the canonical source and of its inside, which the linter must not spell.
+const SLOT_WORDS: [&str; 6] = ["machine_check_slots.json", "waitLimitSeconds", "processesPerSlot", "slot-", HOLDER_ENV, "agora-check-slots"];
+
+/// The ways of reading a file or keeping a time, which the code that hands the linter over must not use.
+const SLOT_READS: [&str; 5] = ["read_to_string", "File::", "fs::", "serde_json", "Duration"];
+
+/// The numbers in the code that hands the linter over: the lengths and positions of its argument list.
+const ARGUMENT_NUMBERS: [&str; 3] = ["0", "1", "6"];
+
 #[test]
 fn the_linter_keeps_no_copy_of_the_slot_values() {
-    // The owner of the values is one declaration next to the canonical source (K, store, wait limit). The linter's code spells neither those values nor the declaration file's name —
-    // it spells only the canonical source's location (relative to HOME). It also does not spell the canonical source's internal marker (the env name passed to children of a slot-holding process) —
-    // the nesting decision is not copied into the linter (blind review B).
-    let holder_env = canon_holder_env();
-    let declaration_path = real_canon().with_file_name("machine_check_slots.json");
-    let declaration: serde_json::Value = serde_json::from_str(&read(&declaration_path)).unwrap();
-    let dir = declaration["dir"].as_str().expect("dir of the declaration");
-    let slots = declaration["slots"].as_u64().expect("slots of the declaration").to_string();
-    let wait = declaration["waitLimitSeconds"].as_f64().expect("waitLimitSeconds of the declaration");
+    // The owner of the values is one declaration next to the canonical source (K, store, wait limit). The linter's code spells neither the words of that declaration nor
+    // the canonical source's internal marker (the nesting decision is not copied into the linter — blind review B), and the code that hands the linter over
+    // reads no file and holds no number of its own — so a copy is found whatever the declared values are today.
     let sources = rust_sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
     let gate = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/check_slot.rs");
     assert!(sources.contains(&gate));
-    let copies: Vec<String> = sources
-        .iter()
-        .flat_map(|path| {
-            let code = code_of(path);
-            let named = [dir, "machine_check_slots.json", "waitLimitSeconds", "slot-", holder_env.as_str()]
-                .into_iter()
-                .filter(|word| code.contains(word))
-                .map(|word| format!("{}: {word}", path.display()))
-                .collect::<Vec<_>>();
-            let numbers = if *path == gate {
-                // Digits inside identifiers (the 8 of from_utf8) are not counted — look for words (ASCII letters, digits, _ and .) spelled the same as the value.
-                let tokens: Vec<&str> = code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')).collect();
-                [slots.clone(), format!("{wait}"), format!("{}", wait as u64)]
-                    .into_iter()
-                    .filter(|value| tokens.contains(&value.as_str()))
-                    .map(|value| format!("{}: number {value}", path.display()))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            named.into_iter().chain(numbers)
-        })
-        .collect();
+    let words = sources.iter().flat_map(|path| {
+        let code = code_of(path);
+        SLOT_WORDS.into_iter().filter(move |word| code.contains(word)).map(move |word| format!("{}: {word}", path.display()))
+    });
+    let code = code_of(&gate);
+    let code = code.split("#[cfg(test)]").next().unwrap();
+    let reads = SLOT_READS.into_iter().filter(|word| code.contains(word)).map(|word| format!("the gate: {word}"));
+    // Digits inside identifiers (the 8 of from_utf8) are not numbers.
+    let numbers = code
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|token| token.starts_with(|c: char| c.is_ascii_digit()) && !ARGUMENT_NUMBERS.contains(token))
+        .map(|token| format!("the gate: number {token}"));
+    let copies: Vec<String> = words.chain(reads).chain(numbers).collect();
     assert_eq!(copies, Vec::<String>::new(), "a copy of the slot value is in the linter's code");
 }
