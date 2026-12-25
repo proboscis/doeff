@@ -755,6 +755,29 @@ class StepBudgetExceeded(BaseException):
         )
 
 
+class RecursionDepthExceeded(BaseException):
+    """Raised by the VM when programs nest deeper than the armed limit: a program that keeps calling itself.
+
+    Such a program wakes no task, so the step budget never sees it; its frames are on the heap, so
+    Python's recursion limit does not either, and it would grow until the process is out of memory.
+    ``arm_step_budget`` sets this limit together with the budget.
+
+    A ``BaseException`` for the same reason as ``StepBudgetExceeded``. It ends the run: no program is
+    given the error to catch. ``depth`` is the number of program frames on the fiber that passed
+    ``limit``; ``place`` is the innermost call as (function, file, line), or None when no frame has a
+    source location.
+    """
+
+    def __init__(self, depth: int, limit: int, place: tuple[str, str, int] | None) -> None:
+        self.depth = depth
+        self.limit = limit
+        self.place = place
+        where = "" if place is None else f", innermost call {place[0]} at {place[1]}:{place[2]}"
+        super().__init__(
+            f"recursion depth exceeded: {depth} program frames nested without returning, limit {limit}{where}"
+        )
+
+
 def _read_vm_steps() -> int:
     """The doeff-vm steps taken so far by the whole process (a running total)."""
     return _read_vm_work().steps
@@ -776,10 +799,11 @@ def _read_vm_work() -> VmWork:
 
 @dataclass(frozen=True)
 class StepBudget:
-    """An armed step budget: the process step total when armed and the steps allowed after it."""
+    """An armed step budget: the process step total when armed, the steps allowed after it, and how deep programs may nest."""
 
     started_at_steps: int
     limit_steps: int
+    recursion_depth: int
 
 
 @dataclass(frozen=True)
@@ -825,24 +849,56 @@ def _check_armed_step_budget(task_id: int | None) -> None:
         _check_step_budget(armed, task_id)
 
 
-def arm_step_budget(limit_steps: int) -> StepBudget:
+# How deep programs may nest while a step budget is armed, unless the caller says otherwise. The deepest
+# test measured nests 4,864 frames; 100,000 frames of a contracted ``defk`` take about 135 MiB.
+DEFAULT_RECURSION_DEPTH = 100_000
+
+
+def arm_step_budget(limit_steps: int, recursion_depth: int = DEFAULT_RECURSION_DEPTH) -> StepBudget:
     """Arm the process step budget: either scheduler fails a run that takes more than
-    ``limit_steps`` doeff-vm steps from now (``StepBudgetExceeded``)."""
+    ``limit_steps`` doeff-vm steps from now (``StepBudgetExceeded``), and the VM fails a run that
+    nests programs deeper than ``recursion_depth`` (``RecursionDepthExceeded``)."""
     global _armed_step_budget  # noqa: PLW0603 - one budget per process, read by every scheduler run
     if limit_steps <= 0:
         raise ValueError(f"step budget must be a positive number of steps, got {limit_steps}")
+    if recursion_depth <= 0:
+        raise ValueError(f"recursion depth must be a positive number of program frames, got {recursion_depth}")
     switch = _rust_scheduler_step_budget_switch()
-    budget = StepBudget(started_at_steps=_read_vm_steps(), limit_steps=limit_steps)
+    limit_recursion = _vm_recursion_limit_switch()
+    budget = StepBudget(
+        started_at_steps=_read_vm_steps(), limit_steps=limit_steps, recursion_depth=recursion_depth
+    )
     _armed_step_budget = budget
     switch(True)
+    limit_recursion(recursion_depth, RecursionDepthExceeded)
     return budget
 
 
 def disarm_step_budget() -> None:
-    """Remove the process step budget; neither scheduler reads the step count any more."""
+    """Remove the process step budget and its recursion limit; neither scheduler reads the step count any more."""
     global _armed_step_budget  # noqa: PLW0603 - one budget per process, read by every scheduler run
+    switch = _rust_scheduler_step_budget_switch()
+    limit_recursion = _vm_recursion_limit_switch()
     _armed_step_budget = None
-    _rust_scheduler_step_budget_switch()(False)
+    switch(False)
+    limit_recursion(None, RecursionDepthExceeded)
+
+
+def _vm_recursion_limit_switch() -> Callable[[int | None, type[RecursionDepthExceeded]], None]:
+    """The VM's limit on nested program frames, set and removed with the step budget.
+
+    Refuses with an ImportError when the Rust extension is too old to carry the limit, like
+    ``_rust_scheduler_step_budget_switch``: a budget that silently lacks one of its limits would
+    let the run it is meant to stop go on.
+    """
+    try:
+        return native._set_recursion_depth_limit
+    except AttributeError as error:
+        raise ImportError(
+            "the step budget needs a doeff_vm extension that carries the recursion limit "
+            "(_set_recursion_depth_limit): rebuild the Rust extension (`make sync` in a doeff "
+            "checkout, or reinstall doeff-vm)"
+        ) from error
 
 
 def _rust_scheduler_step_budget_switch() -> Callable[[bool], None]:

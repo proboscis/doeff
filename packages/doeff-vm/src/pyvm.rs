@@ -11,6 +11,7 @@ use doeff_vm_core::value::Value;
 use doeff_vm_core::VM;
 
 use crate::python_generator_stream::{classify_python_object, value_to_python, PythonCallable};
+use crate::recursion_limit::recursion_depth_error;
 use crate::unhandled_hint::{skipped_by_annotation, unhandled_hint};
 
 create_exception!(
@@ -95,18 +96,8 @@ impl PyVM {
             }
             doeff_vm_core::VMError::UncaughtException { exception } => {
                 let py_obj = value_to_python(py, exception);
-                // Attach VM-captured traceback to the exception
-                if let Some(frames) = context {
-                    if !frames.is_empty() {
-                        let py_frames: Vec<_> =
-                            frames.into_iter().map(|v| value_to_python(py, v)).collect();
-                        if let Ok(tb_list) = pyo3::types::PyList::new(py, &py_frames) {
-                            // py_obj is an arbitrary user-raised Python exception, not a
-                            // doeff PyClass, so there is no typed field to attach this to;
-                            // scheduler.py reads this same attribute off exception objects.
-                            let _ = py_obj.setattr("__doeff_traceback__", tb_list); // nosemgrep: vm-no-dunder-attrs
-                        }
-                    }
+                if let Some(frames) = context.filter(|frames| !frames.is_empty()) {
+                    attach_traceback(py, &py_obj, frames);
                 }
                 if py_obj.is_instance_of::<pyo3::exceptions::PyBaseException>() {
                     pyo3::PyErr::from_value(py_obj.unbind().into_bound(py))
@@ -142,6 +133,12 @@ impl PyVM {
             }
             doeff_vm_core::VMError::TypeError { message } => {
                 pyo3::exceptions::PyRuntimeError::new_err(format!("type error: {}", message))
+            }
+            doeff_vm_core::VMError::RecursionDepthExceeded { depth, limit } => {
+                let frames = context.unwrap_or_default();
+                let err = recursion_depth_error(py, depth, limit, &frames);
+                attach_traceback(py, err.value(py), frames);
+                err
             }
         }
     }
@@ -181,13 +178,7 @@ impl PyVM {
         let err = UnhandledEffect::new_err(msg);
         // Attach doeff traceback if captured
         if let Some(frames) = context {
-            let py_frames: Vec<_> = frames.into_iter().map(|v| value_to_python(py, v)).collect();
-            let tb_list = pyo3::types::PyList::new(py, &py_frames).unwrap();
-            let exc_val = err.value(py);
-            // exc_val is a pyo3-constructed Python exception, not a doeff
-            // PyClass, so there is no typed field to attach this to;
-            // scheduler.py reads this same attribute off exception objects.
-            let _ = exc_val.setattr("__doeff_traceback__", tb_list); // nosemgrep: vm-no-dunder-attrs
+            attach_traceback(py, err.value(py), frames);
         }
         err
     }
@@ -390,6 +381,18 @@ impl PyVM {
                 }
             }
         }
+    }
+}
+
+/// Attach the VM-captured execution context to an exception as `__doeff_traceback__`.
+///
+/// An exception that refuses attributes is left without one: the error itself is what matters.
+fn attach_traceback(py: Python<'_>, exception: &Bound<'_, PyAny>, frames: Vec<Value>) {
+    let py_frames: Vec<_> = frames.into_iter().map(|v| value_to_python(py, v)).collect();
+    if let Ok(tb_list) = pyo3::types::PyList::new(py, &py_frames) {
+        // The exception is an arbitrary Python object, not a doeff PyClass, so there is no typed
+        // field to attach this to; the scheduler reads this same attribute off exceptions.
+        let _ = exception.setattr("__doeff_traceback__", tb_list); // nosemgrep: vm-no-dunder-attrs
     }
 }
 

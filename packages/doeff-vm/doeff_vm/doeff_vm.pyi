@@ -56,6 +56,12 @@ def _set_scheduler_step_budget_armed(armed: bool) -> None:
     (STEP_BUDGET_ARMED in src/scheduler.rs)."""
     ...
 
+def _set_recursion_depth_limit(limit: int | None, error_type: type[BaseException]) -> None:
+    """Set how many program frames a fiber may hold in this process (None: no limit) and the exception built past it as
+    error_type(depth, limit, place) - the only callers are doeff_core_effects._scheduler.arm_step_budget and disarm_step_budget
+    (src/recursion_limit.rs)."""
+    ...
+
 def gc_type_counts() -> dict[type, int]:
     """Count the objects the cycle collector tracks, by type (the population of gc.get_objects()), without listing them and without
     holding a reference to any of them past the walk - CPython 3.12+ (NotImplementedError on 3.11). See gc_type_counts in src/gc.rs."""

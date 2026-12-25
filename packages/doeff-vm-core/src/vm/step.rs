@@ -459,6 +459,11 @@ impl VM {
     /// `k_handle` is the handler-dispatch PyK handle (if any) so the resulting
     /// Program frame can recover the original perform-site chain (via
     /// PyK.take()) when its stream raises an uncaught exception.
+    ///
+    /// The one place a program nests on a fiber, so the recursion limit is
+    /// judged here. Past the limit the run ends: the error is not raised into
+    /// the programs, which could catch it and go on. Its context is collected
+    /// now (`None`), not taken from an error handled earlier.
     fn push_stream_value(
         &mut self,
         value: Value,
@@ -476,6 +481,13 @@ impl VM {
                             k_handle,
                             handler_label,
                         ));
+                        let depth = seg.frames.len();
+                        if let Some(limit) = crate::recursion_limit::limit_passed_by(depth) {
+                            return error_result(
+                                VMError::recursion_depth_exceeded(depth, limit),
+                                None,
+                            );
+                        }
                         return continue_send(Value::Unit, error_context);
                     }
                 }

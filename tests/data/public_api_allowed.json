@@ -228,6 +228,13 @@
   {
    "package": "doeff-core-effects",
    "module": "doeff_core_effects",
+   "name": "RecursionDepthExceeded",
+   "group": "Allowed — exception type",
+   "basis": "ADR-DOE-API-001 R2"
+  },
+  {
+   "package": "doeff-core-effects",
+   "module": "doeff_core_effects",
    "name": "ResolveFailureKind",
    "group": "Allowed — effect answer type",
    "basis": "ADR-DOE-API-001 R2"

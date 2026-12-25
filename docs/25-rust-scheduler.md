@@ -198,6 +198,11 @@ implementations, with the same `StepBudgetExceeded` (a `BaseException`) and the 
   wake is read one flag.
 - Setting a limit needs a doeff_vm extension that has the flag (with an old extension,
   `arm_step_budget` raises an `ImportError` that says to rebuild it).
+- A program that keeps calling itself wakes no task, so the step count is never read while it grows.
+  `arm_step_budget(N, recursion_depth=100_000)` therefore also limits how many program frames may nest on
+  one fiber. The VM compares the count each time it nests a program, and past the limit the run ends with
+  `RecursionDepthExceeded` (a `BaseException` that no program is given to catch), whose message has the
+  depth, the limit and the innermost call. `disarm_step_budget` removes both limits together.
 
 Behavior inherited from the Python implementation (unchanged): when the root body finishes, the
 continuations of tasks left behind (daemon listeners and the like) are not released after the run, and
