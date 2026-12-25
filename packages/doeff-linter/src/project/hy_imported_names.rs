@@ -35,14 +35,16 @@ impl<'a> HyImportedNames<'a> {
 
     /// The names that the import forms of the Hy file `file` spell, empty when it cannot be read.
     pub(super) fn of(&self, file: &Path) -> Arc<SpelledNames> {
-        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(files.entry(file.to_path_buf()).or_insert_with(|| {
+        let known = self.files.lock().unwrap_or_else(PoisonError::into_inner).get(file).cloned();
+        known.unwrap_or_else(|| {
+            // Read without the lock: the files of a whole run are judged side by side, and each asks for other files.
             let read = || Arc::new(std::fs::read_to_string(file).map(|source| spelled_in_imports(&source)).unwrap_or_default());
-            match file_stamp::stamp_of(file) {
+            let names = match file_stamp::stamp_of(file) {
                 Some(stamp) => self.reads.once(|| MemoKey::ImportedNames { file: file.to_path_buf(), stamp }, read),
                 None => read(),
-            }
-        }))
+            };
+            Arc::clone(self.files.lock().unwrap_or_else(PoisonError::into_inner).entry(file.to_path_buf()).or_insert(names))
+        })
     }
 }
 

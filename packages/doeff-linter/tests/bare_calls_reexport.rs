@@ -8,6 +8,7 @@
 //!     `val` and compared, and thirty tests failed after the merge.
 //!   * Failure case 2 (found by mistake): two packages of one repo that each have `tests/interpreters.hy` share the module name `tests.interpreters`, so a defk of one made the plain function
 //!     of the same name in the other look like a defk.
+//!   * Failure case 3 (slow): modules that all star-import each other were walked once per path between them, so one name that none of them defines cost more than any run waits for.
 //!   * Polarity: a name whose defining file defines it plainly is not found, whatever the way to it, and modules that import from each other do not hang the run.
 
 use serde_json::Value;
@@ -113,6 +114,22 @@ fn modules_that_import_a_name_from_each_other_end_the_search() {
         ("app/caller.hy", "(import app.a [lost])\n(defn shown [] (str (lost)))\n"),
     ];
     assert!(found(&files, "app/caller.hy").is_empty());
+}
+
+/// Failure case 3: twelve modules that each star-import the eleven others hold more than 10^8 paths of eight steps, and a name none of them defines was looked for along all of them.
+#[test]
+fn modules_that_all_star_import_each_other_are_looked_at_once_per_name() {
+    let names: Vec<String> = (0..12).map(|at| format!("app/m{at}.hy")).collect();
+    let texts: Vec<String> = (0..12)
+        .map(|at| {
+            let stars: String = (0..12).filter(|other| *other != at).map(|other| format!("(import app.m{other} *)\n")).collect();
+            if at == 11 { stars + GUARDS } else { stars }
+        })
+        .collect();
+    let caller = "(import app.m0 *)\n(defn shown [now] (str (spot-wait now)))\n(defn plain [now] (str (plain-wait now) (nowhere now)))\n";
+    let mut files = vec![("app/__init__.py", ""), ("app/caller.hy", caller)];
+    files.extend(names.iter().zip(&texts).map(|(name, text)| (name.as_str(), text.as_str())));
+    assert_eq!(found(&files, "app/caller.hy"), vec![2]);
 }
 
 #[test]

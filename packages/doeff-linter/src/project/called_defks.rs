@@ -13,18 +13,23 @@ pub struct CalledDefks {
     by_head: BTreeMap<String, ValueParams>,
 }
 
-impl CalledDefks {
-    /// The heads of `source` for which `reached` finds a defk (its parameter list and types).
-    pub(super) fn found_by(source: &str, reached: impl Fn(&str) -> Option<ValueParams>) -> Self {
-        CalledDefks { by_head: call_heads(source).into_iter().filter_map(|head| reached(&head).map(|params| (head, params))).collect() }
+impl FromIterator<(String, ValueParams)> for CalledDefks {
+    /// From the heads that reach a defk, each with the parameter list and types of that defk.
+    fn from_iter<I: IntoIterator<Item = (String, ValueParams)>>(found: I) -> Self {
+        CalledDefks { by_head: found.into_iter().collect() }
     }
+}
 
+impl CalledDefks {
     /// The heads of `source` whose module-qualified spelling is in `defks`, for a caller that already holds the names it asks about.
     pub fn by_name(source: &str, scope: Scope<'_>, defks: &DefkNames) -> Self {
-        Self::found_by(source, |head| {
-            let qualified = scope.qualify(head);
-            defks.contains(&qualified).then(|| defks.params_of(&qualified).cloned().unwrap_or_default())
-        })
+        call_heads(source)
+            .into_iter()
+            .filter_map(|head| {
+                let qualified = scope.qualify(&head);
+                defks.contains(&qualified).then(|| (head, defks.params_of(&qualified).cloned().unwrap_or_default()))
+            })
+            .collect()
     }
 
     /// Whether the call head `head` (as written) is a defk.
@@ -48,7 +53,7 @@ impl CalledDefks {
 }
 
 /// The spellings of every call head in one source (symbols only — keywords, methods and literals are not heads), the replacement fields of f-strings included.
-fn call_heads(source: &str) -> BTreeSet<String> {
+pub(super) fn call_heads(source: &str) -> BTreeSet<String> {
     let (shared, _) = super::shared_forms::read(source);
     let forms: &Vec<Form> = &shared;
     let mut heads = BTreeSet::new();

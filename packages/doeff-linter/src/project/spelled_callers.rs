@@ -22,7 +22,8 @@ use std::thread::JoinHandle;
 
 use rayon::prelude::*;
 
-use super::bare_calls::{defk_names_in, defk_names_over, DefkNames};
+use super::bare_calls::{defk_names_in, DefkNames};
+use super::repo_defks::defk_names_over;
 use super::batch_memo::Reads;
 use super::blob_spell::{self, Seen};
 use super::facts_cache::Reach;

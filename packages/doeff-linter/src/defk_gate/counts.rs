@@ -13,7 +13,7 @@ use crate::path_dep_flag::PathDependencyDirs;
 use crate::project::batch_memo::Reads;
 use crate::project::rule::ProjectRule;
 use crate::project::spell_index::SpellIndex;
-use crate::project::{self, bare_calls, facts_cache, path_dependencies};
+use crate::project::{self, facts_cache, path_dependencies, repo_defks};
 
 /// Bumped when the shape of the counts file changes (a file of another format is not read).
 const FORMAT: u32 = 3;
@@ -40,7 +40,7 @@ fn counts_of(root: &Path, named: &PathDependencyDirs) -> Result<Counts, String> 
     }
     let files: Vec<(String, PathBuf)> = project::hy_files::collect(root).into_iter().filter_map(|path| project::relative_path(root, &path).map(|rel| (rel, path))).collect();
     let rules = BTreeSet::from([ProjectRule::DefkCalledBare]);
-    let defks = crate::timing::timed("defk-calls.count", || bare_calls::defk_names_over(root, &rules, facts_cache::Reach::Whole, &files, Reads::Alone)).len();
+    let defks = crate::timing::timed("defk-calls.count", || repo_defks::defk_names_over(root, &rules, facts_cache::Reach::Whole, &files, Reads::Alone)).len();
     let callers = crate::timing::timed("defk-calls.count.callers", || SpellIndex::build(root, &files));
     Ok(Counts { format: FORMAT, rev, linter: INPUT_KEY.to_string(), defks, callers })
 }

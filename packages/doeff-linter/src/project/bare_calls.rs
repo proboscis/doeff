@@ -36,16 +36,12 @@
 //! `defsystem` is a definition (expanded to a function), and the Program expression on a job row is not a place that uses the answer.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
 
 use doeff_indexer::hy_index::reader::{Delim, Form, Node, Prefix, Reader, StrKind};
 
 use super::facts::ByteSpan;
-use super::batch_memo::Reads;
 use super::called_defks::CalledDefks;
-use super::facts_cache;
 use super::names::hy_mangle;
-use super::rule::ProjectRule;
 use super::smells::{children, live, span_of, Hy, Scope};
 
 /// The set of defks (names including the module, mangled) and, for each defk's parameters, those whose `:pre` type is named (`ValueParams`).
@@ -253,26 +249,6 @@ fn type_arms(hy: &Hy<'_>, scope: Scope<'_>, ty: &Form) -> Option<Vec<String>> {
         "get" | "of" => type_arms(hy, scope, parts.get(1)?),
         _ => None,
     }
-}
-
-/// The set of defks in the repo's Hy files — takes the files to collect (`files`) and the lookup method (`reach`) (empty if the rule is disabled). Reads only files that contain the spelling `(defk`, and makes the names of top-level defks
-/// names including the module. A single-file run passes only the module files that the written file names (the set of defks is looked up by names including the module, and the names looked up are those obtained by resolving the written file's
-/// symbols — the answer is the same with only those modules' files).
-pub fn defk_names_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: facts_cache::Reach, files: &[(String, PathBuf)], reads: Reads<'_>) -> DefkNames {
-    let mut all = DefkNames::default();
-    if !enabled.contains(&ProjectRule::DefkCalledBare) {
-        return all;
-    }
-    // A file's defk names are decided by that file's contents alone, so only changed files are re-read (even a single-file run on every save
-    // needs the names of the whole repo — #1025).
-    let found: Vec<std::sync::Arc<DefkNames>> = facts_cache::per_file_in_with(reads, reach, root, "defk-names", "", files, |rel, path| {
-        let source = std::fs::read_to_string(path).ok()?;
-        source.contains("(defk").then(|| defk_names_in(&source, &super::affected_tests::module_name(root, rel)))
-    });
-    for names in &found {
-        all.extend(names);
-    }
-    all
 }
 
 /// Among the fields of a record type, those whose declared type names Program or EffectBase (type name including the module -> field names, both mangled).

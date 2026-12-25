@@ -41,6 +41,7 @@ pub mod rule;
 pub mod bare_calls;
 mod called_defks;
 mod defk_finder;
+pub mod repo_defks;
 mod hy_imported_names;
 pub mod path_dependencies;
 pub mod defn_to_defk;
@@ -783,13 +784,14 @@ fn run_pairing(
             if let Some(definitions) = &settings.definitions {
                 if wants_definitions(enabled) {
                     let failure = crate::timing::timed("failure-types", || failure_types_for(root, enabled, &definitions.tags));
-                    let mut defks = crate::timing::timed("defk-names", || defk_names_for(root, enabled));
+                    let repo_defks = crate::timing::timed("defk-names", || defk_names_for(root, enabled));
+                    let defks = repo_defks.all();
                     if enabled.contains(&ProjectRule::DefkCalledBare) {
                         report.notes.extend(path_dependencies::missing_notes(root, named));
                     }
                     let program_params = crate::timing::timed("program-params", || program_params_for(root, enabled, &defks));
                     let program_fields = crate::timing::timed("program-fields", || program_fields_for(root, enabled));
-                    let finder = defk_finder(root, settings, hy, named, batch_memo::Reads::Alone);
+                    let finder = defk_finder(root, repo_defks, settings, hy, named, batch_memo::Reads::Alone);
                     // The range walked (under the root plus the settings' include — also test dirs outside the root).
                     let files: Vec<SourceFile> = crate::timing::timed("walk-definition-files", || hy_files::walked(root, &settings.include)
                         .into_iter()
@@ -1014,7 +1016,7 @@ fn run_pairing(
                         let files: Vec<(String, PathBuf)> = named_files.iter().chain(&named_py_files).cloned().collect();
                         program_fields_over(root, enabled, facts_cache::Reach::Named, &files, reads)
                     });
-                    let finder = crate::timing::timed("defk-finder-new", || defk_finder(root, settings, &indexes, named, reads));
+                    let finder = crate::timing::timed("defk-finder-new", || defk_finder(root, repo_defks::RepoDefks::asked_for(root, reads), settings, &indexes, named, reads));
                     found.extend(crate::timing::timed("single.bare-calls", || judge_bare_calls(root, &file, source, definitions, enabled, &finder, &program_params, &program_fields)));
                     if enabled.contains(&ProjectRule::EffectsDisagreeWithInference) && !only_bare_calls {
                         found.extend(crate::timing::timed("single.effect-mismatches", || judge_effect_mismatches(&file, source, definitions, effect_world.as_ref())));
@@ -5675,8 +5677,9 @@ fn is_judged_file(rel: &str, source: &str, settings: &ProjectSettings) -> bool {
 
 /// Collects the set of defks for DOEFF126 from the repo's Hy files (only when the rule is enabled — otherwise empty). Reads only files that contain the spelling `(defk`, and
 /// makes the top-level defk names into names including the module. Unreadable files are skipped.
-fn defk_names_for(root: &Path, enabled: &BTreeSet<ProjectRule>) -> bare_calls::DefkNames {
-    bare_calls::defk_names_over(root, enabled, facts_cache::Reach::Whole, &hy_rel_files(root), batch_memo::Reads::Alone)
+fn defk_names_for<'a>(root: &'a Path, enabled: &BTreeSet<ProjectRule>) -> repo_defks::RepoDefks<'a> {
+    let files = if enabled.contains(&ProjectRule::DefkCalledBare) { hy_rel_files(root) } else { Vec::new() };
+    repo_defks::RepoDefks::listed(root, &files)
 }
 
 /// The repo's Hy files (path from the root and absolute path — in walk order).
@@ -5725,7 +5728,7 @@ fn named_files_by_source_root(
     files
 }
 
-/// The body of `program_fields_for` — receives the files to collect and how to look up (the same as `defk_names_over`. A record's type is looked up by a name including the module).
+/// The body of `program_fields_for` — receives the files to collect and how to look up (the same as `repo_defks::defk_names_over`. A record's type is looked up by a name including the module).
 fn program_fields_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: facts_cache::Reach, files: &[(String, PathBuf)], reads: batch_memo::Reads<'_>) -> bare_calls::ProgramFields {
     let mut all = bare_calls::ProgramFields::default();
     if !enabled.contains(&ProjectRule::DefkCalledBare) {
@@ -6024,13 +6027,13 @@ fn judge_bare_calls(
 }
 
 /// The finder of the defks that call heads reach for DOEFF126 — the same `origins::Origins` (and `architecture.import_roots`, the commit hook's `--import-root`) the effect rules use, with the path dependencies in `named` taken from their named dirs.
-fn defk_finder<'a>(root: &'a Path, settings: &ProjectSettings, hy: &'a HashMap<String, HyFileIndex>, named: &PathDependencyDirs, reads: batch_memo::Reads<'a>) -> defk_finder::DefkFinder<'a> {
+fn defk_finder<'a>(root: &'a Path, repo: repo_defks::RepoDefks<'a>, settings: &ProjectSettings, hy: &'a HashMap<String, HyFileIndex>, named: &PathDependencyDirs, reads: batch_memo::Reads<'a>) -> defk_finder::DefkFinder<'a> {
     let roots = settings.architecture.as_ref().map(|architecture| architecture.import_roots.clone()).unwrap_or_default();
     let starting = reads.once(
         || batch_memo::MemoKey::StartingDirs { root: root.to_path_buf(), named: named.clone(), added: roots.clone() },
         || crate::origins::StartingDirs::of(root, named, &roots),
     );
-    defk_finder::DefkFinder::new(root, crate::origins::Origins::starting_from(starting, hy, reads), reads)
+    defk_finder::DefkFinder::new(root, repo, crate::origins::Origins::starting_from(starting, hy, reads), reads)
 }
 
 /// Material for the second form of DOEFF126 — among all calls in the repo, those that pass a defk or fnk as an argument (only when the rule is enabled).

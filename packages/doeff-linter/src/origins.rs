@@ -55,6 +55,31 @@ pub(crate) struct Definition {
     pub(crate) file: PathBuf,
 }
 
+/// The progress of one walk through re-exports. It holds the depth of the walk with the places it has been at. A place that led nowhere leads nowhere the second time unless it is reached with more steps left, so modules that
+/// star-import each other cost one visit per place and depth, not one per path between them.
+#[derive(Default)]
+struct Steps {
+    depth: usize,
+    /// (File, name looked up in it) -> the least depth it was entered at.
+    entered: HashMap<(PathBuf, String), usize>,
+}
+
+impl Steps {
+    /// Goes one step deeper, to `name` in `file`. False, without going, when the limit is passed or the place was entered before with at least as many steps left.
+    fn enter(&mut self, file: &Path, name: &str) -> bool {
+        if self.depth > MAX_REEXPORT_DEPTH {
+            return false;
+        }
+        let place = (file.to_path_buf(), name.to_string());
+        if self.entered.get(&place).is_some_and(|depth| *depth <= self.depth) {
+            return false;
+        }
+        self.entered.insert(place, self.depth);
+        self.depth += 1;
+        true
+    }
+}
+
 /// Resolves a name of an effect and the like (full name `<module>.<name>`) to the canonical name of its definition. Resolved once per name and per file within one judgment.
 pub(crate) struct Origins<'a> {
     search: SearchRoots<'a>,
@@ -139,7 +164,7 @@ impl<'a> Origins<'a> {
 
     /// Where `name` is defined (the walk of `definition_from`, without the answers kept).
     fn resolve(&mut self, name: &str, from: Option<&Path>) -> Option<Definition> {
-        name.rsplit_once('.').and_then(|(module, short)| self.walk(module, short, 0, from))
+        name.rsplit_once('.').and_then(|(module, short)| self.walk(module, short, from, &mut Steps::default()))
     }
 
     /// The module's file — looked up in the order of the project's Hy module (index name), the starting dirs above the file where the name was written, and the starting dirs of the project and path dependencies.
@@ -169,11 +194,19 @@ impl<'a> Origins<'a> {
         self.search.keyed(|| SearchLookup::NearRoots { dir: written_in.parent().map(Path::to_path_buf) }).once(|| StartingDirs::above(written_in, bound).into())
     }
 
-    fn walk(&mut self, module: &str, name: &str, depth: usize, from: Option<&Path>) -> Option<Definition> {
-        if depth > MAX_REEXPORT_DEPTH {
+    /// Where `name` of `module`, as named from the file `from`, is defined, following re-exports from the step `steps` is at. None when no definition is reached within `MAX_REEXPORT_DEPTH` steps.
+    fn walk(&mut self, module: &str, name: &str, from: Option<&Path>, steps: &mut Steps) -> Option<Definition> {
+        let file = self.module_file(module, from)?;
+        if !steps.enter(&file, name) {
             return None;
         }
-        let file = self.module_file(module, from)?;
+        let found = self.walk_on(module, name, file, steps);
+        steps.depth -= 1;
+        found
+    }
+
+    /// The part of `walk` after the module's file was found.
+    fn walk_on(&mut self, module: &str, name: &str, file: PathBuf, steps: &mut Steps) -> Option<Definition> {
         let facts = self.facts(&file);
         let next = match facts.as_ref() {
             Facts::Python(python) => {
@@ -186,7 +219,7 @@ impl<'a> Origins<'a> {
                         let stars = python.stars.clone();
                         return stars.iter().find_map(|star| {
                             let target = absolute(module, &file, star)?;
-                            self.walk(&target, name, depth + 1, Some(&file))
+                            self.walk(&target, name, Some(&file), steps)
                         });
                     }
                 }
@@ -198,13 +231,13 @@ impl<'a> Origins<'a> {
                 };
                 return hops.iter().find_map(|hop| {
                     let target = absolute(module, &file, hop)?;
-                    self.walk(&target, &hop.name, depth + 1, Some(&file))
+                    self.walk(&target, &hop.name, Some(&file), steps)
                 });
             }
             Facts::Unreadable => return None,
         };
         let target = absolute(module, &file, &next)?;
-        self.walk(&target, &next.name, depth + 1, Some(&file))
+        self.walk(&target, &next.name, Some(&file), steps)
     }
 
     fn facts(&mut self, file: &Path) -> Arc<Facts> {

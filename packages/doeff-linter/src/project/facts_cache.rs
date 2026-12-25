@@ -380,6 +380,17 @@ where
     per_file_at(place(root, kind, Format::Json).as_ref(), &format!("{}/{key}", identity(kind)), files, compute, kept, Format::Json)
 }
 
+/// Same as `per_file`, but `finish(fact, rel, absolute path)` turns each stored fact into the form the caller keeps (see `per_file_at`), e.g. one that says which file it is of.
+pub fn per_file_finished<T, U, F, G>(root: &Path, kind: &str, files: &[(String, PathBuf)], compute: F, finish: G) -> Vec<U>
+where
+    T: Clone + Send + Sync + Serialize + DeserializeOwned + 'static,
+    U: Send,
+    F: Fn(&str, &Path) -> Option<T> + Sync,
+    G: Fn(T, &str, &Path) -> U + Sync,
+{
+    per_file_at(place(root, kind, Format::Json).as_ref(), &format!("{}/", identity(kind)), files, compute, finish, Format::Json)
+}
+
 /// Same as `per_file_compact`, but for when the fact depends on `key` as well as the file's contents (e.g., hash of group definitions).
 pub fn per_file_compact_keyed<T, F>(root: &Path, kind: &str, key: &str, files: &[(String, PathBuf)], compute: F) -> Vec<T>
 where
@@ -491,18 +502,38 @@ where
     if matches!((reads, reach), (Reads::Alone, _) | (_, Reach::Whole)) {
         return per_file_in(reach, root, kind, key, files, compute).into_iter().map(Arc::new).collect();
     }
-    let place = place(root, kind, Format::Json);
-    let identity = format!("{}/{key}", identity(kind));
-    let built = |rel: &str, path: &Path| match &place {
-        None => compute(rel, path),
-        Some(place) => {
-            let (value, written, hit) = resolve_by_content(place, &identity, rel, path, &compute, Format::Json);
-            answers::count(kind, usize::from(hit), usize::from(!hit));
+    let facts = NamedFacts::open(reads, root, kind, key);
+    files.iter().filter_map(|(rel, path)| facts.of(rel, path, &compute)).collect()
+}
+
+/// The facts of one kind looked up one file at a time by the files' contents (the lookup of `per_file_named`). The cache dirs are prepared once, when it is opened, however many files are asked for.
+pub struct NamedFacts<'a> {
+    reads: Reads<'a>,
+    identity: String,
+    place: Option<Place>,
+}
+
+impl<'a> NamedFacts<'a> {
+    /// Opens the facts of `kind` under `key`. The fact of a file is determined by `key` with the file's contents. With shared `reads` the fact of a file is built once however many files name it.
+    pub fn open(reads: Reads<'a>, root: &Path, kind: &str, key: &str) -> Self {
+        NamedFacts { reads, identity: format!("{}/{key}", identity(kind)), place: place(root, kind, Format::Json) }
+    }
+
+    /// The fact of the file `rel` (at `path`), built with `compute` when the store has none. None when the file has nothing to collect.
+    pub fn of<T, F>(&self, rel: &str, path: &Path, compute: F) -> Option<Arc<T>>
+    where
+        T: Send + Sync + Serialize + DeserializeOwned + 'static,
+        F: Fn(&str, &Path) -> Option<T>,
+    {
+        let built = || {
+            let Some(place) = &self.place else { return compute(rel, path) };
+            let (value, written, hit) = resolve_by_content(place, &self.identity, rel, path, &compute, Format::Json);
+            answers::count(self.identity.split('/').next().unwrap_or("facts"), usize::from(hit), usize::from(!hit));
             note_object_bytes(written);
             value
-        }
-    };
-    files.iter().filter_map(|(rel, path)| remembered(reads, &identity, rel, path, || built(rel, path).map(Arc::new))).collect()
+        };
+        remembered(self.reads, &self.identity, rel, path, || built().map(Arc::new))
+    }
 }
 
 /// Looks up the same facts as `per_file_keyed`, for **only a few files** and without going through the table (a one-file run reads only the files the written file names).
