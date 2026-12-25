@@ -308,9 +308,34 @@ impl BodyReader<'_, '_> {
     fn block(&mut self, from: usize, to: usize, tail: bool, conds: &[Access]) {
         let statements = self.statements(from, to);
         let count = statements.len();
+        let mut conds = conds.to_vec();
         for (n, (a, b, open_end)) in statements.into_iter().enumerate() {
-            self.statement(a, b, tail && open_end && n + 1 == count, conds);
+            self.statement(a, b, tail && open_end && n + 1 == count, &conds);
+            conds.extend(self.guard(a, b));
         }
+    }
+
+    /// The reads of the conditions of an `if` statement up to its last branch that leaves: the statements after it run only when that branch is not taken.
+    /// Empty for any other statement (what a `?`, a `let … else`, or a `match` leaves on is not a condition of the statements after it).
+    fn guard(&self, a: usize, b: usize) -> Vec<Access> {
+        let toks = self.toks;
+        let (mut seen, mut guard, mut at) = (Vec::new(), Vec::new(), Some(a));
+        while let Some(i) = at.filter(|&i| toks.ident(i) == Some("if")) {
+            let open = self.cond_end(i + 1, b);
+            seen.extend(reads(toks, i + 1, open).flat());
+            let close = toks.close(open);
+            // What follows `else`: another `if`, or the block of the last branch.
+            at = (toks.ident(close + 1) == Some("else")).then_some(close + 2);
+            if self.leaves(open) || at.is_some_and(|other| toks.punct(other, '{') && self.leaves(other)) {
+                guard.clone_from(&seen);
+            }
+        }
+        guard
+    }
+
+    /// Whether the block at `open` always leaves: its last statement is a `return`, a `continue`, or a `break`.
+    fn leaves(&self, open: usize) -> bool {
+        self.statements(open + 1, self.toks.close(open)).last().is_some_and(|(a, _, _)| matches!(self.toks.ident(*a), Some("return" | "continue" | "break")))
     }
 
     fn statement(&mut self, a: usize, b: usize, tail: bool, conds: &[Access]) {
