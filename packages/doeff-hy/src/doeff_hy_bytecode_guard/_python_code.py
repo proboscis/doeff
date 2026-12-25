@@ -10,6 +10,7 @@ file's time set to the time of its commit, cannot meet the code of the previous 
 It is loaded at startup, so imports are limited to light standard-library modules.
 """
 
+import importlib._bootstrap_external as bootstrap_external
 import importlib.machinery
 import importlib.util
 import os
@@ -70,15 +71,29 @@ def _noticing_exec_module(previous: Callable[[importlib.machinery.SourceFileLoad
 
 
 def is_looked_up(loader: importlib.machinery.SourceFileLoader, path: str) -> bool:
-    """Whether the code of the Python source at path comes from :func:`python_code`. An existing .pyc is left to Python's own check (the standard library's). Only the standard
+    """Whether the code of the Python source at path comes from :func:`python_code`. A .pyc that Python takes (the standard library's) is left to it. Only the standard
     loader class itself: a subclass may turn the same source into different code (instrumenting loaders override ``source_to_code``)."""
     return (
         _kept_instead_of_written()
         and not path.endswith(code_store.HY_SOURCE_SUFFIXES)
         and type(loader) is importlib.machinery.SourceFileLoader
         and get_ident() not in _looking_up
-        and not os.path.exists(importlib.util.cache_from_source(path))
+        and not _python_takes_pyc(path)
     )
+
+
+def _python_takes_pyc(path: str) -> bool:
+    """Whether Python would run the .pyc next to the source at path instead of compiling, by the import system's own check of its header (a hash-based one is left to Python). A .pyc
+    left behind by an earlier version of the source is not taken, and this process does not rewrite it: without the store the source would be compiled in every process."""
+    try:
+        with open(importlib.util.cache_from_source(path), "rb", buffering=0) as pyc:
+            header = pyc.read(16)
+        if not bootstrap_external._classify_pyc(header, path, {}):
+            source = os.stat(path)
+            bootstrap_external._validate_timestamp_pyc(header, int(source.st_mtime), source.st_size, path, {})
+    except (OSError, EOFError, ImportError):
+        return False
+    return True
 
 
 class _LookingUp:
