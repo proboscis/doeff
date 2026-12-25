@@ -13,6 +13,8 @@ fn parts(source: &str) -> usize {
 fn a_log_of_the_caught_exception_is_no_part_of_its_own() {
     let stats = "def stats():\n    try:\n        data = run([\"sccache\"], timeout=10)\n        s = json.loads(data)[\"stats\"]\n        return total(s)\n    except (OSError, ValueError) as err:\n        log(f\"sccache unavailable: {err}\")\n        return None\n";
     assert_eq!(parts(stats), 1);
+    // Characters of several bytes in the text of the log change nothing.
+    assert_eq!(parts(&stats.replace("unavailable: ", "unavailable\u{ff1a}")), 1);
 }
 
 #[test]
