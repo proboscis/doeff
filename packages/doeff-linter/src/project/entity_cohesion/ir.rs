@@ -142,13 +142,6 @@ pub struct Branch {
     pub calls: Vec<CallSite>,
 }
 
-impl Branch {
-    /// Every read of the condition, the arguments of its calls included.
-    pub fn reads(&self) -> impl Iterator<Item = &Access> {
-        self.uses.iter().chain(self.calls.iter().flat_map(|call| call.args.iter().flat_map(|(_, reads)| reads)))
-    }
-}
-
 /// The default value of a parameter, as far as the measures read it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefaultValue {

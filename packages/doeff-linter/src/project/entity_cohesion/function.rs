@@ -397,11 +397,16 @@ pub(super) fn qualified(def: &Def) -> String {
     }
 }
 
+/// The reads the arguments of `calls` hand over.
+fn handed(calls: &[CallSite]) -> impl Iterator<Item = &Access> {
+    calls.iter().flat_map(|call| call.args.iter().flat_map(|(_, reads)| reads))
+}
+
 /// Whether the function is a boundary parser: it reads a carrier, only returns or refuses, and declares a non-carrier result (or is named `parse…`).
 fn is_boundary(def: &Def, carriers: &BTreeSet<String>, slices: &Slices) -> bool {
     let Some(body) = def.content.body() else { return false };
     let reads_carrier = body.units.iter().any(|u| {
-        u.uses.iter().chain(&u.conds).chain(u.calls.iter().flat_map(|c| c.args.iter().flat_map(|(_, r)| r))).any(|a| carriers.contains(&a.root))
+        u.uses.iter().chain(&u.conds).chain(handed(&u.calls)).any(|a| carriers.contains(&a.root))
     });
     let pure = slices.outputs.iter().all(|(_, kind)| *kind != UnitKind::Effect);
     let typed = match body.returns.as_deref() {
@@ -414,7 +419,7 @@ fn is_boundary(def: &Def, carriers: &BTreeSet<String>, slices: &Slices) -> bool 
 fn carrier_branches(def: &Def, carriers: &BTreeSet<String>) -> Vec<CarrierBranch> {
     let mut out: Vec<CarrierBranch> = Vec::new();
     for branch in def.content.body().iter().flat_map(|b| &b.branches) {
-        for access in branch.reads().filter(|a| a.field.is_some() && carriers.contains(&a.root)) {
+        for access in branch.uses.iter().chain(handed(&branch.calls)).filter(|a| a.field.is_some() && carriers.contains(&a.root)) {
             let found = CarrierBranch { line: branch.line, read: access.spelled() };
             if !out.contains(&found) {
                 out.push(found);
