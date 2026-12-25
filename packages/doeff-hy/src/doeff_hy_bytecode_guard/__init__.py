@@ -65,7 +65,15 @@ from importlib import import_module
 # own tools from the inner modules (ADR-DOE-API-001 R1, R14). install stays at the entry point because it is called
 # by the .pth copied into each venv (``import doeff_hy_bytecode_guard; doeff_hy_bytecode_guard.install()`` -- a copy
 # made at install time that is not rewritten when doeff is upgraded).
-from doeff_hy_bytecode_guard._loader_hooks import install as install
+# In a process that writes no bytecode, the lookup of Python code is put in place first, so that the modules loaded below come from the store too
+# (compiling them took about 35 ms in every process).
+from doeff_hy_bytecode_guard import _python_code
+
+_python_code.install()
+
+from doeff_hy_bytecode_guard._loader_hooks import install as install  # noqa: E402 -- after the lookup above
+
+del _python_code  # do not make it an entry-point name
 
 TYPE_CHECKING = False  # do not load typing and records at startup -- type checkers read the branch on this name as true
 

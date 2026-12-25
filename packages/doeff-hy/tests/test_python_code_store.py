@@ -205,3 +205,10 @@ def test_code_rewritten_under_another_setting_is_not_reused(tmp_path: Path) -> N
     _test_tree(tmp_path / "tree", 1)
     assert _collect(tmp_path / "tree", **settings) == _Collected(0, 1)
     assert _collect(tmp_path / "tree", "-o", "enable_assertion_pass_hook=true", **settings) == _Collected(0, 1)
+
+
+def test_the_entry_of_code_without_a_record_has_the_name_the_store_writes() -> None:
+    """The lookup opens this name directly: it must stay the name add_code gives to the code of a Python source."""
+    from doeff_hy_bytecode_guard import _code_store as code_store
+
+    assert code_store.code_fingerprint(compile("x = 1", "m.py", "exec")) == code_store.UNRECORDED_NAME

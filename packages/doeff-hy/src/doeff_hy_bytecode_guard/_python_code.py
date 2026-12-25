@@ -37,11 +37,44 @@ def _kept_instead_of_written() -> bool:
     return sys.dont_write_bytecode and code_store.store_is_named()
 
 
+def install() -> None:
+    """Put the lookup in place on ``SourceFileLoader`` (Python sources) and, once it is loaded, on pytest's rewriter. Called once, when the package loads. A process that writes
+    bytecode, or names no store, is left as it is: its loader is not touched."""
+    if not _kept_instead_of_written():
+        return
+    loader = importlib.machinery.SourceFileLoader
+    loader.get_code = _looking_get_code(loader.get_code)
+    loader.exec_module = _noticing_exec_module(loader.exec_module)
+
+
+# Leave the return types to inference from the inner functions: they are put back into the entries with the same shape.
+def _looking_get_code(previous: Callable[[importlib.machinery.SourceFileLoader, str], CodeType | None]):
+    """The load entry, taking the code of a Python source from the store when :func:`is_looked_up` says so."""
+
+    def get_code(self: importlib.machinery.SourceFileLoader, fullname: str) -> CodeType | None:
+        path = self.get_filename(fullname)
+        return python_code(self, fullname, path) if is_looked_up(self, path) else previous(self, fullname)
+
+    return get_code
+
+
+def _noticing_exec_module(previous: Callable[[importlib.machinery.SourceFileLoader, ModuleType], None]):
+    """The module-body entry, handing pytest's rewriter to :func:`keep_rewritten_code` right after its body ran."""
+
+    def exec_module(self: importlib.machinery.SourceFileLoader, module: ModuleType) -> None:
+        previous(self, module)
+        if module.__name__ == REWRITER_MODULE:
+            keep_rewritten_code(module)
+
+    return exec_module
+
+
 def is_looked_up(loader: importlib.machinery.SourceFileLoader, path: str) -> bool:
     """Whether the code of the Python source at path comes from :func:`python_code`. An existing .pyc is left to Python's own check (the standard library's). Only the standard
     loader class itself: a subclass may turn the same source into different code (instrumenting loaders override ``source_to_code``)."""
     return (
         _kept_instead_of_written()
+        and not path.endswith(code_store.HY_SOURCE_SUFFIXES)
         and type(loader) is importlib.machinery.SourceFileLoader
         and get_ident() not in _looking_up
         and not os.path.exists(importlib.util.cache_from_source(path))
@@ -52,9 +85,11 @@ class _LookingUp:
     """Marks this thread as looking code up while its body runs (:data:`_looking_up`)."""
 
     def __enter__(self) -> None:
+        """Mark this thread."""
         _looking_up.add(get_ident())
 
     def __exit__(self, *_exc_info: object) -> None:
+        """Take this thread's mark off."""
         _looking_up.discard(get_ident())
 
 
@@ -105,7 +140,7 @@ def _same_file_state(before: os.stat_result, after: os.stat_result) -> bool:
 def _stored(key: str, path: str) -> CodeType | None:
     """The code under key, naming path as its file (None when the store has none)."""
     store = code_store.store_dir()
-    code = None if store is None else code_store.current_code(store, key, lambda _code: True)
+    code = None if store is None else code_store.python_code(store, key)
     if code is not None:
         import _imp  # the same entry as the standard _compile_bytecode
 
