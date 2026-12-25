@@ -32,7 +32,7 @@ struct FileShifts {
     shifts: Shifts,
 }
 
-/// The shifts of every changed code file, and their sums over the whole change.
+/// What a change moved between its code files, run by run.
 pub(super) struct Moves {
     files: Vec<FileShifts>,
     total: Shifts,
