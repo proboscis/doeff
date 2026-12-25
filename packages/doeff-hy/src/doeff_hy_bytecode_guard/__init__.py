@@ -56,6 +56,7 @@ built, and checks are done (dis) live in :mod:`doeff_hy_bytecode_guard._macro_us
 Hy module is read for the first time.
 """
 
+import sys
 from importlib import import_module
 
 # The entry point exposes only the startup hook install (called by the .pth and by ``import doeff_hy``). The other
@@ -66,15 +67,19 @@ from importlib import import_module
 # by the .pth copied into each venv (``import doeff_hy_bytecode_guard; doeff_hy_bytecode_guard.install()`` -- a copy
 # made at install time that is not rewritten when doeff is upgraded).
 # In a process that writes no bytecode, the lookup of Python code is put in place first, so that the modules loaded below come from the store too
-# (compiling them took about 35 ms in every process).
-from doeff_hy_bytecode_guard import _python_code, _tree_bytecode
+# (compiling them took about 35 ms in every process). Any other process does not load the lookup.
+from doeff_hy_bytecode_guard import _tree_bytecode
 
 _tree_bytecode.obey()
-_python_code.install()
+if sys.dont_write_bytecode:
+    from doeff_hy_bytecode_guard import _python_code
+
+    _python_code.install()
+    del _python_code  # do not make it an entry-point name
 
 from doeff_hy_bytecode_guard._loader_hooks import install as install  # noqa: E402 -- after the lookup above
 
-del _python_code, _tree_bytecode  # do not make them entry-point names
+del _tree_bytecode, sys  # do not make them entry-point names
 
 TYPE_CHECKING = False  # do not load typing and records at startup -- type checkers read the branch on this name as true
 

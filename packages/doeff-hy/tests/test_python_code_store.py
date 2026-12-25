@@ -240,3 +240,16 @@ def test_code_rewritten_under_another_setting_is_not_reused(tmp_path: Path) -> N
     _test_tree(tmp_path / "tree", 1)
     assert _collect(tmp_path / "tree", **settings) == _Collected(0, 1)
     assert _collect(tmp_path / "tree", "-o", "enable_assertion_pass_hook=true", **settings) == _Collected(0, 1)
+
+
+@pytest.mark.parametrize(("settings", "loaded"), [({}, False), ({"DOEFF_HY_TREE_BYTECODE": "off"}, False), ({"PYTHONDONTWRITEBYTECODE": "1"}, True)])
+def test_a_process_that_writes_bytecode_does_not_load_the_lookup(settings: dict[str, str], loaded: bool) -> None:
+    """The guard loads at the start of every Python of the environment: one that writes bytecode does not load the lookup. (The store module is loaded by the loader hooks in every
+    process, with or without the lookup, so it is not looked at here.)"""
+    probe = (
+        f"import sys; sys.path.insert(0, {str(GUARD_ROOT)!r}); sys.pycache_prefix = '/dev/null'\n"
+        "import doeff_hy_bytecode_guard\n"
+        "print('doeff_hy_bytecode_guard._python_code' in sys.modules)"
+    )
+    done = subprocess.run([sys.executable, "-S", "-c", probe], env=settings, capture_output=True, text=True, timeout=60, check=False)
+    assert (done.returncode, done.stdout.strip()) == (0, str(loaded)), done.stderr

@@ -9,13 +9,15 @@ It is loaded at startup, so imports are limited to light standard-library module
 import os
 import sys
 
-from doeff_hy_bytecode_guard import _code_store as code_store
-
 #: The environment variable; ``off`` = write no .pyc. Any other value changes nothing.
 TREE_BYTECODE_ENV = "DOEFF_HY_TREE_BYTECODE"
 
 
 def obey() -> None:
     """Stop this process writing bytecode (``sys.dont_write_bytecode``) when :data:`TREE_BYTECODE_ENV` is ``off`` and a store is named. Called once, when the package loads."""
-    if code_store.store_is_named() and os.environ.get(TREE_BYTECODE_ENV, "").strip() == "off":
+    if os.environ.get(TREE_BYTECODE_ENV, "").strip() != "off":
+        return
+    from doeff_hy_bytecode_guard import _code_store as code_store  # only when the setting is there
+
+    if code_store.store_is_named():
         sys.dont_write_bytecode = True
