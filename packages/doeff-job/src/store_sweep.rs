@@ -1,4 +1,4 @@
-//! What the worker's sweep of the bytecode store removes: which shards one round reads, and which entries of a shard go.
+//! The choices of the worker's sweep of the bytecode store.
 //!
 //! The store (doeff-hy's `_code_store`) keeps its entries in dirs named by the first two hex digits of a sha256, so entries spread evenly over at most 256
 //! shards. One round reads [`SHARDS_AT_ONCE`] of them and the next round goes on from there; a full pass takes [`PASS_MS`]. Reading the whole store at
@@ -130,7 +130,9 @@ fn choice(entries: &[Entry], cap: Option<i64>, now_ms: i64, unused_seconds: i64,
     StoreSweep { entries: entries.len(), unused, trimmed, walked, before, after, short: over(after) }
 }
 
-/// The shards (sorted `names`) this round reads; empty while the next round is not due. `last` = the last shard read and the time of that round.
+/// The shards of the sorted `names` this round reads (none while the next round is not due).
+///
+/// `last` is the last shard read with the time of that round.
 #[pyfunction]
 #[pyo3(signature = (names, last, now_ms))]
 pub fn store_shards_due(names: Vec<String>, last: Option<(String, i64)>, now_ms: i64) -> Vec<String> {
