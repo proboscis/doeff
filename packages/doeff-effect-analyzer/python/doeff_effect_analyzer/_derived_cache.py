@@ -604,7 +604,8 @@ class _Writes:
 _WRITES = _Writes()
 
 
-os.register_at_fork(after_in_child=_WRITES.reset)
+if hasattr(os, "register_at_fork"):  # absent on Windows, which has no fork
+    os.register_at_fork(after_in_child=_WRITES.reset)
 
 
 def _write_later(entry: Path, name: str, write: Callable[[Any], None]) -> None:

@@ -1082,8 +1082,9 @@ def _project_in_child(root: Path, roots: list[Path], source: Path) -> Projection
 
 
 def _start_pool(workers: int) -> ProcessPoolExecutor:
-    """Start the pool of child processes that run dependency expansion (forkserver — does not copy the parent's threads)."""
-    return ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("forkserver"))
+    """Start the pool of child processes that run dependency expansion (forkserver, or spawn where the OS has no fork — neither copies the parent's threads)."""
+    method = "forkserver" if "forkserver" in multiprocessing.get_all_start_methods() else "spawn"
+    return ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context(method))
 
 
 class _Expanders:

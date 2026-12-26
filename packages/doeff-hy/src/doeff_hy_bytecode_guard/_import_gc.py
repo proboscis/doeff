@@ -94,4 +94,5 @@ def _after_fork_in_child() -> None:
         _restore_threshold()
 
 
-os.register_at_fork(after_in_child=_after_fork_in_child)
+if hasattr(os, "register_at_fork"):  # absent on Windows, which has no fork
+    os.register_at_fork(after_in_child=_after_fork_in_child)

@@ -143,7 +143,7 @@
 
 ;; The starter shared by every Executor of the process (header comment).
 (val STARTER (ThreadStarter))
-(os.register-at-fork :after-in-child STARTER.forget)
+(when (hasattr os "register_at_fork") (os.register-at-fork :after-in-child STARTER.forget))  ; absent on Windows, which has no fork
 
 
 (defclass ThreadPerCall [Executor]

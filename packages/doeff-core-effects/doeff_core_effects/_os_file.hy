@@ -1,9 +1,9 @@
-;;; os-file-handler, the real answerer of the general file system effects (file_effects.hy). It only calls os, shutil, and fcntl and repacks the values;
+;;; os-file-handler, the real answerer of the general file system effects (file_effects.hy). It only calls os, shutil, and file_lock.py and repacks the values;
 ;;; it holds no judgment. A failure (OSError) is answered as a FileFailed value.
 ;;; Reading free space (ReadDiskFree, ReadDiskUsage) picks a reader per platform: Linux = statvfs; macOS = the free space of the volume resource key with the statvfs free space as the floor
 ;;; (darwin_volume.hy -- statvfs counts the area macOS frees automatically as unusable space).
 ;;;
-;;; Acquiring a lock (AcquireLock) waits until it can be taken (fcntl.flock). os-file-handler waits in the calling thread, so in a process where tasks are lined up on one scheduler,
+;;; Acquiring a lock (AcquireLock) waits until it can be taken (file_lock.py). os-file-handler waits in the calling thread, so in a process where tasks are lined up on one scheduler,
 ;;; if another task comes for the same lock while the lock-holding task has moved on to a wait (child process, HTTP), the thread of the scheduler itself
 ;;; is blocked, and the lock-holding task cannot return to release the lock (found when making the entry of the landing service a Program of one scheduler).
 ;;; offloaded-lock-handler calls only the lock acquisition and waits with one thread per call (ReusedThreads in offloaded_call.hy), keeping other tasks running --
@@ -25,7 +25,6 @@
 (val MODULE-TAGS {:context "file" :role "foundation"})
 (import ctypes)
 (import errno)
-(import fcntl)
 (import collections.abc [Callable])
 (import os)
 (import platform)
@@ -41,6 +40,7 @@
                                          AcquireLock TryLock ReleaseLock ReadDiskFree ReadDiskUsage MeasureTree LinkFile
                                          LinkFiles CompilePythonSources MakeSymlink])
 (import doeff_core_effects._python_bytecode [compile-python-sources])
+(import doeff_core_effects._file_lock [lock-exclusive try-lock-exclusive unlock])
 (import doeff_core_effects._darwin_volume [darwin-volume-free])
 (import doeff_core_effects._offloaded_call [ReusedThreads offloaded run-detached keep-nothing])
 
@@ -245,7 +245,7 @@
   "To take a lock file exclusively (waits until it can be taken; handle = the number of the opened file)."
   (try
     (val fd (os.open path (| os.O-RDWR os.O-CREAT) 0o644))
-    (fcntl.flock fd fcntl.LOCK-EX)
+    (lock-exclusive fd)
     (LockHeld :path path :token fd)
     (except [error OSError]
       (<- answer FileFailed (failed path error))
@@ -258,7 +258,7 @@
   (try
     (val fd (os.open path (| os.O-RDWR os.O-CREAT) 0o644))
     (try
-      (fcntl.flock fd (| fcntl.LOCK-EX fcntl.LOCK-NB))
+      (try-lock-exclusive fd)
       (LockHeld :path path :token fd)
       (except [BlockingIOError]
         (os.close fd)
@@ -387,7 +387,7 @@
 
 
 (defn _release [held]  ; cannot be a defk: a callback passed to guarded
-  (try (fcntl.flock held.token fcntl.LOCK-UN) (finally (os.close held.token))))
+  (try (unlock held.token) (finally (os.close held.token))))
 
 
 (defk reread-free [probe floor system]
@@ -437,7 +437,7 @@
 
 
 (defhandler os-file-handler
-  "Answers the file system effects by calling the real file system (os, shutil, tempfile, fcntl) on the spot."
+  "Answers the file system effects by calling the real file system (os, shutil, tempfile, file_lock.py) on the spot."
   ;; The real file system (header comment).
   (StatPath [path follow-symlinks]
     (<- answer (stat-path path follow-symlinks))
