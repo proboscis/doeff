@@ -3,18 +3,18 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyString};
 
+/// Whether `value` is an integer (a truth value is not).
+pub fn is_int(value: &Bound<'_, PyAny>) -> bool {
+    value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>()
+}
+
 /// The value JSON gave a field. A field that was left out is `None` of Python.
 pub struct FieldValue<'a, 'py>(pub &'a Bound<'py, PyAny>);
 
 impl FieldValue<'_, '_> {
-    /// Whether it is an integer (a truth value is not).
-    pub fn is_integer(&self) -> bool {
-        self.0.is_instance_of::<PyInt>() && !self.0.is_instance_of::<PyBool>()
-    }
-
     /// Whether it is an integer from 1 to `most` (without an upper bound when that is `None`).
     pub fn is_count(&self, most: Option<i64>) -> PyResult<bool> {
-        Ok(self.is_integer() && self.0.ge(1)? && most.map_or(Ok(true), |most| self.0.le(most))?)
+        Ok(is_int(self.0) && self.0.ge(1)? && most.map_or(Ok(true), |most| self.0.le(most))?)
     }
 
     /// Whether it is a text that is not empty.

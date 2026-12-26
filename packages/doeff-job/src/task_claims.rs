@@ -6,7 +6,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyString};
 
 use crate::group_limit::task_limits_refusal;
-use crate::json_field::FieldValue;
+use crate::json_field::{is_int, FieldValue};
+use crate::runtime_env::is_py_space;
 
 /// The longest notification target (characters).
 const TASK_NOTIFY_MAX_LENGTH: usize = 200;
@@ -213,7 +214,7 @@ impl Notice {
     fn refusal(&self, py: Python<'_>) -> Refusal {
         let notify = self.0.bind(py);
         let fits = match notify.cast::<PyString>() {
-            Ok(text) => is_text_up_to(notify, TASK_NOTIFY_MAX_LENGTH)? && !text.to_string_lossy().contains(is_space),
+            Ok(text) => is_text_up_to(notify, TASK_NOTIFY_MAX_LENGTH)? && !text.to_string_lossy().contains(is_py_space),
             Err(_) => notify.is_none(),
         };
         if fits {
@@ -235,11 +236,6 @@ fn is_text_up_to(value: &Bound<'_, PyAny>, most: usize) -> PyResult<bool> {
     Ok(value.is_instance_of::<PyString>() && value.len()? <= most)
 }
 
-/// Whether Python calls `c` a space: the separators U+001C to U+001F are spaces there and not in Rust.
-fn is_space(c: char) -> bool {
-    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
-}
-
 /// The refusal that starts with `rule`, unless `value` is a truth value or left out.
 fn flag_refusal(value: &Bound<'_, PyAny>, rule: &str) -> Refusal {
     if value.is_none() || value.is_instance_of::<PyBool>() {
@@ -259,7 +255,7 @@ fn count_refusal(value: &Bound<'_, PyAny>, name: &str, most: i64, meaning: &str)
 /// Why the claimed order of placing is refused, or `None` when it is left out or an integer.
 #[pyfunction]
 pub fn task_priority_refusal(value: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
-    if value.is_none() || FieldValue(value).is_integer() {
+    if value.is_none() || is_int(value) {
         return Ok(None);
     }
     Ok(Some(format!("priority は整数(大きいほど先に置く・負 = 背景の仕事): {}", value.repr()?)))
@@ -277,15 +273,4 @@ pub fn add_to(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TaskClaims>()?;
     m.add_function(wrap_pyfunction!(task_priority_refusal, m)?)?;
     m.add_function(wrap_pyfunction!(task_memory_refusal, m)?)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_space;
-
-    #[test]
-    fn the_separators_that_python_calls_spaces_are_spaces() {
-        assert!(['\u{1c}', '\u{1f}', '\u{85}', '\u{3000}', ' '].into_iter().all(is_space));
-        assert!(!['\u{1b}', '\u{200b}', 'a'].into_iter().any(is_space));
-    }
 }

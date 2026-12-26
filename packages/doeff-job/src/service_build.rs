@@ -15,6 +15,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet, PyString, PyTuple};
 
 use crate::declaration::{as_text, binary_row_refusal, content_refusal, get, invalid, is_dict, repr_of};
+use crate::json_field::is_int;
 use crate::wire;
 
 /// The numbers of replicas a job can ask for (0 = withdrawn, 1 = running).
@@ -32,10 +33,6 @@ const IDLE_BUDGET_KEYS: [&str; 4] = ["cpuCores", "pssMB", "fromCpuCores", "fromP
 
 fn py_str(obj: &Bound<'_, PyAny>) -> PyResult<String> {
     Ok(obj.str()?.to_string())
-}
-
-fn is_int(obj: &Bound<'_, PyAny>) -> bool {
-    obj.is_instance_of::<PyInt>() && !obj.is_instance_of::<PyBool>()
 }
 
 /// An `int` or a `float` that is not a `bool`.
