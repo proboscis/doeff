@@ -36,7 +36,7 @@ and a nested use site whose expansion is refused outside its context is not coun
 An example that, without copying the expansion, peeks at the value the expansion built at runtime and prints it (the value's class name, type, attributes) has no string mark, so the checks above
 cannot tell — only that example turns red on a macro change that does not alter the answer. So the examples are also run under a mutation of the expansion that does not alter the answer
 (run_example_mutated_expansion.py — wraps the expansion of a macro that builds a value in a Program run under a do-nothing handler. For defk and fnk,
-it wraps the value returned by the defined or built function), and the output is required to remain the expected output. An example that changes turns red by name even without changing a macro.
+it wraps the value returned by the defined or built function; for defp, the Program it defines), and the output is required to remain the expected output. An example that changes turns red by name even without changing a macro.
 Macros that are wrapped are in MUTATED_MACROS, and macros that are not wrapped are in UNMUTATED_MACROS with a reason; a macro an example uses for the first time must be placed in one of them. The mutation applies only to the expansion in the example's file, so only
 examples and expected outputs are allowed under examples/.
 """
@@ -85,13 +85,13 @@ class Entrance:
 FAILING_A_CASE = Entrance(Path(__file__).with_name("run_example_failing_a_case.py"))
 # Entry point of the child that runs an example with its expansion changed into a form that does not alter the answer: wraps the expansion of the MUTATED_MACROS macros in a Program that runs under a do-nothing handler
 # (the class of the wrapped value becomes WithHandler whether the original is a Traverse effect or a Program. For defk and fnk, the value returned by the defined or built
-# function is wrapped). Which macro expansion builds a runtime value is doeff-hy's responsibility, and the test names them in a table. How to wrap is known by the entry point's _MUTATIONS.
-MUTATED_MACROS: tuple[str, ...] = ("defk", "fnk", "traverse", "for/do")
+# function is wrapped; for defp, the Program it defines). Which macro expansion builds a runtime value is doeff-hy's responsibility, and the test names them in a table. How to wrap is known by the entry point's _MUTATIONS.
+MUTATED_MACROS: tuple[str, ...] = ("defk", "defp", "fnk", "traverse", "for/do")
 MUTATED_EXPANSION = Entrance(
     Path(__file__).with_name("run_example_mutated_expansion.py"), MUTATED_MACROS
 )
 # The sentence that describes the mutation (used in the failure message).
-MUTATION = f"wraps the value built by {', '.join(MUTATED_MACROS)} (for defk and fnk, the value they return) in a Program that runs under a do-nothing handler"
+MUTATION = f"wraps the value built by {', '.join(MUTATED_MACROS)} (for defk and fnk, the value they return; for defp, the Program it defines) in a Program that runs under a do-nothing handler"
 # The run-marker line (COUNTS_LINE of the child) that the child failing inside an item writes to stderr.
 _COUNTS = re.compile(r"^case-calls: (\d+) program-runs: (\d+)$", re.MULTILINE)
 
@@ -943,10 +943,11 @@ BUILT_VALUES: dict[str, BuiltValue] = {
     "defk": BuiltValue(
         "(defk twice [x] {:pre [(: x int)] :post [(: % int)]} (* x 2))", "(twice 21)", "42"
     ),
+    "defp": BuiltValue("(defp six {:post [(: % int)]} (* 2 3))", "six", "6"),
 }
 
 # An example for checking the mutation: puts the value the expansion built in `built`, and prints its shape (class name, attributes) and the answer after run.
-_REQUIRE_BUILDERS = "(require doeff-hy.macros [<- defk fnk traverse for/do])"
+_REQUIRE_BUILDERS = "(require doeff-hy.macros [<- defk defp fnk traverse for/do])"
 _BUILT_VALUE_PREAMBLE = f"""
 {_REQUIRE_BUILDERS}
 (import doeff [do :as _doeff-do])

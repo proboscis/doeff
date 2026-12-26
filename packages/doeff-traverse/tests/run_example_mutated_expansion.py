@@ -10,6 +10,7 @@ The answer after run is unchanged, and only the class name, type, and attributes
     `(WithHandlerType (do (fn [effect k] (yield (Pass effect k)))) <original expansion>)` (the evaluation timing stays as is).
 - fnk (the expansion is an expression that builds a kleisli function): replace the built function with a function that wraps the value it returns.
 - defk (the expansion is a statement that defines a kleisli function): after the definition, rebind that name to a function that wraps the value it returns.
+- defp (the expansion is a statement that defines a Program constant): after the definition, rebind that name to the wrapped Program.
 Only the outermost value is wrapped: the shape of the item function and the contents of the effects that inner handlers receive are not changed.
 
 The mutation is applied only to the expansion when compiling the example's module (the module `hy <example>` runs). Even if a lib `.hy` that the example imports uses the same macro,
@@ -84,12 +85,28 @@ def _definition_returning_programs(
     return hy.models.Expression([hy.models.Symbol("do"), expansion, rebind])
 
 
+def _definition_under_handler(
+    forms: tuple[hy.models.Object, ...], expansion: hy.models.Object
+) -> hy.models.Object:
+    """An expansion in which, after the definition, the name of the Program the expansion defines (the macro's first argument) is rebound to a Program running it under a do-nothing handler."""
+    name = forms[0]
+    rebind = hy.models.Expression(
+        [
+            hy.models.Symbol("setv"),
+            name,
+            hy.models.Expression([_WITH_HANDLER, _PASS_EVERYTHING, name]),
+        ]
+    )
+    return hy.models.Expression([hy.models.Symbol("do"), expansion, rebind])
+
+
 # The macros this entry point knows how to wrap (Hy name -> wrapping). MUTATED_MACROS in test_examples_run.py is chosen from the names in this table.
 _MUTATIONS: dict[str, Mutation] = {
     "traverse": _value_under_handler,
     "for/do": _value_under_handler,
     "fnk": _function_returning_programs,
     "defk": _definition_returning_programs,
+    "defp": _definition_under_handler,
 }
 
 
