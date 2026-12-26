@@ -123,6 +123,8 @@ class _InotifyFeed:
         changes = Mask.MODIFY | Mask.ATTRIB | Mask.CREATE | Mask.DELETE | Mask.MOVE | Mask.DELETE_SELF | Mask.MOVE_SELF
         if self._mut_reading is None:
             self._mut_reading = (inotify := Inotify(), asyncio.ensure_future(self._read(inotify)))
+            # Not before the reader has ended: the event loop may still call it for this descriptor.
+            self._mut_reading[1].add_done_callback(lambda _: inotify.close())
         try:
             watch = self._mut_reading[0].add_watch(watched.directory, changes | Mask.ONLYDIR)
             self._mut_watches[watched] = watch
@@ -142,12 +144,10 @@ class _InotifyFeed:
             self._close_if_unused()
 
     def _close_if_unused(self) -> None:
-        """Close the descriptor with its reader when no watch is left."""
+        """End the reader, and with it the descriptor, when no watch is left."""
         if self._mut_reading is not None and not self._mut_watches:
-            inotify, reader = self._mut_reading
+            self._mut_reading[1].cancel()
             self._mut_reading = None
-            reader.cancel()
-            inotify.close()
 
     async def _read(self, inotify: "Inotify") -> None:
         """Hand each notice to the watches that hold its number until reading fails, which ends every watch with it."""

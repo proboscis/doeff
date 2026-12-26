@@ -323,9 +323,10 @@ def test_os_watches_on_one_directory_each_see_a_change_and_closing_one_leaves_th
 
 @pytest.mark.realtime
 @pytest.mark.skipif(sys.platform != "linux", reason="inotify is Linux's")
-def test_quiet_watches_use_no_cpu_however_many_there_are(tmp_path: Path) -> None:
-    """560 programs waiting on files that stay quiet use no CPU and no thread. Before, each watch woke its own thread
-    20 times a second: 56 watches used 0.02 core of an idle process and 560 used 0.16."""
+def test_quiet_watches_use_no_cpu_however_many_there_are(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """560 programs waiting on files that stay quiet use no CPU and no thread, and closing them all at once reports no
+    error to the event loop. Before, each watch woke its own thread 20 times a second: 56 watches used 0.02 core of an
+    idle process and 560 used 0.16."""
     import asyncio
     import threading
     import time
@@ -364,6 +365,7 @@ def test_quiet_watches_use_no_cpu_however_many_there_are(tmp_path: Path) -> None
     used, more_threads = run_scheduled(os_file_watch_handler()(program()))
     assert used < 0.05, used
     assert more_threads <= 0, more_threads
+    assert not caplog.records, caplog.text
 
 
 @pytest.mark.realtime
