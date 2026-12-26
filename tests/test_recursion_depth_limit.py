@@ -223,6 +223,58 @@ ENDLESS = textwrap.dedent(
 )
 
 
+AFTER_THE_OUTERMOST_BLOCK = textwrap.dedent(
+    """
+    from doeff import EffectBase, K, do, handler, run, with_handlers
+    from doeff_core_effects import LiveFibersExceeded, RecursionDepthExceeded
+    from doeff_core_effects._run_limits import run_limits
+
+    @do
+    def down(level):
+        return level if level == 0 else (yield down(level - 1))
+
+    class Never(EffectBase[int]):
+        pass
+
+    @handler
+    def never(effect: Never, k: K):
+        yield effect
+
+    @do
+    def down_under_handlers(level):
+        return level if level == 0 else (yield with_handlers([never], down_under_handlers(level - 1)))
+
+    def ended_by(program, error):
+        try:
+            run(program)
+        except error:
+            return True
+        return False
+
+    for program, error, limits in (
+        (down, RecursionDepthExceeded, {"recursion_depth": 100}),
+        (down_under_handlers, LiveFibersExceeded, {"live_fibers": 100}),
+    ):
+        with run_limits(**limits):
+            print(program.__name__, "inside", ended_by(program(1_000), error))
+        print(program.__name__, "after", ended_by(program(1_000), error))
+    """
+)
+
+
+def test_no_limit_is_left_after_the_outermost_block() -> None:
+    """In a process of its own: the test plugin keeps an outer block around every test of this one."""
+    answer = subprocess.run(
+        [sys.executable, "-c", AFTER_THE_OUTERMOST_BLOCK], capture_output=True, text=True, timeout=120, check=True
+    )
+    assert answer.stdout.splitlines() == [
+        "down inside True",
+        "down after False",
+        "down_under_handlers inside True",
+        "down_under_handlers after False",
+    ]
+
+
 @pytest.mark.parametrize(
     ("program", "limit"), [("endless", "limit 100000"), ("endless_under_handlers", "limit 200000")]
 )
@@ -378,3 +430,5 @@ def test_a_run_after_too_many_fibers_is_judged_afresh(few_fibers: None) -> None:
 def test_a_block_inside_another_has_its_own_limit_on_fibers(few_fibers: None) -> None:
     with run_limits():
         assert run(_down_under_handlers(START)) == BOTTOM
+    with pytest.raises(LiveFibersExceeded):
+        run(_down_under_handlers(START))
