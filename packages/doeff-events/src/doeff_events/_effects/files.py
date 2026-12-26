@@ -29,8 +29,8 @@ class WatchRefused:
 
 @dataclass(frozen=True)
 class FilesChanged:
-    """The changes ``NextFileChanges`` answered: the absolute paths that changed since the last answer, in the
-    order they were first seen, each once."""
+    """The changes ``NextFileChanges`` answered: the absolute paths that changed since the last answer, each once. The
+    watched directory's own path among them says that any of its entries may have changed (too many to name)."""
 
     paths: tuple[str, ...]
 

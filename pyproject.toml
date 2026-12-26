@@ -945,7 +945,8 @@ dev = [
     # Runs the real Redis checks (the same client as doeff-events' redis extra) in the daily run and local dev environments too — without the client,
     # checks against the real server fail at import even when the redis-server executable exists.
     "redis>=5.0",
-    # Runs the OS file-watching checks (the same library as doeff-events' files extra — #3977) in the daily run and local dev environments too.
+    # Runs the OS file-watching checks (the same libraries as doeff-events' files extra — #3977) in the daily run and local dev environments too.
+    "asyncinotify>=4.4; sys_platform == 'linux'",
     "watchfiles>=1.0",
     "hy>=1.2.0",
     "doeff-hy",
