@@ -29,7 +29,7 @@ _REWRITE_SETTING = "enable_assertion_pass_hook"
 #: Tag of the key of rewritten code (bump the number when the fields of the key change).
 _REWRITTEN_TAG = "doeff-hy/pytest-rewrite/1"
 
-#: Threads that are looking code up: the store loads hashlib, marshal and tempfile on first use, and those loads must not wait for themselves.
+#: Threads that are looking code up: a module loaded by a lookup is loaded by Python itself, not by another lookup.
 _looking_up: set[int] = set()
 
 
@@ -43,6 +43,9 @@ def install() -> None:
     bytecode, or names no store, is left as it is: its loader is not touched."""
     if not _kept_instead_of_written():
         return
+    # The one module with a Python source that a lookup needs. Loaded by the first lookup instead, it could be the module that lookup is for: hashlib, still unfinished.
+    import hashlib  # noqa: F401 -- loaded before the lookup is in place
+
     loader = importlib.machinery.SourceFileLoader
     loader.get_code = _looking_get_code(loader.get_code)
     loader.exec_module = _noticing_exec_module(loader.exec_module)

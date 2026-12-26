@@ -325,8 +325,8 @@
 ### Fixed
 
 - **doeff-hy:** importing a standard-library module no longer fails with "partially initialized module" on a machine whose
-  Python has no `.pyc` of it, when the bytecode store is in use. Writing an entry loaded `tempfile`, which needs `random` and
-  `bisect`, in the middle of their own import. Writing an entry now loads no module.
+  Python has no `.pyc` of it, when the bytecode store is in use. Looking a module up in the store loaded `hashlib` and
+  `tempfile` (which needs `random` and `bisect`), in the middle of their own import. A lookup now loads no other module.
 - **doeff-events:** a Redis subscription no longer counts its own event loop's standstill as the server's silence.
   When the loop stood still past the end of the silence, the server's answer and the timer were due in the same turn of
   the loop and the timer won, so a healthy connection was dropped and every Pub/Sub notice until the next subscription

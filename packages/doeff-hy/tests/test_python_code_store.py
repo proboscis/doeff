@@ -83,16 +83,30 @@ def _no_write(store: Path) -> dict[str, str]:
     return {"PYTHONDONTWRITEBYTECODE": "1", "DOEFF_HY_CODE_STORE": str(store)}
 
 
-#: Install the guard, then import the modules named on the command line. Those of the standard library must not be loaded yet.
-_STANDARD_PROBE = """\
-import sys
+#: Put the lookup in place in a process whose guard is already loaded (from its own .pyc, say), then import the modules named on the command line and print the other modules
+#: with a Python source that were loaded since.
+_FIRST_LOOKUP_PROBE = """\
+import os, sys
 sys.path.insert(0, {guard_root!r})
-import doeff_hy_bytecode_guard, doeff_hy_bytecode_guard._dataclass_code
-doeff_hy_bytecode_guard.install()
+from doeff_hy_bytecode_guard import _python_code
+assert sys.modules.keys().isdisjoint(sys.argv[1:])
+os.environ["DOEFF_HY_CODE_STORE"] = {store!r}
+_python_code.install()
+sys.path.insert(0, {tree!r})
+before = set(sys.modules)
 for name in sys.argv[1:]:
-    assert name not in sys.modules
     __import__(name)
+print(*(new for new in set(sys.modules) - before - set(sys.argv[1:]) if type(sys.modules[new].__spec__.loader).__name__ == "SourceFileLoader"))
 """
+
+
+def _first_lookup(root: Path, *names: str) -> list[str]:
+    """Import names, the first of them as the first lookup of a new process whose Python has no .pyc of anything, and return the other modules loaded from a Python source."""
+    code = _FIRST_LOOKUP_PROBE.format(guard_root=str(GUARD_ROOT), store=str(root / "store"), tree=str(root / "tree"))
+    settings = {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": str(root / "pycache")}
+    done = subprocess.run([sys.executable, "-S", "-c", code, *names], env=settings, capture_output=True, text=True, timeout=60, check=False)
+    assert done.returncode == 0, done.stderr
+    return done.stdout.split()
 
 
 def _files(root: Path) -> list[Path]:
@@ -267,29 +281,18 @@ def test_a_process_that_writes_bytecode_does_not_load_the_lookup(settings: dict[
     assert (done.returncode, done.stdout.strip()) == (0, str(loaded)), done.stderr
 
 
-@pytest.mark.parametrize("name", ["bisect", "random", "tempfile"])
-def test_a_standard_module_without_a_pyc_is_imported_and_stored(tmp_path: Path, name: str) -> None:
-    """The first process of a machine whose Python has no .pyc of its library yet (or keeps them under an empty PYTHONPYCACHEPREFIX). Before the fix, writing the entry of bisect
-    loaded tempfile, which loads random, which took a name from the unfinished bisect: ImportError."""
-    settings = _no_write(tmp_path / "store") | {"PYTHONPYCACHEPREFIX": str(tmp_path / "pycache")}
-    code = _STANDARD_PROBE.format(guard_root=str(GUARD_ROOT))
-    # The first process stores the guard's own modules, so that name is the first entry the second one writes.
-    for names in ([], [name]):
-        before = len(_files(tmp_path / "store"))
-        done = subprocess.run([sys.executable, "-S", "-c", code, *names], env=settings, capture_output=True, text=True, timeout=60, check=False)
-        assert done.returncode == 0, done.stderr
-        assert len(_files(tmp_path / "store")) > before
+@pytest.mark.parametrize("name", ["bisect", "random", "tempfile", "hashlib"])
+def test_a_standard_module_without_a_pyc_is_imported_as_the_first_lookup(tmp_path: Path, name: str) -> None:
+    """Before the fix: writing the entry of bisect loaded tempfile, which loads random, which took a name from the unfinished bisect (ImportError), and making the key of hashlib
+    took sha256 from the unfinished hashlib (AttributeError)."""
+    _tree(tmp_path / "tree", 1)
+    _first_lookup(tmp_path, name, "mod")
+    assert _files(tmp_path / "store")
 
 
-def test_writing_an_entry_loads_no_module(tmp_path: Path) -> None:
-    """An entry is written in the middle of an import, so a module loaded by the write could be the one being imported, or need it."""
-    entry = tmp_path / "store" / "ab" / "cd.code"
-    code = (
-        f"import sys\nsys.path.insert(0, {str(GUARD_ROOT)!r})\nfrom doeff_hy_bytecode_guard import _code_store\n"
-        f"before = set(sys.modules)\nassert _code_store.write_entry({str(entry)!r}, b'x') is None\nprint(*sorted(set(sys.modules) - before))"
-    )
-    done = subprocess.run([sys.executable, "-S", "-c", code], env=_no_write(tmp_path / "store"), capture_output=True, text=True, timeout=60, check=False)
-    assert done.returncode == 0, done.stderr
-    assert done.stdout.split() == []
-    assert [path.name for path in entry.parent.iterdir()] == [entry.name]
-    assert entry.read_bytes() == b"x"
+def test_a_lookup_loads_no_other_module_from_a_python_source(tmp_path: Path) -> None:
+    """A lookup runs in the middle of an import, so a module it loads could be the one being imported, or need it. Both a miss (compile and add) and a hit."""
+    _tree(tmp_path / "tree", 1)
+    assert _first_lookup(tmp_path, "mod") == []
+    assert len(_files(tmp_path / "store")) == 1
+    assert _first_lookup(tmp_path, "mod") == []
