@@ -34,6 +34,8 @@ pub mod service_build;
 #[cfg(feature = "python")]
 pub mod sim_host;
 #[cfg(feature = "python")]
+pub mod store_sweep;
+#[cfg(feature = "python")]
 pub mod wire;
 
 #[cfg(feature = "python")]
@@ -130,6 +132,7 @@ fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("UPDATE_FORMS", PyTuple::new(m.py(), service_build::UPDATE_FORMS)?)?;
     m.add("READINESS_KEYS", PyTuple::new(m.py(), service_build::READINESS_KEYS)?)?;
     runtime_env::add_to(m)?;
+    store_sweep::add_to(m)?;
     m.add_class::<job_spec::JobSpec>()?;
     m.add_class::<job_spec::BinarySpec>()?;
     m.add("CHILD_ENTRY_PLACES", PyTuple::new(m.py(), fingerprint::CHILD_ENTRY_PLACES)?)?;
