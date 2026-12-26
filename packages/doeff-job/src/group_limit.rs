@@ -3,9 +3,9 @@
 //! The sender, the coordinator and the reader of its saved state judge both sides by the rules here.
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFrozenSet, PyList, PySet};
+use pyo3::types::{PyBool, PyDict, PyFrozenSet, PyList, PySet, PyString};
 
-use crate::json_field::FieldValue;
+use crate::service_build::{dict_get, positive_integer};
 
 /// Where the tasks of a group are counted: on each worker, or on all of them together.
 const TASK_LIMIT_SCOPES: [&str; 2] = ["cluster", "worker"];
@@ -28,15 +28,24 @@ fn unknown_keys(object: &Bound<'_, PyDict>, known: &[&str]) -> PyResult<Option<S
     sorted_names(object.keys().iter().filter(|key| !key.extract::<&str>().is_ok_and(|key| known.contains(&key))))
 }
 
-/// The value of the field `name`, `None` of Python when `object` has no such field.
-fn field<'py>(object: &Bound<'py, PyDict>, name: &str) -> PyResult<Bound<'py, PyAny>> {
-    object.as_any().call_method1("get", (name,))
+/// Whether `value` is a text that is not empty.
+fn is_filled_text(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(value.is_instance_of::<PyString>() && value.is_truthy()?)
+}
+
+/// Writes `value` as the field `name` of `object`, or no field when the value is empty (zero and false are empty): that claim was not made.
+pub fn write_claim(object: &Bound<'_, PyDict>, name: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    if value.is_truthy()? {
+        object.set_item(name, value)
+    } else {
+        Ok(())
+    }
 }
 
 /// The value of the field `name` when `object` has the field and the value does not fit it.
-fn misfit<'py>(object: &Bound<'py, PyDict>, name: &str, fits: fn(&FieldValue<'_, 'py>) -> PyResult<bool>) -> PyResult<Option<Bound<'py, PyAny>>> {
+fn misfit<'py>(object: &Bound<'py, PyDict>, name: &str, fits: fn(&Bound<'py, PyAny>) -> PyResult<bool>) -> PyResult<Option<Bound<'py, PyAny>>> {
     match object.get_item(name)? {
-        Some(value) if !fits(&FieldValue(&value))? => Ok(Some(value)),
+        Some(value) if !fits(&value)? => Ok(Some(value)),
         _ => Ok(None),
     }
 }
@@ -46,7 +55,7 @@ fn misfit<'py>(object: &Bound<'py, PyDict>, name: &str, fits: fn(&FieldValue<'_,
 /// `cpuMillis` is the CPU one task of the group takes; a group without it is counted at the default, so a bad value is refused and never falls back to it.
 #[pyfunction]
 pub fn group_limit_refusal(name: &Bound<'_, PyAny>, spec: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
-    if !FieldValue(name).is_filled_text()? || name.contains("/")? {
+    if !is_filled_text(name)? || name.contains("/")? {
         return Ok(Some(format!("組の名は「/」を含まない空でない文字列: {}", name.repr()?)));
     }
     let Ok(fields) = spec.cast::<PyDict>() else {
@@ -55,22 +64,22 @@ pub fn group_limit_refusal(name: &Bound<'_, PyAny>, spec: &Bound<'_, PyAny>) -> 
     if let Some(unknown) = unknown_keys(fields, &GROUP_LIMIT_KEYS)? {
         return Ok(Some(format!("組 {name} の上限の知らない欄: {unknown}")));
     }
-    let scope = field(fields, "scope")?;
+    let scope = dict_get(spec, "scope")?;
     if !scope.extract::<&str>().is_ok_and(|scope| TASK_LIMIT_SCOPES.contains(&scope)) {
         let scopes = PyList::new(spec.py(), TASK_LIMIT_SCOPES)?;
         return Ok(Some(format!("組 {name} の scope は {} のどれか: {}", scopes.repr()?, scope.repr()?)));
     }
-    let limit = field(fields, "limit")?;
-    if !FieldValue(&limit).is_count(None)? {
+    let limit = dict_get(spec, "limit")?;
+    if !positive_integer(&limit)? {
         return Ok(Some(format!("組 {name} の limit は 1 以上の整数: {}", limit.repr()?)));
     }
-    if let Some(per_part) = misfit(fields, "perPart", |value| Ok(value.0.is_instance_of::<PyBool>()))? {
+    if let Some(per_part) = misfit(fields, "perPart", |value| Ok(value.is_instance_of::<PyBool>()))? {
         return Ok(Some(format!("組 {name} の perPart は真偽値: {}", per_part.repr()?)));
     }
-    if let Some(system) = misfit(fields, "system", FieldValue::is_filled_text)? {
+    if let Some(system) = misfit(fields, "system", is_filled_text)? {
         return Ok(Some(format!("組 {name} の system(組を宣言した系の名)は空でない文字列(持ち主の無い組は欄を置かない): {}", system.repr()?)));
     }
-    if let Some(cpu) = misfit(fields, "cpuMillis", |value| value.is_count(None))? {
+    if let Some(cpu) = misfit(fields, "cpuMillis", positive_integer)? {
         return Ok(Some(format!("組 {name} の cpuMillis(task 1 本の CPU の申告)は 1 以上の整数(既定で数える組は欄を置かない): {}", cpu.repr()?)));
     }
     Ok(None)
@@ -82,8 +91,8 @@ pub fn group_limit_spec<'py>(limit: &Bound<'py, PyAny>) -> PyResult<Bound<'py, P
     let spec = PyDict::new(limit.py());
     spec.set_item("scope", limit.getattr("scope")?)?;
     spec.set_item("limit", limit.getattr("limit")?)?;
-    FieldValue(&limit.getattr("per_part")?).write_claim(&spec, "perPart")?;
-    FieldValue(&limit.getattr("system")?).write_claim(&spec, "system")?;
+    write_claim(&spec, "perPart", &limit.getattr("per_part")?)?;
+    write_claim(&spec, "system", &limit.getattr("system")?)?;
     let cpu = limit.getattr("cpu_millis")?;
     if !cpu.is_none() {
         spec.set_item("cpuMillis", cpu)?;
@@ -103,11 +112,11 @@ fn task_limit_refusal(value: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
             "limits の 1 つは組の名 group(と区分 part)だけを名乗る — 上限の値と範囲は系の宣言(:task-limits)が持つ。受けない欄: {unknown}"
         )));
     }
-    let group = field(claim, "group")?;
-    if !FieldValue(&group).is_filled_text()? {
+    let group = dict_get(value, "group")?;
+    if !is_filled_text(&group)? {
         return Ok(Some(format!("limits の group は空でない文字列: {}", group.repr()?)));
     }
-    if let Some(part) = misfit(claim, "part", FieldValue::is_filled_text)? {
+    if let Some(part) = misfit(claim, "part", is_filled_text)? {
         return Ok(Some(format!("limits の part は空でない文字列(区分を名乗らない時は欄を置かない): {}", part.repr()?)));
     }
     Ok(None)
@@ -144,7 +153,7 @@ pub fn task_limits_json<'py>(limits: &Bound<'py, PyAny>) -> PyResult<Bound<'py, 
     for limit in limits.try_iter()? {
         let (limit, claim) = (limit?, PyDict::new(limits.py()));
         claim.set_item("group", limit.getattr("group")?)?;
-        FieldValue(&limit.getattr("part")?).write_claim(&claim, "part")?;
+        write_claim(&claim, "part", &limit.getattr("part")?)?;
         claims.append(claim)?;
     }
     Ok(claims)

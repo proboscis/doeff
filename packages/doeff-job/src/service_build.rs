@@ -15,7 +15,6 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet, PyString, PyTuple};
 
 use crate::declaration::{as_text, binary_row_refusal, content_refusal, get, invalid, is_dict, repr_of};
-use crate::json_field::is_int;
 use crate::wire;
 
 /// The numbers of replicas a job can ask for (0 = withdrawn, 1 = running).
@@ -33,6 +32,11 @@ const IDLE_BUDGET_KEYS: [&str; 4] = ["cpuCores", "pssMB", "fromCpuCores", "fromP
 
 fn py_str(obj: &Bound<'_, PyAny>) -> PyResult<String> {
     Ok(obj.str()?.to_string())
+}
+
+/// An `int` that is not a `bool`.
+pub(crate) fn is_int(obj: &Bound<'_, PyAny>) -> bool {
+    obj.is_instance_of::<PyInt>() && !obj.is_instance_of::<PyBool>()
 }
 
 /// An `int` or a `float` that is not a `bool`.
@@ -53,7 +57,8 @@ fn list_str(py: Python<'_>, items: &[String]) -> PyResult<String> {
     py_str(PyList::new(py, items)?.as_any())
 }
 
-fn dict_get<'py>(dict: &Bound<'py, PyAny>, key: &str) -> PyResult<Bound<'py, PyAny>> {
+/// `dict.get(key)`: an absent key reads as `None` of Python.
+pub(crate) fn dict_get<'py>(dict: &Bound<'py, PyAny>, key: &str) -> PyResult<Bound<'py, PyAny>> {
     dict.call_method1("get", (key,))
 }
 
@@ -231,7 +236,8 @@ fn positive_number(value: &Bound<'_, PyAny>) -> PyResult<bool> {
     Ok(is_real(value) && value.gt(0)?)
 }
 
-fn positive_integer(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+/// An `int` above 0 that is not a `bool`.
+pub(crate) fn positive_integer(value: &Bound<'_, PyAny>) -> PyResult<bool> {
     Ok(is_int(value) && value.gt(0)?)
 }
 

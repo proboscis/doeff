@@ -5,9 +5,9 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyString};
 
-use crate::group_limit::task_limits_refusal;
-use crate::json_field::{is_int, FieldValue};
+use crate::group_limit::{task_limits_refusal, write_claim};
 use crate::runtime_env::is_py_space;
+use crate::service_build::{is_int, positive_integer};
 
 /// The longest notification target (characters).
 const TASK_NOTIFY_MAX_LENGTH: usize = 200;
@@ -21,214 +21,131 @@ const TASK_QUEUE_LIMIT_MAX_SECONDS: i64 = 30 * 24 * 3600;
 /// Why a claim is refused, or `None` when it holds.
 type Refusal = PyResult<Option<String>>;
 
-/// The claims of one detached task. A claim that is left out is `None`.
+/// The claims of one detached task, judged when they are given.
 #[pyclass(frozen, module = "doeff_job")]
 pub struct TaskClaims {
-    placing: Placing,
-    room: Room,
-    restart: Restart,
-    work: Work,
-    notice: Notice,
-    wait: QueueWait,
+    /// Why the first claim that does not hold is refused.
+    refusal: Option<String>,
+    /// The fields of the request that carry the claims.
+    fields: Py<PyDict>,
 }
-
-/// Where the task stands among the others: the order of placing and the groups whose limits count it.
-struct Placing {
-    priority: Py<PyAny>,
-    limits: Py<PyAny>,
-}
-
-/// The room the task needs: a memory need (MiB), or `ungated` for a task placed without a look at the free room.
-struct Room {
-    ungated: Py<PyAny>,
-    memory_mib: Py<PyAny>,
-}
-
-/// Whether the task may start over: after its worker is lost (`rerun`), or when it is stopped to make room (`preemptible`).
-struct Restart {
-    rerun: Py<PyAny>,
-    preemptible: Py<PyAny>,
-}
-
-/// What kind of work it is, by which its use of memory is learned: a shape inside a family of shapes.
-struct Work {
-    shape: Py<PyAny>,
-    family: Py<PyAny>,
-}
-
-/// Who is told when the task ends.
-struct Notice(Py<PyAny>);
-
-/// How long the task may stay queued (seconds).
-struct QueueWait(Py<PyAny>);
 
 #[pymethods]
 impl TaskClaims {
-    /// The claims as given to the sender or the coordinator (`limits` is the list of the request).
+    /// The claims as given to the sender or the coordinator, `None` for a claim that is left out (`limits` is the list of the request).
     #[new]
     #[pyo3(signature = (*, priority, limits, notify, rerun, ungated, preemptible, memory_mib, shape, family, queue_limit_seconds))]
     #[allow(clippy::too_many_arguments)]
     fn new(
-        priority: Py<PyAny>,
-        limits: Py<PyAny>,
-        notify: Py<PyAny>,
-        rerun: Py<PyAny>,
-        ungated: Py<PyAny>,
-        preemptible: Py<PyAny>,
-        memory_mib: Py<PyAny>,
-        shape: Py<PyAny>,
-        family: Py<PyAny>,
-        queue_limit_seconds: Py<PyAny>,
-    ) -> Self {
-        Self {
-            placing: Placing { priority, limits },
-            room: Room { ungated, memory_mib },
-            restart: Restart { rerun, preemptible },
-            work: Work { shape, family },
-            notice: Notice(notify),
-            wait: QueueWait(queue_limit_seconds),
+        priority: &Bound<'_, PyAny>,
+        limits: &Bound<'_, PyAny>,
+        notify: &Bound<'_, PyAny>,
+        rerun: &Bound<'_, PyAny>,
+        ungated: &Bound<'_, PyAny>,
+        preemptible: &Bound<'_, PyAny>,
+        memory_mib: &Bound<'_, PyAny>,
+        shape: &Bound<'_, PyAny>,
+        family: &Bound<'_, PyAny>,
+        queue_limit_seconds: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let refusals = [
+            task_priority_refusal(priority)?,
+            task_limits_refusal(limits)?,
+            notify_refusal(notify)?,
+            flag_refusal(rerun, "rerun は真偽の値(担い手が消えた時の走らせ直しの名乗り)")?,
+            flag_refusal(ungated, "ungated は真偽の値(測った空きの門の外で置く名乗り)")?,
+            preemptible_refusal(preemptible, rerun)?,
+            room_refusal(ungated, memory_mib, limits)?,
+            shape_refusal(shape, "shape", "仕事の形")?,
+            family_refusal(family, shape)?,
+            count_refusal(queue_limit_seconds, "queueLimitSeconds", TASK_QUEUE_LIMIT_MAX_SECONDS, "queued のまま待ってよい秒")?,
+        ];
+        let fields = PyDict::new(priority.py());
+        for (name, claim) in [
+            ("priority", priority),
+            ("limits", limits),
+            ("shape", shape),
+            ("family", family),
+            ("notify", notify),
+            ("rerun", rerun),
+            ("ungated", ungated),
+            ("preemptible", preemptible),
+        ] {
+            write_claim(&fields, name, claim)?;
         }
+        for (name, number) in [("memoryMiB", memory_mib), ("queueLimitSeconds", queue_limit_seconds)] {
+            if !number.is_none() {
+                fields.set_item(name, number)?;
+            }
+        }
+        Ok(Self { refusal: refusals.into_iter().flatten().next(), fields: fields.unbind() })
     }
 
     /// Why the first claim that does not hold is refused, or `None` when all hold.
-    fn refusal(&self, py: Python<'_>) -> Refusal {
-        let Self { placing, room, restart, work, notice, wait } = self;
-        let rules: [&dyn Fn() -> Refusal; 8] = [
-            &|| placing.refusal(py),
-            &|| notice.refusal(py),
-            &|| restart.rerun_refusal(py),
-            &|| room.ungated_refusal(py),
-            &|| restart.preemptible_refusal(py),
-            &|| room.need_refusal(py, placing.names_a_group(py)?),
-            &|| work.refusal(py),
-            &|| wait.refusal(py),
-        ];
-        for rule in rules {
-            if let Some(refusal) = rule()? {
-                return Ok(Some(refusal));
-            }
-        }
-        Ok(None)
+    fn refusal(&self) -> Option<&str> {
+        self.refusal.as_deref()
     }
 
     /// The fields of the request that carry the claims. A claim not made has no field: an older coordinator drops the fields it does not know.
     fn fields<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let fields = PyDict::new(py);
-        for (name, claim) in [
-            ("priority", &self.placing.priority),
-            ("limits", &self.placing.limits),
-            ("shape", &self.work.shape),
-            ("family", &self.work.family),
-            ("notify", &self.notice.0),
-            ("rerun", &self.restart.rerun),
-            ("ungated", &self.room.ungated),
-            ("preemptible", &self.restart.preemptible),
-        ] {
-            FieldValue(claim.bind(py)).write_claim(&fields, name)?;
-        }
-        for (name, number) in [("memoryMiB", &self.room.memory_mib), ("queueLimitSeconds", &self.wait.0)] {
-            if !number.is_none(py) {
-                fields.set_item(name, number)?;
-            }
-        }
-        Ok(fields)
+        self.fields.bind(py).copy()
     }
 }
 
-impl Placing {
-    /// Why the priority or the named groups are refused.
-    fn refusal(&self, py: Python<'_>) -> Refusal {
-        Ok(task_priority_refusal(self.priority.bind(py))?.or(task_limits_refusal(self.limits.bind(py))?))
+/// Why the notification target is refused: its reader picks its own lines by the first word, so a space may not split the target.
+fn notify_refusal(notify: &Bound<'_, PyAny>) -> Refusal {
+    let fits = match notify.cast::<PyString>() {
+        Ok(text) => is_text_up_to(notify, TASK_NOTIFY_MAX_LENGTH)? && !text.to_string_lossy().contains(is_py_space),
+        Err(_) => notify.is_none(),
+    };
+    if fits {
+        return Ok(None);
     }
+    broken(&format!("notify は空白を持たない {TASK_NOTIFY_MAX_LENGTH} 字までの文字列(終わりの知らせ先)"), notify)
+}
 
-    /// Whether the task names a group.
-    fn names_a_group(&self, py: Python<'_>) -> PyResult<bool> {
-        self.limits.bind(py).is_truthy()
+/// Why the claim that the task may be stopped to make room is refused.
+///
+/// A stopped task goes back to the queue only as a `rerun`. Without that claim its work would be lost.
+fn preemptible_refusal(preemptible: &Bound<'_, PyAny>, rerun: &Bound<'_, PyAny>) -> Refusal {
+    let refusal = flag_refusal(preemptible, "preemptible は真偽の値(場所を譲るため止めてよい名乗り)")?;
+    let lost = preemptible.is_truthy()? && !rerun.is_truthy()?;
+    Ok(refusal.or_else(|| lost.then(|| "preemptible を名乗る task は rerun も名乗る(止めた task は走らせ直しの道で列へ戻る)".to_owned())))
+}
+
+/// Why the memory need is refused next to `ungated`, the claim to be placed without a look at the free room.
+///
+/// A task inside the gate states its need. A task outside it states none, since the room is not judged, and names a group in `limits` instead: the limit of
+/// the group keeps such tasks from filling a machine.
+fn room_refusal(ungated: &Bound<'_, PyAny>, memory_mib: &Bound<'_, PyAny>, limits: &Bound<'_, PyAny>) -> Refusal {
+    match (ungated.is_truthy()?, memory_mib.is_none()) {
+        (false, true) => Ok(Some("memoryMiB(task 1 本の memory の山の MiB)が無い — 切り離した task は memory の要りを名乗る".to_owned())),
+        (false, false) => task_memory_refusal(memory_mib),
+        (true, false) => Ok(Some(format!(
+            "測った空きの門の外の task(ungated)は memory の要りを名乗らない — 置き先は空きを判じない: memoryMiB {}",
+            memory_mib.repr()?
+        ))),
+        (true, true) if limits.is_truthy()? => Ok(None),
+        (true, true) => Ok(Some("測った空きの門の外の task(ungated)は同時数を系の宣言の組で限る — 組(limits)を 1 つ以上名乗る".to_owned())),
     }
 }
 
-impl Room {
-    /// Why `ungated` is refused: it is a truth value or left out.
-    fn ungated_refusal(&self, py: Python<'_>) -> Refusal {
-        flag_refusal(self.ungated.bind(py), "ungated は真偽の値(測った空きの門の外で置く名乗り)")
+/// Why the text of a shape or of its family (`name`, which means `meaning`) is refused: it is short and printable, or left out.
+fn shape_refusal(value: &Bound<'_, PyAny>, name: &str, meaning: &str) -> Refusal {
+    if value.is_none() || (is_text_up_to(value, TASK_SHAPE_MAX_LENGTH)? && value.call_method0("isprintable")?.is_truthy()?) {
+        return Ok(None);
     }
-
-    /// Why the memory need is refused, once `ungated` holds.
-    ///
-    /// A task inside the gate states its need. A task outside it states none, since the room is not judged, and names a group instead: the limit of the
-    /// group keeps such tasks from filling a machine.
-    fn need_refusal(&self, py: Python<'_>, names_a_group: bool) -> Refusal {
-        let memory = self.memory_mib.bind(py);
-        match (self.ungated.bind(py).is_truthy()?, memory.is_none()) {
-            (false, true) => Ok(Some("memoryMiB(task 1 本の memory の山の MiB)が無い — 切り離した task は memory の要りを名乗る".to_owned())),
-            (false, false) => task_memory_refusal(memory),
-            (true, false) => Ok(Some(format!(
-                "測った空きの門の外の task(ungated)は memory の要りを名乗らない — 置き先は空きを判じない: memoryMiB {}",
-                memory.repr()?
-            ))),
-            (true, true) => Ok((!names_a_group)
-                .then(|| "測った空きの門の外の task(ungated)は同時数を系の宣言の組で限る — 組(limits)を 1 つ以上名乗る".to_owned())),
-        }
-    }
+    broken(&format!("{name} は {TASK_SHAPE_MAX_LENGTH} 字以下の表示できる字の文字列({meaning})"), value)
 }
 
-impl Restart {
-    /// Why `rerun` is refused: it is a truth value or left out.
-    fn rerun_refusal(&self, py: Python<'_>) -> Refusal {
-        flag_refusal(self.rerun.bind(py), "rerun は真偽の値(担い手が消えた時の走らせ直しの名乗り)")
+/// Why the family of the shape is refused: a family is a set of shapes, so it is named only next to one.
+fn family_refusal(family: &Bound<'_, PyAny>, shape: &Bound<'_, PyAny>) -> Refusal {
+    let homeless = family.is_truthy()? && !shape.is_truthy()?;
+    let refusal = shape_refusal(family, "family", "仕事の形の族")?;
+    if refusal.is_some() || !homeless {
+        return Ok(refusal);
     }
-
-    /// Why `preemptible` is refused, once `rerun` holds.
-    ///
-    /// A stopped task goes back to the queue only as a rerun. Without that claim its work would be lost.
-    fn preemptible_refusal(&self, py: Python<'_>) -> Refusal {
-        let preemptible = self.preemptible.bind(py);
-        let refusal = flag_refusal(preemptible, "preemptible は真偽の値(場所を譲るため止めてよい名乗り)")?;
-        let lost = preemptible.is_truthy()? && !self.rerun.bind(py).is_truthy()?;
-        Ok(refusal.or_else(|| lost.then(|| "preemptible を名乗る task は rerun も名乗る(止めた task は走らせ直しの道で列へ戻る)".to_owned())))
-    }
-}
-
-impl Work {
-    /// Why the shape or its family is refused.
-    ///
-    /// Both are short printable texts. A family is named only next to a shape.
-    fn refusal(&self, py: Python<'_>) -> Refusal {
-        let (shape, family) = (self.shape.bind(py), self.family.bind(py));
-        for (name, meaning, text) in [("shape", "仕事の形", shape), ("family", "仕事の形の族", family)] {
-            let fits = text.is_none() || (is_text_up_to(text, TASK_SHAPE_MAX_LENGTH)? && text.call_method0("isprintable")?.is_truthy()?);
-            if !fits {
-                return Ok(Some(format!("{name} は {TASK_SHAPE_MAX_LENGTH} 字以下の表示できる字の文字列({meaning}): {}", text.repr()?)));
-            }
-        }
-        let homeless = family.is_truthy()? && !shape.is_truthy()?;
-        if homeless {
-            return Ok(Some(format!("family {} は shape(仕事の形)と一緒にだけ名乗れる", family.repr()?)));
-        }
-        Ok(None)
-    }
-}
-
-impl Notice {
-    /// Why the notification target is refused: its reader picks its own lines by the first word, so a space may not split the target.
-    fn refusal(&self, py: Python<'_>) -> Refusal {
-        let notify = self.0.bind(py);
-        let fits = match notify.cast::<PyString>() {
-            Ok(text) => is_text_up_to(notify, TASK_NOTIFY_MAX_LENGTH)? && !text.to_string_lossy().contains(is_py_space),
-            Err(_) => notify.is_none(),
-        };
-        if fits {
-            return Ok(None);
-        }
-        Ok(Some(format!("notify は空白を持たない {TASK_NOTIFY_MAX_LENGTH} 字までの文字列(終わりの知らせ先): {}", notify.repr()?)))
-    }
-}
-
-impl QueueWait {
-    /// Why the limit on the wait in the queue is refused: it is a number of seconds in range, or left out.
-    fn refusal(&self, py: Python<'_>) -> Refusal {
-        count_refusal(self.0.bind(py), "queueLimitSeconds", TASK_QUEUE_LIMIT_MAX_SECONDS, "queued のまま待ってよい秒")
-    }
+    Ok(Some(format!("family {} は shape(仕事の形)と一緒にだけ名乗れる", family.repr()?)))
 }
 
 /// Whether `value` is a text of at most `most` characters.
@@ -236,20 +153,25 @@ fn is_text_up_to(value: &Bound<'_, PyAny>, most: usize) -> PyResult<bool> {
     Ok(value.is_instance_of::<PyString>() && value.len()? <= most)
 }
 
-/// The refusal that starts with `rule`, unless `value` is a truth value or left out.
+/// The refusal that quotes `value` after the `rule` it breaks.
+fn broken(rule: &str, value: &Bound<'_, PyAny>) -> Refusal {
+    Ok(Some(format!("{rule}: {}", value.repr()?)))
+}
+
+/// Why `value` is refused under a `rule` that asks for a truth value.
 fn flag_refusal(value: &Bound<'_, PyAny>, rule: &str) -> Refusal {
     if value.is_none() || value.is_instance_of::<PyBool>() {
         return Ok(None);
     }
-    Ok(Some(format!("{rule}: {}", value.repr()?)))
+    broken(rule, value)
 }
 
-/// The refusal of the field `name`, unless `value` is an integer from 1 to `most` or left out.
+/// Why the number of the field `name` is refused: it is an integer from 1 to `most`.
 fn count_refusal(value: &Bound<'_, PyAny>, name: &str, most: i64, meaning: &str) -> Refusal {
-    if value.is_none() || FieldValue(value).is_count(Some(most))? {
+    if value.is_none() || (positive_integer(value)? && value.le(most)?) {
         return Ok(None);
     }
-    Ok(Some(format!("{name} は 1 以上 {most} 以下の整数({meaning}): {}", value.repr()?)))
+    broken(&format!("{name} は 1 以上 {most} 以下の整数({meaning})"), value)
 }
 
 /// Why the claimed order of placing is refused, or `None` when it is left out or an integer.
@@ -258,7 +180,7 @@ pub fn task_priority_refusal(value: &Bound<'_, PyAny>) -> PyResult<Option<String
     if value.is_none() || is_int(value) {
         return Ok(None);
     }
-    Ok(Some(format!("priority は整数(大きいほど先に置く・負 = 背景の仕事): {}", value.repr()?)))
+    broken("priority は整数(大きいほど先に置く・負 = 背景の仕事)", value)
 }
 
 /// Why the claimed memory need (MiB) is refused, or `None` when it is left out or in range.

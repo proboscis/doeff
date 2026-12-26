@@ -22,8 +22,6 @@ pub mod group_limit;
 #[cfg(feature = "python")]
 pub mod job_spec;
 #[cfg(feature = "python")]
-pub mod json_field;
-#[cfg(feature = "python")]
 pub mod launch;
 #[cfg(feature = "python")]
 pub mod program_blob;
