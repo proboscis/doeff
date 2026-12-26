@@ -1,8 +1,8 @@
-"""A program that keeps calling itself ends by name while a step budget is armed.
+"""A program that keeps calling itself ends by name while the run limits are armed.
 
 Such a program wakes no task, so the step budget never sees it, and its frames are on the heap, so
 Python's recursion limit does not either: before this limit it grew until the process was out of
-memory. ``arm_step_budget`` arms the limit together with the budget. A second limit, on the fibers a
+memory. ``arm_run_limits`` arms the limit. A second limit, on the fibers a
 run holds at a time, ends the runaways that never nest deep on one fiber.
 
 The recursions below stop on their own at ``BOTTOM``, past the limit the tests arm, so a VM that
@@ -36,16 +36,15 @@ from doeff_core_effects import _scheduler as scheduler_module
 from doeff_core_effects._scheduler import (
     DEFAULT_LIVE_FIBERS,
     DEFAULT_RECURSION_DEPTH,
-    StepBudget,
-    arm_step_budget,
-    disarm_step_budget,
+    RunLimits,
+    arm_run_limits,
+    disarm_run_limits,
 )
 
 from doeff import EffectBase, K, Program, Resume, do, handler, run, with_handlers
 
 IMPLEMENTATIONS: list[SchedulerImplementation] = ["python", "rust"]
 
-LIMIT_STEPS = 100_000_000
 DEPTH = 2_000
 BOTTOM = 10_000
 
@@ -113,9 +112,9 @@ def _run(program: Program, implementation: SchedulerImplementation) -> object:
 
 
 @pytest.fixture
-def armed() -> Iterator[Callable[[int], StepBudget]]:
-    yield lambda depth: arm_step_budget(LIMIT_STEPS, recursion_depth=depth)
-    disarm_step_budget()
+def armed() -> Iterator[Callable[[int], RunLimits]]:
+    yield lambda depth: arm_run_limits(recursion_depth=depth)
+    disarm_run_limits()
 
 
 @pytest.mark.parametrize("recursion", RECURSIONS, ids=lambda recursion: recursion.__name__)
@@ -123,7 +122,7 @@ def armed() -> Iterator[Callable[[int], StepBudget]]:
 def test_a_recursion_past_the_limit_ends_the_run_by_name(
     implementation: SchedulerImplementation,
     recursion: Callable[[int], Program],
-    armed: Callable[[int], StepBudget],
+    armed: Callable[[int], RunLimits],
 ) -> None:
     armed(DEPTH)
     with pytest.raises(RecursionDepthExceeded) as raised:
@@ -139,7 +138,7 @@ def test_a_recursion_past_the_limit_ends_the_run_by_name(
     )
 
 
-def test_the_innermost_call_is_the_recursing_function(armed: Callable[[int], StepBudget]) -> None:
+def test_the_innermost_call_is_the_recursing_function(armed: Callable[[int], RunLimits]) -> None:
     armed(DEPTH)
     with pytest.raises(RecursionDepthExceeded) as raised:
         run(_down(0))
@@ -149,47 +148,46 @@ def test_the_innermost_call_is_the_recursing_function(armed: Callable[[int], Ste
 
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
 def test_a_recursion_within_the_limit_finishes(
-    implementation: SchedulerImplementation, armed: Callable[[int], StepBudget]
+    implementation: SchedulerImplementation, armed: Callable[[int], RunLimits]
 ) -> None:
     armed(DEPTH)
     assert _run(_down(BOTTOM - DEPTH // 2), implementation) == BOTTOM
 
 
-def test_a_run_after_the_error_is_judged_afresh(armed: Callable[[int], StepBudget]) -> None:
+def test_a_run_after_the_error_is_judged_afresh(armed: Callable[[int], RunLimits]) -> None:
     armed(DEPTH)
     with pytest.raises(RecursionDepthExceeded):
         run(_down(0))
     assert run(_down(BOTTOM - 10)) == BOTTOM
 
 
-def test_a_disarmed_budget_limits_no_recursion(armed: Callable[[int], StepBudget]) -> None:
+def test_disarmed_limits_stop_no_recursion(armed: Callable[[int], RunLimits]) -> None:
     armed(DEPTH)
-    disarm_step_budget()
+    disarm_run_limits()
     assert run(_down(0)) == BOTTOM
 
 
-def test_the_limit_is_armed_without_being_asked_for() -> None:
+def test_the_defaults_need_no_choice() -> None:
     try:
-        budget = arm_step_budget(LIMIT_STEPS)
-        assert budget.recursion_depth == DEFAULT_RECURSION_DEPTH == 100_000
-        assert budget.live_fibers == DEFAULT_LIVE_FIBERS == 200_000
+        limits = arm_run_limits()
+        assert limits.recursion_depth == DEFAULT_RECURSION_DEPTH == 100_000
+        assert limits.live_fibers == DEFAULT_LIVE_FIBERS == 200_000
     finally:
-        disarm_step_budget()
+        disarm_run_limits()
 
 
 def test_a_limit_that_is_not_positive_is_refused() -> None:
     with pytest.raises(ValueError, match="recursion depth must be a positive number"):
-        arm_step_budget(LIMIT_STEPS, recursion_depth=0)
+        arm_run_limits(recursion_depth=0)
     with pytest.raises(ValueError, match="live fibers must be a positive number"):
-        arm_step_budget(LIMIT_STEPS, live_fibers=0)
+        arm_run_limits(live_fibers=0)
 
 
-def test_an_extension_without_the_limit_refuses_the_whole_budget(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Neither limit is armed: a budget that silently lacks one would let the run it is for go on."""
+def test_an_extension_without_the_limits_refuses_to_arm_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Limits that are silently not set would let the run they are for go on."""
     monkeypatch.delattr(scheduler_module.native, "_set_run_limits")
     with pytest.raises(ImportError, match="rebuild the Rust extension"):
-        arm_step_budget(LIMIT_STEPS)
-    assert scheduler_module._armed_step_budget is None
+        arm_run_limits()
 
 
 ENDLESS = textwrap.dedent(
@@ -197,7 +195,7 @@ ENDLESS = textwrap.dedent(
     import resource, sys
     from doeff import EffectBase, K, do, handler, run, with_handlers
     from doeff_core_effects import LiveFibersExceeded, RecursionDepthExceeded
-    from doeff_core_effects._scheduler import arm_step_budget
+    from doeff_core_effects._scheduler import arm_run_limits
 
     @do
     def endless(level):
@@ -214,7 +212,7 @@ ENDLESS = textwrap.dedent(
     def endless_under_handlers(level):
         return (yield with_handlers([never], endless_under_handlers(level + 1)))
 
-    arm_step_budget(3_400_000)
+    arm_run_limits()
     try:
         run({program}(0))
     except (LiveFibersExceeded, RecursionDepthExceeded) as error:
@@ -255,7 +253,7 @@ def _descend(level: int):
     return (yield Descend(level))
 
 
-def test_a_recursion_through_handlers_ends_by_name(armed: Callable[[int], StepBudget]) -> None:
+def test_a_recursion_through_handlers_ends_by_name(armed: Callable[[int], RunLimits]) -> None:
     armed(DEPTH)
     with pytest.raises(RecursionDepthExceeded):
         run(_through_a_handler(0))
@@ -270,9 +268,9 @@ START = BOTTOM - 250
 @pytest.fixture
 def few_fibers() -> Iterator[None]:
     """At most ``LIVE_FIBERS`` fibers at a time, and frames nested as deep as any recursion here goes."""
-    arm_step_budget(LIMIT_STEPS, recursion_depth=10 * BOTTOM, live_fibers=LIVE_FIBERS)
+    arm_run_limits(recursion_depth=10 * BOTTOM, live_fibers=LIVE_FIBERS)
     yield
-    disarm_step_budget()
+    disarm_run_limits()
 
 
 class Unused(EffectBase[int]):
@@ -379,5 +377,5 @@ def test_a_run_after_too_many_fibers_is_judged_afresh(few_fibers: None) -> None:
 
 
 def test_a_disarmed_budget_limits_no_fibers(few_fibers: None) -> None:
-    disarm_step_budget()
+    disarm_run_limits()
     assert run(_down_under_handlers(START)) == BOTTOM

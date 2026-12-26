@@ -4,15 +4,17 @@
 
 ### Added
 
-- **doeff-core-effects, doeff-vm:** a limit on how deep programs may nest. `arm_step_budget`, which doeff-hy-pytest's
-  runaway guard arms, takes `recursion_depth` (default 100,000): a program that keeps calling itself now ends the run
-  with `RecursionDepthExceeded` — the depth, the limit and the innermost call in the message — instead of growing until
-  the process is out of memory. With no budget armed (production) nothing is limited.
-- **doeff-core-effects, doeff-vm:** `arm_step_budget` also takes `live_fibers` (default 200,000), a limit on how many
+- **doeff-core-effects, doeff-vm:** a limit on how deep programs may nest. `arm_run_limits` takes `recursion_depth`
+  (default 100,000): a program that keeps calling itself now ends the run with `RecursionDepthExceeded` — the depth,
+  the limit and the innermost call in the message — instead of growing until the process is out of memory. With no
+  limits armed (production) nothing is limited.
+- **doeff-core-effects, doeff-vm:** `arm_run_limits` also takes `live_fibers` (default 200,000), a limit on how many
   fibers a run may hold at a time. It ends, with `LiveFibersExceeded`, the runaways that never nest deep on one fiber:
   a program that calls itself under a handler of its own, and tasks that are started and never end.
-- **doeff-hy-pytest:** the end of a run counts the tests that ran without all of the runaway limits, by reason (not a Hy
-  test, judged by a marker's seconds, a doeff too old to carry a limit). A run in which every test had them says nothing.
+- **doeff-hy-pytest:** both run limits are armed around every test, Hy or Python, in every repo and without a setting.
+  A doeff too old to carry them is named at the end of the run.
+- **doeff-hy-pytest:** the end of a run counts the tests that ran without a step cap, by reason (not a Hy test, judged by
+  a marker's seconds, a doeff too old to carry it). A run in which every test had one says nothing.
 - **doeff-core-effects:** `SqlIndex` takes `where`, the condition of a partial index (default `None`: every row).
   sqlite and PostgreSQL create the partial index; ClickHouse refuses it with `SqlFailed` (`0A000`).
 - **doeff-core-effects:** `ReadTexts(paths)` reads the text of many files in one effect. The answer is a tuple of the

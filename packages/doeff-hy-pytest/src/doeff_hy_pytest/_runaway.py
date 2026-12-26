@@ -1,9 +1,9 @@
-"""The limits that end a test which never finishes by itself.
+"""The step cap that ends a test which spins without an end.
 
-The doeff scheduler and VM carry the limits (``arm_step_budget`` of ``doeff_core_effects._scheduler``): how many steps a
-run may take, and, in a newer doeff, how much it may hold while it grows. ``_budget`` arms them around the call of a Hy test judged by steps.
-A test they are not armed for can spin or grow until the machine stops it, so the end of the run says how many tests
-that was and why.
+The doeff scheduler carries it (``arm_step_budget`` of ``doeff_core_effects._scheduler``). How many steps are too many
+differs by repo, so ``_budget`` arms it only around the call of a Hy test judged by steps. A test it is not armed for can
+spin until the machine stops it, so the end of the run says how many tests that was and why. (A test that grows without
+an end is stopped without any setting: ``_run_limits``.)
 """
 
 from collections import Counter
@@ -44,56 +44,48 @@ def read_step_guard() -> StepGuard:
 
 
 @dataclass(frozen=True)
-class MissingLimit:
-    """A test's call ran without one of the limits, for ``reason``."""
+class MissingStepCap:
+    """A test's call ran without the step cap, for ``reason``."""
 
     reason: str
 
 
 @dataclass(frozen=True)
 class ArmedCall:
-    """The limits to arm around this test's call, with the step cap at ``steps``."""
+    """The step cap to arm around this test's call, at ``steps``."""
 
     guard: SchedulerStepGuard
     steps: int
 
-    def arm(self) -> MissingLimit | None:
-        """Arm the limits this doeff carries.
-
-        The answer is the one it is too old to carry, or None when it carries all of them.
-        """
-        budget = self.guard.arm(self.steps)
-        if not hasattr(budget, "recursion_depth"):
-            return MissingLimit("only the step cap is armed (doeff older than the recursion limit)")
-        if not hasattr(budget, "live_fibers"):
-            return MissingLimit("no limit on live fibers is armed (doeff older than that limit)")
-        return None
+    def arm(self) -> None:
+        """Arm the cap."""
+        self.guard.arm(self.steps)
 
     def disarm(self) -> None:
-        """Remove the limits after the call."""
+        """Remove the cap after the call."""
         self.guard.disarm()
 
 
 @dataclass(frozen=True)
 class UnarmedCall:
-    """No limit is armed around this test's call, for ``reason``."""
+    """No step cap is armed around this test's call, for ``reason``."""
 
     reason: str
 
-    def arm(self) -> MissingLimit:
+    def arm(self) -> MissingStepCap:
         """Answer why nothing is armed."""
-        return MissingLimit(self.reason)
+        return MissingStepCap(self.reason)
 
     def disarm(self) -> None:
-        """Leave the limits as they are: none was armed."""
+        """Leave the scheduler as it is: no cap was armed."""
 
 
 CallArming = ArmedCall | UnarmedCall
 
 
-def missing_limits_line(missing: Counter[MissingLimit]) -> str | None:
-    """The one line on the tests that ran without all of the limits, the most common reason first (None when every test had them)."""
+def missing_step_caps_line(missing: Counter[MissingStepCap]) -> str | None:
+    """The one line on the tests that ran without the step cap, the most common reason first (None when every test had it)."""
     if not missing:
         return None
-    named = "; ".join(f"{limit.reason} ({count})" for limit, count in missing.most_common())
-    return f"tests that ran without all runaway limits: {missing.total()}: {named}"
+    named = "; ".join(f"{cap.reason} ({count})" for cap, count in missing.most_common())
+    return f"tests that ran without a step cap: {missing.total()}: {named}"

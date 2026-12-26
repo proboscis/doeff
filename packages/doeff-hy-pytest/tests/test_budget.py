@@ -1101,30 +1101,6 @@ def test_a_spin_that_never_ends_fails_by_name_while_it_runs(pytester: pytest.Pyt
     )
 
 
-ENDLESS_RECURSION_HY = """\
-(require doeff-hy.macros [defk deftest <-])
-(import doeff [run])
-
-(defk endless [level]
-  {:pre [(: level int)] :post [(: % int)]}
-  "Calls itself without an end."
-  (<- deeper int (endless (+ level 1)))
-  deeper)
-
-(deftest test-endless-recursion
-  (assert (= (run (endless 0)) 0)))
-"""
-
-
-def test_a_recursion_that_never_ends_fails_by_name_before_it_fills_the_memory(pytester: pytest.Pytester) -> None:
-    """A program that keeps calling itself wakes no task, so the step budget never sees it; the recursion limit armed with the budget does.
-    The failure names the function and the file of the innermost call."""
-    _steps_project(pytester, STEPS_FAIL_INI, {"test_endless": ENDLESS_RECURSION_HY}, fake=False)
-    result = pytester.runpytest_subprocess("-q", "-p", "no:cacheprovider")
-    result.assert_outcomes(failed=1)
-    result.stdout.fnmatch_lines(["*RecursionDepthExceeded: recursion depth exceeded: 100001 program frames * limit 100000, innermost call endless at *test_endless.hy:*"])
-
-
 def test_the_runaway_multiplier_is_read_from_the_ini(pytester: pytest.Pytester) -> None:
     """The multiplier can be changed with the ini step_budget_multiplier (#3147): with 3, the same spin fails at the budget 1,000 × 3 = 3,000 steps.
     The default (when not written) is 20 — the test above."""
@@ -1171,24 +1147,6 @@ def test_no_steps_setting_arms_no_runaway_budget(pytester: pytest.Pytester) -> N
     result.assert_outcomes(passed=1)
 
 
-STEP_CAP_ONLY_PLUGIN = """\
-from doeff_core_effects import _scheduler
-
-arm = _scheduler.arm_step_budget
-
-
-def arm_steps_only(limit_steps):
-    arm(limit_steps)
-    return object()
-
-
-_scheduler.arm_step_budget = arm_steps_only
-"""
-
-NO_FIBER_LIMIT_PLUGIN = STEP_CAP_ONLY_PLUGIN.replace("return object()", "return types.SimpleNamespace(recursion_depth=1)").replace(
-    "from doeff_core_effects", "import types\n\nfrom doeff_core_effects", 1
-)
-
 NO_STEP_CAP_PLUGIN = """\
 from doeff_core_effects import _scheduler
 
@@ -1198,7 +1156,7 @@ del _scheduler.arm_step_budget
 ONE_HY_TEST = "(require doeff-hy.macros [deftest])\n(deftest test-ok (assert True))\n"
 
 
-def test_the_end_of_the_run_counts_the_tests_without_the_runaway_limits_by_reason(pytester: pytest.Pytester) -> None:
+def test_the_end_of_the_run_counts_the_tests_without_a_step_cap_by_reason(pytester: pytest.Pytester) -> None:
     """A Python test and a test judged by a marker's seconds are not armed; the Hy test judged by steps is, and is not counted."""
     marked = "(import pytest)\n(require doeff-hy.macros [deftest])\n(setv pytestmark pytest.mark.real-world)\n(deftest test-marked (assert True))\n"
     ini = STEPS_FAIL_INI + 'doeff_test_call_budget_by_marker = ["real_world=10"]\nmarkers = ["real_world: real I/O"]\n'
@@ -1207,36 +1165,27 @@ def test_the_end_of_the_run_counts_the_tests_without_the_runaway_limits_by_reaso
     result = pytester.runpytest_subprocess("-q", "-p", "no:cacheprovider")
     result.assert_outcomes(passed=4)
     result.stdout.fnmatch_lines(
-        ["tests that ran without all runaway limits: 3: not a Hy test (2); judged by the seconds of marker real_world (1)"]
+        ["tests that ran without a step cap: 3: not a Hy test (2); judged by the seconds of marker real_world (1)"]
     )
 
 
-def test_a_run_whose_tests_all_have_the_runaway_limits_says_nothing_of_them(pytester: pytest.Pytester) -> None:
+def test_a_run_whose_tests_all_have_a_step_cap_says_nothing_of_it(pytester: pytest.Pytester) -> None:
     """No line when there is nothing to tell."""
     _steps_project(pytester, STEPS_FAIL_INI, {"test_ok": ONE_HY_TEST}, fake=False)
     result = pytester.runpytest_subprocess("-q", "-p", "no:cacheprovider")
     result.assert_outcomes(passed=1)
-    result.stdout.no_fnmatch_line("*runaway limits*")
+    result.stdout.no_fnmatch_line("*without a step cap*")
 
 
-@pytest.mark.parametrize(
-    ("plugin", "reason"),
-    [
-        (NO_STEP_CAP_PLUGIN, "doeff_core_effects._scheduler has no arm_step_budget (version older than the step-cap hook)"),
-        (STEP_CAP_ONLY_PLUGIN, "only the step cap is armed (doeff older than the recursion limit)"),
-        (NO_FIBER_LIMIT_PLUGIN, "no limit on live fibers is armed (doeff older than that limit)"),
-    ],
-    ids=["no-step-cap", "step-cap-only", "no-fiber-limit"],
-)
-def test_an_older_doeff_without_a_limit_is_named_at_the_end_of_the_run(
-    pytester: pytest.Pytester, plugin: str, reason: str
-) -> None:
-    """The test itself passes; the run tells that a runaway would not have been stopped, and why."""
+def test_an_older_doeff_without_the_step_cap_is_named_at_the_end_of_the_run(pytester: pytest.Pytester) -> None:
+    """The test itself passes; the run tells that a spin would not have been stopped, and why."""
     _steps_project(pytester, STEPS_FAIL_INI, {"test_ok": ONE_HY_TEST}, fake=False)
-    pytester.makepyfile(older_doeff=plugin)
+    pytester.makepyfile(older_doeff=NO_STEP_CAP_PLUGIN)
     result = pytester.runpytest_subprocess("-q", "-p", "no:cacheprovider", "-p", "older_doeff")
     result.assert_outcomes(passed=1)
-    result.stdout.fnmatch_lines([f"tests that ran without all runaway limits: 1: {reason} (1)"])
+    result.stdout.fnmatch_lines(
+        ["tests that ran without a step cap: 1: * has no arm_step_budget (version older than the step-cap hook) (1)"]
+    )
 
 
 # ── Per-test declarations (decision of the Mac coordinator, 2026-10-03 21:5x) ───────────────────────────────────────────────

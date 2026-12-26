@@ -131,12 +131,12 @@ from doeff_hy_pytest._python_calls import (
 from doeff_hy_pytest._runaway import (
     ArmedCall,
     CallArming,
-    MissingLimit,
+    MissingStepCap,
     NoSchedulerStepGuard,
     SchedulerStepGuard,
     StepGuard,
     UnarmedCall,
-    missing_limits_line,
+    missing_step_caps_line,
     read_step_guard,
 )
 from doeff_hy_pytest._tree_cpu import TreeCpu, TreeCpuSampler, TreeCpuUnmeasured
@@ -1334,7 +1334,7 @@ _COUNTER_KEY = pytest.StashKey[CompileCounter]()
 _VERDICTS_KEY = pytest.StashKey[list[Verdict]]()
 _CALL_MEASURED_KEY = pytest.StashKey[CallMeasured]()
 # How many tests ran without all of the runaway limits, by reason.
-_MISSING_LIMITS_KEY = pytest.StashKey[Counter[MissingLimit]]()
+_MISSING_STEP_CAPS_KEY = pytest.StashKey[Counter[MissingStepCap]]()
 # Counts of a run with the --doeff-python-calls marker (no entry is kept for a run without the marker).
 _PYTHON_CALLS_KEY = pytest.StashKey[CallCounting]()
 # Steps by handler in a run with the --doeff-handler-steps flag (no entry is kept for a run without the flag).
@@ -1534,7 +1534,7 @@ def pytest_configure(config: pytest.Config) -> None:
     counter.install()
     config.stash[_COUNTER_KEY] = counter
     config.stash[_VERDICTS_KEY] = []
-    config.stash[_MISSING_LIMITS_KEY] = Counter()
+    config.stash[_MISSING_STEP_CAPS_KEY] = Counter()
     if counts_python_calls:
         config.stash[_PYTHON_CALLS_KEY] = (
             CallCounter.acquire()
@@ -1674,7 +1674,7 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None, None, None]:
     opened = tracking.open()
     missing = arming.arm()
     if missing is not None:
-        item.config.stash[_MISSING_LIMITS_KEY][missing] += 1
+        item.config.stash[_MISSING_STEP_CAPS_KEY][missing] += 1
     python_calls = item.config.stash.get(_PYTHON_CALLS_KEY, None)
     calls_counter = python_calls if isinstance(python_calls, CallCounter) and declaration is not None else None
     if calls_counter is not None:
@@ -1974,12 +1974,12 @@ def pytest_terminal_summary(
     as material for deciding the step limit (#2852, #2853). If any test's steps could be measured, also print the one line of per-test CPU seconds / steps ratio
     (step_cost_line: report only, not part of the verdict, #2854). A run with the --doeff-python-calls marker also prints one line for Python calls,
     and a run with the --doeff-handler-steps flag prints each world test's running steps by handler (handler_steps_summary).
-    Tests that ran without the runaway limits are counted in one line with the reasons (missing_limits_line)."""
+    Tests that ran without the step cap are counted in one line with the reasons (missing_step_caps_line)."""
     python_calls_summary(terminalreporter, config)
     handler_steps_summary(terminalreporter, config)
-    missing_limits = missing_limits_line(config.stash.get(_MISSING_LIMITS_KEY, Counter()))
-    if missing_limits is not None:
-        terminalreporter.line(missing_limits)
+    missing_step_caps = missing_step_caps_line(config.stash.get(_MISSING_STEP_CAPS_KEY, Counter()))
+    if missing_step_caps is not None:
+        terminalreporter.line(missing_step_caps)
     verdicts = config.stash.get(_VERDICTS_KEY, None)
     if not verdicts:
         return

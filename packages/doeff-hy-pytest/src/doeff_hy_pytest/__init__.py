@@ -12,6 +12,9 @@ Its third role is the test tiers (doeff_hy_pytest/_tier.py): every test gets a s
 runs only the named ones, and small tests that start child processes, use network sockets or run over a minute are listed.
 Its hooks share names with the budget's, so it is registered as its own plugin through `pytest_plugins` below.
 
+Its fourth role is the run limits (doeff_hy_pytest/_run_limits.py): a test whose program grows without an end fails by name
+before it fills the memory, in every repo and without a setting. It is registered the same way.
+
 The public names are only the two per-test declarations (`declare_step_budget`, `declare_process_tree_cpu`) and the entry point
 (doeff-hy-pytest's share of the rule "the public API a doeff subpackage shows users is only effects and handlers").
 Hooks are picked up by pytest from module attributes (names starting with `pytest_`, and `pytest_plugins`), so they are shown too and
@@ -36,6 +39,6 @@ from doeff_hy_pytest._budget import pytest_terminal_summary as pytest_terminal_s
 from doeff_hy_pytest._budget import pytest_unconfigure as pytest_unconfigure
 
 # pytest registers the modules named here along with this plugin module (PytestPluginManager.consider_module).
-pytest_plugins = ["doeff_hy_pytest._tier"]
+pytest_plugins = ["doeff_hy_pytest._tier", "doeff_hy_pytest._run_limits"]
 
 _install()

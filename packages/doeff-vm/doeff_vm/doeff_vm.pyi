@@ -61,7 +61,7 @@ def _set_run_limits(
 ) -> None:
     """Set how many program frames a fiber may hold and how many fibers a VM may hold at a time, in this process, or remove both limits (None).
     Each limit is paired with the exception built past it as error_type(count, limit, place) - the only callers are
-    doeff_core_effects._scheduler.arm_step_budget and disarm_step_budget (src/run_limits.rs)."""
+    doeff_core_effects._scheduler.arm_run_limits and disarm_run_limits (src/run_limits.rs)."""
     ...
 
 def gc_type_counts() -> dict[type, int]:

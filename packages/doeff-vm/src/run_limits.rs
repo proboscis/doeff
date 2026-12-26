@@ -29,7 +29,7 @@ type ArmedLimit = (usize, Py<PyType>);
 /// The first is the most program frames a fiber may hold, the second the most fibers a VM may hold
 /// at a time. Each type is built as `error_type(count, limit, place)`, where `place` is the innermost call as
 /// `(function, file, line)`, or `None` when no frame has a source location. The only callers are
-/// `arm_step_budget` and `disarm_step_budget`.
+/// `arm_run_limits` and `disarm_run_limits`.
 #[pyfunction]
 #[pyo3(name = "_set_run_limits")]
 pub(crate) fn set_run_limits(armed: Option<(ArmedLimit, ArmedLimit)>) {
