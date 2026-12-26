@@ -28,6 +28,14 @@ pub mod program_cache;
 #[cfg(feature = "python")]
 pub mod pyjson;
 #[cfg(feature = "python")]
+pub mod root_estimate;
+#[cfg(feature = "python")]
+pub mod root_hold;
+#[cfg(feature = "python")]
+pub mod root_info;
+#[cfg(feature = "python")]
+pub mod root_sweep;
+#[cfg(feature = "python")]
 pub mod runtime_env;
 #[cfg(feature = "python")]
 pub mod service_build;
@@ -129,6 +137,10 @@ fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("REPLICAS_VALUES", PyTuple::new(m.py(), service_build::REPLICAS_VALUES)?)?;
     m.add("UPDATE_FORMS", PyTuple::new(m.py(), service_build::UPDATE_FORMS)?)?;
     m.add("READINESS_KEYS", PyTuple::new(m.py(), service_build::READINESS_KEYS)?)?;
+    root_estimate::add_to(m)?;
+    root_hold::add_to(m)?;
+    root_info::add_to(m)?;
+    root_sweep::add_to(m)?;
     runtime_env::add_to(m)?;
     m.add_class::<job_spec::JobSpec>()?;
     m.add_class::<job_spec::BinarySpec>()?;
