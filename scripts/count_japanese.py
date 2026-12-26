@@ -167,6 +167,13 @@ KEEP_FILES: dict[str, str] = {
         "the reasons the entry probe refuses a service row are shown in the worker's status and read in Japanese by doeff-cluster's tests;"
         " the Rust rule must spell them as the Hy rule it replaced did"
     ),
+    "packages/doeff-job/src/cgroup_memory.rs": (
+        "the reasons a memory reading failed are shown in the worker's log in Japanese; the Rust reading must spell them as the Hy reading it replaced did"
+    ),
+    "packages/doeff-job/src/warm_room.rs": (
+        "the reasons a preparation ahead of its job is refused reach the job that waits for it in Japanese; the Rust rule must spell them as the Hy rule it"
+        " replaced did"
+    ),
     "packages/doeff-job/src/service_build.rs": (
         "the reasons a job written in a system is refused are the messages the declaration tool prints and doeff-cluster's tests read in Japanese;"
         " the Rust checks must spell them as the Hy ones they replaced did"
