@@ -46,7 +46,7 @@ use std::process::ExitCode;
 
 use facts::{Fact, Trigger};
 use git::ReadSource;
-use hy_lines::HyLines;
+use hy_lines::FileLines;
 use judge::Hit;
 use serde::Serialize;
 use timings::Clock;
@@ -193,7 +193,9 @@ struct JsonOutcome<'a> {
 struct JsonDiff {
     /// The paths git judges binary.
     binary: Vec<String>,
-    hy_lines: HyLines,
+    /// The code lines of its `.hy` files (no field = not counted, with the reason on stderr).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hy_lines: Option<Vec<FileLines>>,
 }
 
 impl JsonDiff {
@@ -204,10 +206,8 @@ impl JsonDiff {
             return None;
         }
         let diff = git::whole_diff(&args.repo, &args.base, head)?;
-        let hy_lines = match git::BaseTree::open(&args.repo, &args.base) {
-            Ok(base) => hy_lines::of_change(&base, head, &diff.changed),
-            Err(why) => HyLines::Unreadable { why },
-        };
+        let counted = git::BaseTree::open(&args.repo, &args.base).and_then(|base| hy_lines::of_change(&base, head, &diff.changed));
+        let hy_lines = counted.inspect_err(|why| eprintln!("doeff-design-gate: hy_lines not counted — {}", why)).ok();
         Some(JsonDiff { binary: diff.binary, hy_lines })
     }
 }
