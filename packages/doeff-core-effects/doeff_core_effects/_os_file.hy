@@ -40,7 +40,7 @@
                                          AcquireLock TryLock ReleaseLock ReadDiskFree ReadDiskUsage MeasureTree LinkFile
                                          LinkFiles CompilePythonSources MakeSymlink])
 (import doeff_core_effects._python_bytecode [compile-python-sources])
-(import doeff_core_effects._file_lock [lock-exclusive try-lock-exclusive unlock])
+(import doeff_core_effects._file_lock [FILE-LOCK])
 (import doeff_core_effects._darwin_volume [darwin-volume-free])
 (import doeff_core_effects._offloaded_call [ReusedThreads offloaded run-detached keep-nothing])
 
@@ -245,7 +245,7 @@
   "To take a lock file exclusively (waits until it can be taken; handle = the number of the opened file)."
   (try
     (val fd (os.open path (| os.O-RDWR os.O-CREAT) 0o644))
-    (lock-exclusive fd)
+    (.wait FILE-LOCK fd)
     (LockHeld :path path :token fd)
     (except [error OSError]
       (<- answer FileFailed (failed path error))
@@ -258,7 +258,7 @@
   (try
     (val fd (os.open path (| os.O-RDWR os.O-CREAT) 0o644))
     (try
-      (try-lock-exclusive fd)
+      (.take-now FILE-LOCK fd)
       (LockHeld :path path :token fd)
       (except [BlockingIOError]
         (os.close fd)
@@ -387,7 +387,7 @@
 
 
 (defn _release [held]  ; cannot be a defk: a callback passed to guarded
-  (try (unlock held.token) (finally (os.close held.token))))
+  (try (.release FILE-LOCK held.token) (finally (os.close held.token))))
 
 
 (defk reread-free [probe floor system]

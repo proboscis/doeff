@@ -1,4 +1,4 @@
-"""Exclusive lock on an opened file, the same on POSIX and on Windows (the file effects AcquireLock, TryLock and ReleaseLock in _os_file.hy call it).
+"""Exclusive lock on an opened file, the same on POSIX and on Windows (the file effects AcquireLock, TryLock and ReleaseLock in _os_file.hy use FILE_LOCK).
 
 POSIX locks the whole file with fcntl.flock. Windows has no fcntl; LockFileEx locks a range of bytes and stops other handles from reading that range, so there
 the lock is one byte far past the end of any lock file, and the contents stay readable. In both, the kernel does the waiting, the lock belongs to the opened
@@ -15,21 +15,6 @@ from types import ModuleType
 _LOCKFILE_FAIL_IMMEDIATELY = 0x1
 _LOCKFILE_EXCLUSIVE_LOCK = 0x2
 _ERROR_LOCK_VIOLATION = 33
-
-
-def lock_exclusive(fd: int) -> None:
-    """Take the exclusive lock of the opened file, waiting until no other holder has it, or raise OSError when the file cannot be locked."""
-    _LOCK.wait(fd)
-
-
-def try_lock_exclusive(fd: int) -> None:
-    """Take the exclusive lock of the opened file without waiting, or raise BlockingIOError when another holder has it and OSError when the file cannot be locked."""
-    _LOCK.take_now(fd)
-
-
-def unlock(fd: int) -> None:
-    """Release the exclusive lock of the opened file, or raise OSError when the OS refuses to release it."""
-    _LOCK.release(fd)
 
 
 @dataclass(frozen=True)
@@ -119,4 +104,5 @@ def _lock_of_this_os() -> _PosixLock | _WindowsLock:
     return _PosixLock(fcntl)
 
 
-_LOCK = _lock_of_this_os()
+#: The exclusive lock of this OS: wait takes it, take_now takes it only if it is free, release gives it back.
+FILE_LOCK = _lock_of_this_os()

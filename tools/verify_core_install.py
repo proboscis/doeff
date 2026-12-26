@@ -1252,7 +1252,10 @@ def spire_failure(result: subprocess.CompletedProcess[str]) -> str | None:
 
 
 def check_file_lock(installed: Installed, place: Path, timeout: float) -> list[str]:
-    """Run the tests of the file lock on the lock of this OS and return sentences naming what failed (empty when they pass). Needs the pytest that check_llm_example adds."""
+    """Return the sentences naming what failed when the tests of the file lock run on the lock of this OS (empty when they pass).
+
+    Call it after check_llm_example, which adds pytest to the venv.
+    """
     directory = place / FILE_LOCK_TESTS.stem
     directory.mkdir()
     shutil.copy(REPO / FILE_LOCK_TESTS, directory)
