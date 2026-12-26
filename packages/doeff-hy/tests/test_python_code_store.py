@@ -83,6 +83,18 @@ def _no_write(store: Path) -> dict[str, str]:
     return {"PYTHONDONTWRITEBYTECODE": "1", "DOEFF_HY_CODE_STORE": str(store)}
 
 
+#: Install the guard, then import the modules named on the command line. Those of the standard library must not be loaded yet.
+_STANDARD_PROBE = """\
+import sys
+sys.path.insert(0, {guard_root!r})
+import doeff_hy_bytecode_guard, doeff_hy_bytecode_guard._dataclass_code
+doeff_hy_bytecode_guard.install()
+for name in sys.argv[1:]:
+    assert name not in sys.modules
+    __import__(name)
+"""
+
+
 def _files(root: Path) -> list[Path]:
     return [path for path in root.rglob("*") if path.is_file()]
 
@@ -253,3 +265,31 @@ def test_a_process_that_writes_bytecode_does_not_load_the_lookup(settings: dict[
     )
     done = subprocess.run([sys.executable, "-S", "-c", probe], env=settings, capture_output=True, text=True, timeout=60, check=False)
     assert (done.returncode, done.stdout.strip()) == (0, str(loaded)), done.stderr
+
+
+@pytest.mark.parametrize("name", ["bisect", "random", "tempfile"])
+def test_a_standard_module_without_a_pyc_is_imported_and_stored(tmp_path: Path, name: str) -> None:
+    """The first process of a machine whose Python has no .pyc of its library yet (or keeps them under an empty PYTHONPYCACHEPREFIX). Before the fix, writing the entry of bisect
+    loaded tempfile, which loads random, which took a name from the unfinished bisect: ImportError."""
+    settings = _no_write(tmp_path / "store") | {"PYTHONPYCACHEPREFIX": str(tmp_path / "pycache")}
+    code = _STANDARD_PROBE.format(guard_root=str(GUARD_ROOT))
+    # The first process stores the guard's own modules, so that name is the first entry the second one writes.
+    for names in ([], [name]):
+        before = len(_files(tmp_path / "store"))
+        done = subprocess.run([sys.executable, "-S", "-c", code, *names], env=settings, capture_output=True, text=True, timeout=60, check=False)
+        assert done.returncode == 0, done.stderr
+        assert len(_files(tmp_path / "store")) > before
+
+
+def test_writing_an_entry_loads_no_module(tmp_path: Path) -> None:
+    """An entry is written in the middle of an import, so a module loaded by the write could be the one being imported, or need it."""
+    entry = tmp_path / "store" / "ab" / "cd.code"
+    code = (
+        f"import sys\nsys.path.insert(0, {str(GUARD_ROOT)!r})\nfrom doeff_hy_bytecode_guard import _code_store\n"
+        f"before = set(sys.modules)\nassert _code_store.write_entry({str(entry)!r}, b'x') is None\nprint(*sorted(set(sys.modules) - before))"
+    )
+    done = subprocess.run([sys.executable, "-S", "-c", code], env=_no_write(tmp_path / "store"), capture_output=True, text=True, timeout=60, check=False)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == []
+    assert [path.name for path in entry.parent.iterdir()] == [entry.name]
+    assert entry.read_bytes() == b"x"

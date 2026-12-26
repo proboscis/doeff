@@ -452,12 +452,13 @@ def read_entry(path: str, *, touch: bool = True) -> bytes | None:
 def write_entry(path: str, data: bytes) -> str | None:
     """Write an entry (to a temporary file in the same directory, then swap it in). Returns the reason it could not be written (None if written) — the store exists only for speed,
     so the caller's result does not change, but the caller prints the reason naming it (a store that cannot be written is not silently kept in use)."""
-    import tempfile  # loaded only when writing to the store
-
     directory = os.path.dirname(path)
+    # Named here rather than by tempfile: an entry is also written in the middle of an import, and tempfile loads random and bisect. When bisect itself was the module being
+    # imported, its unfinished module was what random got, and the import failed.
+    temporary = os.path.join(directory, os.urandom(16).hex() + ".tmp")
     try:
         os.makedirs(directory, exist_ok=True)
-        handle, temporary = tempfile.mkstemp(dir=directory, suffix=".tmp")
+        handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
     except OSError as error:
         return f"cannot write to {directory}: {error}"
     try:
