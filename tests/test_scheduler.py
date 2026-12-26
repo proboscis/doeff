@@ -26,7 +26,7 @@ from doeff_core_effects import (
     shielded,
 )
 
-from doeff import EffectBase, Pass, Resume, do
+from doeff import EffectBase, Pass, Pure, Resume, do
 from doeff import handler as _install_raw_handler
 from doeff import run as doeff_run
 
@@ -2515,6 +2515,7 @@ class TestTerminalEntrySweep:
             for _ in range(cycles):
                 yield create()
                 yield dropped_after_a_cancelled_wait()
+            yield self._sweeps()
             counts = yield _SchedulerIntrospection()
             yield complete(held, "held")
             yield complete(awaited, "awaited")
@@ -2524,6 +2525,153 @@ class TestTerminalEntrySweep:
         assert (held, awaited) == ("held", "awaited")
         assert counts["promises"] <= HANDLE_SWEEP_INTERVAL, counts
         assert counts["handle_ref_total"] <= 4 * HANDLE_SWEEP_INTERVAL, counts
+
+    @staticmethod
+    @do
+    def _sweeps():
+        """Allocate ids until the sweep has run at least twice."""
+        from doeff_core_effects._scheduler import HANDLE_SWEEP_INTERVAL
+
+        for _ in range(2 * HANDLE_SWEEP_INTERVAL):
+            yield Wait((yield Spawn(Pure(None))))
+
+    def test_a_late_completion_reaches_a_future_whose_promise_another_thread_holds(self):
+        """The run keeps the future only; the promise lives on the producer's
+        thread, which completes it after the sweeps. Nobody waits meanwhile."""
+        swept = threading.Event()
+
+        @do
+        def body():
+            promise = yield CreateExternalPromise()
+            future = promise.future
+
+            def produce(held=promise):
+                assert swept.wait(30)
+                held.complete("late")
+
+            producer = threading.Thread(target=produce)
+            producer.start()
+            del promise
+            del produce
+            yield self._sweeps()
+            swept.set()
+            answer = yield Wait(future)
+            producer.join()
+            return answer
+
+        assert doeff_run(scheduled(body())) == "late"
+
+    @pytest.mark.parametrize("combine", [Gather, Race], ids=["gather", "race"])
+    def test_promises_a_group_waits_for_outlive_the_sweep(self, combine):
+        """A task waits in a Gather / Race; the producer completes the
+        promises after the sweeps."""
+
+        @do
+        def waits(promises):
+            return (yield combine(*(promise.future for promise in promises)))
+
+        @do
+        def body():
+            promises = []
+            for _ in range(3):
+                promises.append((yield CreatePromise()))
+            waiter = yield Spawn(waits(tuple(promises)))
+            yield self._sweeps()
+            for index, promise in enumerate(promises):
+                yield CompletePromise(promise, index)
+            result = yield Wait(waiter)
+            return result if combine is Gather else 0
+
+        assert doeff_run(scheduled(body())) in ([0, 1, 2], (0, 1, 2), 0)
+
+    def test_a_held_promise_outlives_the_cancel_of_its_waiter(self):
+        """The waiter is cancelled; the promise is still held, so a second
+        waiter after the sweeps reads the value it is completed with."""
+
+        @do
+        def parked(future):
+            return (yield Wait(future))
+
+        @do
+        def body():
+            promise = yield CreatePromise()
+            first = yield Spawn(parked(promise.future))
+            yield Wait((yield Spawn(Pure(None))))  # the first waiter is now parked
+            yield Cancel(first)
+            yield self._sweeps()
+            second = yield Spawn(parked(promise.future))
+            yield CompletePromise(promise, "kept")
+            return (yield Wait(second))
+
+        assert doeff_run(scheduled(body())) == "kept"
+
+    def test_a_completion_that_meets_the_cancel_of_its_waiter_changes_nothing(self):
+        """The completion is already queued when the only waiter is cancelled,
+        and every handle dies: the waiter ends as cancelled, and the run goes
+        on through the sweeps."""
+        from doeff_core_effects import TaskCancelledError
+
+        @do
+        def parked(future):
+            return (yield Wait(future))
+
+        @do
+        def one_round():
+            promise = yield CreateExternalPromise()
+            task = yield Spawn(parked(promise.future))
+            yield Wait((yield Spawn(Pure(None))))
+            promise.complete("too late or just in time")
+            yield Cancel(task)
+            try:
+                return (yield Wait(task))
+            except TaskCancelledError:
+                return "cancelled"
+
+        @do
+        def body():
+            ends = set()
+            for _ in range(200):
+                ends.add((yield one_round()))
+            yield self._sweeps()
+            return ends
+
+        assert doeff_run(scheduled(body())) <= {"cancelled", "too late or just in time"}
+
+    def test_cancelled_apart_runs_leave_no_ended_thread(self):
+        """An apart run waits on a promise that knows its thread
+        (``source_alive``). Cancelled runs left that promise pending, and with
+        it the ended Thread and its stack."""
+        import gc
+
+        from doeff_core_effects import TaskCancelledError, run_apart_scheduled
+
+        cycles = 40
+        name = "doeff-apart-scheduled"
+
+        @do
+        def never_ends(started):
+            started.complete(None)
+            forever = yield CreateExternalPromise()
+            yield Wait(forever.future)
+
+        @do
+        def body():
+            for _ in range(cycles):
+                started = yield CreateExternalPromise()
+                task = yield Spawn(run_apart_scheduled()(never_ends(started)))
+                yield Wait(started.future)
+                yield Cancel(task)
+                try:
+                    yield Wait(task)
+                except TaskCancelledError:
+                    pass
+            del started, task
+            yield self._sweeps()
+            gc.collect()
+            return sum(1 for item in gc.get_objects() if isinstance(item, threading.Thread) and item.name == name)
+
+        before = sum(1 for item in gc.get_objects() if isinstance(item, threading.Thread) and item.name == name)
+        assert doeff_run(scheduled(body())) - before <= 3
 
     def test_a_completion_queued_by_a_handle_that_died_is_ignored(self):
         """An external promise completed from outside and dropped before the
