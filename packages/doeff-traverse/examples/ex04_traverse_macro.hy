@@ -18,7 +18,7 @@
 ;; <-:   bind (yield + assign) inside defk
 ;; traverse: macro that CPS-converts Iterate into Traverse effect
 ;; defhandler: define an effect handler by pattern-matching on effect types
-(require doeff-hy.macros [defk <- traverse defhandler])
+(require doeff-hy.macros [defk defp <- traverse defhandler])
 (import doeff [do :as _doeff-do])
 (import doeff [run])
 
@@ -161,9 +161,12 @@
              {"name" "diana" "value" 40}
              {"name" "eve" "value" 50}])
 
-;; Program is a CONSTANT — not yet executed.
-;; (pipeline items) builds the computation graph.
-(setv program (pipeline items))
+;; Program is a CONSTANT — not yet executed: defp names a program that runs (pipeline items) when it is run.
+(defp program
+  {:post [(: % dict)]}
+  "The pipeline over items."
+  (<- answer dict (pipeline items))
+  answer)
 
 
 ;; ===========================================================================

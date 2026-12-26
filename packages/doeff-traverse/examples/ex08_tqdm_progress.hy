@@ -7,7 +7,7 @@
 ;;; proboscis-ema has throttled_gather_with_progress that manually wires tqdm.
 ;;; With doeff-traverse, just add (tqdm-progress) to the handler stack.
 
-(require doeff-hy.macros [defk <- traverse defhandler])
+(require doeff-hy.macros [defk defp <- traverse defhandler])
 (import doeff [do :as _doeff-do])
 (import doeff [run EffectBase])
 
@@ -107,7 +107,11 @@ async def async_compute(x):
   (scheduled body))
 
 (setv items (list (range 1 21)))
-(setv program (pipeline items))
+(defp program
+  {:post [(: % Collection)]}
+  "The pipeline over items."
+  (<- answer Collection (pipeline items))
+  answer)
 
 ;; Without tqdm
 (print "=== without tqdm (parallel) ===")

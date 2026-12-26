@@ -8,7 +8,7 @@
 ;;;
 ;;; Same program runs with any combination.
 
-(require doeff-hy.macros [defk defhandler <- traverse])
+(require doeff-hy.macros [defk defp defhandler <- traverse])
 (import doeff [do :as _doeff-do])
 (import doeff [run EffectBase])
 
@@ -92,7 +92,11 @@ async def _async_sleep_compute(x):
 ;; ===========================================================================
 
 (setv items (list (range 1 11)))
-(setv program (pipeline items))
+(defp program
+  {:post [(: % int)]}
+  "The pipeline over items."
+  (<- answer int (pipeline items))
+  answer)
 
 (defn with-stack [stack program]
   (setv body program)

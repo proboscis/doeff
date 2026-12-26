@@ -3,7 +3,7 @@
 ;;; Same logic, different error strategies via handler composition.
 ;;; No error handling in the logic itself.
 
-(require doeff-hy.macros [defk defhandler <-])
+(require doeff-hy.macros [defk defp defhandler <-])
 (import doeff [do :as _doeff-do])
 (import doeff [run])
 
@@ -62,7 +62,11 @@
 ;; ---------------------------------------------------------------------------
 
 (setv data ["10" "20" "bad" "30" "nope"])
-(setv program (process-scores data))
+(defp program
+  {:post [(: % int)]}
+  "The scores in data, processed."
+  (<- answer int (process-scores data))
+  answer)
 
 (print "=== Strategy 1: fail-fast ===")
 (try

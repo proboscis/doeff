@@ -465,6 +465,8 @@ const MODULE_LEVEL_PROGRAM_HEADS: &[&str] = &["run", "<-", "!", "yield", "yield-
 /// Function bodies, macros, classes, and imports written outside a definition — the inside is descended with the same judgment as inside a definition (they return an answer when called; they are not outside a definition).
 const MODULE_LEVEL_BODY_HEADS: &[&str] = &[
     "fn", "fn/a", "fnk", "defmacro", "defmacro/g!", "defreader", "defclass", "defrecord", "defmain", "import", "require", "quote", "quasiquote",
+    // doeff-hy's `(defpipeline name [stage] program …)` binds each stage's program and expands to one `defp` per stage.
+    "defpipeline",
 ];
 
 /// Picks up every defk called at a place that uses the answer in one source (only the first of the same callee in the same definition). Does not know record field types
@@ -683,6 +685,8 @@ impl Walker<'_> {
                 Some(h) if VALUE_HEADS.contains(&h) => true,
                 Some(".") => index == 1,
                 // Both the target and the arguments of a method are places that use the answer (`(.get (f …) "field")`, `(.append out (f …))`).
+                // Except the program that a VM runs: `(.run (PyVM) (f …))`.
+                Some(".run") if index == 2 && self.makes_a_vm(items[1]) => false,
                 Some(h) if h.starts_with('.') && h.len() > 1 => true,
                 Some("if" | "when" | "unless" | "while") if index == 1 => true,
                 Some("cond") => index % 2 == 1 || value,
@@ -706,6 +710,12 @@ impl Walker<'_> {
             };
             self.walk_at(child, child_value, child_yielded, context, out);
         }
+    }
+
+    /// Whether the form is `(PyVM …)`: a new VM, whose `.run` takes a Program and answers what it returns.
+    fn makes_a_vm(&self, form: &Form) -> bool {
+        let head = live(form).and_then(|items| items.first().and_then(|head| self.hy.head_text(head)));
+        head.and_then(|h| h.rsplit('.').next()) == Some("PyVM")
     }
 
     /// Walks `(match subject pat [:if guard] body …)`: subject and guards are value positions, patterns are not, and clause bodies carry `value`.
@@ -1246,6 +1256,25 @@ Either: TypeAlias = Step | Plain
 (when (= __name__ "__main__") (run (fetch 5)))"#;
         let bindings = [("run", "doeff"), ("with_handlers", "doeff"), ("load", "lib")];
         assert!(found(source, &bindings).is_empty(), "{:?}", found(source, &bindings));
+    }
+
+    #[test]
+    fn a_program_run_by_a_new_vm_is_not_bare() {
+        let source = r#"(deff run-apart [n] (.run (PyVM) (fetch n)))
+(deff run-qualified [n] (.run (vm.PyVM) (fetch n)))
+(deff run-job [job n] (.run job (fetch n)))
+(deff keep [vms n] (.append vms (fetch n)))"#;
+        // Only the program of a VM: another object's `.run`, and any other method, take the answer.
+        assert_eq!(found(source, &[]), vec!["run_job::fetch", "keep::fetch"]);
+    }
+
+    #[test]
+    fn defpipeline_stages_are_bound_programs_not_bare() {
+        let source = r#"(defpipeline daily
+  [rows] (fetch 1)
+  [report] (load rows (str (fetch 2))))"#;
+        // A stage's program is bound by the macro. Inside a stage, a place that uses the answer is picked up as before.
+        assert_eq!(found(source, &[("load", "lib")]), vec!["<m>::fetch"]);
     }
 
     #[test]

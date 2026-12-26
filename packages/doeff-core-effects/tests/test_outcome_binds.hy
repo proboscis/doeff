@@ -17,7 +17,7 @@
 (import doeff [run EffectBase DoExpr K])
 (import doeff.program [Resume Pass])
 (import doeff.result [Nothing Some])
-(import doeff [Call Err Ok WithHandlerType])
+(import doeff [Call Err Ok Program WithHandlerType])
 (import doeff_core_effects [Absent Raise])
 (import doeff_core_effects [maybe result]
         doeff_core_effects._outcomes [open-bind Outcomes])
@@ -145,6 +145,12 @@
   row)
 
 
+(deff unrun-read []  ; cannot be a defk: the tests compare the program itself, which binding a defk would run
+  {:post [(: % Program)] :tags {:context "outcomes-test" :role "program"}}
+  "The program of read-plain, not run."
+  (read-plain "a"))
+
+
 (defclass [(dataclass :frozen True)] Echo [EffectBase]
   "An effect without declarations (a defclass one) - receives the value passed as its answer itself."
   #^ object value)
@@ -184,7 +190,7 @@
   ;; (c) <- on an effect without declarations yields the same thing as before and binds the answer unchanged
   (val effect (PlainRead "a"))
   (assert (is (open-bind effect) effect) "an effect without declarations yields the same thing")
-  (val program (read-plain "a"))
+  (val program (unrun-read))
   (assert (is (open-bind program) program) "a Program also yields the same thing")
   (val answers #((Missing "zz") None Nothing (Err "e") (Unreachable "u")))
   (<- got (echo-handler (bind-each #* answers)))
@@ -201,7 +207,7 @@
   ;; #2449: binding a defk call (Call) that emits effects without :absent makes open-bind return that call itself inside doeff-vm,
   ;; and it does not enter the Python dispatch (_opened). The answer is the same as the dispatch's answer. The slow form = every binding went through
   ;; _open-bind -> _opened -> _settled and returned the call as it was (13.8k times in the custody contract example).
-  (val program (read-plain "a"))
+  (val program (unrun-read))
   (assert (is (outcomes._open-bind program) program) "the Python dispatch's answer is also the call itself")
   (with [spy (mock.patch.object outcomes "_opened" :wraps outcomes._opened)]
     (assert (is (open-bind program) program) "the binding yields the call itself")

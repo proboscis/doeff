@@ -4,7 +4,7 @@
 ;;; No error handling in logic. Strategy composed externally.
 ;;; Program is defined once, run with different strategies.
 
-(require doeff-hy.macros [defk defhandler <- fnk])
+(require doeff-hy.macros [defk defp defhandler <- fnk])
 (import doeff [do :as _doeff-do])
 (import doeff [run])
 
@@ -97,7 +97,11 @@
              {"name" "diana" "value" 40}
              {"name" "eve" "value" 50}])
 
-(setv program (pipeline items))
+(defp program
+  {:post [(: % dict)]}
+  "The pipeline over items."
+  (<- answer dict (pipeline items))
+  answer)
 
 
 ;; ---------------------------------------------------------------------------

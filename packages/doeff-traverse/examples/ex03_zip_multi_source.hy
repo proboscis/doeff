@@ -4,7 +4,7 @@
 ;;; Different items may fail in different stages.
 ;;; Zip produces failure union.
 
-(require doeff-hy.macros [defk <- fnk])
+(require doeff-hy.macros [defk defp <- fnk])
 (import doeff [do :as _doeff-do])
 (import doeff [run])
 
@@ -92,7 +92,13 @@
              "error_summary here"
              "more good data"])
 
-(setv out (run-it (multi-source-pipeline items)))
+(defp program
+  {:post [(: % dict)]}
+  "The multi-source pipeline over items."
+  (<- answer dict (multi-source-pipeline items))
+  answer)
+
+(setv out (run-it program))
 
 (print "Average score:" (get out "avg_score"))
 (print)

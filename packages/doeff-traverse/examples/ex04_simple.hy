@@ -1,6 +1,6 @@
 ;;; Simplified traverse macro test
 
-(require doeff-hy.macros [defk <- traverse])
+(require doeff-hy.macros [defk defp <- traverse])
 (import doeff [do :as _doeff-do])
 (import doeff [run])
 
@@ -27,7 +27,11 @@
       y))
   results)
 
-(setv program (pipeline [1 2 3]))
+(defp program
+  {:post [(: % Collection)]}
+  "The pipeline over three numbers."
+  (<- answer Collection (pipeline [1 2 3]))
+  answer)
 (setv body (try_handler program))
 (setv body (fail_handler body))
 (setv body (sequential body))

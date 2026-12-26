@@ -307,7 +307,7 @@ fn parameters<'a>(hy: &Hy<'a>, list: &Form) -> (Vec<&'a str>, Vec<&'a str>) {
 
 /// The forms that pass their contents as a Program, the doeff-hy forms that accept a Program, and the forms that carry a Program position into branches.
 const PROGRAM_POSITIONS: &[&str] = &["!", "yield", "yield-from", "return", "await"];
-const PROGRAM_TAKING_FORMS: &[&str] = &["with-handlers", "maybe", "result", "on-raise", "absent-as", "do!"];
+const PROGRAM_TAKING_FORMS: &[&str] = &["with-handler", "with-handlers", "maybe", "result", "on-raise", "absent-as", "do!"];
 const BRANCHING_FORMS: &[&str] = &["if", "when", "unless", "cond", "do", "let", "match"];
 
 /// One definition that calls some of its own arguments bare outside a Program position — a definition that looks up the caller's facts.
@@ -512,6 +512,18 @@ mod tests {
 (defk calm [xs] (safe xs payload-of))"#;
         // rows-by-text and pick call bare (a bind, a comprehension). safe takes it with (<- …) and (! …), so it is not picked up.
         assert_eq!(found(callee, caller), vec!["rows_by_text::field_of <- fnk", "pick::key_of <- payload-of"]);
+    }
+
+    #[test]
+    fn a_function_argument_called_as_the_program_of_with_handler_is_not_bare() {
+        // The program under the handlers of `(with-handler [h] …)` is the last form, as in the older spelling `with-handlers`.
+        let callee = r#"(defk observed [handler program-of]
+  (<- answers tuple (with-handler [handler] (program-of 1)))
+  (<- again tuple (with-handlers [handler] (program-of 2)))
+  #(answers again))
+(defk formatted [handler program-of] (with-handler [handler] (str (program-of 1))))"#;
+        let caller = "(defk a [h] (! (observed h payload-of)))\n(defk b [h] (! (formatted h payload-of)))\n";
+        assert_eq!(found(callee, caller), vec!["formatted::program_of <- payload-of"]);
     }
 
     #[test]

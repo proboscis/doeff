@@ -12,7 +12,7 @@
 ;;;
 ;;; This example uses mock LLM calls for demonstration.
 
-(require doeff-hy.macros [defk defhandler <- traverse])
+(require doeff-hy.macros [defk defp defhandler <- traverse])
 (import doeff [do :as _doeff-do])
 (import doeff [run EffectBase])
 
@@ -195,7 +195,11 @@
             "s1b_model" "gpt-4o"
             "s2_model" "gpt-4o"})
 
-(setv program (parse-discussion "Alice and Bob discuss AI safety. Alice: I think..."))
+(defp program
+  {:post [(: % dict)]}
+  "The discussion, parsed."
+  (<- answer dict (parse-discussion "Alice and Bob discuss AI safety. Alice: I think..."))
+  answer)
 
 ;; Sequential + mock backend + retry
 (print "=== sequential + retry ===")

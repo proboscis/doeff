@@ -204,6 +204,13 @@ exclude = ["fixtures"]
 [tool.doeff-linter.definitions]
 paths = ["packages/doeff-core-effects/doeff_core_effects", "packages/doeff-hy/src/doeff_hy"]
 
+# A bare defk call (DOEFF126) returns the program instead of its answer, and the tests of a package drop one as easily as its code does, so
+# this rule alone judges every package, tests and examples included. The other definition-style rules keep the population above.
+# The sample inputs of tool checks stay outside (see exclude above): their hits are the samples.
+[tool.doeff-linter.bare_calls]
+paths = ["packages"]
+exclude_parts = ["fixtures"]
+
 # Hy programs (defk, defp) do not sleep on the wall clock (DOEFF210, ADR-DOE-TIME-001 R1, R2); the population = where the main Hy
 # programs live. The same rule for Python is the semgrep rule doeff-no-sleep-in-programs (.semgrep.yaml), and the scope matches it:
 # the main code under doeff/ and packages/, excluding tests (tests/) and examples (examples/) — sleeps in Hy tests are DOEFF211 (the test_sleep section below); examples are another child of the parent card.

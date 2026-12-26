@@ -16,7 +16,7 @@
 ;;;
 ;;; This example uses mock effects for demonstration.
 
-(require doeff-hy.macros [defk <- traverse defhandler])
+(require doeff-hy.macros [defk defp <- traverse defhandler])
 (import doeff [do :as _doeff-do])
 (import doeff [run EffectBase])
 
@@ -195,7 +195,11 @@
   (scheduled body))
 
 (setv events ["AAPL" "BADCO" "GOOGL" "CLOSED" "MSFT"])
-(setv program (news-pipeline events))
+(defp program
+  {:post [(: % dict)]}
+  "The news pipeline over events."
+  (<- answer dict (news-pipeline events))
+  answer)
 
 ;; Sequential + fail-handler (BADCO and CLOSED become failed items)
 (print "=== sequential (failed items skipped) ===")
