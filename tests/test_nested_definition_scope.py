@@ -465,7 +465,8 @@ def _module_state_view(
 ) -> dict[tuple[str, str], tuple[int, tuple[int, ...] | None]]:
     """Per (module, name) of the globals of the module that defined the definitions and of loaded doeff modules (names starting with doeff):
     (value id, ids of container elements) -- to compare whether any module gained names, records or registrations on each call of the outer function
-    (looking only at the defining module would miss registrations into the index of a doeff module -- blind review B of design verification)."""
+    (looking only at the defining module would miss registrations into the index of a doeff module -- blind review B of design verification).
+    `__warningregistry__` is left out: Python itself adds it to whichever module is running when a warning is raised."""
     modules = [mod] + [
         module
         for name, module in sorted(sys.modules.items())
@@ -475,6 +476,7 @@ def _module_state_view(
         (module.__name__, name): (id(value), _member_ids(value))
         for module in modules
         for name, value in list(vars(module).items())
+        if name != "__warningregistry__"
     }
 
 
