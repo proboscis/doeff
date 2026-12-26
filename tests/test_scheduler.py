@@ -2694,6 +2694,34 @@ class TestTerminalEntrySweep:
         assert answer == "read"
         assert counts["promises"] <= HANDLE_SWEEP_INTERVAL + 1, counts
 
+    def test_the_cancel_callback_of_a_dropped_promise_is_released_uncalled(self):
+        """Nobody waited, so there is no cancel to tell the producer about:
+        the sweep drops the callback without a call, with what it holds."""
+        import weakref
+
+        calls = []
+
+        class Producer:
+            def stop(self):
+                calls.append(self)
+
+        @do
+        def dropped():
+            producer = Producer()
+            promise = yield CreateExternalPromise()
+            promise.on_cancel(producer.stop)
+            return weakref.ref(producer)
+
+        @do
+        def body():
+            producer = yield dropped()
+            held_before = producer() is not None
+            yield self._sweeps()
+            return held_before, producer() is None
+
+        assert doeff_run(scheduled(body())) == (True, True)
+        assert calls == []
+
     @pytest.mark.parametrize("kill", [Cancel, Discard], ids=["cancel", "discard"])
     def test_killing_never_started_tasks_does_not_grow_scheduler_state(self, kill):
         """A task killed before it started is settled when pick_next skips its

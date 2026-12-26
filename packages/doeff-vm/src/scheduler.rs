@@ -1510,7 +1510,7 @@ impl Locked<'_> {
     /// it is dead. A promise is completed only through a handle, so a pending
     /// one with no live handle stays pending for the life of the run; a
     /// completion its handle queued before it died is ignored
-    /// (`settle_external`). A
+    /// (`settle_external`). Its `on_cancel` callbacks are dropped uncalled. A
     /// `Cancelled` task counts as terminal only once `settled` (#3504) —
     /// without that every Cancel of a started task left its entry for the life
     /// of the run.
@@ -1574,18 +1574,7 @@ impl Locked<'_> {
                 }
                 WKind::Promise => {
                     if let Some(entry) = self.promises.remove(&key.id) {
-                        if let Some(result) = entry.result {
-                            self.bury(result);
-                        }
-                        if let Some(kept_from) = entry.frames_kept_from {
-                            self.bury(kept_from);
-                        }
-                        if let Some(wake) = entry.wake {
-                            self.bury(wake);
-                        }
-                        for callback in entry.cancel_callbacks.into_iter().flatten() {
-                            self.bury(callback);
-                        }
+                        self.bury_promise(entry);
                     }
                 }
             }
@@ -1615,6 +1604,26 @@ impl Locked<'_> {
         if let Some(task) = self.tasks.get_mut(&key.id) {
             task.retrieved = true;
             task.unretrieved = None;
+        }
+    }
+
+    /// Every field is named (no `..`): a field added to `PromiseEntry` does
+    /// not compile until it is decided here whether it holds an object.
+    fn bury_promise(&mut self, entry: PromiseEntry) {
+        let PromiseEntry {
+            status: _,
+            result,
+            frames_kept_from,
+            external: _,
+            wake,
+            cancel_callbacks,
+        } = entry;
+        let held = [result, frames_kept_from, wake];
+        for object in held.into_iter().flatten() {
+            self.bury(object);
+        }
+        for callback in cancel_callbacks.into_iter().flatten() {
+            self.bury(callback);
         }
     }
 
@@ -2454,7 +2463,8 @@ impl Locked<'_> {
     /// Whether blocking `grace` seconds with no external completion is a
     /// stall: invariant S1, judged by the Python scheduler's one function
     /// (`_external_wait_is_stall`) over the wakes of the pending promises, so
-    /// both implementations count a stall the same way.
+    /// both implementations count a stall the same way. The sweep takes the
+    /// wake of a promise nobody holds away from this count.
     fn external_wait_is_stall(&self, py: Python<'_>, grace: f64) -> PyResult<bool> {
         let pending: Vec<Py<PyAny>> = self
             .promises

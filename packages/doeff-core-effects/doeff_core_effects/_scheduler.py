@@ -1073,6 +1073,9 @@ def _external_wait_is_stall(wakes: Iterable[_ExternalWake], grace: float) -> boo
     ended. A wake is overdue once ``grace`` has passed since it was due — a
     lost wake. Every other block is a stall (#495b): no scheduled wake, or
     an overdue one. Both scheduler implementations call this one function.
+
+    A pending promise nobody holds is swept with its wake: the ended thread
+    of such a promise raises no stall, its deadline hides none.
     """
     now = time.monotonic()
     scheduled = False
@@ -1825,8 +1828,9 @@ def _scheduled_python(body_program: "Program[_T, Any]") -> "Program[_T, Any]":  
         Future minted from them) is dead. A promise is completed only through
         a handle, so a pending one with no live handle stays pending for the
         life of the run; a completion its handle queued before it died is
-        ignored (settle_external). A cancelled task is swept only once it is ``settled`` — nothing
-        can re-read tasks[tid] any more: it ran to its TaskCompleted after
+        ignored (settle_external). Its on_cancel callbacks are dropped
+        uncalled. A cancelled task is swept only once it is ``settled`` —
+        nothing can re-read tasks[tid] any more: it ran to its TaskCompleted after
         the Cancel, or it never started and pick_next skipped its start, or
         a Discard dropped the continuation the scheduler held. Until then it
         is exempt: a task dropped by the Cancel fallback (continuation not

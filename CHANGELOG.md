@@ -324,6 +324,12 @@
 
 ### Fixed
 
+- **doeff-core-effects, doeff-vm:** a promise that nobody completes, waits for or holds any more is deleted while the
+  run goes on. Its row, its wake and the weakrefs of its handles stayed until the run ended, so a host that ran
+  conversations for 17 hours held 8 million of them. Its `on_cancel` callbacks are dropped uncalled.
+- **doeff-core-effects, doeff-vm:** the stall warning of a blocked scheduler no longer looks at such promises. An ended
+  thread behind one raises no false warning; the deadline of one no longer hides a real stall, so a warning that was
+  silent before may appear.
 - **doeff-hy:** importing a standard-library module no longer fails with "partially initialized module" on a machine whose
   Python has no `.pyc` of it, when the bytecode store is in use. Looking a module up in the store loaded `hashlib` and
   `tempfile` (which needs `random` and `bisect`), in the middle of their own import. A lookup now loads no other module.
