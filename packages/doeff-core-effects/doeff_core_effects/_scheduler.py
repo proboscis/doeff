@@ -1819,10 +1819,13 @@ def _scheduled_python(body_program: "Program[_T, Any]") -> "Program[_T, Any]":  
     def sweep_terminal_unobserved_entries():
         """Delete task/promise entries nothing can ever observe again (#502).
 
-        An entry is swept when it is terminal, has no registered waiter, is
-        not referenced by a live Gather/Race resolution, and every handle
-        (Task, Promise/ExternalPromise, and each Future minted from them) is
-        dead. A cancelled task is swept only once it is ``settled`` — nothing
+        An entry is swept when it is terminal or a pending promise, has no
+        registered waiter, is not referenced by a live Gather/Race
+        resolution, and every handle (Task, Promise/ExternalPromise, and each
+        Future minted from them) is dead. A promise is completed only through
+        a handle, so a pending one with no live handle stays pending for the
+        life of the run; a completion its handle queued before it died is
+        ignored (settle_external). A cancelled task is swept only once it is ``settled`` — nothing
         can re-read tasks[tid] any more: it ran to its TaskCompleted after
         the Cancel, or it never started and pick_next skipped its start, or
         a Discard dropped the continuation the scheduler held. Until then it
@@ -1849,7 +1852,7 @@ def _scheduled_python(body_program: "Program[_T, Any]") -> "Program[_T, Any]":  
         # cancelled) has no such re-read and is as final as completed/failed.
         sweepable = {
             "task": ("completed", "failed"),
-            "promise": ("completed", "failed", "cancelled"),
+            "promise": ("pending", "completed", "failed", "cancelled"),
         }
         for kind, store in (("task", tasks), ("promise", promises)):
             dead = []

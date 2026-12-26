@@ -1505,8 +1505,12 @@ impl Locked<'_> {
 
     /// Deletes task/promise entries nothing can ever observe again (#502; the
     /// Python version's `sweep_terminal_unobserved_entries`). An entry is swept
-    /// when it is terminal, has no registered waiter, is not referenced by a
-    /// live Gather/Race group, and every handle minted from it is dead. A
+    /// when it is terminal or a pending promise, has no registered waiter, is
+    /// not referenced by a live Gather/Race group, and every handle minted from
+    /// it is dead. A promise is completed only through a handle, so a pending
+    /// one with no live handle stays pending for the life of the run; a
+    /// completion its handle queued before it died is ignored
+    /// (`settle_external`). A
     /// `Cancelled` task counts as terminal only once `settled` (#3504) —
     /// without that every Cancel of a started task left its entry for the life
     /// of the run.
@@ -1544,10 +1548,7 @@ impl Locked<'_> {
                 id: *tid,
             });
         }
-        for (pid, meta) in self.promises.iter() {
-            if !meta.status.is_terminal() {
-                continue;
-            }
+        for pid in self.promises.keys() {
             dead.push(WKey {
                 kind: WKind::Promise,
                 id: *pid,
@@ -1578,6 +1579,12 @@ impl Locked<'_> {
                         }
                         if let Some(kept_from) = entry.frames_kept_from {
                             self.bury(kept_from);
+                        }
+                        if let Some(wake) = entry.wake {
+                            self.bury(wake);
+                        }
+                        for callback in entry.cancel_callbacks.into_iter().flatten() {
+                            self.bury(callback);
                         }
                     }
                 }

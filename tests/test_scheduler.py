@@ -2478,6 +2478,74 @@ class TestTerminalEntrySweep:
         assert counts["tasks"] <= HANDLE_SWEEP_INTERVAL, counts
         assert counts["promises"] <= HANDLE_SWEEP_INTERVAL, counts
 
+    @pytest.mark.parametrize("create", [CreatePromise, CreateExternalPromise], ids=["promise", "external"])
+    def test_dropped_pending_promises_do_not_grow_scheduler_state(self, create):
+        """A promise nobody completed and nobody holds stays pending for the
+        life of the run: its row and its handles' weakrefs must go, as those
+        of a completed one do (a host that ran conversations for 17 hours held
+        8 million of them). A promise that is held, or that a task waits for,
+        stays and completes."""
+        from doeff_core_effects._scheduler import HANDLE_SWEEP_INTERVAL, _SchedulerIntrospection
+
+        cycles = 3000
+
+        @do
+        def parked(future):
+            return (yield Wait(future))
+
+        @do
+        def dropped_after_a_cancelled_wait():
+            promise = yield create()
+            task = yield Spawn(parked(promise.future))
+            yield Wait((yield Spawn(Pure(None))))  # the task is now parked on the promise
+            yield Cancel(task)
+
+        @do
+        def complete(promise, value):
+            if create is CreatePromise:
+                yield CompletePromise(promise, value)
+            else:
+                promise.complete(value)
+
+        @do
+        def body():
+            held = yield create()
+            awaited = yield create()
+            waiter = yield Spawn(parked(awaited.future))
+            for _ in range(cycles):
+                yield create()
+                yield dropped_after_a_cancelled_wait()
+            counts = yield _SchedulerIntrospection()
+            yield complete(held, "held")
+            yield complete(awaited, "awaited")
+            return counts, (yield Wait(held.future)), (yield Wait(waiter))
+
+        counts, held, awaited = doeff_run(scheduled(body()))
+        assert (held, awaited) == ("held", "awaited")
+        assert counts["promises"] <= HANDLE_SWEEP_INTERVAL, counts
+        assert counts["handle_ref_total"] <= 4 * HANDLE_SWEEP_INTERVAL, counts
+
+    def test_a_completion_queued_by_a_handle_that_died_is_ignored(self):
+        """An external promise completed from outside and dropped before the
+        completion is drained: the sweep may take its row first, and the
+        completion that arrives afterwards changes nothing."""
+        from doeff_core_effects._scheduler import HANDLE_SWEEP_INTERVAL, _SchedulerIntrospection
+
+        @do
+        def body():
+            for _ in range(2 * HANDLE_SWEEP_INTERVAL):
+                promise = yield CreateExternalPromise()
+                promise.complete("nobody reads this")
+                del promise
+            last = yield CreateExternalPromise()
+            last.complete("read")
+            answer = yield Wait(last.future)
+            return answer, (yield _SchedulerIntrospection())
+
+        answer, counts = doeff_run(scheduled(body()))
+        assert answer == "read"
+        assert counts["promises"] <= HANDLE_SWEEP_INTERVAL + 1, counts
+
     @pytest.mark.parametrize("kill", [Cancel, Discard], ids=["cancel", "discard"])
     def test_killing_never_started_tasks_does_not_grow_scheduler_state(self, kill):
         """A task killed before it started is settled when pick_next skips its
