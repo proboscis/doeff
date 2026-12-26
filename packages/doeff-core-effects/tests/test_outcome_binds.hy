@@ -146,7 +146,7 @@
 
 
 (deff unrun-read []  ; cannot be a defk: the tests compare the program itself, which binding a defk would run
-  {:post [(: % Program)] :tags {:context "outcomes-test" :role "program"}}
+  {:pre [] :post [(: % Program)] :tags {:context "outcomes-test" :role "program"}}
   "The program of read-plain, not run."
   (read-plain "a"))
 
