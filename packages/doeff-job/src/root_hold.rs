@@ -6,9 +6,7 @@ use pyo3::prelude::*;
 
 use crate::root_info::Root;
 use crate::root_sweep::recent;
-
-/// The prefix of a root's key before its 24 hex digits.
-const KEY_PREFIX: &str = "env-";
+use crate::runtime_env::ENV_KEY_PREFIX;
 
 /// The part of a worker's `PinSources` that says why it pins a root.
 #[derive(FromPyObject)]
@@ -65,12 +63,15 @@ impl Pins {
 /// The roots that stay whatever the limit, the largest first.
 fn holds(roots: &[Root], pins: &Pins) -> Vec<RootHold> {
     let recent = recent(roots);
-    let hold = |root: &Root| {
-        let mut reasons = if root.owned { pins.reasons(&root.key) } else { vec!["unowned"] };
-        if root.owned && recent.contains(root.key.as_str()) {
-            reasons.push("recent-per-project");
+    let hold = |root: &Root| match root {
+        Root::Strange { key, bytes } => Some(RootHold { key: key.clone(), bytes: *bytes, reasons: vec!["unowned"] }),
+        Root::Owned(root) => {
+            let mut reasons = pins.reasons(&root.key);
+            if recent.contains(root.key.as_str()) {
+                reasons.push("recent-per-project");
+            }
+            (!reasons.is_empty()).then(|| RootHold { key: root.key.clone(), bytes: root.bytes, reasons })
         }
-        (!reasons.is_empty()).then(|| RootHold { key: root.key.clone(), bytes: root.bytes, reasons })
     };
     let mut held: Vec<RootHold> = roots.iter().filter_map(hold).collect();
     held.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.key.cmp(&b.key)));
@@ -93,7 +94,7 @@ pub fn held_roots(
 #[allow(clippy::needless_pass_by_value)]
 pub fn held_roots_summary(holds: Vec<PyRef<'_, RootHold>>, limit: usize) -> String {
     let named = |hold: &PyRef<'_, RootHold>| {
-        let short: String = hold.key.strip_prefix(KEY_PREFIX).unwrap_or(&hold.key).chars().take(8).collect();
+        let short: String = hold.key.strip_prefix(ENV_KEY_PREFIX).unwrap_or(&hold.key).chars().take(8).collect();
         format!("{short}({}MiB:{})", hold.bytes / (1024 * 1024), hold.reasons.join(","))
     };
     let mut parts: Vec<String> = holds.iter().take(limit).map(named).collect();

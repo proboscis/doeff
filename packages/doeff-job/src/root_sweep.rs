@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use crate::root_info::{owned_bytes, Root};
+use crate::root_info::{owned, owned_bytes, OwnedRoot, Root};
 
 /// How many of the last used roots of a project always stay.
 const KEEP_PER_PROJECT: usize = 2;
@@ -17,7 +17,7 @@ const KEEP_PER_PROJECT: usize = 2;
 const SWEEP_TARGET_RATIO: f64 = 0.95;
 
 /// The last used [`KEEP_PER_PROJECT`] of one project's roots.
-fn newest(mut roots: Vec<&Root>) -> Vec<&Root> {
+fn newest(mut roots: Vec<&OwnedRoot>) -> Vec<&OwnedRoot> {
     roots.sort_by(|a, b| (b.last_used_ms, b.made_ms).cmp(&(a.last_used_ms, a.made_ms)).then_with(|| a.key.cmp(&b.key)));
     roots.truncate(KEEP_PER_PROJECT);
     roots
@@ -25,17 +25,17 @@ fn newest(mut roots: Vec<&Root>) -> Vec<&Root> {
 
 /// The keys of the last used roots of every project.
 pub(crate) fn recent(roots: &[Root]) -> HashSet<&str> {
-    let mut of_project: HashMap<&str, Vec<&Root>> = HashMap::new();
-    for root in roots.iter().filter(|root| root.owned) {
+    let mut of_project: HashMap<&str, Vec<&OwnedRoot>> = HashMap::new();
+    for root in owned(roots) {
         of_project.entry(&root.project).or_default().push(root);
     }
     of_project.into_values().flat_map(newest).map(|root| root.key.as_str()).collect()
 }
 
 /// The roots a sweep may remove, the longest unused first.
-fn candidates<'a>(roots: &'a [Root], pinned: &HashSet<String>) -> Vec<&'a Root> {
+fn candidates<'a>(roots: &'a [Root], pinned: &HashSet<String>) -> Vec<&'a OwnedRoot> {
     let recent = recent(roots);
-    let mut free: Vec<&Root> = roots.iter().filter(|r| r.owned && !pinned.contains(&r.key) && !recent.contains(r.key.as_str())).collect();
+    let mut free: Vec<&OwnedRoot> = owned(roots).filter(|root| !pinned.contains(&root.key) && !recent.contains(root.key.as_str())).collect();
     free.sort_by(|a, b| (a.last_used_ms, &a.key).cmp(&(b.last_used_ms, &b.key)));
     free
 }
@@ -101,7 +101,7 @@ mod tests {
     use super::*;
 
     fn root(key: &str, project: &str, last_used_ms: i64, bytes: i64) -> Root {
-        Root { key: key.into(), project: project.into(), made_ms: 1, last_used_ms, bytes, owned: true, build_memory_bytes: None }
+        Root::Owned(OwnedRoot { key: key.into(), project: project.into(), made_ms: 1, last_used_ms, bytes })
     }
 
     #[test]
@@ -124,7 +124,7 @@ mod tests {
 
     #[test]
     fn a_dir_the_worker_did_not_make_is_neither_counted_nor_removed() {
-        let stranger = Root { owned: false, ..root("x", "p", 0, 1000) };
+        let stranger = Root::Strange { key: "x".into(), bytes: 1000 };
         let roots = [stranger, root("a", "p", 1, 100), root("b", "p", 2, 100), root("c", "p", 3, 100)];
         assert!(choice(&roots, &HashSet::new(), 300, 0, 0).is_empty());
         assert_eq!(choice(&roots, &HashSet::new(), 299, 0, 0), ["a"]);

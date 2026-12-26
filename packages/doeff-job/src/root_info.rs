@@ -6,24 +6,49 @@
 
 use pyo3::prelude::*;
 
-/// The part of a worker's `RootInfo` the sweep rules read.
-#[derive(Clone, FromPyObject)]
-pub struct Root {
+/// A root a worker made, as the sweep rules read it.
+#[derive(FromPyObject)]
+pub struct OwnedRoot {
     pub(crate) key: String,
     pub(crate) project: String,
     /// When the root was completed (epoch ms; 0 = unreadable).
     pub(crate) made_ms: i64,
     pub(crate) last_used_ms: i64,
     pub(crate) bytes: i64,
-    /// Whether a worker made the root: a dir it did not make is never removed or counted.
-    pub(crate) owned: bool,
-    /// The peak memory of its preparation, when it was measured.
-    pub(crate) build_memory_bytes: Option<i64>,
+}
+
+/// One entry of a worker's list of roots, told apart once where the list enters this crate.
+pub enum Root {
+    Owned(OwnedRoot),
+    /// A dir no worker made: it is never counted or removed, only named as one that stays.
+    Strange { key: String, bytes: i64 },
+}
+
+impl<'py> FromPyObject<'_, 'py> for Root {
+    /// The Python error of an attribute that is missing or of another type.
+    type Error = PyErr;
+
+    /// Reads a `RootInfo` by its attribute `owned`, or the error of the first attribute that is missing or of another type.
+    fn extract(info: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        if info.getattr("owned")?.extract()? {
+            info.extract().map(Self::Owned)
+        } else {
+            Ok(Self::Strange { key: info.getattr("key")?.extract()?, bytes: info.getattr("bytes")?.extract()? })
+        }
+    }
+}
+
+/// The roots a worker made.
+pub(crate) fn owned(roots: &[Root]) -> impl Iterator<Item = &OwnedRoot> {
+    roots.iter().filter_map(|root| match root {
+        Root::Owned(root) => Some(root),
+        Root::Strange { .. } => None,
+    })
 }
 
 /// The bytes of the roots a worker made, for the rules of this crate.
 pub(crate) fn owned_bytes(roots: &[Root]) -> i64 {
-    roots.iter().filter(|root| root.owned).map(|root| root.bytes).sum()
+    owned(roots).map(|root| root.bytes).sum()
 }
 
 /// The bytes of the roots a worker made.
@@ -40,8 +65,8 @@ pub fn roots_bytes(roots: Vec<Root>) -> i64 {
 #[pyfunction]
 #[allow(clippy::needless_pass_by_value)]
 pub fn kept_bytes(known: Vec<Root>, key: &str, made_ms: i64) -> Option<i64> {
-    let same = |root: &&Root| root.owned && root.key == key && root.made_ms == made_ms && root.bytes > 0;
-    known.iter().find(same).filter(|_| made_ms > 0).map(|root| root.bytes)
+    let same = |root: &&OwnedRoot| root.key == key && root.made_ms == made_ms && root.bytes > 0;
+    owned(&known).find(same).filter(|_| made_ms > 0).map(|root| root.bytes)
 }
 
 /// Adds the functions of this module to the Python module.

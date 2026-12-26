@@ -1,5 +1,6 @@
 """The rules on a worker's environment roots as Python calls them: roots are read by attribute, as the worker's `RootInfo`."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
@@ -46,7 +47,7 @@ def test_a_held_root_says_every_reason_and_the_summary_cuts_the_list() -> None:
         ("env-1", ["desired", "running"]), ("env-2", ["pinned"]), ("env-3", ["recent-per-project"]), ("env-4", ["in-use", "recent-per-project"]), ("lost+found", ["unowned"]),
     ]
     assert doeff_job.held_roots_summary(holds, 2) == "1(100MiB:desired,running), 2(100MiB:pinned), +3"
-    assert doeff_job.held_roots_summary([]) == ""
+    assert doeff_job.held_roots_summary(()) == ""
 
 
 def test_the_next_root_is_estimated_from_the_latest_of_its_project() -> None:
@@ -55,6 +56,21 @@ def test_the_next_root_is_estimated_from_the_latest_of_its_project() -> None:
     assert (doeff_job.root_estimate(measured, "q"), doeff_job.build_memory_estimate(ROOTS, "p")) == (doeff_job.DEFAULT_ROOT_BYTES, doeff_job.DEFAULT_BUILD_MEMORY_BYTES)
 
 
-def test_a_root_without_a_known_field_is_refused() -> None:
-    with pytest.raises((AttributeError, TypeError), match="last_used_ms"):
-        doeff_job.roots_bytes([SimpleNamespace(key="env-1", project="p", made_ms=1, bytes=1, owned=True, build_memory_bytes=None)])
+def without(field: str) -> SimpleNamespace:
+    """The first root with one attribute missing."""
+    return SimpleNamespace(**{name: value for name, value in vars(ROOTS[0]).items() if name != field})
+
+
+@pytest.mark.parametrize(
+    ("ask", "field"),
+    [
+        (doeff_job.roots_bytes, "bytes"),
+        (doeff_job.roots_bytes, "owned"),
+        (lambda roots: doeff_job.sweep_candidates(roots, NONE), "last_used_ms"),
+        (lambda roots: doeff_job.root_estimate(roots, "p"), "project"),
+        (lambda roots: doeff_job.build_memory_estimate(roots, "p"), "build_memory_bytes"),
+    ],
+)
+def test_a_root_without_a_field_the_rule_reads_is_refused(ask: Callable[[list[SimpleNamespace]], object], field: str) -> None:
+    with pytest.raises((AttributeError, TypeError), match=field):
+        ask([without(field)])
