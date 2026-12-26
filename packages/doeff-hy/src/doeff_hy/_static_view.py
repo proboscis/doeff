@@ -204,9 +204,11 @@ TYPE_PARAMS_MARK: str = "_doeff_type_params"
 
 @dataclass(frozen=True)
 class TypeParamForms:
-    """The forms that carry a definition's type parameters: head = `:tp [T]`, placed after the decorators; marks = extra decorators."""
+    """The forms that carry a definition's type parameters in the type-checking expansion."""
 
+    #: `:tp [T]`, placed after the decorators (Python 3.12 and later).
     head: tuple[Keyword | List, ...] = ()
+    #: The extra decorators (Python 3.11).
     marks: tuple[Expression, ...] = ()
 
 
