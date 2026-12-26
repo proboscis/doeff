@@ -28,11 +28,11 @@ REPO = Path(__file__).resolve().parents[1]
 BACKEND = REPO / "tools" / "doeff_cargo_backend.py"
 # The probe package and its wheels are the same as in tests/test_wheel_remote_store.py.
 NATIVE = "probe/_native.cpython-314-x86_64-linux-gnu.so"
-# A wheel without a CPython ABI, so the builder's wheel is usable whatever interpreter runs the tests.
 # The platform tag of the machine that runs the tests (the entry refuses a wheel for another platform).
 PLATFORM = next(platform_tags())
 # A platform tag this machine cannot use.
 FOREIGN = "linux_x86_64" if sys.platform == "darwin" else "macosx_11_0_arm64"
+# A wheel without a CPython ABI, so the builder's wheel is usable whatever interpreter runs the tests.
 WHEEL_NAME = f"probe-0.1.0-py3-none-{PLATFORM}.whl"
 
 
@@ -260,15 +260,21 @@ def test_a_wheel_for_another_platform_from_the_builder_is_refused_and_not_stored
     assert not backend._wheel_slot(package, None, None).exists()
 
 
-def test_a_wheel_for_every_platform_from_the_builder_is_used(backend: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # A wheel tagged `any` fits every machine, and one of several platform tags is enough.
+@pytest.mark.parametrize("platform", ["any", f"{FOREIGN}.{PLATFORM}"])
+def test_a_wheel_that_fits_this_machine_among_others_is_stored_and_used(
+    backend: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    # A wheel tagged `any` fits every machine, and one usable tag among several is enough: the builder's wheel is stored, the next call reuses it from the
+    # local store without asking the builder again, and nothing is compiled here.
+    wheel = _wheel_bytes(b"built away\n", tag=f"py3-none-{platform}")
+    monkeypatch.setenv("DOEFF_WHEEL_BUILDER", json.dumps(_builder(tmp_path, _write_wheel(tmp_path, wheel))))
     package = _checkout(tmp_path / "wt")
-    for platform in ("any", f"{FOREIGN}.{PLATFORM}"):
-        wheel = tmp_path / f"{platform}.whl"
-        wheel.write_bytes(_wheel_bytes(b"built away\n", tag=f"py3-none-{platform}"))
-        assert backend._platform_problem(wheel) is None, platform
-    monkeypatch.setenv("DOEFF_WHEEL_BUILDER", json.dumps(_builder(tmp_path, _write_wheel(tmp_path, _wheel_bytes(b"built away\n", tag="py3-none-any")))))
-    assert backend.stored_wheel(package, None, FakeCompile(tmp_path / "compile.log")).source == "away"
+    compile_wheel = FakeCompile(tmp_path / "compile.log")
+    first = backend.stored_wheel(package, None, compile_wheel)
+    again = backend.stored_wheel(package, None, compile_wheel)
+    assert (first.source, again.source, compile_wheel.calls) == ("away", "local", 0)
+    assert again.path.read_bytes() == wheel
+    assert len(_lines(tmp_path / "builder.log")) == 1
 
 
 def test_a_wheel_whose_platform_cannot_be_read_is_refused(backend: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

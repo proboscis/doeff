@@ -11,18 +11,22 @@ carrying a stand-in file for the built artifact). Checks whether the stand-in is
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import shutil
 import subprocess
 import sys
 import sysconfig
+import tomllib
 from pathlib import Path
 
 import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 BACKEND = REPO / "tools" / "doeff_cargo_backend.py"
+# What a real package declares to run the entry point (the isolated build environment holds nothing else). A JSON list of strings is also a TOML array.
+BUILD_REQUIRES = json.dumps(tomllib.loads((REPO / "packages" / "doeff-vm" / "pyproject.toml").read_text(encoding="utf-8"))["build-system"]["requires"])
 EXT = sysconfig.get_config_var("EXT_SUFFIX")
 
 # A wrapper that loads the real build backend and swaps only the build step for a fake, passing the hooks through (placed in the package dir; backend-path = ["."]).
@@ -100,7 +104,7 @@ class Tree:
         (package / "probe_native" / "__init__.py").write_text("")
         (package / "probe_backend.py").write_text(WRAPPER)
         (package / "pyproject.toml").write_text(
-            '[build-system]\nrequires = ["maturin>=1.5,<2"]\nbuild-backend = "probe_backend"\nbackend-path = ["."]\n'
+            f'[build-system]\nrequires = {BUILD_REQUIRES}\nbuild-backend = "probe_backend"\nbackend-path = ["."]\n'
             '[project]\nname = "probe-native"\nversion = "0.1.0"\nrequires-python = ">=3.10"\n'
             '[tool.maturin]\npython-source = "."\nmodule-name = "probe_native._native"\n'
             '[tool.uv]\ncache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.rs" }]\n'

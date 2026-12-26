@@ -760,10 +760,14 @@ version = "0.1.0"
 source = { editable = "packages/doeff-cargo-backend" }
 dependencies = [
     { name = "maturin" },
+    { name = "packaging" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "maturin", specifier = "==1.16.0" }]
+requires-dist = [
+    { name = "maturin", specifier = "==1.16.0" },
+    { name = "packaging", specifier = "==26.2" },
+]
 
 [[package]]
 name = "doeff-core-effects"

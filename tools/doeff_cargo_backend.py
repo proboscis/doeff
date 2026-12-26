@@ -378,9 +378,10 @@ def stored_wheel(package: Path, config_settings: ConfigSettings | None, compile_
 
 
 def _remote_wheel(slot: Path) -> Path | None:
-    """Fetch the key's wheel (`<store>/<slot name>.whl`) from the off-machine store, verify it with the RECORD hashes, then place it in the local store
-    (the store from the header note). Answer = the wheel placed in the local store. When it cannot be fetched (store lookup disabled, 404, network failure, timeout, corrupt wheel),
-    print one line naming the cause and return None (the caller builds) -- never build silently, never use a corrupt wheel silently."""
+    """Fetch the key's wheel (`<store>/<slot name>.whl`) from the off-machine store, verify it with the RECORD hashes and against this machine's platform, then
+    place it in the local store (the store from the header note). Answer = the wheel placed in the local store. When it cannot be fetched or used (store lookup disabled, 404, network
+    failure, timeout, corrupt wheel, unreadable name and tag, wheel for another platform), print one line naming the cause and return None (the caller builds) -- never build silently,
+    never use a corrupt wheel or another platform's wheel silently."""
     base = os.environ.get(WHEEL_REMOTE_ENV, WHEEL_REMOTE_DEFAULT)
     if not base:
         return None
@@ -443,8 +444,9 @@ def _wheel_builder() -> list[str] | None:
 
 def _away_wheel(builder: list[str], package: Path, slot: Path) -> Path:
     """Have the off-machine builder build the key's wheel: run `<builder> <package dir> <slot name> <out dir>`, take the one wheel it wrote into the out dir,
-    verify it with the RECORD hashes, and place it in the local store (the builder from the header note). Answer = the wheel placed in the local store.
-    A builder that fails, times out, writes no wheel or more than one, or writes a corrupt wheel fails the build with the reason -- nothing is compiled here."""
+    verify it with the RECORD hashes and against this interpreter's ABI and this machine's platform, and place it in the local store (the builder from the header
+    note). Answer = the wheel placed in the local store. A builder that cannot start, fails, times out, writes no wheel or more than one, or writes a wheel that is
+    corrupt, has no readable name and tag, or is for another ABI or platform fails the build with the reason -- nothing is compiled here."""
     timeout = float(os.environ.get(WHEEL_BUILDER_TIMEOUT_ENV) or WHEEL_BUILDER_TIMEOUT_SECONDS)
     started = time.monotonic()
     print(f"doeff_cargo_backend: no wheel with the same key in either store -- handing {slot.name} to the builder {builder[0]}", file=sys.stderr)
