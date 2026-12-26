@@ -32,8 +32,8 @@ from doeff_core_effects import (
     scheduled,
     try_handler,
 )
-from doeff_core_effects import _scheduler as scheduler_module
-from doeff_core_effects._scheduler import (
+from doeff_core_effects import _run_limits as run_limits_module
+from doeff_core_effects._run_limits import (
     DEFAULT_LIVE_FIBERS,
     DEFAULT_RECURSION_DEPTH,
     RunLimits,
@@ -185,7 +185,7 @@ def test_a_limit_that_is_not_positive_is_refused() -> None:
 
 def test_an_extension_without_the_limits_refuses_to_arm_them(monkeypatch: pytest.MonkeyPatch) -> None:
     """Limits that are silently not set would let the run they are for go on."""
-    monkeypatch.delattr(scheduler_module.native, "_set_run_limits")
+    monkeypatch.delattr(run_limits_module.native, "_set_run_limits")
     with pytest.raises(ImportError, match="rebuild the Rust extension"):
         arm_run_limits()
 
@@ -195,7 +195,7 @@ ENDLESS = textwrap.dedent(
     import resource, sys
     from doeff import EffectBase, K, do, handler, run, with_handlers
     from doeff_core_effects import LiveFibersExceeded, RecursionDepthExceeded
-    from doeff_core_effects._scheduler import arm_run_limits
+    from doeff_core_effects._run_limits import arm_run_limits
 
     @do
     def endless(level):

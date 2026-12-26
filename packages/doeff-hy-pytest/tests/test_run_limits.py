@@ -78,9 +78,9 @@ def test_uses_the_fixture(grown):
 """
 
 OLDER_DOEFF_PLUGIN = """\
-from doeff_core_effects import _scheduler
+from doeff_core_effects import _run_limits
 
-del _scheduler.native._set_run_limits
+del _run_limits.native._set_run_limits
 """
 
 NO_LIMIT_CONFIGURED = '[tool.pytest.ini_options]\ndoeff_adr_hy_files = ["test_*.hy"]\n'

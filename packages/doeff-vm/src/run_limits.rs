@@ -1,7 +1,7 @@
 //! The Python side of the VM's run limits.
 //!
 //! The exception types are Python's (`RecursionDepthExceeded` and `LiveFibersExceeded` in
-//! `doeff_core_effects._scheduler`), so whoever sets a limit hands its type over with it: this
+//! `doeff_core_effects._run_limits`), so whoever sets a limit hands its type over with it: this
 //! crate does not import the package above it, and there is no limit without an exception to
 //! report it.
 

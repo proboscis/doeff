@@ -1,6 +1,6 @@
 """The limits that end a test whose program grows without an end, armed around every test.
 
-The doeff VM carries them (``arm_run_limits`` of ``doeff_core_effects._scheduler``): how deep programs may nest, and how
+The doeff VM carries them (``arm_run_limits`` of ``doeff_core_effects._run_limits``): how deep programs may nest, and how
 many fibers a run may hold. Their defaults are far above what any test holds, so there is nothing for a repo to choose
 and no setting to forget: a repo that never configured this plugin is covered like the others. A doeff too old to carry
 them is named once at the end of the run.
@@ -28,14 +28,14 @@ class NoRunLimitSwitch:
 
 
 def read_run_limit_switch() -> RunLimitSwitch | NoRunLimitSwitch:
-    """Look up the switch, and try it once: a doeff-vm extension older than the limits refuses only when they are armed."""
+    """Look up a switch that works. It is tried here because a doeff-vm extension older than the limits refuses only when they are armed."""
     try:
-        import doeff_core_effects._scheduler as scheduler
+        import doeff_core_effects._run_limits as run_limits
 
-        switch = RunLimitSwitch(scheduler.arm_run_limits, scheduler.disarm_run_limits)
+        switch = RunLimitSwitch(run_limits.arm_run_limits, run_limits.disarm_run_limits)
         switch.arm()
         switch.disarm()
-    except (ImportError, AttributeError) as error:
+    except ImportError as error:
         return NoRunLimitSwitch(str(error))
     return switch
 
@@ -59,7 +59,7 @@ def pytest_runtest_protocol(item: pytest.Item) -> Generator[None, object, object
 
 
 def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter, config: pytest.Config) -> None:
-    """Say in one line that the tests ran without the limits, and why."""
+    """Say in one line why the tests ran without the limits."""
     match config.stash.get(_SWITCH_KEY, None):
         case NoRunLimitSwitch(reason=reason):
             terminalreporter.line(f"no test had a limit on how much its program may grow: {reason}")
