@@ -97,7 +97,7 @@ fn unused(entries: &[Entry], now_ms: i64, unused_seconds: i64) -> Vec<String> {
 }
 
 /// The measure of one shard's sweep, for the log.
-#[pyclass(frozen, get_all, eq, module = "doeff_job")]
+#[pyclass(frozen, get_all, eq, skip_from_py_object, module = "doeff_job")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SweepStats {
     /// How many entries were read.
@@ -117,7 +117,7 @@ pub struct SweepStats {
 /// The measure is a type of its own because it changes with the log line, while the names change with the removal rule. Grouping only the three byte
 /// counts would leave the entry count beside the names, and a separate function for the measure would walk the shard a second time.
 #[pyclass(frozen, get_all, eq, module = "doeff_job")]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct StoreSweep {
     /// Not touched for the unused time (sorted).
     unused: Vec<String>,

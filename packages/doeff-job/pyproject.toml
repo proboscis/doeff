@@ -7,7 +7,7 @@ backend-path = ["."]
 [project]
 name = "doeff-job"
 version = "0.1.0"
-description = "Native module the doeff-cluster Python code calls (a PyO3 extension): the job's types and the decisions that start it"
+description = "Native module the doeff-cluster Python code calls (a PyO3 extension): the job's types and the worker's decisions"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "MIT"}
