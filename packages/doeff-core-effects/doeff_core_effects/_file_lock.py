@@ -24,14 +24,8 @@ def lock_exclusive(fd: int) -> None:
     """Take the exclusive lock of the opened file, waiting until no other holder has it, or raise OSError when the file cannot be locked."""
     if fcntl is not None:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        return
-    while True:
-        try:
-            _windows_lock(fd, "LK_NBLCK")
-        except PermissionError:
-            time.sleep(_WINDOWS_RETRY_SECONDS)
-        else:
-            return
+    else:
+        _windows_wait_for_lock(fd)
 
 
 def try_lock_exclusive(fd: int) -> None:
@@ -51,6 +45,15 @@ def unlock(fd: int) -> None:
         fcntl.flock(fd, fcntl.LOCK_UN)
         return
     _windows_lock(fd, "LK_UNLCK")
+
+
+def _windows_wait_for_lock(fd: int) -> None:
+    """Retry the Windows lock of the opened file until no other holder has it, or raise OSError when the file cannot be locked."""
+    while True:
+        try:
+            return _windows_lock(fd, "LK_NBLCK")
+        except PermissionError:
+            time.sleep(_WINDOWS_RETRY_SECONDS)
 
 
 def _windows_lock(fd: int, mode: str) -> None:
