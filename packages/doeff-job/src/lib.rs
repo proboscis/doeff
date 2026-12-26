@@ -12,15 +12,21 @@ pub mod notice;
 pub mod stop;
 
 #[cfg(feature = "python")]
+pub mod cgroup_memory;
+#[cfg(feature = "python")]
 pub mod declaration;
 #[cfg(feature = "python")]
 pub mod context_dict;
+#[cfg(feature = "python")]
+pub mod disk_capacity;
 #[cfg(feature = "python")]
 pub mod entry_probe;
 #[cfg(feature = "python")]
 pub mod job_spec;
 #[cfg(feature = "python")]
 pub mod launch;
+#[cfg(feature = "python")]
+pub mod layer_sample;
 #[cfg(feature = "python")]
 pub mod program_blob;
 #[cfg(feature = "python")]
@@ -41,6 +47,8 @@ pub mod runtime_env;
 pub mod service_build;
 #[cfg(feature = "python")]
 pub mod sim_host;
+#[cfg(feature = "python")]
+pub mod warm_room;
 #[cfg(feature = "python")]
 pub mod wire;
 
@@ -137,6 +145,10 @@ fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("REPLICAS_VALUES", PyTuple::new(m.py(), service_build::REPLICAS_VALUES)?)?;
     m.add("UPDATE_FORMS", PyTuple::new(m.py(), service_build::UPDATE_FORMS)?)?;
     m.add("READINESS_KEYS", PyTuple::new(m.py(), service_build::READINESS_KEYS)?)?;
+    cgroup_memory::add_to(m)?;
+    disk_capacity::add_to(m)?;
+    layer_sample::add_to(m)?;
+    warm_room::add_to(m)?;
     root_estimate::add_to(m)?;
     root_hold::add_to(m)?;
     root_info::add_to(m)?;
