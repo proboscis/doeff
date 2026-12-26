@@ -10,7 +10,7 @@ NOW_MS = 1_800_000_000_000
 
 
 def _entry(name: str, size: int, idle_seconds: float, kind: PathKind = PathKind.FILE) -> EntryStat:
-    return EntryStat(name, kind, size, NOW_MS / 1000 - idle_seconds)
+    return EntryStat(name=name, kind=kind, size=size, modified=NOW_MS / 1000 - idle_seconds)
 
 
 def test_a_shard_is_chosen_from_the_attributes_of_the_entries() -> None:
