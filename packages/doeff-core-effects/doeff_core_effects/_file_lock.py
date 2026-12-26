@@ -8,13 +8,19 @@ file (a second open of the same path is refused even within one process), and th
 import ctypes
 import errno
 from dataclasses import dataclass
+from enum import IntFlag
 from functools import lru_cache
 from types import ModuleType
 
-# winbase.h and winerror.h
-_LOCKFILE_FAIL_IMMEDIATELY = 0x1
-_LOCKFILE_EXCLUSIVE_LOCK = 0x2
+# winerror.h
 _ERROR_LOCK_VIOLATION = 33
+
+
+class _LockFlag(IntFlag):
+    """The flags of LockFileEx (LOCKFILE_* of winbase.h)."""
+
+    FAIL_IMMEDIATELY = 0x1
+    EXCLUSIVE_LOCK = 0x2
 
 
 @dataclass(frozen=True)
@@ -56,12 +62,12 @@ class _WindowsLock:
 
     def wait(self, fd: int) -> None:
         """Lock the byte of the opened file, waiting in the kernel until no other holder has it, or raise OSError when the file cannot be locked."""
-        if not _kernel32().LockFileEx(_handle(fd), _LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, self._place()):
+        if not _kernel32().LockFileEx(self._handle(fd), _LockFlag.EXCLUSIVE_LOCK, 0, 1, 0, self._place()):
             raise ctypes.WinError(ctypes.get_last_error())
 
     def take_now(self, fd: int) -> None:
         """Lock the byte of the opened file without waiting, or raise BlockingIOError when another holder has it and OSError when the file cannot be locked."""
-        if _kernel32().LockFileEx(_handle(fd), _LOCKFILE_EXCLUSIVE_LOCK | _LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, self._place()):
+        if _kernel32().LockFileEx(self._handle(fd), _LockFlag.EXCLUSIVE_LOCK | _LockFlag.FAIL_IMMEDIATELY, 0, 1, 0, self._place()):
             return
         code = ctypes.get_last_error()
         if code == _ERROR_LOCK_VIOLATION:
@@ -70,8 +76,15 @@ class _WindowsLock:
 
     def release(self, fd: int) -> None:
         """Unlock the byte of the opened file, or raise OSError when it is not locked."""
-        if not _kernel32().UnlockFileEx(_handle(fd), 0, 1, 0, self._place()):
+        if not _kernel32().UnlockFileEx(self._handle(fd), 0, 1, 0, self._place()):
             raise ctypes.WinError(ctypes.get_last_error())
+
+    @staticmethod
+    def _handle(fd: int) -> int:
+        """Return the Windows handle behind the opened file, or raise OSError when the descriptor is not open."""
+        import msvcrt
+
+        return msvcrt.get_osfhandle(fd)
 
     def _place(self) -> object:
         """Return the pointer to a new OVERLAPPED that starts at the locked byte."""
@@ -86,13 +99,6 @@ def _kernel32() -> ctypes.CDLL:
     kernel32.LockFileEx.argtypes = (ctypes.c_void_p, word, word, word, word, place)
     kernel32.UnlockFileEx.argtypes = (ctypes.c_void_p, word, word, word, place)
     return kernel32
-
-
-def _handle(fd: int) -> int:
-    """Return the Windows handle behind the opened file, or raise OSError when the descriptor is not open."""
-    import msvcrt
-
-    return msvcrt.get_osfhandle(fd)
 
 
 def _lock_of_this_os() -> _PosixLock | _WindowsLock:
