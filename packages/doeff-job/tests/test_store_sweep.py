@@ -34,5 +34,6 @@ def test_every_path_kind_is_known_and_another_name_is_refused() -> None:
     entries = [_entry(kind.name, 1, 900, kind) for kind in PathKind]
     assert store_sweep_choice(entries, None, NOW_MS, 600, 30).unused == ["DIRECTORY", "FILE"]
     renamed = SimpleNamespace(name="k", kind=SimpleNamespace(name="FOLDER"), size=1, modified=0.0)
-    with pytest.raises(ValueError, match="unknown PathKind: FOLDER"):
+    with pytest.raises(TypeError, match=r"Entry\.kind") as refused:
         store_sweep_choice([renamed], None, NOW_MS, 600, 30)
+    assert str(refused.value.__cause__) == "unknown PathKind: FOLDER"

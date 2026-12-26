@@ -159,7 +159,7 @@ pub fn store_shards_due(names: Vec<String>, last: Option<(String, i64)>, now_ms:
     due(&names, last, now_ms)
 }
 
-/// The sweep of one shard from its `StatTree` answer (a `ValueError` for an entry kind this module does not know).
+/// The sweep of one shard from its `StatTree` answer (a `TypeError` naming the field, with the refusal as its cause, for an entry it cannot read).
 #[pyfunction]
 #[pyo3(signature = (entries, cap, now_ms, unused_seconds, floor_seconds))]
 pub fn store_sweep_choice(entries: Vec<Entry>, cap: Option<i64>, now_ms: i64, unused_seconds: i64, floor_seconds: i64) -> StoreSweep {
