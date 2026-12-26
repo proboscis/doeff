@@ -10,7 +10,8 @@
 //! Exit code: 0 = pass, 1 = refuse (the reasons on stdout), 2 = cannot judge (the reason on stderr — the gate holds the change; nothing passes unjudged).
 //!
 //! `--format json` writes the verdict, the hits, and the facts of the changed types (width, gained fields, fields the defining module never touches, LCOM4 before and
-//! after) as one JSON object on stdout, with the same exit code (with `--head`, `binary` lists the paths of the whole diff base..head that git judges binary, read with the base's attributes); `--classify-trigger` adds whether the change needs the Tier 2 SRP review and why
+//! after) as one JSON object on stdout, with the same exit code (with `--head`, `binary` lists the paths of the whole diff base..head that git judges binary, read with the base's attributes, and
+//! `hy_lines` counts the code lines of its `.hy` files before and after — src/hy_lines.rs); `--classify-trigger` adds whether the change needs the Tier 2 SRP review and why
 //! (`srp_review_required`, `triggers`). DOEFF217 (LCOM4 rose) refuses by default; `--disable DOEFF217` keeps it to the facts (the way back without a pin change).
 //!
 //! `--timings` writes the milliseconds of the run's stages (open, the declaration's listing, reading and parsing, facts, the ledgers' load, judging, output) as one JSON
@@ -34,6 +35,7 @@ mod cohesion;
 mod declaration;
 mod facts;
 mod git;
+mod hy_lines;
 mod inventory;
 mod judge;
 mod moves;
@@ -44,6 +46,7 @@ use std::process::ExitCode;
 
 use facts::{Fact, Trigger};
 use git::ReadSource;
+use hy_lines::HyLines;
 use judge::Hit;
 use serde::Serialize;
 use timings::Clock;
@@ -181,9 +184,32 @@ struct JsonOutcome<'a> {
     classification: Option<JsonClassification>,
     #[serde(flatten)]
     declaration: Option<JsonDeclaration>,
-    /// The paths of the whole diff base..head that git judges binary — written only with `--head` and only when git could measure (no field = not measured).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    binary: Option<Vec<String>>,
+    #[serde(flatten)]
+    diff: Option<JsonDiff>,
+}
+
+/// What is measured over the whole diff base..head — written only with `--head` and only when git could list it (no field = not measured).
+#[derive(Serialize)]
+struct JsonDiff {
+    /// The paths git judges binary.
+    binary: Vec<String>,
+    hy_lines: HyLines,
+}
+
+impl JsonDiff {
+    /// The measures of the diff of a run that writes JSON of a commit, `None` for any other run or when git cannot list the diff.
+    fn of(report: &Report, args: &Args) -> Option<JsonDiff> {
+        let ReadSource::Commit(head) = &args.source else { return None };
+        if report.format == Format::Text {
+            return None;
+        }
+        let diff = git::whole_diff(&args.repo, &args.base, head)?;
+        let hy_lines = match git::BaseTree::open(&args.repo, &args.base) {
+            Ok(base) => hy_lines::of_change(&base, head, &diff.changed),
+            Err(why) => HyLines::Unreadable { why },
+        };
+        Some(JsonDiff { binary: diff.binary, hy_lines })
+    }
 }
 
 fn exit_code(verdict: &Verdict) -> ExitCode {
@@ -216,8 +242,8 @@ fn write_text(verdict: &Verdict, declared: Option<Declared>, clock: &Clock) {
 }
 
 /// The JSON outcome.
-fn write_json(verdict: &Verdict, facts: &[Fact], declared: Option<Declared>, classification: Option<JsonClassification>, binary: Option<Vec<String>>) {
-    let outcome = JsonOutcome { verdict: JsonVerdict::of(verdict), facts, classification, declaration: declared.map(JsonDeclaration::of), binary };
+fn write_json(verdict: &Verdict, facts: &[Fact], declared: Option<Declared>, classification: Option<JsonClassification>, diff: Option<JsonDiff>) {
+    let outcome = JsonOutcome { verdict: JsonVerdict::of(verdict), facts, classification, declaration: declared.map(JsonDeclaration::of), diff };
     match serde_json::to_string(&outcome) {
         Ok(text) => println!("{}", text),
         Err(error) => eprintln!("doeff-design-gate: cannot write the JSON outcome — {}", error),
@@ -383,21 +409,18 @@ fn dispatch(subcommand: Subcommand, given: impl Iterator<Item = String>) -> Exit
 /// The outcome of the judgment of the changed paths: its verdict in the format asked for, its stage times on stderr when `--timings` asks, its exit code.
 fn judge_paths(given: impl Iterator<Item = String>) -> ExitCode {
     let clock = Clock::start();
-    let (verdict, facts, declared, format, timings, binary) = match args(given) {
+    let (verdict, facts, declared, format, timings, diff) = match args(given) {
         Ok((args, report)) => {
-            let binary = match (report.format, &args.source) {
-                (Format::Json | Format::JsonClassified, ReadSource::Commit(head)) => git::binary_changes(&args.repo, &args.base, head),
-                (Format::Text, _) | (Format::Json | Format::JsonClassified, ReadSource::Worktree | ReadSource::Index) => None,
-            };
+            let diff = JsonDiff::of(&report, &args);
             let (verdict, facts, declared) = run(args, &report, &clock);
-            (verdict, facts, declared, report.format, report.timings, binary)
+            (verdict, facts, declared, report.format, report.timings, diff)
         }
         Err(reason) => (Verdict::Unjudgeable(reason), Vec::new(), None, Format::Text, Timings::Kept, None),
     };
     match format {
         Format::Text => write_text(&verdict, declared, &clock),
-        Format::Json => write_json(&verdict, &facts, declared, None, binary),
-        Format::JsonClassified => write_json(&verdict, &facts, declared, Some(JsonClassification::of(&verdict, &facts)), binary),
+        Format::Json => write_json(&verdict, &facts, declared, None, diff),
+        Format::JsonClassified => write_json(&verdict, &facts, declared, Some(JsonClassification::of(&verdict, &facts)), diff),
     }
     clock.mark("output");
     if timings == Timings::Written {
