@@ -319,19 +319,34 @@ impl BaseTree {
     }
 }
 
-/// The paths a change from `base` to the commit `head` holds as binary files, by git's own judgment (`None` when git fails: no list is not an empty one). One `git diff --numstat`, over the whole diff and not only the gate's paths; a binary file is `-<TAB>-<TAB><path>`. The
-/// attributes are read at the base (`--attr-source`), so a change cannot mark its own source `binary` in the `.gitattributes` it brings and hide it.
-pub(crate) fn binary_changes(repo: &Path, base: &str, head: &str) -> Option<Vec<String>> {
+/// The paths of the whole diff between two commits, each list in path order.
+pub(crate) struct WholeDiff {
+    pub(crate) changed: Vec<String>,
+    /// Those git judges binary.
+    pub(crate) binary: Vec<String>,
+}
+
+/// The paths a change from `base` to the commit `head` touches (`None` when git fails: no list is not an empty one). One `git diff --numstat`, over the whole diff and
+/// not only the gate's paths; a binary file is `-<TAB>-<TAB><path>`, a renamed one its two paths. The attributes are read at the base (`--attr-source`), so a change
+/// cannot mark its own source `binary` in the `.gitattributes` it brings and hide it.
+pub(crate) fn whole_diff(repo: &Path, base: &str, head: &str) -> Option<WholeDiff> {
     let attr_source = format!("--attr-source={}", base);
     let out = git(repo, &[&attr_source, "diff", "--numstat", "-z", "--no-renames", base, head]).ok()?;
-    let mut paths: Vec<String> = out
-        .split(|b| *b == 0)
-        .filter_map(|entry| entry.strip_prefix(b"-\t-\t"))
-        .map(|path| String::from_utf8_lossy(path).into_owned())
-        .collect();
-    paths.sort();
-    paths.dedup();
-    Some(paths)
+    let (mut changed, mut binary) = (Vec::new(), Vec::new());
+    for entry in out.split(|b| *b == 0) {
+        let mut fields = entry.splitn(3, |b| *b == b'\t');
+        let (Some(added), Some(_), Some(path)) = (fields.next(), fields.next(), fields.next()) else { continue };
+        let path = String::from_utf8_lossy(path).into_owned();
+        if added == b"-" {
+            binary.push(path.clone());
+        }
+        changed.push(path);
+    }
+    for paths in [&mut changed, &mut binary] {
+        paths.sort();
+        paths.dedup();
+    }
+    Some(WholeDiff { changed, binary })
 }
 
 /// The index git reads: Err if `GIT_INDEX_FILE` names a file that is not there (git would read it as an empty index, and every path would pass as removed).
