@@ -1,40 +1,33 @@
-//! The values of a request's fields, as the rules of `task_claims` and `group_limit` read and write them.
+//! One value of a request's field, before anything is known about its type.
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyString};
+use pyo3::types::{PyBool, PyDict, PyInt, PyString};
 
-/// Whether `value` is an integer; `True` and `False` are not.
-pub fn is_integer(value: &Bound<'_, PyAny>) -> bool {
-    value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>()
-}
+/// The value JSON gave a field. A field that was left out is `None` of Python.
+pub struct FieldValue<'a, 'py>(pub &'a Bound<'py, PyAny>);
 
-/// Whether `value` is an integer of 1 or more, and at most `most` when there is one.
-pub fn is_count(value: &Bound<'_, PyAny>, most: Option<i64>) -> PyResult<bool> {
-    Ok(is_integer(value) && value.ge(1)? && most.map_or(Ok(true), |most| value.le(most))?)
-}
-
-/// Whether `value` is a text that is not empty.
-pub fn is_filled_text(value: &Bound<'_, PyAny>) -> PyResult<bool> {
-    Ok(value.is_instance_of::<PyString>() && value.is_truthy()?)
-}
-
-/// `names` sorted and written as a Python list, or `None` when there is none.
-pub fn sorted_names<'py>(mut names: impl Iterator<Item = Bound<'py, PyAny>>) -> PyResult<Option<String>> {
-    let Some(first) = names.next() else { return Ok(None) };
-    let sorted = PyList::new(first.py(), [&first])?;
-    for name in names {
-        sorted.append(name)?;
+impl FieldValue<'_, '_> {
+    /// Whether it is an integer (a truth value is not).
+    pub fn is_integer(&self) -> bool {
+        self.0.is_instance_of::<PyInt>() && !self.0.is_instance_of::<PyBool>()
     }
-    sorted.sort()?;
-    Ok(Some(sorted.repr()?.to_string()))
-}
 
-/// The keys of `object` outside `known`, sorted and written as a Python list, or `None` when there is none.
-pub fn unknown_keys(object: &Bound<'_, PyDict>, known: &[&str]) -> PyResult<Option<String>> {
-    sorted_names(object.keys().iter().filter(|key| !key.extract::<&str>().is_ok_and(|key| known.contains(&key))))
-}
+    /// Whether it is an integer from 1 to `most` (without an upper bound when that is `None`).
+    pub fn is_count(&self, most: Option<i64>) -> PyResult<bool> {
+        Ok(self.is_integer() && self.0.ge(1)? && most.map_or(Ok(true), |most| self.0.le(most))?)
+    }
 
-/// Sets the field `name` when `value` claims something: a claim that was not made (empty, zero, false) leaves no field.
-pub fn set_claimed(object: &Bound<'_, PyDict>, name: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
-    if value.is_truthy()? { object.set_item(name, value) } else { Ok(()) }
+    /// Whether it is a text that is not empty.
+    pub fn is_filled_text(&self) -> PyResult<bool> {
+        Ok(self.0.is_instance_of::<PyString>() && self.0.is_truthy()?)
+    }
+
+    /// Writes the value as the field `name` of `object`, or no field when the value is empty (zero and false are empty): that claim was not made.
+    pub fn write_claim(&self, object: &Bound<'_, PyDict>, name: &str) -> PyResult<()> {
+        if self.0.is_truthy()? {
+            object.set_item(name, self.0)
+        } else {
+            Ok(())
+        }
+    }
 }
