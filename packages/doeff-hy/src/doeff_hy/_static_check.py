@@ -143,6 +143,7 @@ from doeff_hy._static_carry import (
 from doeff_hy._static_view import (
     DEFEFFECT_OUTCOMES_MODULE,
     STATIC_HELPER_IMPORTS,
+    TYPE_PARAMS_MARK,
     collect_findings,
     static_view,
 )
@@ -1387,6 +1388,24 @@ def locate(index: SpanIndex, line: int, character: int) -> HyPosition:
     return HyPosition(best.hy_line, best.hy_column)
 
 
+def _without_marked_type_params(root: Path, closure: Closure) -> Closure:
+    """Move every expansion that carries its type parameters in a decorator to the failures, naming the Python the type check needs for them.
+
+    The expansion on Python 3.11 writes `:tp [T]` so (type_param_forms in _static_view.py). The .pyi renderer reads that decorator, but pyright would read T as a name without
+    meaning, so the check refuses the file with one error at the definition instead of reporting errors its writer cannot fix."""
+    failures: list[CompileFailure] = []
+    for source, projection in closure.projections.items():
+        row = next((row for row, line in enumerate(projection.text.split("\n")) if line.lstrip().startswith(f"@{TYPE_PARAMS_MARK}(")), None)
+        if row is None:
+            continue
+        at = locate(span_index(projection), row, projection.text.split("\n")[row].index("@") + 1)
+        message = "`:tp` can be type-checked only on Python 3.12 or later"
+        failures.append(CompileFailure(source, Diagnostic(str(source.relative_to(root)), at.line, at.column, "error", "hy-compile", message)))
+    refused = {failure.source for failure in failures}
+    kept = {source: projection for source, projection in closure.projections.items() if source not in refused}
+    return Closure(kept, [*closure.failures, *failures]) if failures else closure
+
+
 def python_without_bytecode(directory: Path, python: str) -> Path:
     """So that the python pyright launches to ask for the search path does not write .pyc: place in the directory a wrapper that launches python with `-B` (effective even under
     a launch that does not read the PYTHON* environment variables). pyright launches it in a way that ignores the caller's PYTHONDONTWRITEBYTECODE, so
@@ -1941,6 +1960,8 @@ def main(argv: list[str] | None = None) -> int:
         if (clamped := thread_clamp_note(pyright_threads_setting(), slot.width)) is not None:
             print(f"doeff-hy-check: {clamped}", file=sys.stderr)
         closure = project_closure(root, roots, report, cache_dir, expander_limit(slot.width))
+        if sys.version_info < (3, 12):
+            closure = _without_marked_type_params(root, closure)
         checked = _checked(root, roots, settings, closure, report, args, threads, cache_dir=cache_dir)
     except (OSError, RuntimeError, ValueError) as error:
         print(f"doeff-hy-check: could not run: {error}", file=sys.stderr)

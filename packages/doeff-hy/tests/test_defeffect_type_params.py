@@ -119,7 +119,11 @@ def test_the_defining_module_has_no_red_with_the_type_parameter_and_one_without(
     (tmp_path / "probe_pkg" / "__init__.py").write_text("", encoding="utf-8")
     declared = strict_errors(tmp_path, PRELUDE + GENERIC)
     undeclared = strict_errors(tmp_path, PRELUDE + UNDECLARED)
-    assert not [e for e in declared if "no meaning" in e], declared
+    if sys.version_info >= (3, 12):
+        assert not [e for e in declared if "no meaning" in e], declared
+    else:
+        # Python 3.11 cannot type-check a generic definition: one error at the definition says so, and nothing else is reported.
+        assert declared == ("7: hy-compile: `:tp` can be type-checked only on Python 3.12 or later",)
     assert [e for e in undeclared if "no meaning" in e], undeclared
 
 
