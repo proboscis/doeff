@@ -15,6 +15,7 @@ No ``from __future__ import annotations`` here: the VM reads a handler's effect 
 first parameter.
 """
 
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -30,6 +31,7 @@ from doeff_events import (
     memory_file_watch_handler,
     os_file_watch_handler,
 )
+from doeff_events._handlers import os_files
 from doeff_events._handlers.memory_files import announce_file_change
 from events_test_support import announce_file_wait, run_scheduled
 
@@ -146,6 +148,7 @@ def test_memory_watch_refuses_a_directory_the_test_did_not_create() -> None:
     assert isinstance(refused, WatchRefused), refused
 
 
+@pytest.mark.usefixtures("each_feed")
 def test_os_watch_sees_a_file_written_after_the_answer(tmp_path: Path) -> None:
     directory = tmp_path / "tool-stream"
     directory.mkdir()
@@ -166,6 +169,7 @@ def test_os_watch_sees_a_file_written_after_the_answer(tmp_path: Path) -> None:
     assert str(target) in changed.paths, changed
 
 
+@pytest.mark.usefixtures("each_feed")
 def test_os_watch_sees_only_the_directorys_own_entries(tmp_path: Path) -> None:
     """The watch does not walk below the directory: a file written in a subdirectory is not seen, a file written in the
     directory itself is. Before the fix the watch was recursive, and starting it walked every entry on the scheduler's
@@ -190,6 +194,24 @@ def test_os_watch_sees_only_the_directorys_own_entries(tmp_path: Path) -> None:
     assert isinstance(changed, FilesChanged), changed
     assert str(target) in changed.paths, changed
     assert str(hidden) not in changed.paths, changed
+
+
+@pytest.fixture(params=["inotify", "library"])
+def each_feed(request: "pytest.FixtureRequest", monkeypatch: "pytest.MonkeyPatch") -> str:
+    """Run the test on both feeds: the library's (macOS) also runs on Linux, inotify only there."""
+    if request.param == "library":
+        monkeypatch.setattr(os_files, "_feed", os_files._LibraryFeed)
+    elif sys.platform != "linux":
+        pytest.skip("inotify is Linux's")
+    return request.param
+
+
+def _use_library(monkeypatch: "pytest.MonkeyPatch", notifier: type) -> None:
+    """Let the handler wait in ``notifier``, standing for the library's, as it does on macOS."""
+    import watchfiles._rust_notify
+
+    monkeypatch.setattr(os_files, "_feed", os_files._LibraryFeed)
+    monkeypatch.setattr(watchfiles._rust_notify, "RustNotify", notifier)
 
 
 class _OverlapNotifier:
@@ -231,10 +253,9 @@ def test_os_watch_never_closes_the_library_while_a_wait_is_inside_it(
     closed once, after the wait has left it (before the fix the close came at once, inside the wait)."""
     import asyncio
 
-    import watchfiles._rust_notify
     from doeff_core_effects import Await, Spawn, Wait
 
-    monkeypatch.setattr(watchfiles._rust_notify, "RustNotify", _OverlapNotifier)
+    _use_library(monkeypatch, _OverlapNotifier)
     monkeypatch.setattr(_OverlapNotifier, "instances", ())
 
     @do
@@ -254,30 +275,92 @@ def test_os_watch_never_closes_the_library_while_a_wait_is_inside_it(
         return changed
 
     assert run_scheduled(os_file_watch_handler()(program())) == FilesChanged(())
-    assert _OverlapNotifier.instances[0].mut_closes == (False,), _OverlapNotifier.instances[0].mut_closes
+    notifier = _OverlapNotifier.instances[0]
+    assert notifier.closed_now.wait(5.0), "the library was not closed"
+    assert notifier.mut_closes == (False,), notifier.mut_closes
 
 
-def test_os_watch_closed_with_no_wait_inside_closes_the_library_at_once(
-    tmp_path: Path, monkeypatch: "pytest.MonkeyPatch"
-) -> None:
-    import watchfiles._rust_notify
-
-    monkeypatch.setattr(watchfiles._rust_notify, "RustNotify", _OverlapNotifier)
-    monkeypatch.setattr(_OverlapNotifier, "instances", ())
-
+@pytest.mark.usefixtures("each_feed")
+def test_os_watch_closed_with_no_wait_answers_no_changes_to_a_later_wait(tmp_path: Path) -> None:
     @do
     def program() -> "EffectGenerator[object]":
         watch = yield WatchFiles(str(tmp_path))
         yield CloseFileWatch(watch)
-        closes = _OverlapNotifier.instances[0].mut_closes
-        # A wait asked for after the close answers no changes at once (the handler keeps nothing for the watch).
-        changed = yield NextFileChanges(watch)
-        return closes, changed
+        return (yield NextFileChanges(watch))
 
-    assert run_scheduled(os_file_watch_handler()(program())) == ((False,), FilesChanged(()))
+    assert run_scheduled(os_file_watch_handler()(program())) == FilesChanged(())
+
+
+@pytest.mark.usefixtures("each_feed")
+def test_os_watches_on_one_directory_each_see_a_change_and_closing_one_leaves_the_other(
+    tmp_path: Path,
+) -> None:
+    """The kernel answers one number for two watches on one directory; each program still gets its own notices."""
+
+    @do
+    def program() -> "EffectGenerator[object]":
+        first = yield WatchFiles(str(tmp_path))
+        second = yield WatchFiles(str(tmp_path))
+        (tmp_path / "a.log").write_text("1\n", encoding="utf-8")
+        both = ((yield NextFileChanges(first)), (yield NextFileChanges(second)))
+        yield CloseFileWatch(first)
+        (tmp_path / "b.log").write_text("1\n", encoding="utf-8")
+        seen: set[str] = set()
+        while str(tmp_path / "b.log") not in seen:
+            seen |= set((yield NextFileChanges(second)).paths)
+        yield CloseFileWatch(second)
+        return both
+
+    seen = run_scheduled(os_file_watch_handler()(program()))
+    assert all(str(tmp_path / "a.log") in changed.paths for changed in seen), seen
 
 
 @pytest.mark.realtime
+@pytest.mark.skipif(sys.platform != "linux", reason="inotify is Linux's")
+def test_quiet_watches_use_no_cpu_however_many_there_are(tmp_path: Path) -> None:
+    """560 programs waiting on files that stay quiet use no CPU and no thread. Before, each watch woke its own thread
+    20 times a second: 56 watches used 0.02 core of an idle process and 560 used 0.16."""
+    import asyncio
+    import threading
+    import time
+
+    from doeff_core_effects import Await, Spawn, Wait
+
+    @do
+    def waiter(watch: FileWatch) -> "EffectGenerator[object]":
+        return (yield NextFileChanges(watch))
+
+    async def cpu_while_quiet() -> float:
+        await asyncio.sleep(0.5)
+        before = time.process_time()
+        await asyncio.sleep(1.0)
+        return time.process_time() - before
+
+    @do
+    def program() -> "EffectGenerator[object]":
+        watches: tuple[FileWatch, ...] = ()
+        for index in range(560):
+            directory = tmp_path / str(index)
+            directory.mkdir()
+            watches = (*watches, (yield WatchFiles(str(directory))))
+        tasks: tuple[object, ...] = ()
+        for watch in watches:
+            tasks = (*tasks, (yield Spawn(waiter(watch))))
+        used = yield Await(cpu_while_quiet())
+        threads = [thread.name for thread in threading.enumerate()]
+        for watch in watches:
+            yield CloseFileWatch(watch)
+        for task in tasks:
+            yield Wait(task)
+        return used, threads
+
+    used, threads = run_scheduled(os_file_watch_handler()(program()))
+    assert used < 0.05, used
+    assert "doeff-file-watch" not in threads
+
+
+@pytest.mark.realtime
+@pytest.mark.usefixtures("each_feed")
 def test_os_watch_closed_by_another_task_during_a_wait_ends_the_wait_without_a_panic(
     tmp_path: Path,
 ) -> None:
@@ -323,10 +406,9 @@ def test_os_watch_waits_leave_the_default_executor_free(
     import asyncio
     from concurrent.futures import ThreadPoolExecutor
 
-    import watchfiles._rust_notify
     from doeff_core_effects import Await, Spawn, Wait
 
-    monkeypatch.setattr(watchfiles._rust_notify, "RustNotify", _OverlapNotifier)
+    _use_library(monkeypatch, _OverlapNotifier)
     monkeypatch.setattr(_OverlapNotifier, "instances", ())
     threads = 2
     waits = threads + 2
@@ -417,18 +499,16 @@ class _QuietNotifier:
         pass
 
 
-def test_os_watch_cancelled_wait_leaves_no_thread_behind(
+def test_os_watch_has_one_library_thread_that_ends_with_the_watch(
     tmp_path: Path, monkeypatch: "pytest.MonkeyPatch"
 ) -> None:
-    """A wait whose task is cancelled stops waiting on the notifier after its current wait (its thread ends while the
-    watch stays open) instead of waiting again for ever."""
+    """A cancelled wait starts no second thread and the next wait uses the same one; closing the watch ends it."""
     import asyncio
     import contextlib
 
-    import watchfiles._rust_notify
     from doeff_core_effects import Await, Cancel, Spawn, TaskCancelledError, Wait
 
-    monkeypatch.setattr(watchfiles._rust_notify, "RustNotify", _QuietNotifier)
+    _use_library(monkeypatch, _QuietNotifier)
     monkeypatch.setattr(_QuietNotifier, "instances", ())
 
     async def thread_ended(notifier: _QuietNotifier) -> bool:
@@ -454,11 +534,12 @@ def test_os_watch_cancelled_wait_leaves_no_thread_behind(
         yield Cancel(task)
         with contextlib.suppress(TaskCancelledError):
             yield Wait(task)
-        ended = yield Await(thread_ended(notifier))
+        again = yield Spawn(waiter(watch))
         yield CloseFileWatch(watch)
+        yield Wait(again)
+        ended = yield Await(thread_ended(notifier))
         return ended, len(set(notifier.mut_threads))
 
-    # One thread for the whole wait, ended after the cancel.
     assert run_scheduled(os_file_watch_handler()(program())) == (True, 1)
 
 
@@ -489,9 +570,8 @@ def test_os_watch_a_panic_in_the_notifier_reaches_the_waiting_program(
     import threading
     from concurrent.futures import Future
 
-    import watchfiles._rust_notify
 
-    monkeypatch.setattr(watchfiles._rust_notify, "RustNotify", _PanickingNotifier)
+    _use_library(monkeypatch, _PanickingNotifier)
 
     @do
     def program() -> "EffectGenerator[object]":
