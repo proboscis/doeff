@@ -52,6 +52,16 @@ def stage(tmp_path: Path) -> Path:
         encoding="utf-8",
     )
     (repo / "packages/doeff-linter/marker").write_text("committed", encoding="utf-8")
+    # The package's build backend is the wheel entry; the real one is a link into tools/, which the script must check out as well.
+    (repo / "packages/doeff-linter/pyproject.toml").write_text(
+        '[build-system]\nrequires = []\nbuild-backend = "doeff_cargo_backend"\nbackend-path = ["."]\n\n[project]\nname = "doeff-linter"\nversion = "0.2.0"\n',
+        encoding="utf-8",
+    )
+    for rel, text in (("tools/doeff_cargo_backend.py", FAKE_ENTRY), ("scripts/other.py", ""), ("docs/other", "not checked out"),
+                      (".gitignore", "__pycache__/\n")):
+        (repo / rel).parent.mkdir(exist_ok=True)
+        (repo / rel).write_text(text, encoding="utf-8")
+    (repo / "packages/doeff-linter/doeff_cargo_backend.py").symlink_to("../../tools/doeff_cargo_backend.py")
     (repo / "packages/doeff-indexer/Cargo.toml").write_text('[package]\nname = "doeff-indexer"\n', encoding="utf-8")
     # Fire git in a minimal environment (`env -i` -- reads neither the outer GIT_* nor the user's git config).
     git_env = ["env", "-i", f"PATH={os.pathsep.join(os.get_exec_path())}", f"HOME={tmp_path}"]
@@ -197,7 +207,7 @@ def commit_all(repo: Path, tmp_path: Path, message: str) -> str:
 def stage_with_key(tmp_path: Path) -> Path:
     """A temporary doeff at the stage with the build-input key entry (the real scripts/doeff_linter_locked.py) committed -- to exercise the reuse-by-key path."""
     repo = stage(tmp_path)
-    (repo / "scripts").mkdir()
+    (repo / "scripts").mkdir(exist_ok=True)
     (repo / "scripts" / "doeff_linter_locked.py").write_text(KEY_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
     commit_all(repo, tmp_path, "key")
     return repo
@@ -340,9 +350,31 @@ if os.environ.get("FAKE_BUILDER_FAIL"):
 print("fake-builder: Compiling 1, Fresh 2", file=sys.stderr)
 commit = os.environ.get("FAKE_BUILDER_COMMIT") or git("rev-parse", "HEAD")
 marker = open(os.path.join(package, "marker")).read()
-with zipfile.ZipFile(os.path.join(out, "doeff_linter-0.2.0-py3-none-linux_x86_64.whl"), "w") as wheel:
+with zipfile.ZipFile(os.path.join(out, "doeff_linter-0.2.0-py3-none-any.whl"), "w") as wheel:
     wheel.writestr("doeff_linter-0.2.0.data/scripts/doeff-linter", f'#!/bin/sh\\necho "doeff-linter 0.2.0 (doeff {{commit}})"\\necho "{{marker}}"\\n')
     wheel.writestr("doeff_linter-0.2.0.dist-info/RECORD", "")
+"""
+
+
+# Fake wheel entry -- the build backend of the fake tree's doeff-linter, standing in for tools/doeff_cargo_backend.py: it answers a published wheel (env FAKE_PUBLISHED = the
+# commit its linter names) without the builder, and otherwise runs the builder of DOEFF_WHEEL_BUILDER with the real contract. A build commit passed by the caller is an error:
+# it would give a key no published wheel has.
+FAKE_ENTRY = """
+import json, os, subprocess, sys, zipfile
+NAME = "doeff_linter-0.2.0-py3-none-any.whl"
+def build_wheel(out, config_settings=None, metadata_directory=None):
+    if "DOEFF_LINTER_BUILD_COMMIT" in os.environ:
+        raise RuntimeError("doeff_cargo_backend: the caller passed a build commit")
+    if os.environ.get("FAKE_PUBLISHED"):
+        print("doeff_cargo_backend: using remote store wheel (no build)", file=sys.stderr)
+        with zipfile.ZipFile(os.path.join(out, NAME), "w") as wheel:
+            wheel.writestr("doeff_linter-0.2.0.data/scripts/doeff-linter", '#!/bin/sh\\necho "doeff-linter 0.2.0 (doeff ' + os.environ["FAKE_PUBLISHED"] + ')"\\n')
+        return NAME
+    done = subprocess.run([*json.loads(os.environ["DOEFF_WHEEL_BUILDER"]), os.getcwd(), "doeff-linter-key", out], capture_output=True, text=True)
+    sys.stderr.write(done.stderr)
+    if done.returncode != 0:
+        raise RuntimeError("doeff_cargo_backend: the builder failed for doeff-linter-key (code %d): %s" % (done.returncode, done.stderr.strip()))
+    return NAME
 """
 
 
@@ -361,19 +393,18 @@ def worktrees(repo: Path) -> list[str]:
 
 
 def test_a_machine_with_a_builder_places_the_builders_linter_without_compiling(tmp_path: Path) -> None:
-    # A machine that names an off-machine builder hands it the sha (a clean, sparse, detached working tree at the sha holding only the
-    # cross-section's dirs) and places the executable from the wheel it leaves; the fake cargo is never called and the checkout gains no worktree.
+    # A machine that names an off-machine builder gets the wheel through the entry, which hands the builder a clean, sparse, detached working tree at the sha (the
+    # cross-section's dirs and the entry's own), and places the executable from the wheel; the fake cargo is never called and the checkout gains no worktree.
     # Counterexample: before this change the script ran cargo here (the fake cargo's count file exists) and this test is red.
     repo = stage(tmp_path)
-    (repo / "tools").mkdir()
-    (repo / "tools" / "other").write_text("not in the cross-section", encoding="utf-8")
-    sha = commit_all(repo, tmp_path, "tools")
+    (repo / "docs" / "other").write_text("changed", encoding="utf-8")
+    sha = commit_all(repo, tmp_path, "docs")
     proc = snapshot(repo, away_environ(tmp_path))
     out, err = proc.communicate(timeout=50)
     assert proc.returncode == 0, err
     assert not (tmp_path / "count").exists()
     assert (tmp_path / "builder.log").read_text(encoding="utf-8") == (
-        f"packages/doeff-linter doeff-linter-{sha} {sha} clean .git,packages doeff-indexer,doeff-linter\n"
+        f"packages/doeff-linter doeff-linter-key {sha} clean .git,.gitignore,packages,scripts,tools doeff-indexer,doeff-linter\n"
     )
     printed = subprocess.run([out.strip()], capture_output=True, text=True, check=True).stdout
     assert f"(doeff {sha})" in printed and "committed" in printed
@@ -385,6 +416,20 @@ def test_a_machine_with_a_builder_places_the_builders_linter_without_compiling(t
     again = snapshot(repo, away_environ(tmp_path)).communicate(timeout=50)[0].strip()
     assert again == out.strip()
     assert len((tmp_path / "builder.log").read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_a_published_wheel_is_placed_without_the_builder(tmp_path: Path) -> None:
+    # CI has already published the wheel of this input: the entry downloads it, and the builder on the other machine is not asked.
+    # Counterexample: the script called the builder itself, so a commit in a new environment waited 210 seconds for a wheel that was one download away.
+    repo = stage(tmp_path)
+    sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    proc = snapshot(repo, away_environ(tmp_path, f"FAKE_PUBLISHED={sha}", f"DOEFF_LINTER_BUILD_COMMIT={sha}"))
+    out, err = proc.communicate(timeout=50)
+    assert proc.returncode == 0, err
+    assert "using remote store wheel (no build)" in err
+    assert out.strip() == str(tmp_path / "store" / sha / "doeff-linter")
+    assert not (tmp_path / "builder.log").exists()
+    assert not (tmp_path / "count").exists()
 
 
 def test_a_read_only_checkout_is_handed_to_the_builder_without_a_write(tmp_path: Path) -> None:
@@ -440,7 +485,7 @@ def test_a_failed_builder_is_answered_without_building_here(tmp_path: Path) -> N
     proc = snapshot(repo, away_environ(tmp_path, "FAKE_BUILDER_FAIL=1"))
     out, err = proc.communicate(timeout=50)
     assert proc.returncode == 1, (out, err)
-    assert "exited 71: the remote build could not start; not building on this machine" in err
+    assert "(code 71): the remote build could not start; not building on this machine" in err
     assert not (tmp_path / "count").exists()
     assert len(worktrees(repo)) == 1
 
@@ -504,7 +549,7 @@ chmod +x "$CARGO_TARGET_DIR/release/doeff-linter"
     assert away_proc.returncode == 0, away_err
     assert away_out.strip() == str(away_store / sha / "doeff-linter")
     assert (tmp_path / "builder.log").read_text(encoding="utf-8") == (
-        f"packages/doeff-linter doeff-linter-{sha} {sha} clean .git,packages doeff-complexity,doeff-indexer,doeff-linter\n"
+        f"packages/doeff-linter doeff-linter-key {sha} clean .git,.gitignore,packages,scripts,tools doeff-complexity,doeff-indexer,doeff-linter\n"
     )
 
 

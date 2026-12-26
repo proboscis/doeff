@@ -232,6 +232,8 @@ a layer appearing twice in `order`, a layer name not in `order` (keys and values
 The linter that fires `--commit-hook` is the one built once on the machine from the cross-section of the doeff commit each repo pinned — the entry point of the build is
 `packages/doeff-linter/scripts/linter_snapshot.py` (`uv run --script <path> <doeff checkout> <commit>` prints the path of the binary in the store;
 if it cannot build, it ends with 1 and the caller falls back to its own environment's linter). Repos do not keep a copy of the build.
+On a machine that must not compile (env `DOEFF_WHEEL_BUILDER`), the script asks the entry for Rust wheels (`tools/doeff_cargo_backend.py`, through `uv build --wheel`): the machine's
+wheel store, then the wheels CI has published, and only then the builder on another machine.
 
 ### What the commit hook compares from
 

@@ -47,13 +47,17 @@ Lookup only (`--lookup`): a commit hook runs inside a caller's time limit (a con
   the store's linter of the sha, or a copy of a linter with the same input key (a copy, not a build), and otherwise the reason and exit 1 without building. It does not wait for
   the sha's lock — if another process holds it (building that sha now), it answers "being built" at once. The build is done ahead of time by one place outside the hook
   (a shared-checkout owner job, after doeff's main or a pin moves), with the plain (building) form.
-Off-machine builder (env DOEFF_WHEEL_BUILDER — the same JSON argv tools/doeff_cargo_backend.py reads, called as `<argv> <package dir> <slot> <out dir>`):
-  a machine that must not compile hands the build of a sha whose input is new to the builder instead of cargo. The builder reads a git working tree, so the sha is
-  checked out in a temporary repository that borrows the checkout's objects (objects/info/alternates) and holds only the cross-section's dirs, and removed afterwards.
-  Nothing is written into the checkout: it may be mounted read-only (a conversation's Pod), where `git worktree add` fails on .git/worktrees. The builder leaves
-  doeff-linter's wheel (maturin `bindings = "bin"`); its executable is placed like a built one. Its `--version` names the last commit that changed the linter's
-  inputs (the backend's build commit), so it is accepted when that commit is the sha or an ancestor of it, without +dirty. When the builder fails, or the value
-  of the env is malformed, the reason is answered and nothing is built on this machine — there is no fallback to cargo.
+Off-machine builder (env DOEFF_WHEEL_BUILDER — the JSON argv tools/doeff_cargo_backend.py reads):
+  a machine that must not compile asks the one entry for Rust wheels (doeff-linter's build backend, tools/doeff_cargo_backend.py, through `uv build --wheel`) for a sha
+  whose input is new. The entry looks in the machine's wheel store, then in the published store CI fills (a download of seconds), and only when neither has the
+  wheel hands it to the builder. Before, this script called the builder itself, so a wheel CI had already published still cost a round trip to the other machine
+  (2026-12-26: 210 seconds, in which nothing was compiled; the same wheel through the entry took 9 seconds). The build commit is left to the entry: passing the sha in
+  DOEFF_LINTER_BUILD_COMMIT gives a key no published wheel has, because CI builds with the last commit that changed the linter's inputs.
+  The entry reads a git working tree, so the sha is checked out in a temporary repository that borrows the checkout's objects (objects/info/alternates) and holds only the
+  cross-section's dirs and the entry's own (ENTRY_DIRS), and removed afterwards. Nothing is written into the checkout: it may be mounted read-only (a conversation's Pod),
+  where `git worktree add` fails on .git/worktrees. The wheel is maturin's `bindings = "bin"`; its executable is placed like a built one. Its `--version` names the last
+  commit that changed the linter's inputs, so it is accepted when that commit is the sha or an ancestor of it, without +dirty. When the entry fails, or the value of the
+  env is malformed, the reason is answered and nothing is built on this machine — there is no fallback to cargo.
 Usage: uv run --script packages/doeff-linter/scripts/linter_snapshot.py [--lookup] <doeff checkout> <commit>
   If it can build (or, with --lookup, find), prints the binary's path on one line and exits 0; if not, prints the reason on one line to stderr and exits 1 (the caller falls back
   to its own environment's linter, or names the lint "not measurable"), and exits 2 on a bad argument.
@@ -101,6 +105,10 @@ SHA_NAME = re.compile(r"[0-9a-f]{40}")
 KEY_DIGEST = re.compile(r"(?:^|\s)([0-9a-f]{40})$")
 # The off-machine builder (the same env and argv contract as tools/doeff_cargo_backend.py's DOEFF_WHEEL_BUILDER; see the header comment).
 WHEEL_BUILDER_ENV = "DOEFF_WHEEL_BUILDER"
+# Dirs the wheel entry needs beside the cross-section: the backend itself (packages/doeff-linter/doeff_cargo_backend.py links to it) and the script of the build-input key.
+ENTRY_DIRS = ("tools", "scripts")
+# The python the entry is asked with. The linter's wheel does not depend on it, but the key does: one of the pythons CI publishes for (.github/workflows/rust-wheels.yml).
+WHEEL_PYTHON = "3.14t"
 # The linter's executable inside the wheel maturin builds with `bindings = "bin"`.
 WHEEL_MEMBER = re.compile(r"[^/]+\.data/scripts/" + re.escape(BIN_NAME))
 
@@ -279,7 +287,7 @@ def _git(argv: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[st
 
 def borrowed_tree(checkout: Path, sha: str, tree: Path, env: dict[str, str]) -> str | None:
     """Check the sha's cross-section out into tree, a new repository whose HEAD is the sha and whose objects are the checkout's (borrowed through
-    objects/info/alternates, not copied) — the checkout is only read. The origin and the shallow boundary are carried over, because the builder names the
+    objects/info/alternates, not copied) — the checkout is only read. The origin and the shallow boundary are carried over, because a builder names the
     commit to the other machine by its origin. Returns the failure reason (None = checked out)."""
     common = _git(["-C", str(checkout), "rev-parse", "--path-format=absolute", "--git-common-dir"], env)
     if common.returncode != 0:
@@ -294,7 +302,7 @@ def borrowed_tree(checkout: Path, sha: str, tree: Path, env: dict[str, str]) -> 
         shutil.copyfile(source / "shallow", tree / ".git" / "shallow")
     for argv in (
         *([["remote", "add", "origin", origin]] if origin else []),
-        ["sparse-checkout", "set", *input_dirs(checkout, sha, env)],
+        ["sparse-checkout", "set", *input_dirs(checkout, sha, env), *ENTRY_DIRS],
         ["update-ref", "--no-deref", "HEAD", sha],
         ["read-tree", "-mu", "HEAD"],
     ):
@@ -304,10 +312,16 @@ def borrowed_tree(checkout: Path, sha: str, tree: Path, env: dict[str, str]) -> 
     return None
 
 
-def away_into(checkout: Path, sha: str, builder: list[str], target: Path, env: dict[str, str]) -> str | None:
-    """Have the off-machine builder build the linter's wheel at sha and copy its executable to target (a temporary name) — nothing is compiled on this machine.
-    Returns the failure reason (None = placed). The builder reads a git working tree, so the sha is checked out in a temporary repository (borrowed_tree)
-    holding only the cross-section's dirs, removed afterwards."""
+def failure_line(printed: str) -> str:
+    """The line of a failed `uv build` that names the cause: the entry's own last line, or the last line when the entry did not speak."""
+    lines = [line.strip() for line in printed.splitlines() if line.strip()]
+    return next((line for line in reversed(lines) if "doeff_cargo_backend:" in line), lines[-1] if lines else "(no output)")
+
+
+def away_into(checkout: Path, sha: str, target: Path, env: dict[str, str]) -> str | None:
+    """Ask the entry for Rust wheels for the linter's wheel at sha and copy its executable to target (a temporary name) — nothing is compiled on this machine, because
+    the caller has read a builder from env DOEFF_WHEEL_BUILDER (see the header comment). Returns the failure reason (None = placed). The entry reads a git working
+    tree, so the sha is checked out in a temporary repository (borrowed_tree), removed afterwards."""
     work = Path(tempfile.mkdtemp(prefix="doeff-linter-away-" + sha[:12] + "-"))
     tree = work / "tree"
     try:
@@ -318,19 +332,19 @@ def away_into(checkout: Path, sha: str, builder: list[str], target: Path, env: d
         out.mkdir()
         try:
             done = subprocess.run(
-                [*builder, str(tree / ROOT_CRATE), BIN_NAME + "-" + sha, str(out)],
-                capture_output=True, text=True, check=False, timeout=BUILD_TIMEOUT_S, env={**env, BUILD_COMMIT_ENV: sha},
+                [env.get("UV") or "uv", "build", "--wheel", "--python", WHEEL_PYTHON, "--out-dir", str(out), str(tree / ROOT_CRATE)],
+                capture_output=True, text=True, check=False, timeout=BUILD_TIMEOUT_S,
+                env={name: value for name, value in env.items() if name != BUILD_COMMIT_ENV},
             )
         except (OSError, subprocess.TimeoutExpired) as error:
-            return "the off-machine builder did not finish (" + str(error) + "); not building on this machine"
-        # The builder's own lines (where it built, how long, how many crates were compiled or fresh) go to this script's stderr — stdout stays the one path line.
+            return "the wheel entry did not finish (" + str(error) + "); not building on this machine"
+        # The entry's own lines (which store had the wheel, or how the builder built it) go to this script's stderr — stdout stays the one path line.
         sys.stderr.write(done.stderr)
         if done.returncode != 0:
-            last = (done.stderr.strip().splitlines() or [""])[-1]
-            return f"the off-machine builder exited {done.returncode}: {last}; not building on this machine"
+            return f"the wheel entry failed: {failure_line(done.stderr)}; not building on this machine"
         wheels = sorted(out.glob("*.whl"))
         if len(wheels) != 1:
-            return f"the off-machine builder left {len(wheels)} wheels (want 1); not building on this machine"
+            return f"the wheel entry left {len(wheels)} wheels (want 1); not building on this machine"
         with zipfile.ZipFile(wheels[0]) as wheel:
             members = [name for name in wheel.namelist() if WHEEL_MEMBER.fullmatch(name)]
             if len(members) != 1:
@@ -346,7 +360,7 @@ def away_into(checkout: Path, sha: str, builder: list[str], target: Path, env: d
     if found and not found.group(2) and _git(["-C", str(checkout), "merge-base", "--is-ancestor", found.group(1), sha], env).returncode == 0:
         return None
     target.unlink(missing_ok=True)
-    return "the off-machine linter does not name " + sha + " or an ancestor of it: " + printed.strip()
+    return "the linter from the wheel does not name " + sha + " or an ancestor of it: " + printed.strip()
 
 
 def inputs_key(checkout: Path, sha: str, env: dict[str, str]) -> str | None:
@@ -439,8 +453,8 @@ def snapshot_linter(checkout: Path, rev: str, environ: dict[str, str], build: bo
         match wheel_builder(environ):
             case str() as refused:
                 return SnapshotUnavailable(refused)
-            case list() as builder:
-                failure = away_into(checkout, sha, builder, partial, env)
+            case list():
+                failure = away_into(checkout, sha, partial, env)
                 if failure:
                     return SnapshotUnavailable(failure)
                 return SnapshotReady(place(store, sha, partial, key), built=True)
