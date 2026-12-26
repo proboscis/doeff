@@ -18,7 +18,11 @@ pub mod context_dict;
 #[cfg(feature = "python")]
 pub mod entry_probe;
 #[cfg(feature = "python")]
+pub mod group_limit;
+#[cfg(feature = "python")]
 pub mod job_spec;
+#[cfg(feature = "python")]
+pub mod json_field;
 #[cfg(feature = "python")]
 pub mod launch;
 #[cfg(feature = "python")]
@@ -33,6 +37,8 @@ pub mod runtime_env;
 pub mod service_build;
 #[cfg(feature = "python")]
 pub mod sim_host;
+#[cfg(feature = "python")]
+pub mod task_claims;
 #[cfg(feature = "python")]
 pub mod wire;
 
@@ -129,7 +135,9 @@ fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("REPLICAS_VALUES", PyTuple::new(m.py(), service_build::REPLICAS_VALUES)?)?;
     m.add("UPDATE_FORMS", PyTuple::new(m.py(), service_build::UPDATE_FORMS)?)?;
     m.add("READINESS_KEYS", PyTuple::new(m.py(), service_build::READINESS_KEYS)?)?;
+    group_limit::add_to(m)?;
     runtime_env::add_to(m)?;
+    task_claims::add_to(m)?;
     m.add_class::<job_spec::JobSpec>()?;
     m.add_class::<job_spec::BinarySpec>()?;
     m.add("CHILD_ENTRY_PLACES", PyTuple::new(m.py(), fingerprint::CHILD_ENTRY_PLACES)?)?;

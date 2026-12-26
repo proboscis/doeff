@@ -171,6 +171,17 @@ KEEP_FILES: dict[str, str] = {
         "the reasons a job written in a system is refused are the messages the declaration tool prints and doeff-cluster's tests read in Japanese;"
         " the Rust checks must spell them as the Hy ones they replaced did"
     ),
+    "packages/doeff-job/src/task_claims.rs": (
+        "the reasons a claim of a detached task is refused are the 400 messages the coordinator sends and the errors its senders raise, read in Japanese by doeff-cluster's tests;"
+        " the Rust rules must spell them as the Hy rules they replaced did"
+    ),
+    "packages/doeff-job/src/group_limit.rs": (
+        "the reasons a declared group limit is refused are the 400 messages the coordinator sends and the errors its senders raise, read in Japanese by doeff-cluster's tests;"
+        " the Rust rules must spell them as the Hy rules they replaced did"
+    ),
+    "packages/doeff-job/tests/fixtures/task_claims_golden.json": (
+        "what the Hy rules on a task's claims and on group limits answered before they moved to Rust; the refusal texts are compared whole"
+    ),
     "packages/doeff-job/tests/fixtures/service_build_rules_golden.json": (
         "what the Hy rules answered before they moved to Rust, the refusal texts whole; the replay compares them character for character"
     ),
