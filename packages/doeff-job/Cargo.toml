@@ -3,7 +3,7 @@ name = "doeff-job"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.74"
-description = "Native module the doeff-cluster Python code calls (a PyO3 extension) — the job's types and the decisions that start it, moved out of Hy"
+description = "Native module the doeff-cluster Python code calls (a PyO3 extension) — the job's types and the worker's decisions, moved out of Hy"
 license = "MIT"
 repository = "https://github.com/proboscis/doeff"
 
