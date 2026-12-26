@@ -16,11 +16,13 @@ import pytest
 PACKAGES = ("doeff", "doeff_vm", "doeff_core_effects", "doeff_hy_bytecode_guard", "doeff_hy")
 
 # Runs in a child process: load the standard library that itself adapts to the OS, take the POSIX-only names away, then import every module of the package.
+# A module that the interpreter loaded at startup (doeff-hy's .pth loads doeff_hy_bytecode_guard) ran with those names present, so it is run again.
 # A module whose optional dependency is not installed is not this test's concern, so only failures that name a removed module or function are reported.
 CHILD = """
 import asyncio, concurrent.futures.process, importlib, logging.handlers, multiprocessing.util, os, pkgutil, shutil, subprocess, sys, tempfile, traceback
 MODULES = ("fcntl", "grp", "pwd", "resource", "termios", "tty", "pty", "syslog")
 FUNCTIONS = ("fork", "forkpty", "register_at_fork", "getuid", "geteuid", "getgid", "getpgid", "killpg", "setsid", "mkfifo", "sched_getaffinity", "uname")
+loaded_at_startup = {name for name in sys.modules if name.split(".")[0] == sys.argv[1]}
 for name in MODULES:
     sys.modules[name] = None
 for name in FUNCTIONS:
@@ -36,7 +38,9 @@ count, broken = 0, []
 def load(name):
     global count
     try:
-        importlib.import_module(name)
+        module = importlib.import_module(name)
+        if name in loaded_at_startup:
+            importlib.reload(module)
         count += 1
     except (Exception, SystemExit) as error:
         if removed(error):
