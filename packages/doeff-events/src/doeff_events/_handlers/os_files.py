@@ -144,7 +144,7 @@ class _InotifyFeed:
             self._close_if_unused()
 
     def _close_if_unused(self) -> None:
-        """End the reader, and with it the descriptor, when no watch is left."""
+        """End the reader when no watch is left, which closes the descriptor."""
         if self._mut_reading is not None and not self._mut_watches:
             self._mut_reading[1].cancel()
             self._mut_reading = None
