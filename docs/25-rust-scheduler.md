@@ -199,19 +199,20 @@ implementations, with the same `StepBudgetExceeded` (a `BaseException`) and the 
 - Setting a limit needs a doeff_vm extension that has the flag (with an old extension,
   `arm_step_budget` raises an `ImportError` that says to rebuild it).
 
-### The run limits (`arm_run_limits`)
+### The run limits (`run_limits`)
 
 A run that grows without an end is stopped by two limits of the VM. They need no setting: doeff-hy-pytest
-arms them at their defaults around every test. `disarm_run_limits` removes both.
+sets them at their defaults around every test. They hold inside a `with run_limits():` block, and the ones of an
+outer block are back when it ends.
 
 - A program that keeps calling itself wakes no task, so the step count is never read while it grows.
-  `arm_run_limits(recursion_depth=100_000)` limits how many program frames may nest on
+  `run_limits(recursion_depth=100_000)` limits how many program frames may nest on
   one fiber. The VM compares the count each time it nests a program, and past the limit the run ends with
   `RecursionDepthExceeded` (a `BaseException` that no program is given to catch), whose message has the
   depth, the limit and the innermost call.
 - A program that calls itself under a handler of its own starts new fibers at every level, so none of
   them gets deep; tasks that are started and never end hold their fibers in the same way.
-  `arm_run_limits(live_fibers=200_000)` limits how many fibers a run may hold at a time, the ones in a
+  `run_limits(live_fibers=200_000)` limits how many fibers a run may hold at a time, the ones in a
   captured continuation included. The VM compares the count each time it enters the body of an installed
   handler, and past the limit the run ends with `LiveFibersExceeded`, a `BaseException` like the one above.
 

@@ -4,14 +4,14 @@
 
 ### Added
 
-- **doeff-core-effects, doeff-vm:** a limit on how deep programs may nest. `arm_run_limits` takes `recursion_depth`
+- **doeff-core-effects, doeff-vm:** a limit on how deep programs may nest. `with run_limits():` takes `recursion_depth`
   (default 100,000): a program that keeps calling itself now ends the run with `RecursionDepthExceeded` — the depth,
-  the limit and the innermost call in the message — instead of growing until the process is out of memory. With no
-  limits armed (production) nothing is limited.
-- **doeff-core-effects, doeff-vm:** `arm_run_limits` also takes `live_fibers` (default 200,000), a limit on how many
+  the limit and the innermost call in the message — instead of growing until the process is out of memory. Outside
+  such a block (production) nothing is limited.
+- **doeff-core-effects, doeff-vm:** `run_limits` also takes `live_fibers` (default 200,000), a limit on how many
   fibers a run may hold at a time. It ends, with `LiveFibersExceeded`, the runaways that never nest deep on one fiber:
   a program that calls itself under a handler of its own, and tasks that are started and never end.
-- **doeff-hy-pytest:** both run limits are armed around every test, Hy or Python, in every repo and without a setting.
+- **doeff-hy-pytest:** both run limits hold around every test, Hy or Python, in every repo and without a setting.
   A doeff too old to carry them is named at the end of the run.
 - **doeff-hy-pytest:** the end of a run counts the tests that ran without a step cap, by reason (not a Hy test, judged by
   a marker's seconds, a doeff too old to carry it). A run in which every test had one says nothing.
