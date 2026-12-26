@@ -34,7 +34,8 @@ fn py_str(obj: &Bound<'_, PyAny>) -> PyResult<String> {
     Ok(obj.str()?.to_string())
 }
 
-fn is_int(obj: &Bound<'_, PyAny>) -> bool {
+/// An `int` that is not a `bool`.
+pub(crate) fn is_int(obj: &Bound<'_, PyAny>) -> bool {
     obj.is_instance_of::<PyInt>() && !obj.is_instance_of::<PyBool>()
 }
 
@@ -56,7 +57,8 @@ fn list_str(py: Python<'_>, items: &[String]) -> PyResult<String> {
     py_str(PyList::new(py, items)?.as_any())
 }
 
-fn dict_get<'py>(dict: &Bound<'py, PyAny>, key: &str) -> PyResult<Bound<'py, PyAny>> {
+/// `dict.get(key)`: an absent key reads as `None` of Python.
+pub(crate) fn dict_get<'py>(dict: &Bound<'py, PyAny>, key: &str) -> PyResult<Bound<'py, PyAny>> {
     dict.call_method1("get", (key,))
 }
 
@@ -234,7 +236,8 @@ fn positive_number(value: &Bound<'_, PyAny>) -> PyResult<bool> {
     Ok(is_real(value) && value.gt(0)?)
 }
 
-fn positive_integer(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+/// An `int` above 0 that is not a `bool`.
+pub(crate) fn positive_integer(value: &Bound<'_, PyAny>) -> PyResult<bool> {
     Ok(is_int(value) && value.gt(0)?)
 }
 

@@ -22,6 +22,8 @@ pub mod disk_capacity;
 #[cfg(feature = "python")]
 pub mod entry_probe;
 #[cfg(feature = "python")]
+pub mod group_limit;
+#[cfg(feature = "python")]
 pub mod job_spec;
 #[cfg(feature = "python")]
 pub mod launch;
@@ -43,6 +45,8 @@ pub mod root_info;
 pub mod root_sweep;
 #[cfg(feature = "python")]
 pub mod runtime_env;
+#[cfg(feature = "python")]
+pub mod task_claims;
 #[cfg(feature = "python")]
 pub mod service_build;
 #[cfg(feature = "python")]
@@ -156,6 +160,8 @@ fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     runtime_env::add_to(m)?;
     m.add_class::<job_spec::JobSpec>()?;
     m.add_class::<job_spec::BinarySpec>()?;
+    group_limit::add_to(m)?;
+    task_claims::add_to(m)?;
     m.add("CHILD_ENTRY_PLACES", PyTuple::new(m.py(), fingerprint::CHILD_ENTRY_PLACES)?)?;
     m.add("LEGACY_ENTRY_PLACE", fingerprint::LEGACY_ENTRY_PLACE)?;
     Ok(())
