@@ -13,12 +13,15 @@ differs from the full-run answer, type errors get missed (fixed errors linger, n
     a change that makes a previously unresolved import resolve).
 """
 
+import ast
 import contextlib
+import importlib
 import importlib.util
 import io
 import json
 import shlex
 import shutil
+import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -1191,3 +1194,190 @@ def test_deadline_monotonic_cuts_slow_pyright_and_saves_completed_groups(entry: 
     assert elapsed < 10.0, elapsed
     saved = json.loads(carry.read_text(encoding="utf-8"))
     assert len(saved["files"]) == 2, saved
+
+
+def test_facts_cache_file_name_follows_version_constant() -> None:
+    """The facts cache file name derives from _FACTS_CACHE_VERSION so the version lives in one place."""
+    tree = ast.parse(Path(static_carry.__file__).read_text(encoding="utf-8"))
+    assignments = [
+        node.value
+        for node in tree.body
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "_FACTS_CACHE_FILE" for t in node.targets)
+    ]
+    assert len(assignments) == 1
+    assert isinstance(assignments[0], ast.JoinedStr), "expected _FACTS_CACHE_FILE to be built from _FACTS_CACHE_VERSION"
+    referenced = {
+        value.value.id
+        for value in assignments[0].values
+        if isinstance(value, ast.FormattedValue) and isinstance(value.value, ast.Name)
+    }
+    assert "_FACTS_CACHE_VERSION" in referenced
+    assert static_carry._FACTS_CACHE_FILE == f"carry-facts-v{static_carry._FACTS_CACHE_VERSION}.sqlite3"
+
+
+def test_facts_cache_recomputes_when_module_facts_changes_without_version_bump(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Changing the analysis function invalidates the facts cache even when _FACTS_CACHE_VERSION is unchanged."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    cache_dir = tmp_path / "cache"
+    mod = root / "sample.py"
+    mod.write_text("x: int = 1\n", encoding="utf-8")
+    env = Environment("fp", (), places_of(root))
+
+    first = InputGraph(root, [root], root / "typings", env, {}, (), cache_dir=cache_dir)
+    result1 = first._facts(str(mod), "py")
+    count1 = first.flush_cache()
+    assert isinstance(result1, static_carry.ParsedFacts)
+    assert count1 is not None and count1.parsed == 1
+
+    original = static_carry.module_facts
+
+    def changed_module_facts(text: str) -> static_carry.Facts:
+        parsed = original(text)
+        if isinstance(parsed, static_carry.ParsedFacts):
+            return static_carry.ParsedFacts(
+                parsed.statements,
+                parsed.bound,
+                parsed.classes,
+                parsed.scope,
+                static_carry.Exports("changed-header", parsed.exports.exported),
+            )
+        return parsed
+
+    monkeypatch.setattr(static_carry, "module_facts", changed_module_facts)
+    second = InputGraph(root, [root], root / "typings", env, {}, (), cache_dir=cache_dir)
+    result2 = second._facts(str(mod), "py")
+    count2 = second.flush_cache()
+    assert isinstance(result2, static_carry.ParsedFacts)
+    assert result2.exports.header == "changed-header"
+    assert count2 is not None and count2.read == 0 and count2.parsed == 1
+
+
+def _write_fake_package(base: Path, pkg: str, files: dict[str, str]) -> None:
+    pkg_dir = base / pkg
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    for rel, content in files.items():
+        (pkg_dir / rel).write_text(content, encoding="utf-8")
+
+
+def test_analysis_closure_is_discovered_from_imports_and_ignores_comments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The analysis digest discovers package modules by following imports, changes on code edits, and stays stable on comment-only edits."""
+    closure = static_carry._package_closure("doeff_hy", "_static_carry")
+    names = {entry.name for entry in closure}
+    assert {"_static_carry", "_carry_members", "_carry_reads"}.issubset(names)
+
+    for label, members_src, reads_src in (
+        ("base", "def split_it(x: int) -> int:\n    return x + 1\n", "def read_it(x: int) -> int:\n    return x * 2\n"),
+        (
+            "comments",
+            "def split_it(x: int) -> int:  # comment only\n\n    return x + 1  # another note\n",
+            "def read_it(x: int) -> int:\n\n    # blank and comment only\n    return x * 2\n",
+        ),
+        ("members_changed", "def split_it(x: int) -> int:\n    return x + 99\n", "def read_it(x: int) -> int:\n    return x * 2\n"),
+        ("reads_changed", "def split_it(x: int) -> int:\n    return x + 1\n", "def read_it(x: int) -> int:\n    return x * 99\n"),
+    ):
+        root = tmp_path / label
+        pkg = f"fake_carry_{label}"
+        _write_fake_package(
+            root,
+            pkg,
+            {
+                "__init__.py": "",
+                "entry.py": f"from {pkg}.members import split_it\nfrom .reads import read_it\n",
+                "members.py": members_src,
+                "reads.py": reads_src,
+            },
+        )
+        monkeypatch.syspath_prepend(str(root))
+        importlib.invalidate_caches()
+        if label == "base":
+            base_digest = static_carry._package_closure_digest(pkg, "entry")
+        elif label == "comments":
+            assert static_carry._package_closure_digest(pkg, "entry") == base_digest
+        else:
+            assert static_carry._package_closure_digest(pkg, "entry") != base_digest
+
+
+def test_real_carry_helper_change_invalidates_semantics_digest_and_facts_cache(tmp_path: Path) -> None:
+    """Modifying _carry_members.py or _carry_reads.py invalidates both semantics_digest and the facts cache, while comment-only edits preserve both."""
+    src_pkg = Path(static_carry.__file__).parent
+    env_script = (
+        "import importlib, json, sys, tempfile\n"
+        "from pathlib import Path\n"
+        "root, cache_dir, mod_path = map(Path, sys.argv[1:4])\n"
+        "sys.path.insert(0, str(root))\n"
+        "sc = importlib.import_module('doeff_hy._static_carry')\n"
+        "env = sc.Environment('fp', (), sc.places_of(mod_path.parent))\n"
+        "g = sc.InputGraph(mod_path.parent, [mod_path.parent], mod_path.parent / 'typings', env, {}, (), cache_dir=cache_dir)\n"
+        "g._facts(str(mod_path), 'py')\n"
+        "count = g.flush_cache()\n"
+        "print(json.dumps({'semantics': sc.semantics_digest(()), 'read': count.read, 'parsed': count.parsed}))\n"
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    mod = repo / "m.py"
+    mod.write_text("x: int = 1\n", encoding="utf-8")
+    cache_dir = tmp_path / "cache"
+
+    work_src = tmp_path / "src"
+    shutil.copytree(src_pkg, work_src / "doeff_hy", ignore=shutil.ignore_patterns("__pycache__"))
+
+    def run_once() -> dict[str, object]:
+        proc = subprocess.run(
+            [sys.executable, "-c", env_script, str(work_src), str(cache_dir), str(mod)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(proc.stdout.strip())
+
+    base = run_once()
+    assert base["read"] == 0 and base["parsed"] == 1
+
+    # Comment-only edit in _carry_members.py keeps both semantics_digest and cache reuse.
+    members_file = work_src / "doeff_hy" / "_carry_members.py"
+    original_members = members_file.read_text(encoding="utf-8")
+    members_file.write_text(original_members + "\n# comment-only change\n", encoding="utf-8")
+    after_comment = run_once()
+    assert after_comment["semantics"] == base["semantics"]
+    assert after_comment["read"] == 1 and after_comment["parsed"] == 0
+
+    # Code change in _carry_members.py invalidates both semantics_digest and cache reuse.
+    members_file.write_text(original_members.replace('{"Protocol",', '{"Protocol", "ExtraWholeBase",'), encoding="utf-8")
+    after_members = run_once()
+    assert after_members["semantics"] != base["semantics"]
+    assert after_members["read"] == 0 and after_members["parsed"] == 1
+
+    # Code change in _carry_reads.py invalidates both semantics_digest and cache reuse.
+    reads_file = work_src / "doeff_hy" / "_carry_reads.py"
+    original_reads = reads_file.read_text(encoding="utf-8")
+    reads_file.write_text(original_reads.replace('"__format__",', '"__format__", "__custom_extra__",'), encoding="utf-8")
+    after_reads = run_once()
+    assert after_reads["semantics"] != after_members["semantics"]
+    assert after_reads["read"] == 0 and after_reads["parsed"] == 1
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        ("from .. import outside\n", "relative import"),
+        ("x = __import__('os')\n", "dynamic import"),
+        ("import importlib\nx = importlib.import_module('os')\n", "dynamic import"),
+        ("def broken(:\n", "cannot parse"),
+    ],
+)
+def test_package_closure_rejects_unfollowable_imports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, message: str
+) -> None:
+    """The closure fails loudly instead of silently returning a narrower digest."""
+    pkg = f"fake_bad_{abs(hash(source)) % 100000}"
+    _write_fake_package(tmp_path, pkg, {"__init__.py": "", "entry.py": source})
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.invalidate_caches()
+    with pytest.raises(static_carry.CarryDigestError, match=message):
+        static_carry._package_closure(pkg, "entry")
