@@ -29,11 +29,16 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from packaging.tags import platform_tags
 
 REPO = Path(__file__).resolve().parents[1]
 BACKEND = REPO / "tools" / "doeff_cargo_backend.py"
 NATIVE = "probe/_native.cpython-314-x86_64-linux-gnu.so"
-WHEEL_NAME = "probe-0.1.0-cp314-cp314-linux_x86_64.whl"
+# The platform tag of the machine that runs the tests (the entry refuses a wheel for another platform).
+PLATFORM = next(platform_tags())
+# A platform tag this machine cannot use.
+FOREIGN = "linux_x86_64" if sys.platform == "darwin" else "macosx_11_0_arm64"
+WHEEL_NAME = f"probe-0.1.0-cp314-cp314-{PLATFORM}.whl"
 
 
 def _backend() -> ModuleType:
@@ -51,13 +56,13 @@ def _digest(data: bytes) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
 
 
-def _wheel_bytes(native: bytes, broken: bool = False) -> bytes:
+def _wheel_bytes(native: bytes, broken: bool = False, platform: str = PLATFORM) -> bytes:
     """Contents of one probe wheel (with RECORD). broken = one whose native hash differs from RECORD."""
     files = (
         ("probe/__init__.py", b"from probe._native import *\n"),
         (NATIVE, native),
         ("probe-0.1.0.dist-info/METADATA", b"Metadata-Version: 2.1\nName: probe\nVersion: 0.1.0\n"),
-        ("probe-0.1.0.dist-info/WHEEL", b"Wheel-Version: 1.0\nGenerator: fake\nRoot-Is-Purelib: false\nTag: cp314-cp314-linux_x86_64\n"),
+        ("probe-0.1.0.dist-info/WHEEL", f"Wheel-Version: 1.0\nGenerator: fake\nRoot-Is-Purelib: false\nTag: cp314-cp314-{platform}\n".encode()),
     )
     record = "".join(
         f"{name},sha256={_digest(data + (b'!' if broken and name == NATIVE else b''))},{len(data)}\n" for name, data in files
@@ -295,3 +300,19 @@ def test_the_report_names_where_the_wheel_came_from(
     backend.stored_wheel(package, None, FakeCompile(tmp_path / "compile.log"))
     rows = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
     assert [(row["source"], row["built"]) for row in rows] == [("remote", False), ("local", False)], rows
+
+
+def test_a_remote_wheel_for_another_platform_is_named_and_not_stored(
+    backend: ModuleType, remote: RemoteStore, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Failure case: the remote store answers this machine's key with a wheel of another OS. Before the fix, the entry point placed it in the local store and used it.
+    # Print one line naming the platform, do not place it, and go on to the next way (here the local build).
+    package = _checkout(tmp_path / "wt")
+    slot = backend._wheel_slot(package, None, None)
+    remote.put(slot, _wheel_bytes(b"from another OS\n", platform=FOREIGN))
+    compile_wheel = FakeCompile(tmp_path / "compile.log")
+    stored = backend.stored_wheel(package, None, compile_wheel)
+    err = capsys.readouterr().err
+    assert (compile_wheel.calls, stored.source, stored.path.name) == (1, "built", WHEEL_NAME)
+    assert f"platform {FOREIGN} is not usable on this machine" in err and f"{slot.name}.whl" in err, err
+    assert [wheel.name for wheel in slot.glob("*.whl")] == [WHEEL_NAME]

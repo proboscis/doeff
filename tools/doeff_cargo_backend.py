@@ -50,6 +50,10 @@ wheel store (state/wheels/<package>-<key>/ and .used -- shared/core/native_wheel
 store -- the worker's cleanup (removing dirs unused for 7 days) applies as is. A stored wheel is checked against RECORD hashes before use;
 if it is corrupt, one line naming it is printed, the wheel is removed, and it is rebuilt (corrupt wheels are never used silently).
 
+platform (_platform_problem): every wheel that enters the store or is taken from it -- the local store, the off-machine store, the builder -- must carry a platform tag that
+`packaging.tags.platform_tags()` lists for this machine. A wheel of another OS stored under a key was read again by every later preparation with that key, so the
+environment of that machine could not be prepared until someone removed it by hand. A stored one is removed, a fetched one is not placed, and a builder that returns one fails the build.
+
 Off-machine store (_remote_wheel, ADR-DOE-BUILD-001 R5 addendum, design docs/design/rust-wheel-distribution): when the local
 store has nothing, before building, the entry fetches the asset `<package>-<key>.whl` of doeff's public GitHub release `rust-wheels` over unauthenticated HTTPS
 (up to WHEEL_REMOTE_TIMEOUT_SECONDS seconds), verifies it with the RECORD hashes, reconstructs the real file name from the dist-info and the WHEEL Tag, and places it in the local
@@ -62,7 +66,7 @@ Off-machine builder (_wheel_builder, _away_wheel): a machine that must not compi
 the key, the entry runs `<builder> <package dir> <slot name> <out dir>` (with the build-commit env set as for a local build, up to DOEFF_WHEEL_BUILDER_TIMEOUT
 seconds, default WHEEL_BUILDER_TIMEOUT_SECONDS), takes the one wheel it wrote into the out dir, verifies it with the RECORD hashes, and places it in the local
 store. The builder decides where and how the wheel is built (a job on another machine that runs `uv build --wheel` on the same tree and copies the wheel back,
-sharing one build per key between callers) -- the entry only names the slot. When the builder fails, times out, writes no wheel or more than one, or writes a
+sharing one build per key between callers) -- the entry only names the slot. The wheel must also be for this machine (_platform_problem). When the builder fails, times out, writes no wheel or more than one, or writes a
 corrupt one, the build fails with that reason; it never falls back to compiling on this machine. The builder's own run (with the env unset) builds as before.
 
 report (_write_report): if env DOEFF_WHEEL_REPORT is set, one JSON line {"project": <package name>, "wheel": <path of the wheel in the
@@ -124,6 +128,7 @@ from pathlib import Path
 from typing import Literal, TypeAlias
 
 import maturin
+from packaging.tags import platform_tags
 
 TARGET_ENV = "CARGO_TARGET_DIR"
 BUILD_DIR_ENV = "CARGO_BUILD_BUILD_DIR"
@@ -404,6 +409,12 @@ def _remote_wheel(slot: Path) -> Path | None:
             case None:
                 print(f"doeff_cargo_backend: cannot read the name and tag of the remote store wheel -- {url}; not using it, building locally", file=sys.stderr)
                 return None
+        match _platform_problem(raw):
+            case str() as problem:
+                print(f"doeff_cargo_backend: remote store wheel is for another platform ({problem}) -- {url}; not using it, building locally", file=sys.stderr)
+                return None
+            case None:
+                pass
         named = Path(fetched) / name
         raw.rename(named)
         placed = _store_wheel(slot, named)
@@ -463,7 +474,7 @@ def _away_wheel(builder: list[str], package: Path, slot: Path) -> Path:
                 raise RuntimeError(f"doeff_cargo_backend: the builder exited 0 but wrote no wheel for {slot.name}; not building on this machine")
             case several:
                 raise RuntimeError(f"doeff_cargo_backend: the builder wrote {len(several)} wheels for {slot.name}; not building on this machine")
-        match _wheel_problem(wheel) or _abi_problem(wheel):
+        match _wheel_problem(wheel) or _abi_problem(wheel) or _platform_problem(wheel):
             case str() as problem:
                 raise RuntimeError(f"doeff_cargo_backend: the builder's wheel for {slot.name} is not usable here ({problem}); not using it, not building on this machine")
             case None:
@@ -494,6 +505,20 @@ def _abi_problem(wheel: Path) -> str | None:
     if not cpython or own in cpython:
         return None
     return f"ABI {'.'.join(sorted(abis))} differs from this interpreter's {own}"
+
+
+def _platform_problem(wheel: Path) -> str | None:
+    """Say in one line whether the wheel is for a platform this machine cannot load (a wheel of another OS or CPU stored under a key is read again by every
+    later preparation with that key). The answer of `packaging.tags.platform_tags()` decides; `any` fits every machine. None = usable."""
+    match _wheel_file_name(wheel):
+        case str() as name:
+            platforms = set(name.removesuffix(".whl").split("-")[-1].split("."))
+        case None:
+            return "cannot read the name and tag of the wheel"
+    own = tuple(platform_tags())
+    if not platforms.isdisjoint({"any", *own}):
+        return None
+    return f"platform {'.'.join(sorted(platforms))} is not usable on this machine's {own[0]}"
 
 
 def _wheel_file_name(wheel: Path) -> str | None:
@@ -797,15 +822,20 @@ def _urlsafe_digest(algorithm: str, data: bytes) -> str:
 
 
 def _intact_wheel(slot: Path) -> Path | None:
-    """Return the first intact wheel (in name order) in the store dir. For a corrupt wheel, print one line naming it and remove it (only files this entry
-    placed -- *.whl in the store dir). None if there is none (build)."""
+    """Return the first wheel (in name order) in the store dir that is intact and for this machine's platform. For any other wheel, print one line naming it and
+    remove it (only files this entry placed -- *.whl in the store dir). None if there is none (the caller goes on to the remote store, the builder or a build)."""
     for wheel in sorted(slot.glob("*.whl")):
         match _wheel_problem(wheel):
-            case None:
-                return wheel
             case str() as problem:
-                print(f"doeff_cargo_backend: stored wheel is corrupt ({problem}) -- removing {wheel} and rebuilding", file=sys.stderr)
-                wheel.unlink(missing_ok=True)
+                refusal = f"stored wheel is corrupt ({problem})"
+            case None:
+                match _platform_problem(wheel):
+                    case str() as problem:
+                        refusal = f"stored wheel is for another platform ({problem})"
+                    case None:
+                        return wheel
+        print(f"doeff_cargo_backend: {refusal} -- removing {wheel} and rebuilding", file=sys.stderr)
+        wheel.unlink(missing_ok=True)
     return None
 
 

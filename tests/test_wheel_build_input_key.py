@@ -22,6 +22,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from packaging.tags import platform_tags
 
 REPO = Path(__file__).resolve().parents[1]
 BACKEND = REPO / "tools" / "doeff_cargo_backend.py"
@@ -31,7 +32,9 @@ KEY_ENV = "DOEFF_LINTER_BUILD_INPUT_KEY"
 # The key script reads the crate at this fixed path, so the probe package sits there.
 PACKAGE = Path("packages") / "doeff-linter"
 NAMED = "probe_linter/NAMED"
-WHEEL = "probe_linter-0.1.0-py3-none-linux_x86_64.whl"
+# The platform tag of the machine that runs the tests (the entry refuses a wheel for another platform).
+PLATFORM = next(platform_tags())
+WHEEL = f"probe_linter-0.1.0-py3-none-{PLATFORM}.whl"
 
 
 def _backend() -> ModuleType:
@@ -62,7 +65,7 @@ def fake_build(target: Path, wheel_directory: str, config_settings: object) -> s
     files = (
         (NAMED, named),
         ("probe_linter-0.1.0.dist-info/METADATA", b"Metadata-Version: 2.1\nName: probe-linter\nVersion: 0.1.0\n"),
-        ("probe_linter-0.1.0.dist-info/WHEEL", b"Wheel-Version: 1.0\nGenerator: fake\nRoot-Is-Purelib: false\nTag: py3-none-linux_x86_64\n"),
+        ("probe_linter-0.1.0.dist-info/WHEEL", f"Wheel-Version: 1.0\nGenerator: fake\nRoot-Is-Purelib: false\nTag: py3-none-{PLATFORM}\n".encode()),
     )
     record = "".join(f"{name},sha256={_digest(data)},{len(data)}\n" for name, data in files) + "probe_linter-0.1.0.dist-info/RECORD,,\n"
     with zipfile.ZipFile(Path(wheel_directory) / WHEEL, "w") as archive:

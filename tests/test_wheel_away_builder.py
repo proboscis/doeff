@@ -22,20 +22,25 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from packaging.tags import platform_tags
 
 REPO = Path(__file__).resolve().parents[1]
 BACKEND = REPO / "tools" / "doeff_cargo_backend.py"
 # The probe package and its wheels are the same as in tests/test_wheel_remote_store.py.
 NATIVE = "probe/_native.cpython-314-x86_64-linux-gnu.so"
 # A wheel without a CPython ABI, so the builder's wheel is usable whatever interpreter runs the tests.
-WHEEL_NAME = "probe-0.1.0-py3-none-linux_x86_64.whl"
+# The platform tag of the machine that runs the tests (the entry refuses a wheel for another platform).
+PLATFORM = next(platform_tags())
+# A platform tag this machine cannot use.
+FOREIGN = "linux_x86_64" if sys.platform == "darwin" else "macosx_11_0_arm64"
+WHEEL_NAME = f"probe-0.1.0-py3-none-{PLATFORM}.whl"
 
 
 def _digest(data: bytes) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
 
 
-def _wheel_bytes(native: bytes, broken: bool = False, tag: str = "py3-none-linux_x86_64") -> bytes:
+def _wheel_bytes(native: bytes, broken: bool = False, tag: str = f"py3-none-{PLATFORM}") -> bytes:
     """Contents of one probe wheel (with RECORD). broken = one whose native hash differs from RECORD."""
     files = (
         ("probe/__init__.py", b"from probe._native import *\n"),
@@ -225,7 +230,7 @@ def test_the_builder_is_told_this_interpreter_and_a_wheel_for_another_abi_is_ref
 ) -> None:
     # The builder learns the interpreter to build with (DOEFF_WHEEL_PYTHON -- the Python version and ABI in the key). A wheel it returns for another CPython ABI
     # fails the build instead of being stored under this key (it would fail at import).
-    other = "cp27-cp27mu-linux_x86_64"
+    other = f"cp27-cp27mu-{PLATFORM}"
     wheel = _wheel_bytes(b"built away\n", tag=other)
     source = tmp_path / "away.whl"
     source.write_bytes(wheel)
@@ -237,4 +242,39 @@ def test_the_builder_is_told_this_interpreter_and_a_wheel_for_another_abi_is_ref
     threaded = "t" if sysconfig.get_config_var("Py_GIL_DISABLED") else ""
     assert (tmp_path / "builder.log").read_text(encoding="utf-8").split()[4] == f"python={sys.version_info.major}.{sys.version_info.minor}{threaded}"
     assert compile_wheel.calls == 0
+    assert not backend._wheel_slot(package, None, None).exists()
+
+
+def test_a_wheel_for_another_platform_from_the_builder_is_refused_and_not_stored(
+    backend: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Failure case: a builder on another OS returns its own OS's wheel. Before the fix, the entry point stored it under this machine's key, and every later
+    # preparation with that key read it again. The build fails naming the platform, nothing is stored, and nothing is compiled here.
+    foreign = _wheel_bytes(b"built away\n", tag=f"py3-none-{FOREIGN}")
+    monkeypatch.setenv("DOEFF_WHEEL_BUILDER", json.dumps(_builder(tmp_path, _write_wheel(tmp_path, foreign))))
+    package = _checkout(tmp_path / "wt")
+    compile_wheel = FakeCompile(tmp_path / "compile.log")
+    with pytest.raises(RuntimeError, match=f"platform {FOREIGN} is not usable on this machine"):
+        backend.stored_wheel(package, None, compile_wheel)
+    assert compile_wheel.calls == 0
+    assert not backend._wheel_slot(package, None, None).exists()
+
+
+def test_a_wheel_for_every_platform_from_the_builder_is_used(backend: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A wheel tagged `any` fits every machine, and one of several platform tags is enough.
+    package = _checkout(tmp_path / "wt")
+    for platform in ("any", f"{FOREIGN}.{PLATFORM}"):
+        wheel = tmp_path / f"{platform}.whl"
+        wheel.write_bytes(_wheel_bytes(b"built away\n", tag=f"py3-none-{platform}"))
+        assert backend._platform_problem(wheel) is None, platform
+    monkeypatch.setenv("DOEFF_WHEEL_BUILDER", json.dumps(_builder(tmp_path, _write_wheel(tmp_path, _wheel_bytes(b"built away\n", tag="py3-none-any")))))
+    assert backend.stored_wheel(package, None, FakeCompile(tmp_path / "compile.log")).source == "away"
+
+
+def test_a_wheel_whose_platform_cannot_be_read_is_refused(backend: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A wheel whose WHEEL file has no readable tag says nothing about its platform, so it is not used and not stored.
+    monkeypatch.setenv("DOEFF_WHEEL_BUILDER", json.dumps(_builder(tmp_path, _write_wheel(tmp_path, _wheel_bytes(b"built away\n", tag="unreadable")))))
+    package = _checkout(tmp_path / "wt")
+    with pytest.raises(RuntimeError, match="cannot read the name and tag of the wheel"):
+        backend.stored_wheel(package, None, FakeCompile(tmp_path / "compile.log"))
     assert not backend._wheel_slot(package, None, None).exists()

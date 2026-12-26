@@ -21,10 +21,15 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from packaging.tags import platform_tags
 
 REPO = Path(__file__).resolve().parents[1]
 BACKEND = REPO / "tools" / "doeff_cargo_backend.py"
 NATIVE = "probe/_native.cpython-314-x86_64-linux-gnu.so"
+# The platform tag of the machine that runs the tests (the entry refuses a wheel for another platform).
+PLATFORM = next(platform_tags())
+# A platform tag this machine cannot use.
+FOREIGN = "linux_x86_64" if sys.platform == "darwin" else "macosx_11_0_arm64"
 
 
 def _backend() -> ModuleType:
@@ -48,6 +53,7 @@ class FakeCompile:
     emits a wheel containing the .py files of the python-source package of the working tree at build time (so the built contents can be read later)."""
 
     package: Path
+    platform: str = PLATFORM
     _mut_targets: list[Path] = field(default_factory=list)
 
     @property
@@ -69,10 +75,10 @@ class FakeCompile:
             *python,
             (NATIVE, native),
             ("probe-0.1.0.dist-info/METADATA", b"Metadata-Version: 2.1\nName: probe\nVersion: 0.1.0\n"),
-            ("probe-0.1.0.dist-info/WHEEL", b"Wheel-Version: 1.0\nGenerator: fake\nRoot-Is-Purelib: false\nTag: cp314-cp314-linux_x86_64\n"),
+            ("probe-0.1.0.dist-info/WHEEL", f"Wheel-Version: 1.0\nGenerator: fake\nRoot-Is-Purelib: false\nTag: cp314-cp314-{self.platform}\n".encode()),
         )
         record = "".join(f"{name},sha256={_digest(data)},{len(data)}\n" for name, data in files) + "probe-0.1.0.dist-info/RECORD,,\n"
-        name = "probe-0.1.0-cp314-cp314-linux_x86_64.whl"
+        name = f"probe-0.1.0-cp314-cp314-{self.platform}.whl"
         with zipfile.ZipFile(Path(wheel_directory) / name, "w") as archive:
             for member, data in files:
                 info = zipfile.ZipInfo(member)
@@ -323,3 +329,24 @@ def test_the_store_answers_without_rustc_on_the_path_and_without_a_child_process
     assert built.built and not again.built, (built, again)
     assert again.path == built.path and again.path.is_file(), (built, again)
     assert again_compile.calls == 0, again_compile.targets
+
+
+def test_a_stored_wheel_for_another_platform_is_named_removed_and_built_again(
+    backend: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Failure case: the store already holds a wheel of another OS under this machine's key. Before the fix, every preparation with that key read it again and failed.
+    # Print one line naming it, remove it, and build; the next preparation reuses the new wheel without building.
+    first = _checkout(tmp_path / "wt-1")
+    slot = backend._wheel_slot(first, None, None)
+    slot.mkdir(parents=True)
+    foreign = slot / FakeCompile(first, platform=FOREIGN)(tmp_path, str(slot), None)
+    compile_first = FakeCompile(first)
+    built = backend.stored_wheel(first, None, compile_first)
+    err = capsys.readouterr().err
+    assert (compile_first.calls, built.source) == (1, "built")
+    assert f"platform {FOREIGN} is not usable on this machine" in err and str(foreign) in err, err
+    assert not foreign.exists()
+    second = _checkout(tmp_path / "wt-2")
+    compile_second = FakeCompile(second)
+    again = backend.stored_wheel(second, None, compile_second)
+    assert (compile_second.calls, again.source, again.path) == (0, "local", built.path)

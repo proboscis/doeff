@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin==1.16.0"]
+requires = ["maturin==1.16.0", "packaging==26.2"]
 # Wraps maturin and puts cargo's target in a temporary dir outside the working tree (tools/doeff_cargo_backend.py — ADR-DOE-BUILD-001).
 build-backend = "doeff_cargo_backend"
 backend-path = ["."]
