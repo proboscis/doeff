@@ -1,6 +1,7 @@
 //! The native module that doeff-cluster's Python calls (`import doeff_job`).
 //!
-//! It exists so the job's types and the decisions that start a job can live in Rust and be removed from Hy (rule rust-port-moves-the-blocker-to-rust).
+//! It exists so the job's types and the worker's decisions — starting a job, and sweeping what the worker keeps on disk — can live in Rust and be removed
+//! from Hy (rule rust-port-moves-the-blocker-to-rust).
 //! It carries [`job_spec::JobSpec`] (one job's declaration) with its fingerprint `spec_hash`, its wire form ([`wire`]: the heartbeat reply's job row both ways) and the places a child's entry module can live. Built through
 //! `doeff_cargo_backend.py`, put in a wheel, and imported in the doeff-cluster worker's venv (free-threaded Python 3.14t).
 
@@ -49,6 +50,8 @@ pub mod runtime_env;
 pub mod task_claims;
 #[cfg(feature = "python")]
 pub mod service_build;
+#[cfg(feature = "python")]
+pub mod store_sweep;
 #[cfg(feature = "python")]
 pub mod sim_host;
 #[cfg(feature = "python")]
@@ -158,6 +161,7 @@ fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     root_info::add_to(m)?;
     root_sweep::add_to(m)?;
     runtime_env::add_to(m)?;
+    store_sweep::add_to(m)?;
     m.add_class::<job_spec::JobSpec>()?;
     m.add_class::<job_spec::BinarySpec>()?;
     group_limit::add_to(m)?;
