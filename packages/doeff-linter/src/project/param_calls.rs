@@ -469,12 +469,13 @@ impl Walker<'_, '_> {
             Some(_) => qualified.as_deref().is_some_and(|q| q.starts_with("doeff") || self.defks.contains(q)),
             None => false,
         };
-        let binds = head == Some("<-");
         let last = items.len().saturating_sub(1);
         for (index, child) in items.iter().enumerate().skip(1) {
-            let child_program = match binds {
-                true => index == last || items.get(index + 1).is_some_and(|next| matches!(next.node, Node::Keyword)),
-                false => takes_programs && !matches!(child.node, Node::Keyword),
+            let child_program = match head {
+                Some("<-") => index == last || items.get(index + 1).is_some_and(|next| matches!(next.node, Node::Keyword)),
+                // What an `fn` answers goes where the `fn` itself is handed: a defk that takes it may run the Program, `sorted` uses it as a value.
+                Some("fn" | "fn/a") => program && index == last,
+                _ => takes_programs && !matches!(child.node, Node::Keyword),
             };
             self.walk(child, child_program, out);
         }
@@ -524,6 +525,16 @@ mod tests {
 (defk formatted [handler program-of] (with-handler [handler] (str (program-of 1))))"#;
         let caller = "(defk a [h] (! (observed h payload-of)))\n(defk b [h] (! (formatted h payload-of)))\n";
         assert_eq!(found(callee, caller), vec!["formatted::program_of <- payload-of"]);
+    }
+
+    #[test]
+    fn a_function_argument_answered_by_an_fn_is_judged_by_where_the_fn_is_handed() {
+        // `relayed` hands the fn to a defk, which may run the Program it answers. `ranked` hands it to `sorted`, and `peeked` uses the answer inside the fn.
+        let callee = r#"(defk relayed [rows field-of] (<- v (rows-by-text rows (fn [row] (field-of row)))) v)
+(defk ranked [rows field-of] (sorted rows :key (fn [row] (field-of row))))
+(defk peeked [rows field-of] (<- v (rows-by-text rows (fn [row] (str (field-of row))))) v)"#;
+        let caller = "(defk a [t] (! (relayed t payload-of)))\n(defk b [t] (! (ranked t payload-of)))\n(defk c [t] (! (peeked t payload-of)))\n";
+        assert_eq!(found(callee, caller), vec!["ranked::field_of <- payload-of", "peeked::field_of <- payload-of"]);
     }
 
     #[test]

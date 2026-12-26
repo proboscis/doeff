@@ -213,22 +213,26 @@ fn value_params_of(hy: &Hy<'_>, scope: Scope<'_>, items: &[&Form]) -> Option<Val
         }
     }
     let contract = items.iter().skip(3).take(2).find(|f| f.is_brace())?;
-    let entries = match &contract.node {
-        Node::Seq { delim: Delim::Brace, items } => super::smells::live_items(items),
-        _ => return None,
-    };
-    let pre = entries.chunks(2).find(|pair| pair.first().is_some_and(|k| hy.text(k) == ":pre")).and_then(|pair| pair.get(1))?;
-    let mut types = BTreeMap::new();
-    for check in pre.bracket_items().map(super::smells::live_items).unwrap_or_default() {
-        let Some(parts) = live(check) else { continue };
-        let (Some(":"), Some(name), Some(ty)) = (parts.first().map(|h| hy.text(h)), parts.get(1).and_then(|n| hy.symbol(n)), parts.get(2)) else {
-            continue;
-        };
-        if let (Some(arms), 3) = (type_arms(hy, scope, ty), parts.len()) {
-            types.insert(hy_mangle(name), arms);
-        }
-    }
+    let types = declared_types(hy, contract, ":pre")
+        .into_iter()
+        .filter_map(|(name, ty)| type_arms(hy, scope, ty).map(|arms| (hy_mangle(name), arms)))
+        .collect();
     Some(ValueParams { positional, types })
+}
+
+/// The names and types of the `(: name type)` rows a contract form `{:key [(: name type) …] …}` lists under `key` (empty when the key is absent; a row of another shape is left out).
+fn declared_types<'a, 'f>(hy: &Hy<'a>, contract: &'f Form, key: &str) -> Vec<(&'a str, &'f Form)> {
+    let Node::Seq { delim: Delim::Brace, items } = &contract.node else { return Vec::new() };
+    let entries = super::smells::live_items(items);
+    let rows = entries.chunks(2).find(|pair| pair.first().is_some_and(|k| hy.text(k) == key)).and_then(|pair| pair.get(1).copied());
+    let checks = rows.and_then(Form::bracket_items).map(super::smells::live_items).unwrap_or_default();
+    checks
+        .into_iter()
+        .filter_map(|check| match live(check)?.as_slice() {
+            [colon, name, ty] if hy.text(colon) == ":" => Some((hy.symbol(name)?, *ty)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The union branches of a type expression (built-in value types and None are an empty spelling; other names are names resolved to a module). None for unreadable forms.
@@ -333,8 +337,8 @@ fn names_program_type(annotation: &str) -> bool {
         .any(|word| PROGRAM_TYPES.contains(&word.rsplit('.').next().unwrap_or(word)))
 }
 
-/// Fields of a source's top-level `defrecord` whose declared type names Program or EffectBase (`<module>.<type name>` -> field names).
-/// A field has 2 spellings, `(#^ type name)` and `#^ type name` (doeff-hy's defrecord). The type names of top-level `defrecord`, `defwire`, `defenum` are also recorded.
+/// Fields of a source's top-level `defrecord` and `defeffect` whose declared type names Program or EffectBase (`<module>.<type name>` -> field names).
+/// A `defrecord` field has 2 spellings, `(#^ type name)` and `#^ type name`; a `defeffect` field is a `(: name type)` row under `:fields`. The type names of top-level `defrecord`, `defwire`, `defenum` are also recorded.
 pub fn program_fields_in(source: &str, module: &str) -> ProgramFields {
     let (shared, _) = super::shared_forms::read(source);
     let forms: &Vec<Form> = &shared;
@@ -349,6 +353,15 @@ pub fn program_fields_in(source: &str, module: &str) -> ProgramFields {
             Some("defwire" | "defenum") => {
                 if let Some(name) = items.get(1).and_then(|f| hy.symbol(f)) {
                     found.records.insert(format!("{}.{}", module, hy_mangle(name)));
+                }
+            }
+            Some("defeffect") => {
+                let Some(name) = items.get(1).and_then(|f| hy.symbol(f)) else { continue };
+                let declared = items.iter().filter(|f| f.is_brace()).flat_map(|contract| declared_types(&hy, contract, ":fields"));
+                let carried: BTreeSet<String> =
+                    declared.filter(|(_, ty)| names_program_type(hy.text(ty))).map(|(field, _)| hy_mangle(field)).collect();
+                if !carried.is_empty() {
+                    found.fields.insert(format!("{}.{}", module, hy_mangle(name)), carried);
                 }
             }
             Some("defrecord") => {
@@ -1012,6 +1025,24 @@ mod tests {
 
     /// Only when a record field's declared type names Program or EffectBase, the bare call in that field of a type-building call is not counted.
     /// Fields without a type annotation, object / Any fields, fields hidden behind an alias, and values passed by position are counted as before.
+    /// An effect built as an argument (not performed there) carries a Program only in the fields its `:fields` declare as one (the shape of agora-controllers' RunTaskOnSpot).
+    #[test]
+    fn effect_fields_declared_as_programs_carry_bare_calls_and_others_do_not() {
+        let source = r#"(defeffect RunElsewhere
+  "run a program elsewhere"
+  {:fields [(: repo str) (: program Program) (: later (| Program None)) (: anything object)] :answer int})
+(defk carries [x] (<- r (hand-over (RunElsewhere :repo "r" :program (fetch x) :later (fetch x)))) r)
+(defk mistaken [x] (<- r (hand-over (RunElsewhere :repo (fetch x) :program x))) r)
+(defk opaque [x] (<- r (hand-over (RunElsewhere :anything (fetch x)))) r)"#;
+        let fields = program_fields_in(source, "m");
+        assert!(fields.carries_program("m.RunElsewhere", "program") && fields.carries_program("m.RunElsewhere", "later"));
+        assert!(!fields.carries_program("m.RunElsewhere", "repo") && !fields.carries_program("m.RunElsewhere", "anything"));
+        let bindings = BTreeMap::new();
+        let scope = Scope { module: "m", bindings: &bindings };
+        let got: Vec<String> = bare_calls_with(source, scope, &DefkNames::of(&["m.fetch"]), &fields).iter().map(|c| c.detail()).collect();
+        assert_eq!(got, vec!["mistaken::fetch", "opaque::fetch"]);
+    }
+
     #[test]
     fn record_fields_declared_as_programs_carry_bare_calls_and_others_do_not() {
         let source = r#"(defrecord Serving
