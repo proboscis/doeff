@@ -675,6 +675,7 @@ _STAGES = (
     "check_extra_uses",
     "check_demo",
     "check_llm_example",
+    "check_file_lock",
     "check_article_examples",
     "check_tour_examples",
 )
@@ -723,6 +724,13 @@ def test_only_the_pypi_check_runs_the_article_examples(
     assert "check_article_examples" not in checkout_stages
     assert "check_tour_examples" not in checkout_stages
     assert pypi_stages[-2:] == ["check_article_examples", "check_tour_examples"]
+
+
+def test_the_checkout_check_runs_the_file_lock_tests_after_pytest_is_added(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Only this check runs on Windows, so without this stage nothing runs the Windows lock.
+    assert _stages_run(monkeypatch, tmp_path, tool.Checkout())[-2:] == ["check_llm_example", "check_file_lock"]
 
 
 def test_the_pypi_check_runs_the_github_readmes_besides_the_wheel_ones(

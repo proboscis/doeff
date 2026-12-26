@@ -32,7 +32,8 @@ For each Python version:
 7. Run the LLM agent example (examples/llm_agent.py) that the README and docs/index.md say runs with `pip install doeff` alone, in a dir holding copies of only the two
    example files, and check that it prints the answer of the fake model. Then add pytest to the venv and check that the test example
    (examples/test_llm_agent.py) passes in that dir. Both are run with OPENAI_ environment variables removed (no model key is read).
-   Since pytest gets added, this goes last, after steps 2-6 that look at only the core four.
+   Since pytest gets added, this goes last, after steps 2-6 that look at only the core four. With the same pytest, run the tests of the file lock
+   (packages/doeff-core-effects/tests/test_file_lock.py): the lock is flock on POSIX and LockFileEx on Windows, and the daily test run is Linux only.
 8. In a dir copied from the example dir (examples/testing_without_mocks) that the introductory article "Testing Python code without mocks" says runs with `pip install doeff`,
    check that each script prints the lines the article shows, in that order, with nothing on stderr, and that the dir's pytest passes.
    For fanout.py, also check that the three fetches ran concurrently (faster than the 0.6 seconds they would take one at a time). As in 7, pytest is added, so this goes
@@ -352,6 +353,10 @@ SEQUENTIAL_SECONDS = 0.6
 ARTICLE_TIMED_LINE = re.compile(r"(\d+\.\d+) s")
 # The last line of pytest -q (the form with no failures, skips or warnings).
 PASSED_SUMMARY = re.compile(r"\d+ passed in \S+")
+
+
+# The tests of a part of the core whose code differs by OS (flock on POSIX, LockFileEx on Windows).
+FILE_LOCK_TESTS = Path("packages/doeff-core-effects/tests/test_file_lock.py")
 
 
 # The example dir of the article "Algebraic effects for Python", and the three run in a core-only venv (trading.py is the example of the third article, "Time").
@@ -1246,6 +1251,23 @@ def spire_failure(result: subprocess.CompletedProcess[str]) -> str | None:
     return f"{SPIRE_FILE.name} {problem}\n{result.stdout}{result.stderr}"
 
 
+def check_file_lock(installed: Installed, place: Path, timeout: float) -> list[str]:
+    """Run the tests of the file lock on the lock of this OS and return sentences naming what failed (empty when they pass). Needs the pytest that check_llm_example adds."""
+    directory = place / FILE_LOCK_TESTS.stem
+    directory.mkdir()
+    shutil.copy(REPO / FILE_LOCK_TESTS, directory)
+    failure = _article_run_failure(
+        installed,
+        directory,
+        ["-m", "pytest", "-q", "-W", "error", "-p", "no:cacheprovider"],
+        verify_release_install.example_environment(place),
+        functools.partial(example_tests_failure, FILE_LOCK_TESTS),
+        timeout,
+    )
+    print_result(f"{FILE_LOCK_TESTS.name} passes on the file lock of this OS", failure)
+    return [] if failure is None else [failure]
+
+
 def check_spire(installed: Installed, place: Path, timeout: float) -> str | None:
     """Run spire.py as `python spire.py` in a copied dir, like a reader, and return the reason it failed (None when it passes)."""
     # check_tour_examples copies the whole example dir to place / effects_tour, so put the spire.py set in a separate dir
@@ -1420,6 +1442,7 @@ def check_python(python_request: str, work: Path, timeout: float, source: Source
         *check_demo(installed, place, timeout),
         # Add pytest to the venv, so put this last.
         *check_llm_example(installed, place, timeout),
+        *check_file_lock(installed, place, timeout),
         # Do not run 8 and 9 - the article examples are written to stay at the PyPI version (ADR-DOE-API-002 R3), so running them at the checkout version fails whenever the checkout
         # API changes. Only --pypi holds that check.
     ]

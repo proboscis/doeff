@@ -1,4 +1,5 @@
-"""The exclusive file lock keeps one contract with fcntl (POSIX) and without it (Windows, whose msvcrt is imitated here).
+"""The exclusive file lock keeps one contract on POSIX and on Windows. The same tests run on Linux with every test run and on macOS and Windows in the
+core install check (tools/verify_core_install.py), each on the lock of its own OS.
 
 Failure case: _os_file.hy imported fcntl at its top level, so on Windows every module that answers a file effect failed at import.
 """
@@ -7,54 +8,36 @@ from __future__ import annotations
 
 import errno
 import os
+import subprocess
 import sys
 import threading
-from dataclasses import dataclass, field
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 from doeff_core_effects import _file_lock
 
-
-@dataclass
-class ImitatedMsvcrt:
-    """msvcrt.locking as Windows answers it: a byte locked through one handle refuses every other handle with EACCES, and so does releasing a byte not held."""
-
-    LK_NBLCK: int = 2
-    LK_UNLCK: int = 0
-    held: dict[tuple[int, int], int] = field(default_factory=dict)
-
-    def locking(self, fd: int, mode: int, count: int) -> None:
-        assert count == 1
-        byte = (os.fstat(fd).st_ino, os.lseek(fd, 0, os.SEEK_CUR))
-        free = byte not in self.held if mode == self.LK_NBLCK else self.held.get(byte) == fd
-        if not free:
-            raise PermissionError(errno.EACCES, "Permission denied")
-        if mode == self.LK_NBLCK:
-            self.held[byte] = fd
-        else:
-            del self.held[byte]
+CONTENTS = b"owner" * 1000
 
 
 @dataclass(frozen=True)
 class Opens:
     """Two opens of one lock file."""
 
+    path: Path
     first: int
     second: int
 
 
-@pytest.fixture(params=["fcntl", "msvcrt"])
-def two_opens(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Opens:
-    """Two opens of one lock file, on the lock of this OS and on the imitated Windows one."""
-    if request.param == "msvcrt":
-        monkeypatch.setattr(_file_lock, "fcntl", None)
-        monkeypatch.setitem(sys.modules, "msvcrt", ImitatedMsvcrt())
+@pytest.fixture
+def two_opens(tmp_path: Path) -> Iterator[Opens]:
     path = tmp_path / "lock"
-    path.write_text("owner", encoding="utf-8")
-    opens = Opens(os.open(path, os.O_RDWR), os.open(path, os.O_RDWR))
-    request.addfinalizer(lambda: [os.close(fd) for fd in (opens.first, opens.second)])
-    return opens
+    path.write_bytes(CONTENTS)
+    opens = Opens(path, os.open(path, os.O_RDWR), os.open(path, os.O_RDWR))
+    yield opens
+    os.close(opens.first)
+    os.close(opens.second)
 
 
 def test_a_held_lock_refuses_another_open_and_a_released_one_is_taken(two_opens: Opens) -> None:
@@ -82,17 +65,28 @@ def test_waiting_ends_when_the_holder_releases(two_opens: Opens) -> None:
         _file_lock.try_lock_exclusive(first)
 
 
-def test_the_windows_lock_byte_is_outside_the_contents(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # A locked byte cannot be read through another handle on Windows, so locking the first byte would hide the contents of the lock file.
-    windows = ImitatedMsvcrt()
-    monkeypatch.setattr(_file_lock, "fcntl", None)
-    monkeypatch.setitem(sys.modules, "msvcrt", windows)
-    path = tmp_path / "lock"
-    path.write_bytes(b"x" * 4096)
-    fd = os.open(path, os.O_RDWR)
-    try:
-        _file_lock.lock_exclusive(fd)
-        assert [offset for _, offset in windows.held] == [_file_lock._WINDOWS_LOCK_BYTE]
-        assert path.stat().st_size == 4096
-    finally:
-        os.close(fd)
+def test_the_contents_of_a_held_lock_file_are_readable_and_unchanged(two_opens: Opens) -> None:
+    # Windows refuses to read a locked byte through another handle, so a lock on a byte of the contents would hide who holds the lock.
+    _file_lock.lock_exclusive(two_opens.first)
+    assert two_opens.path.read_bytes() == CONTENTS
+    assert two_opens.path.stat().st_size == len(CONTENTS)
+
+
+def test_a_closed_file_is_an_error_and_not_a_lock_held_by_another(two_opens: Opens) -> None:
+    # Waiting for a file that can never be locked would wait forever.
+    closed = os.open(two_opens.path, os.O_RDWR)
+    os.close(closed)
+    for take in (_file_lock.lock_exclusive, _file_lock.try_lock_exclusive):
+        with pytest.raises(OSError, check=lambda error: error.errno == errno.EBADF):
+            take(closed)
+
+
+def test_the_lock_of_a_process_that_ended_is_free(two_opens: Opens) -> None:
+    holder = "import os, sys; from doeff_core_effects import _file_lock; _file_lock.lock_exclusive(os.open(sys.argv[1], os.O_RDWR)); print('held', flush=True); sys.stdin.read()"
+    with subprocess.Popen([sys.executable, "-c", holder, str(two_opens.path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        assert process.stdout is not None
+        assert process.stdout.readline().strip() == b"held"
+        with pytest.raises(BlockingIOError):
+            _file_lock.try_lock_exclusive(two_opens.first)
+        process.kill()
+    _file_lock.lock_exclusive(two_opens.first)
