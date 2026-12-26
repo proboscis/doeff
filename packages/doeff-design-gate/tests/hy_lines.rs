@@ -1,6 +1,6 @@
 //! `--head <commit> --format json` counts the code lines of the `.hy` files of the whole diff base..head (`hy_lines`):
-//!   * an edited, an added, a removed, and a renamed file, whatever `--paths` names, in path order (no file = null);
-//!   * a file that is not read makes the whole count unreadable, never a shorter one;
+//!   * an edited, an added, a removed, and a renamed file, whatever `--paths` names, in path order (no file = 0);
+//!   * a file that is not read leaves the change without a count, never with a shorter one;
 //!   * without `--head` the field is not written (not measured).
 
 use std::path::Path;
@@ -52,24 +52,23 @@ fn outcome(root: &Path, extra: &[&str]) -> Value {
 #[test]
 fn every_hy_file_of_the_diff_is_counted_at_both_ends() {
     let dir = change(&[("src/edited.hy", b"; why\n\n(f)\n(g)\n"), ("tests/test_new.hy", b"(t)\n"), ("b.py", b"b = 1\n")]);
-    let file = |path: &str, before: Value, after: Value| json!({ "path": path, "before": before, "after": after });
+    let file = |path: &str, before: usize, after: usize| json!({ "path": path, "before": before, "after": after });
     let files = [
-        file("src/edited.hy", json!(1), json!(2)),
-        file("src/other.hy", Value::Null, json!(3)),
-        file("src/removed.hy", json!(2), Value::Null),
-        file("src/renamed.hy", json!(3), Value::Null),
-        file("tests/test_new.hy", Value::Null, json!(1)),
+        file("src/edited.hy", 1, 2),
+        file("src/other.hy", 0, 3),
+        file("src/removed.hy", 2, 0),
+        file("src/renamed.hy", 3, 0),
+        file("tests/test_new.hy", 0, 1),
     ];
-    assert_eq!(outcome(dir.path(), &["--head", "work"])["hy_lines"], json!({ "state": "counted", "files": files }));
+    assert_eq!(outcome(dir.path(), &["--head", "work"])["hy_lines"], json!(files));
 }
 
 #[test]
 fn a_file_that_is_not_read_leaves_no_count() {
     let dir = change(&[("src/bytes.hy", b"(f \"\xff\")\n")]);
-    let lines = &outcome(dir.path(), &["--head", "work"])["hy_lines"];
-    assert_eq!(lines["state"], "unreadable");
-    assert!(lines["why"].as_str().unwrap().contains("src/bytes.hy"), "{}", lines);
-    assert!(lines.get("files").is_none());
+    let got = outcome(dir.path(), &["--head", "work"]);
+    assert!(got.get("hy_lines").is_none(), "{}", got);
+    assert!(got.get("binary").is_some());
 }
 
 #[test]
