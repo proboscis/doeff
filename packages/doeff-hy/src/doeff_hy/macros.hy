@@ -328,7 +328,7 @@ defk {name}: :post must include a return type check (: % Type).
 ;; Annotations are written as strings (not evaluated at definition time even up to Python 3.13 — a contract
 ;; that names a type defined later does not make the definition fail). A string type `(: x "description")` does not become an annotation.
 
-(import doeff-hy._static-view [static-view-enabled :as _static-view-enabled])
+(import doeff-hy._static-view [static-view-enabled :as _static-view-enabled type-param-forms :as _type-param-forms])
 
 (defn _static-view? []
   "True only while doeff-hy-check is expanding for type checking (doeff_hy/_static_view.py)."
@@ -937,9 +937,7 @@ defk {name}: :post type annotation cannot be an empty string.
   (setv kleisli? (any (gfor d decorators (= (str d) "_doeff_do"))))
   (setv pre-code (_contract-code pre-checks name "pre-condition" kleisli? type-params))
   ;; Type arguments go only in the type-check expansion — the runtime expansion emits no PEP 695 spelling (so the definition can be read even in a requires-python 3.10 environment).
-  (setv type-param-head (if (and type-params (_static-view?))
-                            [(hy.models.Keyword "tp") (hy.models.List type-params)]
-                            []))
+  (setv type-param-code (_type-param-forms type-params))
   ;; Contract types go into annotations (arguments, and the return value of deff). defk is a generator, so the return value itself
   ;; is not annotated; instead, the local variable `_contract_result` that holds the result is declared as T at the head of the function (`_result-declaration`)
   ;; — without the macro judging whether it is a generator (whether the body has yield), the types of intermediate exits and the last expression can be
@@ -964,7 +962,7 @@ defk {name}: :post type annotation cannot be an empty string.
                            (lfor f (cut routed 0 -1) (_wrap-statement-guard f name))
                            (list (cut routed 0 -1)))
             last-form (get routed -1)]
-        `(defn ~decorators ~@type-param-head ~head ~params
+        `(defn [~@decorators ~@type-param-code.marks] ~@type-param-code.head ~head ~params
            ~@docstring-forms
            ~@pre-code
            ~@(_result-declaration last-form return-source)
@@ -974,7 +972,7 @@ defk {name}: :post type annotation cannot be an empty string.
            (let [% _contract_result]
              ~@post-asserts)
            ~(_result-symbol last-form)))
-      `(defn ~decorators ~@type-param-head ~head ~params
+      `(defn [~@decorators ~@type-param-code.marks] ~@type-param-code.head ~head ~params
          ~@docstring-forms
          ~@pre-code
          ~@real-body)))

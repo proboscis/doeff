@@ -23,7 +23,8 @@ from doeff import Pure, run
 from doeff_hy._static_check import Projection, project
 from doeff_hy._static_stub import stub_of
 
-# The type parameter syntax that the type-checking expansion and the stub write (PEP 695, Hy's :tp) is Python 3.12+ -- Hy on 3.11 refuses :tp.
+# The type parameter syntax that the type-checking expansion writes (PEP 695, Hy's :tp) is Python 3.12+. On 3.11 the expansion carries the names in a decorator, and only the
+# .pyi has the syntax -- the same text as on 3.12 and later, so the stub tests below run on every Python.
 needs_type_parameter_syntax = pytest.mark.skipif(sys.version_info < (3, 12), reason="type parameter syntax is Python 3.12+")
 
 PRELUDE = """
@@ -111,7 +112,6 @@ def test_the_type_check_view_declares_the_type_parameters(tmp_path: Path) -> Non
     assert "def first_of[T](items: 'tuple[T, ...]') -> 'T':" in lines
 
 
-@needs_type_parameter_syntax
 def test_the_stub_carries_the_type_parameters(tmp_path: Path) -> None:
     made = stub_of(tmp_path, [tmp_path], _module(tmp_path, GENERIC))
     lines = made.text.splitlines()
@@ -120,7 +120,6 @@ def test_the_stub_carries_the_type_parameters(tmp_path: Path) -> None:
     assert made.incomplete == ()
 
 
-@needs_type_parameter_syntax
 def test_without_the_type_parameter_the_answer_falls_back_to_incomplete(tmp_path: Path) -> None:
     # Failure case: an answer given as a description string does not carry a type.
     made = stub_of(tmp_path, [tmp_path], _module(tmp_path, DESCRIBED))

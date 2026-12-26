@@ -47,10 +47,14 @@ string annotations of arguments and the return value of deff, the result variabl
 (types are in macros.pyi).
 """
 
-from collections.abc import Iterable, Iterator
+import sys
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+
+from hy import mangle
+from hy.models import Expression, Keyword, List, String, Symbol
 
 # The mark for the type-checking expansion is held by the bytecode wrapper: so that the wrapper's compile entry does not attach macro dependency
 # records to the non-executable code produced by this expansion and it does not pass from the .pyc and shared code store into ordinary imports (doeff_hy_bytecode_guard/_expansion.py).
@@ -190,6 +194,30 @@ DEFEFFECT_OUTCOMES_MODULE: str = "doeff_core_effects._outcomes"
 
 def static_view_enabled() -> bool:
     return _STATIC_VIEW.get()
+
+
+#: The decorator that carries a definition's type parameters (`:tp [T]`) through the type-checking expansion on Python 3.11, whose ast has no type parameters
+#: and where Hy refuses `:tp`. Only the .pyi renderer (_static_stub.py) reads it, and it writes `def f[T]` / `class E[T]` from it, so a package built on 3.11
+#: carries the same .pyi as one built on 3.12 or later.
+TYPE_PARAMS_MARK: str = "_doeff_type_params"
+
+
+@dataclass(frozen=True)
+class TypeParamForms:
+    """The forms that carry a definition's type parameters: head = `:tp [T]`, placed after the decorators; marks = extra decorators."""
+
+    head: tuple[Keyword | List, ...] = ()
+    marks: tuple[Expression, ...] = ()
+
+
+def type_param_forms(names: Sequence[Symbol]) -> TypeParamForms:
+    """Turn a contract's type-parameter names into the forms a definition carries in this expansion.
+    Both are empty without names and in the runtime expansion, which emits no type parameters."""
+    if not names or not static_view_enabled():
+        return TypeParamForms()
+    if sys.version_info >= (3, 12):
+        return TypeParamForms(head=(Keyword("tp"), List(names)))
+    return TypeParamForms(marks=(Expression([Symbol(TYPE_PARAMS_MARK), *(String(mangle(str(name))) for name in names)]),))
 
 
 @contextmanager
