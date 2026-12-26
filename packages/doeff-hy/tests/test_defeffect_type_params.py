@@ -23,7 +23,8 @@ import pytest
 from doeff_hy._static_check import Projection, project
 from doeff_hy._static_stub import stub_of, strict_errors
 
-# The type-parameter syntax written by the type-check expansion and the stub (PEP 695, Hy's :tp) needs Python 3.12 -- Hy on 3.11 rejects :tp.
+# The type-parameter syntax written by the type-check expansion (PEP 695, Hy's :tp) needs Python 3.12. On 3.11 the expansion carries the names in a decorator, and only the
+# .pyi has the syntax -- the same text as on 3.12 and later, so the stub tests below run on every Python.
 needs_type_parameter_syntax = pytest.mark.skipif(sys.version_info < (3, 12), reason="type parameter syntax requires Python 3.12")
 
 PRELUDE = """
@@ -97,7 +98,6 @@ def test_the_type_check_view_makes_the_class_generic(tmp_path: Path) -> None:
     assert "    program: Program[T, object]" in lines
 
 
-@needs_type_parameter_syntax
 def test_the_stub_carries_the_type_parameter_and_the_answer_reads_it(tmp_path: Path) -> None:
     made = stub_of(tmp_path, [tmp_path], _module(tmp_path, GENERIC))
     lines = made.text.splitlines()
@@ -137,7 +137,6 @@ USER = """\
 
 
 @needs_pyright
-@needs_type_parameter_syntax
 def test_the_program_answer_type_reaches_the_caller(tmp_path: Path) -> None:
     source = _module(tmp_path, GENERIC)
     # The type callers read is the .pyi next to the .hy (the type-check expansion's base stays plain -- only the .pyi carries the answer).

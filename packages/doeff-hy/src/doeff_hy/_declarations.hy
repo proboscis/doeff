@@ -365,7 +365,8 @@
   ;; time dataclass does not exec (compile) the function source. When a field has a field call as its default, and in the type-check projection (static-view), the
   ;; existing form (dataclass makes the functions) is kept. The functions read the defined type via `__class__` and zero-argument super rather than by name (a type name written
   ;; in the class body cannot be looked up from a method — same as the note on class-form in record.hy).
-  (import doeff_hy._static_view [static-view-enabled])
+  (import doeff_hy._static_view [static-view-enabled type-param-forms])
+  (setv type-param-code (type-param-forms type-params))
   (setv items (or (declared-value contract ":fields") [])
         field-call? (fn [item] (and (= (len item) 4) (isinstance (get item 3) hy.models.Expression) (get item 3)
                                     (isinstance (get (get item 3) 0) Symbol)
@@ -429,8 +430,9 @@
      ;; loads even on a requires-python 3.10 environment, and the class's __type_params__ is empty). T in the runtime answer and field types reads the module's TypeVar (#2939).
      (defclass [~(if written
                      `(_doeff-dataclass :init False :repr False :eq False)
-                     `(_doeff-dataclass :frozen True))]
-       ~@(if (and type-params (static-view-enabled)) [':tp (hy.models.List type-params)] [])
+                     `(_doeff-dataclass :frozen True))
+                 ~@type-param-code.marks]
+       ~@type-param-code.head
        ~name [_doeff-effect-base]
        ~@(if (is docstring None) [] [docstring])
        (setv #^ (get _doeff-ClassVar object) __doeff-answer__ ~(answer-value-form answer))
