@@ -47,9 +47,10 @@ enum EntryKind {
 }
 
 impl<'py> FromPyObject<'_, 'py> for EntryKind {
+    /// The Python exception of a refused member.
     type Error = PyErr;
 
-    /// The kind a `PathKind` member names; a `ValueError` for a name this module does not know.
+    /// The kind a `PathKind` member names, or a `ValueError` for a name outside the enum.
     fn extract(member: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
         match member.getattr("name")?.extract::<String>()?.as_str() {
             "FILE" => Ok(Self::File),
