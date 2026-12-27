@@ -828,6 +828,12 @@ def test_a_cold_read_writes_no_cache_file_on_the_reading_thread(cache_dir: Path,
     assert len(chunk_files(entry)) == 2
 
 
+class ChangeFile(typing.Protocol):
+    """What the ``changed_file`` fixture hands a test: make ``module`` read a copy of its package with one file edited."""
+
+    def __call__(self, module: ModuleType, changed: str | None = "") -> None: ...
+
+
 @pytest.fixture
 def changed_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[ChangeFile]:
     """Make the analyzer read as the next commit would have it, for the digests of its own files a

@@ -198,7 +198,7 @@ _HANDLERS_TABLE: "contextvars.ContextVar[tuple[PortBuilder, ...]]" = contextvars
 
 
 @contextlib.contextmanager
-def handlers_reading(table: tuple[PortBuilder, ...]) -> Iterator[None]:
+def handlers_reading(table: "tuple[PortBuilder, ...]") -> Iterator[None]:
     """While the handlers an install puts around its body are read, their readers take ``table``
     (the table of the reader reading the install)."""
     token = _HANDLERS_TABLE.set(table)

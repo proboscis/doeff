@@ -984,7 +984,7 @@ _WHOLE_PLACES: dict[int, _WholePlaces] = {}
 @dataclass(frozen=True)
 class _ModuleSource:
     module: types.ModuleType
-    definitions: "_WholeTree | _ChunkedTree"
+    definitions: "_WholeTree | derived_cache._ChunkedTree"
     filename: str
 
 
@@ -1045,7 +1045,7 @@ def _module_source(module: types.ModuleType) -> _ModuleSource:
     if not filename:
         raise ValueError(f"module {module.__name__} has no source file")
     source = Path(filename).read_text(encoding="utf-8")
-    definitions: _WholeTree | _ChunkedTree
+    definitions: _WholeTree | derived_cache._ChunkedTree
     if filename.endswith(".hy"):
         definitions = _compile_hy(source, filename, module.__name__)
     else:
