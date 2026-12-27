@@ -16,7 +16,6 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import Executor
 
 import pytest
 from doeff_core_effects import Spawn, Wait, scheduled
@@ -32,7 +31,7 @@ SETTLE_SECONDS = 20.0
 # What a submit that does not wait for the start may take.
 SUBMIT_SECONDS = 1.0
 
-POOLS: dict[str, Callable[[], Executor]] = {"ThreadPerCall": ThreadPerCall, "ReusedThreads": ReusedThreads}
+POOLS: dict[str, Callable[[], ReusedThreads]] = {"ThreadPerCall": ThreadPerCall, "ReusedThreads": ReusedThreads}
 
 
 class SlowStart:
@@ -96,6 +95,8 @@ def test_a_thread_that_cannot_start_fails_its_call(name: str, monkeypatch: pytes
     future = pool.submit(lambda: 7)
 
     assert isinstance(future.exception(SETTLE_SECONDS), RuntimeError)
+    # A thread that never started is no longer the pool's: nobody could join it.
+    assert pool.retire() == []
     monkeypatch.setattr(threading.Thread, "start", original)
     # The starter outlives the refused start and starts the next thread.
     assert pool.submit(lambda: 8).result(SETTLE_SECONDS) == 8

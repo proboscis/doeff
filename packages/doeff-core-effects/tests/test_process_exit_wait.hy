@@ -38,7 +38,7 @@
 (import doeff_core_effects._process_exit :as process-exit-module)
 (import doeff_core_effects._pidfd_exit [pidfd-of])
 (import doeff_core_effects._os_process [STARTED-CHILDREN])
-(import doeff_core_effects._offloaded_call [ReusedThreads retire-idle-threads])
+(import doeff_core_effects._offloaded_call [ReusedThreads retire-threads])
 (import pytest)
 
 ;; The waits in this file are about real time (what they cover is in this file's row of the roster tests/realtime_tests.toml) - the test-sleep rule
@@ -243,7 +243,7 @@
    stay open until process exit, so creating it on the first Await inside the window would add 3 fds), no ReusedThreads thread is idle (one left idle by an earlier test
    would otherwise end at its idle limit inside the window and let go of what it holds then - the 12-13 daily run's (29, 25)), and nothing is left for the gc (after is counted after one)."
   (handled (Await (asyncio.sleep 0)))
-  (retire-idle-threads 5.0)
+  (retire-threads 5.0)
   (gc.collect)
   (setv before (open-descriptors))
   (with [_ (warnings.catch-warnings)]

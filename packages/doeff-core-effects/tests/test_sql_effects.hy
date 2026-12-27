@@ -1315,6 +1315,16 @@
   (assert (<= tail PROGRAM-TAIL-LIMIT-SECONDS) #(tail watch)))
 
 
+(deftest test-clickhouse-process-does-not-abort-when-a-round-trip-thread-is-still-inside-its-vm-run
+  ;; Failure case (2026-12-27, Python 3.11 on GitHub, and once before on 3.12): the round trip was settled, yet the process ended with SIGABRT and "FATAL: exception not
+  ;; rethrown". The end marker is raised inside the VM run, so the interpreter could finalize while the thread was still inside it; before Python 3.14 the thread is
+  ;; then ended by pthread_exit, which unwinds Rust frames and aborts. The exit joins the pool's threads first. From 3.14 on the thread hangs instead, and this test passes either way.
+  (<- watch (terminate-mid-round-trip "stuck" "lingering"))
+  (assert (= watch.code 0) watch)
+  (assert (not-in "exception not rethrown" watch.stderr) watch)
+  (assert (= (lfor s watch.seen s.kind) ["query" "kill" "answered" "closed"]) watch))
+
+
 (deftest test-clickhouse-insert-left-running-ends-by-itself-before-the-process-ends
   ;; keep-going (header comment): an insert the ended Program left running is not stopped by the drain -- it waits up to EXIT-SETTLE-SECONDS for the insert to end by
   ;; itself (the slow server answers after 1 second), and fires no KILL.

@@ -11,11 +11,12 @@ future cancelled before it starts never runs.
 from __future__ import annotations
 
 import gc
+import sys
 import threading
 import weakref
 from concurrent.futures import Future
 
-from doeff_core_effects._offloaded_call import STARTER, ReusedThreads
+from doeff_core_effects._offloaded_call import STARTER, ReusedThreads, ThreadPerCall, retire_threads
 
 # Upper bound on any wait in these tests, so a broken pool fails by name instead of hanging pytest.
 SETTLE_SECONDS = 20.0
@@ -57,7 +58,7 @@ def test_a_thread_idle_past_its_limit_ends_and_a_later_call_starts_another() -> 
     first.join(SETTLE_SECONDS)
 
     assert not first.is_alive()
-    assert pool.idle == 0
+    assert pool.waiters == []
     assert pool.submit(lambda: 1).result(SETTLE_SECONDS) == 1
     assert pool.started == 2
 
@@ -139,7 +140,7 @@ def test_on_start_runs_once_per_thread_before_its_first_call() -> None:
 
 def test_retiring_the_idle_threads_ends_them_now_and_lets_go_of_what_they_hold() -> None:
     # A thread holds its thread-local values until it ends, and an idle one ends only at its idle
-    # limit. retire_idle ends every idle thread now and hands them back to join.
+    # limit. retire ends every idle thread now and hands them back to join.
     pool = ReusedThreads(idle_seconds=60.0)
     held = threading.local()
 
@@ -148,13 +149,13 @@ def test_retiring_the_idle_threads_ends_them_now_and_lets_go_of_what_they_hold()
         return weakref.ref(held.value)
 
     kept = pool.submit(hold).result(SETTLE_SECONDS)
-    threads = pool.retire_idle()
+    threads = pool.retire()
     for thread in threads:
         thread.join(SETTLE_SECONDS)
 
     assert len(threads) == 1 and not threads[0].is_alive(), threads
     assert kept() is None, "the retired thread's thread-local value is still alive"
-    assert pool.idle == 0
+    assert pool.waiters == []
     # A thread ident can be given again once its thread ended, so the new thread is read from the count.
     pool.submit(lambda: None).result(SETTLE_SECONDS)
     assert pool.started == 2
@@ -164,12 +165,84 @@ def test_a_retired_thread_is_not_handed_a_later_call() -> None:
     pool = ReusedThreads(idle_seconds=60.0)
     pool.submit(lambda: None).result(SETTLE_SECONDS)
 
-    (retired,) = pool.retire_idle()
+    (retired,) = pool.retire()
 
     assert pool.submit(lambda: 7).result(SETTLE_SECONDS) == 7
     retired.join(SETTLE_SECONDS)
     assert not retired.is_alive()
     assert pool.started == 2
+
+
+def test_retiring_waits_for_a_busy_thread_to_leave_its_call() -> None:
+    # A thread still inside its call when the interpreter finalizes is ended by pthread_exit before
+    # Python 3.14, and inside a VM run that aborts the process. The exit hook joins what retire hands
+    # back, so a busy thread must be among them, and it must end after its call without taking another.
+    pool = ReusedThreads(idle_seconds=60.0)
+    entered, leave = threading.Event(), threading.Event()
+
+    def busy() -> bool:
+        entered.set()
+        return leave.wait(SETTLE_SECONDS)
+
+    answer = pool.submit(busy)
+    assert entered.wait(SETTLE_SECONDS)
+    (retired,) = pool.retire()
+    assert retired.is_alive()
+    leave.set()
+    retired.join(SETTLE_SECONDS)
+
+    assert not retired.is_alive()
+    assert answer.result(SETTLE_SECONDS) is True
+    assert pool.submit(lambda: 7).result(SETTLE_SECONDS) == 7
+    assert pool.started == 2
+
+
+def test_a_call_handed_over_as_the_pool_is_retired_still_runs() -> None:
+    # A retire between the moment submit takes an idle thread and the moment it hands the call over
+    # must queue behind the call; otherwise the thread ends first and the Future never completes.
+    pool = ReusedThreads(idle_seconds=60.0)
+    done = threading.Event()
+
+    def retire_over_and_over() -> None:
+        while not done.is_set():
+            pool.retire()
+
+    retiring = threading.Thread(target=retire_over_and_over, daemon=True)
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        retiring.start()
+        answers = [pool.submit(lambda n=n: n).result(SETTLE_SECONDS) for n in range(2000)]
+    finally:
+        done.set()
+        sys.setswitchinterval(interval)
+    retiring.join(SETTLE_SECONDS)
+
+    assert answers == list(range(2000))
+
+
+def test_the_exit_waits_for_a_thread_that_has_not_started_yet() -> None:
+    # A thread handed to the starter and not started yet would begin its call after the exit hook
+    # returned, while the interpreter finalizes. It counts as one of the pool's threads from submit on.
+    blocked, starting = threading.Event(), threading.Event()
+
+    class SlowStart(threading.Thread):
+        def start(self) -> None:
+            starting.set()
+            blocked.wait(SETTLE_SECONDS)
+
+    STARTER.hand(SlowStart(daemon=True), Future())
+    assert starting.wait(SETTLE_SECONDS)
+    pools = [ReusedThreads(idle_seconds=60.0), ThreadPerCall()]
+    ran_on = [pool.submit(threading.current_thread) for pool in pools]
+    ended: Future[int] = Future()
+    exiting = threading.Thread(target=lambda: ended.set_result(retire_threads(SETTLE_SECONDS)), daemon=True)
+    exiting.start()
+    assert not any(future.done() for future in ran_on)
+    blocked.set()
+
+    assert ended.result(SETTLE_SECONDS) >= len(pools)
+    assert [future.result(SETTLE_SECONDS).is_alive() for future in ran_on] == [False, False]
 
 
 class _StartProbe(threading.Thread):

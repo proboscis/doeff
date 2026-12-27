@@ -615,11 +615,12 @@
   (.submit CLICKHOUSE-THREADS (fn [] (run-detached (clickhouse-exit-kill request grace)))))
 
 
-(defk clickhouse-exit-withdraw [request withdrawal grace]
+(defk withdraw-round-trip [request withdrawal grace]
   {:pre [(: request ClickHouseRequest) (: withdrawal Withdrawal) (: grace float)] :post [(: % (| ClickHouseResponse SqlUnreachable None))]
    :tags {:context "sql" :role "foundation"}}
-  "In settling at the end of the process (header comment), to withdraw a read the ended Program left running: the same handshake as a cancelled waiter (withdraw-round-trip
-   -- a read whose POST has not gone out stops its query itself right after sending it), with the KILL QUERY round trip bounded by the exit grace."
+  "So that a read nobody will receive (its waiter was cancelled, or its Program ended) does not keep running on the server (header comment): mark the withdrawal, and if
+   the POST already went out fire KILL QUERY on another connection within grace seconds (the round-trip thread reads the cancellation answer on the original connection
+   and closes it). Answer = the KILL's answer, or None when the round trip has not sent its POST yet (it stops the query itself after sending)."
   (when (not (.withdraw withdrawal))
     (return None))
   (<- answer (clickhouse-exit-kill request grace))
@@ -630,7 +631,7 @@
   {:pre [(: request ClickHouseRequest) (: withdrawal Withdrawal) (: grace float)] :post [(: % Future)]
    :tags {:context "sql" :role "foundation"}}
   "In settling at the end of the process, to withdraw one read on a thread of CLICKHOUSE-THREADS, in parallel with the other withdrawals and KILLs."
-  (.submit CLICKHOUSE-THREADS (fn [] (run-detached (clickhouse-exit-withdraw request withdrawal grace)))))
+  (.submit CLICKHOUSE-THREADS (fn [] (run-detached (withdraw-round-trip request withdrawal grace)))))
 
 
 (deff await-ends [entries deadline]  ; cannot be a defk: a part of the entry point called from outside the VM at process end (atexit, signal receiver)
@@ -781,24 +782,11 @@
   answer)
 
 
-(defk withdraw-round-trip [request withdrawal]
-  {:pre [(: request ClickHouseRequest) (: withdrawal Withdrawal)] :post [(: % (| ClickHouseResponse SqlUnreachable None))]
-   :tags {:context "sql" :role "foundation"}}
-  "So that a read its caller gave up on does not keep running on the server (header comment): mark the withdrawal, and if the POST already went out fire KILL QUERY on another
-   connection (the round-trip thread reads the cancellation answer on the original connection and closes it). Answer = the KILL's answer, or None when the round trip
-   has not sent its POST yet (it stops the query itself after sending)."
-  (when (not (.withdraw withdrawal))
-    (return None))
-  (<- kill (clickhouse-kill-request request))
-  (<- answer (clickhouse-kill kill request.waits.grace))
-  answer)
-
-
 (deff interrupt-round-trip [request withdrawal]  ; cannot be a defk: the stopping method offloaded runs on the Executor's thread (a plain callable outside the VM)
   {:pre [(: request ClickHouseRequest) (: withdrawal Withdrawal)] :post [(: % "None")]
    :tags {:context "sql" :role "foundation"}}
   "The interrupt of cancellable-read: to run withdraw-round-trip in a new VM on the Executor's thread (the KILL's answer is only a signal and is dropped)."
-  (run-detached (withdraw-round-trip request withdrawal))
+  (run-detached (withdraw-round-trip request withdrawal request.waits.grace))
   None)
 
 
