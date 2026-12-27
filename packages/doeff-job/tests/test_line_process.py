@@ -70,8 +70,9 @@ def test_a_callback_that_raises_takes_the_child_down_and_the_end_says_why():
 
 
 def test_what_cannot_be_started_raises():
-    with pytest.raises(FileNotFoundError):
-        doeff_job.LineProcess(["/no/such/program"], "/", ENV, print, print, print, name="test")
+    for argv, cwd, missing in ((["/no/such/program"], "/", "/no/such/program"), ([sys.executable], "/no/such/dir", "/no/such/dir")):
+        with pytest.raises(FileNotFoundError, match=missing):
+            doeff_job.LineProcess(argv, cwd, ENV, print, print, print, name="test")
     with pytest.raises(ValueError, match="line_cap"):
         start(ECHO, line_cap=0)
     with pytest.raises(ValueError, match="grace_seconds"):
