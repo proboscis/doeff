@@ -6,4 +6,5 @@ The native module that doeff-cluster's Python calls (`import doeff_job`): the jo
 It is a PyO3 extension built through `doeff_cargo_backend.py` (ADR-DOE-BUILD-001), the same entry as doeff-watch, and loads on free-threaded Python 3.14t
 without turning the GIL back on.
 
-Today it holds one function, `doeff_job.version()`, which returns the crate's version string.
+It also holds `LineProcess`, the child process that talks in lines (`src/line_child.rs`): the command-line agents of doeff-agent-tools are children of this
+shape, and how one is started, read, capped and taken down is written here once.

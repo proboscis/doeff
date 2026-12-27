@@ -1,6 +1,6 @@
 """Type declarations of the native module `doeff_job` (the Rust source is src/)."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import Field
 from typing import Any, ClassVar, Final, Protocol, TypedDict, final
 
@@ -9,6 +9,76 @@ LEGACY_ENTRY_PLACE: Final[str]
 TASK_SHAPE_MAX_LENGTH: Final[int]
 TASK_LIMIT_SCOPES: Final[frozenset[str]]
 GROUP_LIMIT_KEYS: Final[frozenset[str]]
+LINE_CAP_BYTES: Final[int]
+GRACE_SECONDS: Final[float]
+
+@final
+class CutLine:
+    """A line over the cap: its first bytes as text (empty when none are kept) and its size in bytes with its newline."""
+
+    def __init__(self, *, head: str, size: int) -> None: ...
+    @property
+    def head(self) -> str: ...
+    @property
+    def size(self) -> int: ...
+
+def capped_line(line: str, *, cap: int, kept_head: int = 0) -> str | CutLine: ...
+
+@final
+class LineProcess:
+    """A child process that takes a line on stdin and writes lines on stdout, read by threads of its own.
+
+    `env` is the child's whole environment. Every callback is called from a thread of the child:
+    - `on_line(line)` for each line of stdout: a `str` with its newline, or a `CutLine` for a line longer than `line_cap` bytes, of which the first
+      `kept_head` bytes are kept. When it raises, the child is taken down and the reason is the last line of `stderr_tail()`.
+    - `on_exit(code, stderr_tail)` once, after stdout ended and the child went down (`None` when it did not go down).
+    - `on_down()` when the child went down, without waiting for the end of stdout, and again when the ladder is over.
+    """
+
+    def __init__(
+        self,
+        argv: Sequence[str],
+        cwd: str,
+        env: Mapping[str, str],
+        on_line: Callable[[str | CutLine], object],
+        on_exit: Callable[[int | None, str], object],
+        on_down: Callable[[], object],
+        *,
+        name: str,
+        line_cap: int = ...,
+        kept_head: int = 0,
+        grace_seconds: float = ...,
+    ) -> None: ...
+    @property
+    def pid(self) -> int: ...
+    @property
+    def cut_lines(self) -> int:
+        """How many lines were longer than `line_cap`."""
+    @property
+    def signal_answers(self) -> list[str]:
+        """Each signal sent and what the operating system answered, oldest first."""
+    def alive(self) -> bool: ...
+    def exit_code(self) -> int | None:
+        """The exit code, `-n` for a child ended by signal n, `None` while it runs."""
+    def cpu_ms(self) -> int | None:
+        """The CPU time so far in milliseconds, `None` where it cannot be read."""
+    def stderr_tail(self) -> str:
+        """The last 20 lines of stderr."""
+    def send(self, line: str) -> None:
+        """Queue one line for stdin (a newline is added when it lacks one); dropped after `close_stdin`.
+
+        Raises `BufferError` when the child is not reading and 64 MiB or 16384 lines wait already.
+        """
+    def close_stdin(self) -> None:
+        """Give the child the end of file once the queued lines are written."""
+    def interrupt(self) -> bool:
+        """Send SIGINT; `False` when the child is down."""
+    def drop(self) -> bool:
+        """Send SIGKILL; `False` when the child is down."""
+    def retire(self) -> None:
+        """Start taking the child down and return: end of file, SIGTERM, SIGKILL, with `grace_seconds` after each. Nothing the second time."""
+    def retire_finished(self) -> bool:
+        """Whether the ladder of `retire` is over."""
 
 class BinarySpec:
     """The Rust executable a job declares: where it comes from (`source`, only "oci"), the reference to fetch and the sha256 the worker checks."""

@@ -6,9 +6,11 @@
 //! `doeff_cargo_backend.py`, put in a wheel, and imported in the doeff-cluster worker's venv (free-threaded Python 3.14t).
 
 pub mod context;
+pub mod cpu_time;
 pub mod fingerprint;
 pub mod hy_import;
 pub mod lease;
+pub mod line_child;
 pub mod notice;
 pub mod stop;
 
@@ -30,6 +32,8 @@ pub mod job_spec;
 pub mod launch;
 #[cfg(feature = "python")]
 pub mod layer_sample;
+#[cfg(feature = "python")]
+pub mod line_process;
 #[cfg(feature = "python")]
 pub mod program_blob;
 #[cfg(feature = "python")]
@@ -133,6 +137,7 @@ fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(launch::launch_refusal, m)?)?;
     m.add_class::<launch::JobLaunch>()?;
     launch::add_constants(m)?;
+    line_process::add_to(m)?;
     m.add("NOTICE_ENV", notice::NOTICE_ENV)?;
     m.add("RETIREMENT_HOLD", lease::RETIREMENT_HOLD)?;
     m.add("RETIREMENT_HOLD_PERMITS", lease::RETIREMENT_HOLD_PERMITS)?;
