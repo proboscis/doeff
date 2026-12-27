@@ -18,11 +18,13 @@ from pathlib import Path
 from typing import Literal
 
 import pytest
-from doeff_indexer import FindSymbols, SymbolInfo, rust_indexer
 
 from doeff import K, Transfer, TransferThrow, handler, run
 from doeff.cli.discovery import Discovered, discover, find_default_interpreter
 from doeff.cli.run_services import RunContext, _discover, resolve_context
+
+pytest.importorskip("doeff_indexer", reason="venv without doeff-indexer (the Python Compatibility CI installs only the core packages and their test tools)")
+from doeff_indexer import FindSymbols, SymbolInfo, rust_indexer  # noqa: E402 - after the skip above
 
 PROGRAM = "myapp.features.auth.login.login_program"
 

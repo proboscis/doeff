@@ -498,7 +498,7 @@ const CLOCK_CODE = [
   '    heapq.heappush(sleepers, (now + timedelta(seconds=effect.seconds), next(order), promise))',
   '    if not advancing:',
   '        advancing = True',
-  '        yield Spawn(advance(), priority=TaskPriority.IDLE, daemon=True)',
+  '        yield Spawn(advance(), priority=0, daemon=True)',
   '    yield Wait(promise.future)',
   '    return (yield Resume(k, None))',
 ];

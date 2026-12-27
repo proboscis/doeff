@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip("pre_commit", reason="venv without pre-commit (the Python Compatibility CI installs only maturin and pyright of the dev group)")
+
 ROOT = Path(__file__).resolve().parents[1]
 NEW = "doeff-unregistered-sample"
 # uv.lock of the model repo: the plain hook calls pre-commit (and the semgrep entries call semgrep) at the uv.lock version.

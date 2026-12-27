@@ -11,12 +11,17 @@ import warnings
 from pathlib import Path
 
 import pytest
-from doeff_git import GitCommit, git_local_handler, github_handler
-from doeff_git import production_handlers as git_production_handlers
-from doeff_openai import production_handlers as openai_production_handlers
-from doeff_openrouter import production_handlers as openrouter_production_handlers
 
 from doeff import K, Resume, do, handler, run, with_handlers
+
+_REASON = "venv without this package (the Python Compatibility CI installs only the core packages and their test tools)"
+pytest.importorskip("doeff_git", reason=_REASON)
+pytest.importorskip("doeff_openai", reason=_REASON)
+pytest.importorskip("doeff_openrouter", reason=_REASON)
+from doeff_git import GitCommit, git_local_handler, github_handler  # noqa: E402 - after the skips above
+from doeff_git import production_handlers as git_production_handlers  # noqa: E402
+from doeff_openai import production_handlers as openai_production_handlers  # noqa: E402
+from doeff_openrouter import production_handlers as openrouter_production_handlers  # noqa: E402
 
 _FORMER_FACTORIES = {
     "doeff_git.production_handlers": git_production_handlers,

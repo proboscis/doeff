@@ -297,7 +297,7 @@ CLOCK_CODE = [
     line("v-adv", f"            advancing = {kw('True')}"),
     line(
         "v-spawn",
-        f"            {kw('yield')} Spawn(advance(), priority=TaskPriority.IDLE, daemon={kw('True')})",
+        f"            {kw('yield')} Spawn(advance(), priority=0, daemon={kw('True')})",
     ),
     line("v-wait", f"        {kw('yield')} Wait(promise.future)"),
     line("v-resume", f"        {kw('return')} ({kw('yield')} Resume(k, {NONE}))"),

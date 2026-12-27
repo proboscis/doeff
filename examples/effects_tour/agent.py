@@ -14,7 +14,6 @@ from doeff import (
     Pass,
     Resume,
     Spawn,
-    TaskPriority,
     Transfer,
     Try,
     do,
@@ -231,7 +230,7 @@ def virtual_clock(start: datetime):  # waits take no time
         heapq.heappush(sleepers, (now + timedelta(seconds=effect.seconds), next(order), promise))
         if not advancing:
             advancing = True
-            yield Spawn(advance(), priority=TaskPriority.IDLE, daemon=True)
+            yield Spawn(advance(), priority=0, daemon=True)
         yield Wait(promise.future)
         return (yield Resume(k, None))
 

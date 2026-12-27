@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from itertools import count
 
-from doeff import Await, EffectBase, Gather, Pass, Resume, Spawn, TaskPriority, Transfer, do, handler, run
+from doeff import Await, EffectBase, Gather, Pass, Resume, Spawn, Transfer, do, handler, run
 from doeff_core_effects import CompletePromise, CreatePromise, Wait, await_handler, scheduled
 
 
@@ -101,7 +101,7 @@ def virtual_clock(start: datetime):  # waits take no time
         heapq.heappush(sleepers, (wake_up, next(order), promise))
         if not advancing:
             advancing = True
-            yield Spawn(advance(), priority=TaskPriority.IDLE, daemon=True)
+            yield Spawn(advance(), priority=0, daemon=True)
         yield Wait(promise.future)
         return (yield Resume(k, None))
 

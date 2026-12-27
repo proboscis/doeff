@@ -44,7 +44,7 @@
         <div class="sf-line" data-anchor="v-push">        heapq.heappush(sleepers, (now + timedelta(seconds=effect.seconds), next(order), promise))</div>
         <div class="sf-line" data-anchor="v-if">        <span class="kw">if not</span> advancing:</div>
         <div class="sf-line" data-anchor="v-adv">            advancing = <span class="kw">True</span></div>
-        <div class="sf-line" data-anchor="v-spawn">            <span class="kw">yield</span> Spawn(advance(), priority=TaskPriority.IDLE, daemon=<span class="kw">True</span>)</div>
+        <div class="sf-line" data-anchor="v-spawn">            <span class="kw">yield</span> Spawn(advance(), priority=0, daemon=<span class="kw">True</span>)</div>
         <div class="sf-line" data-anchor="v-wait">        <span class="kw">yield</span> Wait(promise.future)</div>
         <div class="sf-line" data-anchor="v-resume">        <span class="kw">return</span> (<span class="kw">yield</span> Resume(k, <span class="kw">None</span>))</div>
         <div class="sf-line"></div>
