@@ -85,7 +85,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, TypeGuard, TypeVar
 
 from doeff_effect_analyzer import _derived_cache as derived_cache
-from doeff_effect_analyzer._body_walk import _BODY_NODES, _body_nodes
+from doeff_effect_analyzer._body_walk import _BODY_NODES, FunctionNode, _body_nodes
 from doeff_effect_analyzer._chunk_build import (
     _BODY_FACTS,
     _Assignment,
@@ -1296,8 +1296,6 @@ def _passes_declaration() -> Any:
 # boundary with arbitrary user objects; each use checks the kind it needs
 # (_is_effect_class / _function_of / _is_installer) before relying on it.
 Imported = Any
-
-FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda
 
 # A comprehension that builds a sequence in order (a set's order is not the written one,
 # and a dict's elements are pairs).

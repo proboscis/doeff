@@ -2486,7 +2486,11 @@ impl Locked<'_> {
                 .bind(py)
                 .getattr("EXTERNAL_STALL_LOG_INTERVAL_SECONDS")?
                 .extract()?;
-            if let Some((settle, pid, value)) = self.pop_external_within(py, Duration::from_secs_f64(interval.max(0.0)))? {
+            // Without the lock: the thread to complete the promise may need it first.
+            let popped = self
+                .release(py)
+                .pop_external_within(Duration::from_secs_f64(interval.max(0.0)))?;
+            if let Some((settle, pid, value)) = popped {
                 return self.settle_external(py, settle, pid, value);
             }
             waited += interval;
@@ -2519,12 +2523,6 @@ impl Locked<'_> {
                 ),
             )?;
         }
-    }
-
-    /// One external completion, waited for up to `timeout` without the lock: the
-    /// thread to complete the promise may need it first.
-    fn pop_external_within(&mut self, py: Python<'_>, timeout: Duration) -> PyResult<Option<(Settle, u64, Py<PyAny>)>> {
-        self.release(py).pop_external_within(timeout)
     }
 
     /// Whether blocking `grace` seconds with no external completion is a

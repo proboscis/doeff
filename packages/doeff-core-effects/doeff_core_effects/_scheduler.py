@@ -22,6 +22,7 @@ Usage:
 """
 
 import functools
+import gc
 import itertools
 import logging
 import os
@@ -36,7 +37,7 @@ from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping
 from dataclasses import dataclass
 from enum import IntEnum
-from types import FunctionType
+from types import FrameType, FunctionType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -360,9 +361,15 @@ def _enrich_exception_traceback(exc, task_meta=None, vm_ctx=None):
         exc.__doeff_traceback__ = entries + existing
 
 
-# frame.clear() refuses a suspended frame only from 3.13 on; before that it
-# finalizes the suspended generator, which would close a waiter still running.
-_CLEARS_SUSPENDED_FRAMES_SAFELY = sys.version_info >= (3, 13)
+def _is_finished(frame: FrameType) -> bool:
+    """Whether the frame's function has returned or raised, rather than being suspended or still running.
+
+    A frame object takes over the frame's own data, its code among them, when
+    the function ends. Asked before ``frame.clear()``, which refuses a suspended
+    frame only from Python 3.13 on: before that it finalizes the suspended
+    generator, which would close a waiter still running.
+    """
+    return any(held is frame.f_code for held in gc.get_referents(frame))
 
 
 def _drop_waiter_frames(error, kept_from) -> bool:
@@ -379,19 +386,18 @@ def _drop_waiter_frames(error, kept_from) -> bool:
     Walks the traceback from its head to ``kept_from`` (the traceback the error
     had when it failed) and clears each waiter frame. When every one was
     finished, the error's traceback is set back to ``kept_from`` and True is
-    returned. An executing or suspended frame (a waiter still handling the
-    error) refuses the clear (RuntimeError): the traceback is left as it is
-    for a later sweep and False is returned. A waiter that keeps the error
-    afterwards sees the failure site's frames, not its own.
+    returned. At an executing or suspended frame (a waiter still handling the
+    error) the traceback is left as it is for a later sweep and False is
+    returned. A waiter that keeps the error afterwards sees the failure site's
+    frames, not its own.
     """
-    if not _CLEARS_SUSPENDED_FRAMES_SAFELY or not isinstance(error, BaseException):
+    if not isinstance(error, BaseException):
         return False
     tb = error.__traceback__
     while tb is not None and tb is not kept_from:
-        try:
-            tb.tb_frame.clear()
-        except RuntimeError:
+        if not _is_finished(tb.tb_frame):
             return False
+        tb.tb_frame.clear()
         tb = tb.tb_next
     error.__traceback__ = kept_from
     return True
