@@ -27,17 +27,21 @@ class Doorbell:
 
     def ring(self) -> None:
         """Wake every task that waits now, from any thread."""
-        for bell in tuple(self._bells):  # one C call: a waiter that comes or goes meanwhile does not break the walk
+        # set.copy holds the set while it copies; tuple(set) does not, and fails on a free-threaded Python when a
+        # waiter comes or goes meanwhile.
+        for bell in self._bells.copy():
             bell.complete(True)
 
     @do
     def wait_for(self, ready: Callable[[], bool], seconds: float) -> Any:
         """Whether ``ready()`` became true within ``seconds``.
 
-        ``ready`` is read after the bell is hung, so no change is missed, and again after each ring; no clock tick
-        wakes the task to look. A wait that ends — true, too late, cancelled or by an error of ``ready`` — leaves no
+        A state that already holds is answered at once, without a scheduler. Otherwise ``ready`` is read again after
+        the bell is hung, so no change is missed, and after each ring; no clock tick wakes the task to look. A wait that ends — true, too late, cancelled or by an error of ``ready`` — leaves no
         bell behind.
         """
+        if ready():
+            return True
         deadline = (yield GetMonotonic()) + seconds
         while True:
             bell: ExternalPromise[bool] = yield CreateExternalPromise()
