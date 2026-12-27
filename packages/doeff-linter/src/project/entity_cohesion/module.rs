@@ -129,10 +129,12 @@ fn counted(groups: Vec<Vec<usize>>, nodes: &[Node], skip: &BTreeSet<usize>) -> V
     out
 }
 
-/// The module graph of `ir`, with what `also` unpacks unpacked too: a definition named as one of those hubs is a hub here, and that hub's `hub_fields` and
-/// `glue_readers` join nothing through it. Both shares are of what the module holds, so a change that only removes definitions makes a hub of a type it did
-/// not touch; the hubs of the version after the change let the version before it be counted the same way. Empty = the module alone.
-pub(super) fn module_graph(ir: &ModuleIr, also: &[BagHub]) -> ModuleGraph {
+/// The module graph of one module read with the hubs `also` of another version of it (empty = the module alone).
+///
+/// A definition named as one of `also` is a hub here too. Its `hub_fields` join nothing, nor do its `glue_readers`. The shares that make a hub are of what the
+/// module holds, so a change that only removes definitions makes a hub of a type it did not touch: given the hubs of the version after the change, the
+/// version before it is counted the same way.
+pub fn module_graph(ir: &ModuleIr, also: &[BagHub]) -> ModuleGraph {
     let written = definitions(ir);
     let definitions = written.iter().filter(|d| d.kind != EntityKind::Value).count();
     let nodes = nodes(written, ir);

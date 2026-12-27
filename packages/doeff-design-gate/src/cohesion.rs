@@ -368,7 +368,7 @@ fn changed_entry(rel: &str, base: BaseState, now: &str, reading: &Reading, repo:
             // What the change removed can make a hub of a type that was there, which shows the islands the base had behind it. A raised count is held
             // against the base counted with the same hubs unpacked, so only islands the change made are new.
             let alone = counted_islands(repo, rel, text, &m.module.islands);
-            let as_after = || counted_islands(repo, rel, text, &entity_cohesion::islands_unpacked_as(ir, &after.module.hubs));
+            let as_after = || counted_islands(repo, rel, text, &entity_cohesion::module_graph(ir, &after.module.hubs).islands);
             findings(m, if counted_now > alone { alone.max(as_after()) } else { alone })
         }
         _ => Vec::new(),
