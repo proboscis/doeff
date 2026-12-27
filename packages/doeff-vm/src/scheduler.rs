@@ -1047,6 +1047,7 @@ impl<'a> StateGuard<'a> {
 }
 
 impl Drop for StateGuard<'_> {
+    /// Notes that no thread owns the lock.
     fn drop(&mut self) {
         self.owner_thread.store(0, Ordering::Release);
     }
@@ -1071,13 +1072,42 @@ impl<'a> Locked<'a> {
     }
 }
 
-/// The time the scheduler does not hold its lock; dropping it takes the lock again.
+/// The scheduler while it does not hold its lock.
 struct Released<'l, 'a, 'py> {
     locked: &'l mut Locked<'a>,
     py: Python<'py>,
 }
 
+impl Released<'_, '_, '_> {
+    /// Block up to `timeout` for one external completion, running the Python
+    /// signal handlers between slices of at most `SIGNAL_CHECK_SLICE`. The
+    /// Python version blocks in `SimpleQueue.get`, which a signal interrupts on
+    /// the main thread: a stop signal's handler (stop_signal_handlers'
+    /// StopBox.receive) runs at once and completes an ExternalPromise into this
+    /// queue. Blocking the whole interval in a Rust wait instead held SIGTERM's
+    /// handler back for up to EXTERNAL_STALL_LOG_INTERVAL_SECONDS (30 s): a
+    /// process waiting on an external completion did not stop on SIGTERM
+    ///. `check_signals` is a no-op off the main
+    /// thread; an error a handler raises propagates.
+    fn pop_external_within(&self, timeout: Duration) -> PyResult<Option<(Settle, u64, Py<PyAny>)>> {
+        let deadline = Instant::now() + timeout;
+        let queue = &self.locked.core.external;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            let slice = (deadline - now).min(SIGNAL_CHECK_SLICE);
+            if let Some(item) = self.py.detach(|| queue.pop_timeout(slice)) {
+                return Ok(Some(item));
+            }
+            self.py.check_signals()?;
+        }
+    }
+}
+
 impl Drop for Released<'_, '_, '_> {
+    /// Takes the scheduler's lock again.
     fn drop(&mut self) {
         self.locked.guard = Some(self.locked.core.guard(self.py));
     }
@@ -2491,32 +2521,10 @@ impl Locked<'_> {
         }
     }
 
-    /// Block up to `timeout` for one external completion, running the Python
-    /// signal handlers between slices of at most `SIGNAL_CHECK_SLICE`. The
-    /// Python version blocks in `SimpleQueue.get`, which a signal interrupts on
-    /// the main thread: a stop signal's handler (stop_signal_handlers'
-    /// StopBox.receive) runs at once and completes an ExternalPromise into this
-    /// queue. Blocking the whole interval in a Rust wait instead held SIGTERM's
-    /// handler back for up to EXTERNAL_STALL_LOG_INTERVAL_SECONDS (30 s): a
-    /// process waiting on an external completion did not stop on SIGTERM
-    ///. `check_signals` is a no-op off the main
-    /// thread; an error a handler raises propagates. The lock is let go of
-    /// for the wait: the thread to complete the promise may need it first.
+    /// One external completion, waited for up to `timeout` without the lock: the
+    /// thread to complete the promise may need it first.
     fn pop_external_within(&mut self, py: Python<'_>, timeout: Duration) -> PyResult<Option<(Settle, u64, Py<PyAny>)>> {
-        let deadline = Instant::now() + timeout;
-        let queue = self.core.external.clone();
-        let _released = self.release(py);
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return Ok(None);
-            }
-            let slice = (deadline - now).min(SIGNAL_CHECK_SLICE);
-            if let Some(item) = py.detach(|| queue.pop_timeout(slice)) {
-                return Ok(Some(item));
-            }
-            py.check_signals()?;
-        }
+        self.release(py).pop_external_within(timeout)
     }
 
     /// Whether blocking `grace` seconds with no external completion is a
