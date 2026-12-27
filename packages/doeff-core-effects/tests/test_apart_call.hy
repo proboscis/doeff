@@ -352,17 +352,10 @@
   (assert (is-not raised None) "the program's exception does not rise from run-apart-scheduled"))
 
 
-(defk waited-for [promise]
-  {:pre [(: promise Promise)] :post [(: % str)]}
-  "To wait for a promise of the run this runs in (its .future is read there - header note of _apart_call.hy)."
-  (<- word str (Wait promise.future))
-  word)
-
-
 (defk handed-over [here]
   {:pre [(: here Promise)] :post [(: % str)]}
   "To wait for a promise of the firing run while another task of the program gets its answer and completes that promise."
-  (<- waiting Task (Spawn (RunOutside (waited-for here))))
+  (<- waiting Task (Spawn (RunOutside (Wait here.future))))
   (<- (Noted "asked while the other waits"))
   (<- (RunOutside (CompletePromise here "handed")))
   (<- word str (Wait waiting))

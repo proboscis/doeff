@@ -1224,12 +1224,10 @@ class _ExternalCompletionQueue(Protocol):
 class ExternalPromise(Generic[_T]):
     """Write-side handle for an external promise.
 
-    ``complete``/``fail`` are the ONLY thread-safe operations — they may be
-    called from foreign threads (the primary pattern) or from in-run tasks
-    (a non-daemon in-run completer stays runnable below the external-wait
-    shield, #505). Minting ``.future`` and registering ``on_cancel`` must
-    happen on the scheduler thread: handle registration (#502) and the
-    promise state are scheduler-thread-confined.
+    Every operation may be called from foreign threads (the primary pattern)
+    or from in-run tasks (a non-daemon in-run completer stays runnable below
+    the external-wait shield, #505): ``complete``, ``fail``, ``on_cancel`` and
+    reading ``.future``.
 
     ``complete``/``fail`` may be called from a signal receiver that interrupts the scheduler's thread
     (the external-completion queue on the Python implementation is ``queue.SimpleQueue``, whose put is reentrant).
@@ -1264,8 +1262,8 @@ class ExternalPromise(Generic[_T]):
         effect.
 
         Registering on an already-cancelled promise runs ``callback``
-        immediately; on a completed/failed promise it is a no-op. Must be
-        called on the scheduler thread (like minting ``.future``).
+        immediately, on the registering thread; on a completed/failed promise
+        it is a no-op.
         """
         if not callable(callback):
             raise TypeError(
@@ -1790,6 +1788,10 @@ def _scheduled_python(body_program: "Program[_T, Any]") -> "Program[_T, Any]":  
     # sys._is_gil_enabled exists from Python 3.13. Before that the GIL is always enabled.
     if _trace_sink is not None:
         _trace("start", run_id, gil=sys._is_gil_enabled() if sys.version_info >= (3, 13) else True)
+    # Held by what another thread may reach through an ExternalPromise or a Promise
+    # (register_handle, bind_cancel_callback) and by the cancellation that takes the
+    # callbacks. Reentrant: a finalizer run inside it may register one too.
+    foreign_lock = threading.RLock()
     handle_refs = {}     # waitable_key → [weakref.ref(Task/Promise/Future/…)]
     handle_prune_at = {}  # waitable_key → refs length that triggers a dead-ref prune
     # Never-retrieved task exceptions of rows the #502 sweep deleted
@@ -1808,15 +1810,15 @@ def _scheduled_python(body_program: "Program[_T, Any]") -> "Program[_T, Any]":  
         Dead refs are pruned amortized at registration time (doubling
         threshold), so a long-lived PENDING promise whose owner repeatedly
         mints `.future` handles does not grow its list until terminality.
-        Registration is scheduler-thread-confined — only ``complete``/
-        ``fail`` are thread-safe on ExternalPromise — so the in-place prune
-        cannot race a foreign-thread append.
+        Any thread may register: without the lock the prune would lose a ref
+        appended meanwhile, and the sweep would take the entry of a live handle.
         """
-        refs = handle_refs.setdefault(key, [])
-        if len(refs) >= handle_prune_at.get(key, HANDLE_REFS_PRUNE_MIN):
-            refs[:] = [ref for ref in refs if ref() is not None]
-            handle_prune_at[key] = max(HANDLE_REFS_PRUNE_MIN, 2 * len(refs))
-        refs.append(weakref.ref(handle))
+        with foreign_lock:
+            refs = handle_refs.setdefault(key, [])
+            if len(refs) >= handle_prune_at.get(key, HANDLE_REFS_PRUNE_MIN):
+                refs[:] = [ref for ref in refs if ref() is not None]
+                handle_prune_at[key] = max(HANDLE_REFS_PRUNE_MIN, 2 * len(refs))
+            refs.append(weakref.ref(handle))
         return handle
 
     def sweep_terminal_unobserved_entries():
@@ -2368,13 +2370,14 @@ def _scheduled_python(body_program: "Program[_T, Any]") -> "Program[_T, Any]":  
             wake_context[0] = ("internal", None)
 
     def bind_cancel_callback(pid: int, callback: Callable[[], object]) -> None:
-        """Backs ExternalPromise.on_cancel (scheduler thread only)."""
-        promise = promises[pid]
-        status = promise["status"]
+        """Backs ExternalPromise.on_cancel."""
+        with foreign_lock:
+            promise = promises[pid]
+            status = promise["status"]
+            if status == "pending":
+                promise.setdefault("cancel_callbacks", []).append(callback)
         if status == "cancelled":
             callback()
-        elif status == "pending":
-            promise.setdefault("cancel_callbacks", []).append(callback)
 
     def park_waiter(key: tuple[str, int], entry: tuple[object, ...]) -> None:
         """Register ``entry`` (owned by ``entry[1]``) under ``key``: the one way into ``waiters``, so its reverse index
@@ -2489,9 +2492,11 @@ def _scheduled_python(body_program: "Program[_T, Any]") -> "Program[_T, Any]":  
             if any(not is_owner_cancelled(entry[1]) for entry in entries):
                 continue
             unpark_key(key)
-            promise["status"] = "cancelled"
-            promise["result"] = TaskCancelledError()
-            for callback in promise.pop("cancel_callbacks"):
+            with foreign_lock:
+                promise["status"] = "cancelled"
+                promise["result"] = TaskCancelledError()
+                callbacks = promise.pop("cancel_callbacks")
+            for callback in callbacks:
                 try:
                     callback()
                 except Exception as error:  # collected, re-raised by Cancel

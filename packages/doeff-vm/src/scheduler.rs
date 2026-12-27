@@ -52,6 +52,7 @@ use pyo3::exceptions::{
     PySystemExit, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
+use pyo3::sync::MutexExt;
 use pyo3::types::{PyDict, PyList, PyTuple, PyType, PyWeakrefReference};
 
 use doeff_vm_core::continuation::BoundaryKind;
@@ -1029,7 +1030,24 @@ enum Outcome {
 
 struct Locked<'a> {
     core: &'a Arc<Core>,
-    guard: MutexGuard<'a, State>,
+    /// None only while `without_lock` runs.
+    guard: Option<MutexGuard<'a, State>>,
+}
+
+const GUARD_HELD: &str = "the scheduler state is read only while its lock is held";
+
+impl Locked<'_> {
+    /// The answer of `wait`, run with the scheduler's lock let go of and taken
+    /// again after it, as a condition variable does: another thread may read
+    /// `promise.future` or register `on_cancel` meanwhile. What the caller read
+    /// from the state before the wait may be out of date after it.
+    fn without_lock<T>(&mut self, py: Python<'_>, wait: impl FnOnce() -> T) -> T {
+        self.core.owner_thread.store(0, Ordering::Release);
+        drop(self.guard.take());
+        let answer = wait();
+        self.guard = Some(self.core.guard(py));
+        answer
+    }
 }
 
 /// What the scheduler let go of while it held its lock (`take_graveyard`),
@@ -1077,7 +1095,18 @@ impl Drop for Locked<'_> {
 }
 
 impl Core {
-    fn lock<'a>(self: &'a Arc<Self>) -> PyResult<Locked<'a>> {
+    /// The guard of the state, with this thread noted as its owner. The thread
+    /// lets go of the GIL while it waits: the owner may need it to go on.
+    fn guard<'a>(&'a self, py: Python<'_>) -> MutexGuard<'a, State> {
+        let guard = self
+            .state
+            .lock_py_attached(py)
+            .expect("scheduler state lock poisoned");
+        self.owner_thread.store(thread_token(), Ordering::Release);
+        guard
+    }
+
+    fn lock<'a>(self: &'a Arc<Self>, py: Python<'_>) -> PyResult<Locked<'a>> {
         let me = thread_token();
         if self.owner_thread.load(Ordering::Acquire) == me {
             return Err(PyRuntimeError::new_err(
@@ -1085,9 +1114,10 @@ impl Core {
                  touched scheduler state while the scheduler was running)",
             ));
         }
-        let guard = self.state.lock().expect("scheduler state lock poisoned");
-        self.owner_thread.store(me, Ordering::Release);
-        Ok(Locked { core: self, guard })
+        Ok(Locked {
+            core: self,
+            guard: Some(self.guard(py)),
+        })
     }
 
     fn kind_of(&self, effect: &PyShared) -> Option<Kind> {
@@ -1193,7 +1223,7 @@ impl Core {
             ));
         };
         Python::attach(|py| {
-            let mut locked = match self.lock() {
+            let mut locked = match self.lock(py) {
                 Ok(locked) => locked,
                 Err(err) => {
                     return Ok(DoCtrl::ResumeThrow {
@@ -1216,7 +1246,7 @@ impl Core {
                     drop(locked);
                     drop(graveyard);
                     let resumed = Ok(finish_cancel(py, &self.spec, k, callbacks));
-                    return self.deliver_trace_interrupt(resumed, interrupt);
+                    return self.deliver_trace_interrupt(py, resumed, interrupt);
                 }
                 Ok(Outcome::RecancelCallbacks {
                     k,
@@ -1230,7 +1260,7 @@ impl Core {
                     drop(locked);
                     drop(graveyard);
                     let thrown = Ok(finish_recancel(py, &self.spec, k, callbacks, tid, error));
-                    return self.deliver_trace_interrupt(thrown, interrupt);
+                    return self.deliver_trace_interrupt(py, thrown, interrupt);
                 }
                 Err(err) => {
                     let exception = exception_value(py, err);
@@ -1244,7 +1274,7 @@ impl Core {
             let graveyard = locked.take_graveyard();
             drop(locked);
             drop(graveyard);
-            self.deliver_trace_interrupt(result, interrupt)
+            self.deliver_trace_interrupt(py, result, interrupt)
         })
     }
 
@@ -1254,6 +1284,7 @@ impl Core {
     /// it for the next one.
     fn deliver_trace_interrupt(
         self: &Arc<Self>,
+        py: Python<'_>,
         result: Result<DoCtrl, VMError>,
         interrupt: Option<Py<PyAny>>,
     ) -> Result<DoCtrl, VMError> {
@@ -1266,7 +1297,7 @@ impl Core {
                 exception: Value::Opaque(PyShared::new(interrupt)),
             });
         }
-        if let Ok(mut locked) = self.lock() {
+        if let Ok(mut locked) = self.lock(py) {
             locked.trace_interrupt.get_or_insert(interrupt);
         }
         result
@@ -1284,7 +1315,7 @@ impl Core {
         Python::attach(|py| {
             // Held by this thread: the scheduler is inside its own dispatch, which
             // performs no effect through its prompt — there is no step to end.
-            let Ok(mut locked) = self.lock() else {
+            let Ok(mut locked) = self.lock(py) else {
                 return;
             };
             locked.trace_task_leave(py, tid, effect.bind(py));
@@ -1395,13 +1426,13 @@ fn key_error(message: impl Into<String>) -> PyErr {
 impl std::ops::Deref for Locked<'_> {
     type Target = State;
     fn deref(&self) -> &State {
-        &self.guard
+        self.guard.as_ref().expect(GUARD_HELD)
     }
 }
 
 impl std::ops::DerefMut for Locked<'_> {
     fn deref_mut(&mut self) -> &mut State {
-        &mut self.guard
+        self.guard.as_mut().expect(GUARD_HELD)
     }
 }
 
@@ -2443,21 +2474,22 @@ impl Locked<'_> {
     /// handler back for up to EXTERNAL_STALL_LOG_INTERVAL_SECONDS (30 s): a
     /// process waiting on an external completion did not stop on SIGTERM
     ///. `check_signals` is a no-op off the main
-    /// thread; an error a handler raises propagates.
+    /// thread; an error a handler raises propagates. The lock is let go of
+    /// for the wait: the thread to complete the promise may need it first.
     fn pop_external_within(&mut self, py: Python<'_>, timeout: Duration) -> PyResult<Option<(Settle, u64, Py<PyAny>)>> {
         let deadline = Instant::now() + timeout;
-        loop {
+        let queue = self.core.external.clone();
+        self.without_lock(py, || loop {
             let now = Instant::now();
             if now >= deadline {
                 return Ok(None);
             }
             let slice = (deadline - now).min(SIGNAL_CHECK_SLICE);
-            let queue = self.core.external.clone();
-            if let Some(item) = py.detach(move || queue.pop_timeout(slice)) {
+            if let Some(item) = py.detach(|| queue.pop_timeout(slice)) {
                 return Ok(Some(item));
             }
             py.check_signals()?;
-        }
+        })
     }
 
     /// Whether blocking `grace` seconds with no external completion is a
@@ -2756,7 +2788,7 @@ impl Locked<'_> {
     /// Live semaphore waiters (pruning cancelled ones): sid → waiting task ids.
     /// Reads the task of each semaphore waiter, not every task row.
     fn live_semaphore_waiters(&mut self) -> BTreeMap<u64, Vec<Tid>> {
-        let state: &mut State = &mut self.guard;
+        let state: &mut State = self.guard.as_mut().expect(GUARD_HELD);
         let tasks = &state.tasks;
         let cancelled = |tid: Tid| tasks.get(&tid).is_some_and(|t| t.status == Status::Cancelled);
         let mut blocked = BTreeMap::new();
@@ -4115,7 +4147,7 @@ impl TaskWrapStream {
         if error.is_instance_of::<PyKeyboardInterrupt>() || error.is_instance_of::<PySystemExit>() {
             // #507: record the failure and wake the waiters directly, then
             // re-raise so the interrupt still unwinds out of the whole run.
-            if let Ok(mut locked) = self.core.lock() {
+            if let Ok(mut locked) = self.core.lock(py) {
                 let tid = self.tid;
                 let terminal = locked
                     .tasks
@@ -4445,8 +4477,8 @@ impl PySchedulerCore {
 
     /// `(abandoned ready entries, parked non-daemon waiters)` for the root
     /// close-out warning (#501).
-    fn close_out_report(&self) -> PyResult<(Vec<String>, Vec<String>)> {
-        let locked = self.core.lock()?;
+    fn close_out_report(&self, py: Python<'_>) -> PyResult<(Vec<String>, Vec<String>)> {
+        let locked = self.core.lock(py)?;
         Ok((
             locked.abandoned_ready_summary(),
             locked.live_parked_waiter_summary(false),
@@ -4459,8 +4491,8 @@ impl PySchedulerCore {
     /// Cancel, and those already cancelling are only waited for (Cancel is not
     /// delivered twice). Ascending task ids, the order the Python scheduler
     /// walks its task table in.
-    fn close_out_live_tasks(&self) -> PyResult<(Vec<Tid>, Vec<Tid>)> {
-        let locked = self.core.lock()?;
+    fn close_out_live_tasks(&self, py: Python<'_>) -> PyResult<(Vec<Tid>, Vec<Tid>)> {
+        let locked = self.core.lock(py)?;
         let mut live: Vec<(Tid, Status)> = locked
             .tasks
             .iter()
@@ -4491,9 +4523,9 @@ impl PySchedulerCore {
     /// The state is dropped after the lock is released: dropping a
     /// continuation can finalize suspended generators (their `finally`
     /// blocks), which may touch the scheduler.
-    fn end_run(&self) -> PyResult<()> {
+    fn end_run(&self, py: Python<'_>) -> PyResult<()> {
         let left = {
-            let mut locked = self.core.lock()?;
+            let mut locked = self.core.lock(py)?;
             std::mem::replace(&mut *locked, State::new())
         };
         drop(left);
@@ -4503,8 +4535,8 @@ impl PySchedulerCore {
     /// `(named, total)` of the task exceptions nothing retrieved, for the
     /// run-end warning: the swept tasks' exceptions,
     /// then the entries still holding one, in task order.
-    fn unretrieved_exceptions(&self) -> PyResult<(Vec<String>, usize)> {
-        let locked = self.core.lock()?;
+    fn unretrieved_exceptions(&self, py: Python<'_>) -> PyResult<(Vec<String>, usize)> {
+        let locked = self.core.lock(py)?;
         let mut remaining: Vec<(Tid, &String)> = locked
             .tasks
             .iter()
@@ -4548,7 +4580,7 @@ impl HandleRegistrar {
             return Ok(handle.unbind());
         };
         let key = parse_wkey(key)?;
-        let mut locked = core.lock()?;
+        let mut locked = core.lock(py)?;
         locked.register_handle(py, key, &handle)?;
         let graveyard = locked.take_graveyard();
         drop(locked);
@@ -4570,7 +4602,7 @@ impl CancelBinder {
             return Err(PyRuntimeError::new_err("the scheduler run has ended"));
         };
         let run_now = {
-            let mut locked = core.lock()?;
+            let mut locked = core.lock(py)?;
             let promise = locked
                 .promises
                 .get_mut(&pid)

@@ -324,6 +324,10 @@
 
 ### Fixed
 
+- **doeff-core-effects, doeff-vm:** `promise.future` read, or `ExternalPromise.on_cancel` called, on another thread no
+  longer stops the run for good. The scheduler kept its lock while it waited for an external completion; when the
+  thread it waited for did either, each waited for the other (`run_apart` around `await_handler` stopped at the first
+  `Await`). The scheduler now lets go of the lock for the wait, and both may be called on any thread.
 - **doeff-core-effects, doeff-vm:** a promise that nobody completes, waits for or holds any more is deleted while the
   run goes on. Its row, its wake and the weakrefs of its handles stayed until the run ended, so a host that ran
   conversations for 17 hours held 8 million of them. Its `on_cancel` callbacks are dropped uncalled.

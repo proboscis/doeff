@@ -40,9 +40,7 @@
 ;;;         answer holds up only the task that asked.
 ;;;       - RunOutside(program) runs a program at the firing site on purpose, past the program's own handlers. It is how the program waits for a Task, Future or Promise of the firing run
 ;;;         and completes one: handles belong to the scheduler that made them and mean nothing (or another task) to the other one.
-;;;         Read promise.future inside the carried program - (defk waited [promise] (<- answer (Wait promise.future)) answer) and (RunOutside (waited promise)) - and not while building the effect:
-;;;         reading it registers the handle with the firing run's scheduler, which keeps its state locked while it waits for the other threads, so (RunOutside (Wait promise.future)) can
-;;;         stop both threads for good (scheduler-thread confinement, ExternalPromise). A Task or a Future the firing run made already may be named directly.
+;;;         A promise is waited for with (RunOutside (Wait promise.future)): .future may be read on either thread.
 ;;;       - An effect that crosses must not carry a program or a handle that belongs to the other thread's scheduler: the firing run would run or wait for it there.
 ;;;       - Cancelling the firing task cancels the root task of the program's scheduler. The lane keeps answering until the program has unwound, so effects in its finally blocks work,
 ;;;         and the firing task ends after that. Cancelling a task of the program cancels the task that answers it, and waits for that one to unwind; an answer that was made before the
@@ -243,7 +241,7 @@
 
 (defclass [(dataclass :frozen True)] RunOutside [EffectBase]
   "Run program at the site where run-apart-scheduled was applied, past the handlers inside it (header note). Answer = the program's answer; its exception is raised.
-   A promise of the firing run is waited for with a program that reads its .future there, never with (Wait promise.future) built here (header note: it can stop both threads)."
+   A promise of the firing run is waited for with (RunOutside (Wait promise.future))."
   (#^ (| Program EffectBase) program))
 
 ;; The handler that answers RunOutside (run-apart-scheduled) runs program outside itself: a closure check counts what it carries
