@@ -162,9 +162,9 @@ def test_cancel_right_after_parking_still_reaches_coroutine() -> None:
 
 def test_cancel_before_bridge_starts_closes_awaited_coroutine() -> None:
     """(a'') Cancel may land while the bridge loop has not yet run the bridge task's
-    first step (the loop is busy). From Python 3.12 on, run_coroutine_threadsafe
-    cancels such a task before that step, so the awaited coroutine is never
-    started; it is closed on the loop instead of being left for the garbage
+    first step (the loop is busy). The awaited coroutine is then never started,
+    whichever of the step and the cancel asyncio runs first (it changed with
+    Python 3.13); it is closed on the loop instead of being left for the garbage
     collector, which used to report it as ``coroutine ... was never awaited``
     (and, when collected inside namedtuple's ``__new__``, as ``KeyError: '__import__'``)."""
     from doeff_core_effects._handlers import _get_await_bridge_loop

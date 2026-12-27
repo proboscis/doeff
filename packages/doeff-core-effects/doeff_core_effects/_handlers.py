@@ -545,29 +545,30 @@ def _observe_await_bridge_future(future):
 def _cancel_await_bridge(future, loop, awaited):
     """ExternalPromise.on_cancel callback of one Await: cancel its bridge on the loop.
 
-    From Python 3.12 on, run_coroutine_threadsafe cancels a bridge task that has
-    not taken its first step before that step, so the bridge coroutine never
-    starts and never awaits ``awaited``. Left alone, such an ``awaited`` reached
-    the garbage collector unstarted and was reported as ``coroutine ... was never
-    awaited`` — or, when collected inside a namedtuple's ``__new__`` (a frame
-    with empty builtins), as ``KeyError: '__import__'`` from the warning's own
-    import. The cancel runs on the loop thread, the only thread that starts
-    ``awaited``, and closes ``awaited`` after the bridge task's pending first
-    step (a coroutine still unstarted then will never be started).
+    A bridge task that has not taken its first step never starts ``awaited``.
+    Left alone, such an ``awaited`` reached the garbage collector unstarted and
+    was reported as ``coroutine ... was never awaited`` — or, when collected
+    inside a namedtuple's ``__new__`` (a frame with empty builtins), as
+    ``KeyError: '__import__'`` from the warning's own import. The cancel runs on
+    the loop thread, the only thread that starts ``awaited``, and closes it there.
     """
     try:
-        loop.call_soon_threadsafe(_cancel_await_bridge_on_loop, future, loop, awaited)
+        loop.call_soon_threadsafe(_cancel_await_bridge_on_loop, future, awaited)
     except RuntimeError:
         # The bridge loop is closed (atexit): nothing runs there any more.
         future.cancel()
 
 
-def _cancel_await_bridge_on_loop(future, loop, awaited):
-    """Loop-thread half of _cancel_await_bridge: cancel the bridge, then close an unstarted ``awaited``."""
+def _cancel_await_bridge_on_loop(future, awaited):
+    """Loop-thread half of _cancel_await_bridge: cancel the bridge and close an unstarted ``awaited``.
+
+    asyncio lets the bridge task take its first step before the cancel up to
+    Python 3.12, and cancels it first from 3.13 on. Closed here, ``awaited`` runs
+    on neither: that step finds it closed, and the promise it then fails is
+    already cancelled.
+    """
     future.cancel()
-    # Queued behind the bridge task's first step, which run_coroutine_threadsafe
-    # queued before this callback.
-    loop.call_soon(_close_unstarted_coroutine, awaited)
+    _close_unstarted_coroutine(awaited)
 
 
 def _close_unstarted_coroutine(awaited):
