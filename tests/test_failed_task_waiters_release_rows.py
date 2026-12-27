@@ -17,7 +17,6 @@ Every test runs under both scheduler implementations.
 from __future__ import annotations
 
 import gc
-import sys
 import traceback
 from collections import Counter
 
@@ -37,12 +36,7 @@ from doeff_core_effects import _scheduler as scheduler_module
 from doeff import Try, do, with_handlers
 from doeff import run as doeff_run
 
-pytestmark = [
-    pytest.mark.usefixtures("scheduler_index_self_check"),
-    # Before 3.13 frame.clear() closes a suspended generator instead of refusing,
-    # so the sweep cannot tell a finished waiter frame and leaves them all.
-    pytest.mark.skipif(sys.version_info < (3, 13), reason="needs frame.clear() to refuse suspended frames"),
-]
+pytestmark = pytest.mark.usefixtures("scheduler_index_self_check")
 
 FEW = 20
 MANY = 400
