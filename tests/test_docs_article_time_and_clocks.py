@@ -47,6 +47,11 @@ TRADING_FILES = ("trading.py", "pytest.ini")
 LEFT_OUT = {"3"}
 # Per-child time limit, before scaling for load (seconds). trading.py takes about 2 seconds (mostly doeff's import).
 CHILD_DEADLINE_SECONDS = 50
+# Every warning of the example is an error but one. The tour also runs on the published doeff
+# (tools/verify_core_install.py), where await_handler is still a factory, so it writes `await_handler()`: the call that
+# this repository answers for one release with this DeprecationWarning (ADR-DOE-API-002, rule R3). Once a release has
+# await_handler as a value, the tour writes the value and this filter goes.
+WARNINGS = ("-W", "error", "-W", "ignore:await_handler() is deprecated:DeprecationWarning")
 
 _FENCE = re.compile(r"^~~~(?P<language>\w*)\n(?P<body>.*?)^~~~$", re.MULTILINE | re.DOTALL)
 _HEADER = re.compile(r"# (?P<name>\w+\.py)(?P<excerpt> \(excerpt\))?")
@@ -190,7 +195,7 @@ def test_unnamed_python_fences_are_lines_the_example_runs() -> None:
 
 
 def test_text_fences_are_what_the_example_prints(deadline_scale_factor: float) -> None:
-    done = _child([_python(), "-W", "error", "trading.py"], TOUR, deadline_scale_factor)
+    done = _child([_python(), *WARNINGS, "trading.py"], TOUR, deadline_scale_factor)
     assert (done.returncode, done.stderr) == (0, ""), done.stderr[-3000:]
     segments = _segments(done.stdout.rstrip("\n"))
     texts = [(line, body) for language, body, line in _fences() if language == "text"]
