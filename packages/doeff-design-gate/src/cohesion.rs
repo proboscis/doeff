@@ -3,7 +3,8 @@
 //! - `cohesion --files <path>…` measures files of the work tree (relative to `--repo`, default the current dir): `{"modules": [<ModuleCohesion>…]}`;
 //! - `cohesion --base <commit> [--index | --head <commit>] --paths <path>…` measures each changed .py/.hy/.rs path at the base and after the change, and names
 //!   the entities the change touched (new, or their text differs) and the findings on them the base did not have (a k of `split-function`,
-//!   `split-type` or `module-islands` counts only when it rose above the base's or the base had none: a kept or lowered k is not new);
+//!   `split-type` or `module-islands` counts only when it rose above the base's or the base had none: a kept or lowered k is not new — the islands of the base
+//!   are counted with the hubs of the module after the change unpacked too, so islands a removed definition only uncovered are not new);
 //! - `--include-meso` (before `--paths`) adds the meso findings of the crates the changed .rs paths are in to the same `new_findings` (`meso`): without it the
 //!   JSON and the `kind` words are what they were, so a reader that refuses unknown words is not broken by the flag existing;
 //! - with `--head`, a path the base does not have that is a file moved inside its dir (`moves` — the same blob, the old file gone, the same standing in the
@@ -332,10 +333,10 @@ fn linked_entry(rel: &str, link: LinkKind) -> ChangedEntry {
     }
 }
 
-/// The number of islands of the module `rel` with the text `text`, measured as `m`, that a `module-islands` finding counts (the forwards abroad are left out; a text
-/// that does not parse has none).
-fn counted_islands(repo: &RepoModules, rel: &str, text: &str, m: &ModuleCohesion) -> usize {
-    repo.counted_islands(&entity_cohesion::forwards(rel, text).unwrap_or_default(), &m.module.islands)
+/// The number of the islands `islands` of the module `rel` with the text `text` that a `module-islands` finding counts (the forwards abroad are left out; a
+/// text that does not parse has none).
+fn counted_islands(repo: &RepoModules, rel: &str, text: &str, islands: &[Vec<String>]) -> usize {
+    repo.counted_islands(&entity_cohesion::forwards(rel, text).unwrap_or_default(), islands)
 }
 
 /// The entry of the changed path `rel` from what it is at the base and its text `now` after the change.
@@ -361,9 +362,15 @@ fn changed_entry(rel: &str, base: BaseState, now: &str, reading: &Reading, repo:
     if was != Some(now) {
         touched.insert(format!("module:{}", rel));
     }
-    let counted_now = counted_islands(repo, rel, now, &after);
-    let old = match (was, &before_measures) {
-        (Some(text), Some(m)) => findings(m, counted_islands(repo, rel, text, m)),
+    let counted_now = counted_islands(repo, rel, now, &after.module.islands);
+    let old = match (was, &before, &before_measures) {
+        (Some(text), Some(ir), Some(m)) => {
+            // What the change removed can make a hub of a type that was there, which shows the islands the base had behind it. A raised count is held
+            // against the base counted with the same hubs unpacked, so only islands the change made are new.
+            let alone = counted_islands(repo, rel, text, &m.module.islands);
+            let as_after = || counted_islands(repo, rel, text, &entity_cohesion::islands_unpacked_as(ir, &after.module.hubs));
+            findings(m, if counted_now > alone { alone.max(as_after()) } else { alone })
+        }
         _ => Vec::new(),
     };
     // What the base defined, for the operations and the moved components: a moved file's base is its own body (the same blob), no base defines nothing.

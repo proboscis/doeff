@@ -129,7 +129,10 @@ fn counted(groups: Vec<Vec<usize>>, nodes: &[Node], skip: &BTreeSet<usize>) -> V
     out
 }
 
-pub(super) fn module_graph(ir: &ModuleIr) -> ModuleGraph {
+/// The module graph of `ir`, with what `also` unpacks unpacked too: a definition named as one of those hubs is a hub here, and that hub's `hub_fields` and
+/// `glue_readers` join nothing through it. Both shares are of what the module holds, so a change that only removes definitions makes a hub of a type it did
+/// not touch; the hubs of the version after the change let the version before it be counted the same way. Empty = the module alone.
+pub(super) fn module_graph(ir: &ModuleIr, also: &[BagHub]) -> ModuleGraph {
     let written = definitions(ir);
     let definitions = written.iter().filter(|d| d.kind != EntityKind::Value).count();
     let nodes = nodes(written, ir);
@@ -148,8 +151,9 @@ pub(super) fn module_graph(ir: &ModuleIr) -> ModuleGraph {
     let none = BTreeSet::new();
     let k_mod = counted(plain.groups(), &nodes, &none).len();
     let floor = HUB_MIN_DEGREE.max((HUB_SHARE * nodes.len().saturating_sub(1) as f64).ceil() as usize);
+    let is_hub = |i: usize| adjacent[i].len() >= floor || also.iter().any(|h| h.name == nodes[i].name);
     let hub_set: BTreeSet<usize> =
-        (0..nodes.len()).filter(|&i| matches!(nodes[i].kind, EntityKind::Type | EntityKind::Value) && adjacent[i].len() >= floor).collect();
+        (0..nodes.len()).filter(|&i| matches!(nodes[i].kind, EntityKind::Type | EntityKind::Value) && is_hub(i)).collect();
     let fields_of = |name: &str| -> Vec<String> {
         ir.types.iter().find(|t| t.name == name).map(|t| t.fields.iter().map(|f| f.replace('-', "_")).collect()).unwrap_or_default()
     };
@@ -160,15 +164,17 @@ pub(super) fn module_graph(ir: &ModuleIr) -> ModuleGraph {
     let mut hubs = Vec::new();
     for &hub in &hub_set {
         let fields = fields_of(&nodes[hub].name);
+        let given = also.iter().find(|h| h.name == nodes[hub].name);
         let readers: Vec<usize> = adjacent[hub].iter().copied().filter(|r| !hub_set.contains(r)).collect();
         let touched = |r: usize| fields.iter().filter(|f| nodes[r].members.contains(*f)).count();
-        let glue: BTreeSet<usize> = readers.iter().copied().filter(|&r| fields.len() >= 3 && touched(r) * 2 >= fields.len()).collect();
+        let glued = |r: usize| (fields.len() >= 3 && touched(r) * 2 >= fields.len()) || given.is_some_and(|h| h.glue_readers.contains(&nodes[r].name));
+        let glue: BTreeSet<usize> = readers.iter().copied().filter(|&r| glued(r)).collect();
         // The same rule one level down: a field nearly every reader reads joins them only as the hub did.
         let field_floor = HUB_MIN_DEGREE.max((HUB_SHARE * readers.len() as f64).ceil() as usize);
         let mut hub_fields = Vec::new();
         for field in &fields {
             let of_field: Vec<usize> = readers.iter().copied().filter(|r| !glue.contains(r) && nodes[*r].members.contains(field)).collect();
-            if of_field.len() >= field_floor {
+            if of_field.len() >= field_floor || given.is_some_and(|h| h.hub_fields.contains(field)) {
                 hub_fields.push(field.clone());
                 continue;
             }

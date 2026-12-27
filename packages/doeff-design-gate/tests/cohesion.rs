@@ -174,6 +174,24 @@ fn new_kinds(rel: &str, base: Option<&str>, after: &str) -> Vec<String> {
     entry["new_findings"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap().to_string()).collect()
 }
 
+/// A Python module with the type `State` and, for the field `f<i>` of it, `counts[i]` functions that read that field alone.
+fn readers(counts: &[usize]) -> String {
+    let fields: String = (0..counts.len()).map(|i| format!("    f{i}: int\n")).collect();
+    let read = |i: usize, n: usize| format!("\n\ndef read_{i}_{n}(state: State) -> int:\n    \"\"\"Reads one field.\"\"\"\n    return state.f{i}\n");
+    let functions: String = counts.iter().enumerate().flat_map(|(i, &count)| (0..count).map(move |n| read(i, n))).collect();
+    format!("\"\"\"The state and its readers.\"\"\"\n\n\nclass State:\n    \"\"\"The state.\"\"\"\n{fields}{functions}")
+}
+
+/// `count` Python functions that call each other in a row and read nothing else.
+fn chain(count: usize) -> String {
+    (0..count).map(|n| format!("\n\ndef step_{n}() -> int:\n    \"\"\"Takes the next step.\"\"\"\n    return {}\n", if n == 0 { "0".to_string() } else { format!("step_{}()", n - 1) })).collect()
+}
+
+/// `count` Python functions that call each other in a row and take the `State` of `readers` without reading a field of it.
+fn taking_state(count: usize) -> String {
+    chain(count).replace("() -> int:", "(state: State) -> int:").replace("()\n", "(state)\n")
+}
+
 fn fixture(name: &str) -> String {
     std::fs::read_to_string(fixtures().join(name)).unwrap()
 }
@@ -189,6 +207,17 @@ fn a_lowered_or_kept_count_is_not_new_and_a_raised_or_new_one_is() {
     let kept = rules.replace("\"Reads the text of a path.\"", "\"Reads the whole text of a path.\"");
     assert!(!new_kinds("rules.hy", Some(&rules), &kept).contains(&"module-islands".to_string()), "a kept k_mod* is new");
     assert!(new_kinds("rules.hy", None, &rules).contains(&"module-islands".to_string()), "the islands of a new module are not new");
+
+    // A change that only removes definitions raises no count: 39 removed functions leave `State` a hub (7 readers of 8 others, before of 47), and the 7
+    // islands it hid were there. A type that joins nothing, added by the same change, is still one island more.
+    let hidden = readers(&[1, 1, 1, 1, 1, 1, 1]);
+    let (wide, narrow) = (format!("{hidden}{}", chain(40)), format!("{hidden}{}", chain(1)));
+    let islands = |base: &str, after: &str| new_kinds("state.py", Some(base), after).contains(&"module-islands".to_string());
+    assert!(!islands(&wide, &narrow), "the islands behind a type that became a hub are new");
+    assert!(islands(&wide, &format!("{narrow}\n\nclass Alone:\n    \"\"\"A type of its own.\"\"\"\n    x: int\n")), "a type that joins nothing is not new");
+    // The same one level down: `State` is a hub on both sides, and with 21 of its 31 readers gone the 7 readers of `f0` are enough to unpack that field.
+    let (many, few) = (format!("{}{}", readers(&[7, 3, 1, 0, 0, 0]), taking_state(20)), readers(&[7, 3, 0, 0, 0, 0]));
+    assert!(!islands(&many, &few), "the islands behind a field that became a hub field are new");
 
     // k_fn: split.rs's `report` has 2 unrelated outputs; a third (`log`, read from its own `tag`) makes 3, and one alone makes 1.
     let split = fixture("split.rs");

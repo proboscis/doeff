@@ -102,7 +102,7 @@ pub fn measure(ir: &ModuleIr) -> ModuleCohesion {
     let ctx = function::Context::new(ir);
     let functions = function::functions(&ctx);
     let types: Vec<TypeCohesion> = ir.types.iter().map(types::type_cohesion).collect();
-    let module = module::module_graph(ir);
+    let module = module::module_graph(ir, &[]);
     let mut responsibility = vec![responsibility::spec_of(EntityKind::Module, &ir.rel, 1, ir.doc.as_deref())];
     for def in ir.defs.iter().filter(|d| matches!(d.content.kind(), EntityKind::Function | EntityKind::Type)) {
         responsibility.push(responsibility::spec_of(def.content.kind(), &function::qualified(def), def.line, def.doc.as_deref()));
@@ -119,6 +119,11 @@ pub fn measure(ir: &ModuleIr) -> ModuleCohesion {
         vague_specs: problems(SpecProblem::Vague),
     };
     ModuleCohesion { path: ir.rel.clone(), language: ir.language, module, functions, types, responsibility, counts }
+}
+
+/// The islands of one module when the hubs `hubs` of another version of it are unpacked in it too (`module::module_graph`).
+pub fn islands_unpacked_as(ir: &ModuleIr, hubs: &[BagHub]) -> Vec<Vec<String>> {
+    module::module_graph(ir, hubs).islands
 }
 
 /// Reads and measures one source file.
