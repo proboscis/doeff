@@ -149,3 +149,8 @@ def test_a_name_only_python_3_14_forgives_is_found(tmp_path: Path, source: str, 
     (tmp_path / "sample.py").write_text(source, encoding="utf-8")
     (found,) = _names_missing_on_the_oldest_python(tmp_path / "sample.py")
     assert rule in found
+
+
+def test_no_python_version_of_the_ci_fails_behind_a_green_run() -> None:
+    """Free-threaded 3.14 was once a job whose failure left the run green, and nobody saw it fail."""
+    assert "continue-on-error" not in WORKFLOW.read_text(encoding="utf-8")

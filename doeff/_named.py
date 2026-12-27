@@ -135,6 +135,41 @@ def _module_globals(function: FunctionType, module: str) -> dict[str, Any]:
     return found
 
 
+def _made_again(
+    function: Callable[..., object], name: str, qualname: str, doc: object, module: str | None
+) -> FunctionType:
+    """The function made again under the names, with its defaults and closure: what ``named`` and
+    ``wrapped_as`` start from, before either gives it annotations and a ``__dict__``."""
+    if type(function) is not FunctionType:
+        raise TypeError(f"named: a function is made again, got {type(function).__name__}")
+    made = FunctionType(
+        _named_code(function.__code__, name, qualname, doc),
+        function.__globals__ if module is None else _module_globals(function, module),
+        name,
+        function.__defaults__,
+        function.__closure__,
+    )
+    if function.__kwdefaults__:
+        made.__kwdefaults__ = dict(function.__kwdefaults__)
+    return made
+
+
+def _take_assignments(made: FunctionType, *sources: object) -> None:
+    """Give ``made`` each of the other assignments from the first source that has it.
+
+    Each is written once: free-threaded CPython 3.14.11 keeps the ``__annotate__`` a write replaces
+    until about a hundred of them wait, so writing one to replace it leaves functions waiting to be
+    freed for every installer built at run time."""
+    for attr in _OTHER_ASSIGNMENTS:
+        for source in sources:
+            try:
+                value = getattr(source, attr)
+            except AttributeError:
+                continue
+            setattr(made, attr, value)
+            break
+
+
 def named(
     function: _F,
     name: str,
@@ -147,23 +182,8 @@ def named(
     ``doc`` as its documentation when given (its docstring must be ``TEMPLATE_DOC``) and in
     ``module`` when given (a function that reads no global). Defaults, closure, ``__dict__`` and
     annotations are the function's."""
-    if type(function) is not FunctionType:
-        raise TypeError(f"named: a function is made again, got {type(function).__name__}")
-    made = FunctionType(
-        _named_code(function.__code__, name, name if qualname is None else qualname, doc),
-        function.__globals__ if module is None else _module_globals(function, module),
-        name,
-        function.__defaults__,
-        function.__closure__,
-    )
-    if function.__kwdefaults__:
-        made.__kwdefaults__ = dict(function.__kwdefaults__)
-    for attr in _OTHER_ASSIGNMENTS:
-        try:
-            value = getattr(function, attr)
-        except AttributeError:
-            continue
-        setattr(made, attr, value)
+    made = _made_again(function, name, name if qualname is None else qualname, doc, module)
+    _take_assignments(made, function)
     made.__dict__.update(function.__dict__)
     return made  # type: ignore[return-value]  # a FunctionType made from function's own parts
 
@@ -174,19 +194,15 @@ def wrapped_as(wrapper: _F, wrapped: Callable[..., object]) -> _F:
     names, documentation and module of ``wrapped``, with its other assignments, its ``__dict__``
     and ``__wrapped__``."""
     name = getattr(wrapped, "__name__", wrapper.__name__)
-    made = named(
+    made = _made_again(
         wrapper,
         name,
         getattr(wrapped, "__qualname__", name),
-        doc=getattr(wrapped, "__doc__", None),
-        module=getattr(wrapped, "__module__", None) or wrapper.__module__,
+        getattr(wrapped, "__doc__", None),
+        getattr(wrapped, "__module__", None) or wrapper.__module__,
     )
-    for attr in _OTHER_ASSIGNMENTS:
-        try:
-            value = getattr(wrapped, attr)
-        except AttributeError:
-            continue
-        setattr(made, attr, value)
+    _take_assignments(made, wrapped, wrapper)
+    made.__dict__.update(wrapper.__dict__)
     made.__dict__.update(getattr(wrapped, "__dict__", {}))
     made.__wrapped__ = wrapped  # type: ignore[attr-defined]  # as functools.update_wrapper sets it
-    return made
+    return made  # type: ignore[return-value]  # a FunctionType made from wrapper's own parts

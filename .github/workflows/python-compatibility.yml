@@ -8,7 +8,8 @@
 # hand). Instead, a plain venv is created per version and the 5 core packages are installed from the checkout — as for users
 # installing from PyPI, dependencies are resolved from each package's declarations, not from uv.lock.
 # Tests run in a separate pytest session per package (same boundaries as test-packages in the Makefile — test files with the same
-# name do not collide). Free-threaded 3.14t is experimental (failures do not turn the run red). No 3.13t: PyO3 does not support
+# name do not collide). Free-threaded 3.14t counts like every other version: services run on it, and an experimental job hides
+# its failures behind a green run. No 3.13t: PyO3 does not support
 # free-threaded CPython before 3.14, so pydantic-core, which doeff-hy depends on, cannot be built.
 name: Python Compatibility
 
@@ -23,7 +24,6 @@ jobs:
   pytest-matrix:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    continue-on-error: ${{ matrix.experimental }}
     # Make `uv run` calls from test subprocesses (CLI tests and others) run in this venv without syncing — a workspace sync rejects
     # 3.11, and even from 3.12 it rebuilds the whole workspace and the tests time out. Use only the latest patch of each uv-managed
     # Python — with the runner's Python 3.12.3, Hy 1.3.1's runpy patch breaks running Hy scripts (`hy file.hy`, runpy).
@@ -34,11 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-        experimental: [false]
-        include:
-          - python-version: "3.14t"
-            experimental: true
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.14t", "3.15"]
 
     steps:
       # Fetch the full history and all tags (tests read git history and tags — the rollback tag in tests/test_agentd_retirement.py).
@@ -120,21 +116,16 @@ jobs:
   # exactly the 4 core packages (doeff, doeff-vm, doeff-core-effects, frozendict), the README Python examples pass, and uses that need
   # the Hy or HTTP extras name the extra to add (tools/verify_core_install.py). The venv of the job above also has Hy and the test
   # tooling and reads 3 packages as editable, so it would not notice a broken core-only install. Version handling is the same as the
-  # job above (3.14t is experimental; Python is uv-managed).
+  # job above (Python is uv-managed).
   core-only-install:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    continue-on-error: ${{ matrix.experimental }}
     env:
       UV_PYTHON_PREFERENCE: only-managed
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-        experimental: [false]
-        include:
-          - python-version: "3.14t"
-            experimental: true
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.14t", "3.15"]
 
     steps:
       - name: Checkout repository
