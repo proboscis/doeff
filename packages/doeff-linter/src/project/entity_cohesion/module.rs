@@ -4,6 +4,9 @@
 //! A method belongs to its type's node (an `impl` of a type defined elsewhere is a node of its own). A component of values only (constants nobody here reads)
 //! is not counted: like a function that touches no field in LCOM4, it says nothing about how the module's work clusters.
 //!
+//! A type that implements a trait reads it when the module defines both: the trait and its implementations are one subject. A trait of another module or crate
+//! (`Drop`, `Clone`) joins nothing, as types that share only such a trait have nothing to do with each other. An `impl` that holds no item is not seen.
+//!
 //! A type is counted with its parts (`parts` — the types and values that only its field declarations read): they are one node under the type's name, so a
 //! record whose fields are gathered into record types measures as it did before. The parts are named beside the type in its component.
 //!
@@ -18,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use super::graph::UnionFind;
-use super::ir::{Content, Declaration, EntityKind, ModuleIr};
+use super::ir::{Content, Declaration, Def, EntityKind, ModuleIr, TraitOrigin};
 use super::parts::{counted_as, Candidate};
 
 const HUB_MIN_DEGREE: usize = 6;
@@ -71,6 +74,7 @@ struct Node {
 fn definitions(ir: &ModuleIr) -> Vec<Definition> {
     let mut out: Vec<Definition> = Vec::new();
     let mut at: BTreeMap<String, usize> = BTreeMap::new();
+    let defined: BTreeSet<&str> = ir.defs.iter().filter(|def| def.owner.is_none()).map(|def| def.name.as_str()).collect();
     for def in &ir.defs {
         let name = def.owner.clone().unwrap_or_else(|| def.name.clone());
         let kind = if def.owner.is_some() { EntityKind::Type } else { def.content.kind() };
@@ -80,6 +84,7 @@ fn definitions(ir: &ModuleIr) -> Vec<Definition> {
         });
         out[i].names.extend(def.names.iter().cloned());
         out[i].members.extend(def.members.iter().cloned());
+        out[i].names.extend(trait_read(def, &defined).map(str::to_string));
         match (&def.content, &def.owner) {
             (Content::Type(said) | Content::Value(said), None) => {
                 out[i].declaration.names.extend(said.names.iter().cloned());
@@ -90,6 +95,14 @@ fn definitions(ir: &ModuleIr) -> Vec<Definition> {
         }
     }
     out
+}
+
+/// The trait an item of an `impl` makes its type read: the one the `impl` implements, when the trait and the type are both among `defined`, the module's own
+/// definitions.
+fn trait_read<'a>(def: &'a Def, defined: &BTreeSet<&str>) -> Option<&'a str> {
+    let implemented = def.implements.as_ref().filter(|t| t.origin == TraitOrigin::ThisCrate)?;
+    let own = |name: &str| defined.contains(name);
+    (own(&implemented.name) && def.owner.as_deref().is_some_and(own)).then_some(implemented.name.as_str())
 }
 
 /// The nodes of the module graph: the definitions, each part gathered into the type it belongs to. A part reads nothing outside its type, so only its name
