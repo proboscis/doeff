@@ -3,6 +3,7 @@
 from importlib import import_module
 from typing import TYPE_CHECKING
 
+from doeff_time._doorbell import Doorbell as Doorbell
 from doeff_time._effects.time import Delay as Delay
 from doeff_time._effects.time import DelayEffect as DelayEffect
 from doeff_time._effects.time import GetMonotonic as GetMonotonic

@@ -4,6 +4,8 @@
 
 ### Added
 
+- **doeff-time:** `Doorbell`, `threading.Condition` for doeff tasks: whoever changes a state calls `ring()` from any
+  thread, and `doorbell.wait_for(ready, seconds)` answers whether `ready()` became true in time without polling.
 - **doeff-core-effects, doeff-vm:** a limit on how deep programs may nest. `with run_limits():` takes `recursion_depth`
   (default 100,000): a program that keeps calling itself now ends the run with `RecursionDepthExceeded` — the depth,
   the limit and the innermost call in the message — instead of growing until the process is out of memory. Outside

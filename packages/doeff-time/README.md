@@ -24,6 +24,12 @@ installs them with it.
   while no other task of the scheduler runs (wall-clock handlers block the thread; `sim_time_handler`
   moves the virtual clock forward without a task switch, and wake-ups that fell due run late)
 
+## Waiting for a change
+
+- `Doorbell` — `threading.Condition` for doeff tasks. Whoever changes a state calls `ring()` (from any
+  thread); a task waits with `became = yield doorbell.wait_for(ready, seconds)`, which reads `ready()`
+  again after each ring and answers whether it became true in time. Nothing wakes on a clock tick to look.
+
 ## Conversions
 
 - `epoch_ms_of(at: datetime) -> int` — timezone-aware time → epoch milliseconds, floored by integer
