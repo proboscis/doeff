@@ -1078,8 +1078,8 @@ print(json.dumps({str(p): proj.text for p, proj in sorted(closure.projections.it
         assert p2.stdout.readline().strip() == "READY"
         p1.stdin.write("GO\n")
         p2.stdin.write("GO\n")
-        p1.stdin.close()
-        p2.stdin.close()
+        p1.stdin.flush()
+        p2.stdin.flush()
         out1, err1 = p1.communicate(timeout=60)
         out2, err2 = p2.communicate(timeout=60)
     finally:

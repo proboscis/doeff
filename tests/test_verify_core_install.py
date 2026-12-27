@@ -391,7 +391,7 @@ def test_the_article_check_runs_every_script_of_the_article() -> None:
 @pytest.mark.parametrize(
     ("name", "returncode", "stdout", "stderr", "passes"),
     [
-        ("spend.py", 0, "a\n", "", True),
+        ("spend.py", 0, "refused\nover budget\n", "", True),
         ("monitor.py", 0, "-- real: wall clock, async client\n[[9], [15]]\n", "", True),
         (
             "monitor.py",

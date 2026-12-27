@@ -361,9 +361,9 @@ FILE_LOCK_TESTS = Path("packages/doeff-core-effects/tests/test_file_lock.py")
 
 # The example dir of the article "Algebraic effects for Python", and the three run in a core-only venv (trading.py is the example of the third article, "Time").
 TOUR_DIRECTORY = Path("examples/effects_tour")
-# The heading line the script prints, and the last line (monitor.py's production stack = the article's Layer 5 `real`).
+# A line each script prints before the last one, and the last line (monitor.py's production stack = the article's Layer 5 `real`).
 TOUR_SCRIPTS = {
-    "spend.py": None,
+    "spend.py": ("refused", "over budget"),
     "monitor.py": ("-- real: wall clock, async client", "[[9], [15]]"),
     # Example of the third article "Time": the heading of the last three layers (virtual clock, wall clock, async exchange) and the last line (PnL with a fixed seed)
     "trading.py": ("8. live: the same strategy over an async exchange on the wall clock (60 bars)", "  -> pnl 6.96"),
@@ -1354,10 +1354,8 @@ def check_article_examples(installed: Installed, place: Path, timeout: float) ->
     ]
 
 
-def tour_script_failure(
-    name: str, last: tuple[str, str] | None, result: subprocess.CompletedProcess[str]
-) -> str | None:
-    """Sentence saying one article script's outcome did not end with 0 and print the heading and last line in `last` (None when it did).
+def tour_script_failure(name: str, ending: tuple[str, str], result: subprocess.CompletedProcess[str]) -> str | None:
+    """Sentence saying one article script's outcome did not end with 0 and print the line and the last line in `ending` (None when it did).
 
     For stderr, allow only the DeprecationWarning the repo's older version emits for `await_handler()` calls (that line and the source line the warning echoes).
     """
@@ -1369,28 +1367,28 @@ def tour_script_failure(
         problem = f"did not exit with code 0 with nothing on stderr (exit code {result.returncode})"
     elif not printed:
         problem = "printed nothing"
-    elif last is not None and not (last[0] in printed and printed[-1] == last[-1]):
-        problem = f"did not print {list(last)!r} last"
+    elif not (ending[0] in printed and printed[-1] == ending[-1]):
+        problem = f"did not print {list(ending)!r} last"
     else:
         return None
     return f"{name} {problem}\n{result.stdout}{result.stderr}"
 
 
 def check_scripts(
-    installed: Installed, directory: Path, scripts: Mapping[str, tuple[str, str] | None], place: Path, timeout: float
+    installed: Installed, directory: Path, scripts: Mapping[str, tuple[str, str]], place: Path, timeout: float
 ) -> list[str]:
-    """Run an article's scripts from a copy of its example dir (place / the dir's name) and return sentences naming what failed (empty when it passes)."""
+    """Sentences naming the scripts of an article that failed when run in a copy of its example dir under `place` (empty when all pass)."""
     copied = place / directory.name
     shutil.copytree(REPO / directory, copied, ignore=shutil.ignore_patterns("__pycache__"))
     print(f"  article examples ({directory} - what the article says runs with pip install doeff)", flush=True)
     failures: list[str] = []
-    for name, last in scripts.items():
+    for name, ending in scripts.items():
         failure = _article_run_failure(
             installed,
             copied,
             [name],
             verify_release_install.example_environment(place),
-            functools.partial(tour_script_failure, name, last),
+            functools.partial(tour_script_failure, name, ending),
             timeout,
         )
         print_result(f"{name} passes and prints through the article's last part", failure)
