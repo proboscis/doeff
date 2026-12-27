@@ -65,8 +65,8 @@ def _set_run_limits(
     ...
 
 def gc_type_counts() -> dict[type, int]:
-    """Count the objects the cycle collector tracks, by type (the population of gc.get_objects()), without listing them and without
-    holding a reference to any of them past the walk - CPython 3.12+ (NotImplementedError on 3.11). See gc_type_counts in src/gc.rs."""
+    """Count the objects the cycle collector tracks, by type, without listing them (as gc.get_objects() does) and without
+    holding a reference to any of them past the walk. Objects frozen by gc.freeze() are counted or not, as the interpreter's own walk does - CPython 3.12+ (NotImplementedError on 3.11). See gc_type_counts in src/gc.rs."""
     ...
 
 class StateHandler:

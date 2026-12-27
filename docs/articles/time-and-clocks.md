@@ -395,7 +395,7 @@ def wall_clock(effect: Delay | GetTime, k):  # waits on asyncio, the time is the
 
 ~~~python
 started = time.monotonic()
-pnl, _ = run(scheduled(await_handler(wall_clock(quiet(timed_backtest(BARS[:60], 0.01))))))
+pnl, _ = run(scheduled(await_handler()(wall_clock(quiet(timed_backtest(BARS[:60], 0.01))))))
 print(f"  -> pnl {pnl} after at least 0.6 s: {time.monotonic() - started >= 0.6}")
 same, _ = run(scheduled(virtual_clock(OPEN)(quiet(timed_backtest(BARS[:60], 0.01)))))
 print(f"  -> the virtual clock gives pnl {same}, the same: {pnl == same}")
@@ -448,7 +448,7 @@ def live(exchange: FakeExchange):  # Tick and Order over the async client, on th
 ~~~
 
 ~~~python
-print("  -> pnl", run(scheduled(await_handler(printed(live(FakeExchange(BARS[:60]))(sma_cross(5, 20)))))))
+print("  -> pnl", run(scheduled(await_handler()(printed(live(FakeExchange(BARS[:60]))(sma_cross(5, 20)))))))
 ~~~
 
 ~~~text
@@ -521,7 +521,7 @@ def test_the_first_trade_happens_at_the_minute_of_its_bar():
 
 def test_the_wall_clock_gives_what_the_virtual_clock_gives():
     bars = BARS[:60]
-    on_the_wall, _ = run(scheduled(await_handler(wall_clock(quiet(timed_backtest(bars, 0.001))))))
+    on_the_wall, _ = run(scheduled(await_handler()(wall_clock(quiet(timed_backtest(bars, 0.001))))))
     virtual, _ = run(scheduled(virtual_clock(OPEN)(quiet(timed_backtest(bars, 0.001)))))
     assert on_the_wall == virtual == 6.85
 ~~~

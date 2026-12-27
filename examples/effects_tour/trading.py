@@ -322,10 +322,10 @@ if __name__ == "__main__":
 
     print("7. the wall clock: the same strategy, 60 bars 10 ms apart, really waited for")
     started = time.monotonic()
-    pnl, _ = run(scheduled(await_handler(wall_clock(quiet(timed_backtest(BARS[:60], 0.01))))))
+    pnl, _ = run(scheduled(await_handler()(wall_clock(quiet(timed_backtest(BARS[:60], 0.01))))))
     print(f"  -> pnl {pnl} after at least 0.6 s: {time.monotonic() - started >= 0.6}")
     same, _ = run(scheduled(virtual_clock(OPEN)(quiet(timed_backtest(BARS[:60], 0.01)))))
     print(f"  -> the virtual clock gives pnl {same}, the same: {pnl == same}")
 
     print("8. live: the same strategy over an async exchange on the wall clock (60 bars)")
-    print("  -> pnl", run(scheduled(await_handler(printed(live(FakeExchange(BARS[:60]))(sma_cross(5, 20)))))))
+    print("  -> pnl", run(scheduled(await_handler()(printed(live(FakeExchange(BARS[:60]))(sma_cross(5, 20)))))))

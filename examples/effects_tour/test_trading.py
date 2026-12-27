@@ -24,6 +24,6 @@ def test_the_first_trade_happens_at_the_minute_of_its_bar():
 
 def test_the_wall_clock_gives_what_the_virtual_clock_gives():
     bars = BARS[:60]
-    on_the_wall, _ = run(scheduled(await_handler(wall_clock(quiet(timed_backtest(bars, 0.001))))))
+    on_the_wall, _ = run(scheduled(await_handler()(wall_clock(quiet(timed_backtest(bars, 0.001))))))
     virtual, _ = run(scheduled(virtual_clock(OPEN)(quiet(timed_backtest(bars, 0.001)))))
     assert on_the_wall == virtual == 6.85

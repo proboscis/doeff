@@ -154,6 +154,7 @@ def test_spells_names_the_records_api_form() -> None:
 
 def test_a_defwire_names_its_outer_form_in_tags() -> None:
     # A defwire that has a field of a mapping of an outside shape per the contract can also claim :spells / :reads in :tags (DOEFF172 does not count the field).
+    pytest.importorskip("pydantic", reason="venv without pydantic (the sample reads it; the Python Compatibility CI installs only the core packages)")
     ns = evaluate("""
 (require doeff-hy.record [defwire])
 (import dataclasses [dataclass])

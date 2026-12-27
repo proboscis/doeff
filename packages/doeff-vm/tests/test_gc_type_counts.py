@@ -49,8 +49,9 @@ def test_holds_no_reference_to_the_counted_objects_or_their_types() -> None:
 
 
 @pytest.mark.tier_medium
-def test_frozen_objects_are_not_counted_like_gc_get_objects() -> None:
-    """`gc.freeze()` is process-wide, so the check runs in a fresh interpreter."""
+def test_live_objects_are_counted_once_whether_or_not_the_walk_visits_frozen_ones() -> None:
+    """The interpreter's walk visits the objects frozen by `gc.freeze()` on every build with the GIL; early free-threaded 3.14
+    releases leave them out as `gc.get_objects()` does. `gc.freeze()` is process-wide, so the check runs in a fresh interpreter."""
     script = textwrap.dedent(
         """
         import gc
@@ -64,4 +65,6 @@ def test_frozen_objects_are_not_counted_like_gc_get_objects() -> None:
         """
     )
     out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True).stdout.split()
-    assert out == ["200", "200"]
+    counted, listed = map(int, out)
+    assert listed == 200
+    assert counted in ({500} if getattr(sys, "_is_gil_enabled", lambda: True)() else {200, 500})

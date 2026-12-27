@@ -33,8 +33,10 @@ from doeff_hy._json_value import OpaqueJson
 from doeff_hy._wire import WireValue
 from doeff_hy._wire_codec import codec_of
 from doeff_hy._wire_malformed import Malformed
-from doeff_hy._wire_parity import pydantic_dump, pydantic_dump_json, pydantic_json_schema
-from pydantic import TypeAdapter
+
+pytest.importorskip("pydantic", reason="venv without pydantic (the parity extra of doeff-hy; the Python Compatibility CI installs no extra of it)")
+from doeff_hy._wire_parity import pydantic_dump, pydantic_dump_json, pydantic_json_schema  # noqa: E402 - after the skip above
+from pydantic import TypeAdapter  # noqa: E402
 
 TESTS_DIR = Path(__file__).resolve().parent
 if str(TESTS_DIR) not in sys.path:

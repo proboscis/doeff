@@ -147,9 +147,11 @@ unsafe extern "C" fn count_by_type(op: *mut ffi::PyObject, arg: *mut c_void) -> 
     1
 }
 
-/// Count the objects the cycle collector tracks, by type — the same population as
-/// `gc.get_objects()` (objects frozen by `gc.freeze()` are not in it) — without
-/// building the list of them.
+/// Count the objects the cycle collector tracks, by type, without building the
+/// list of them that `gc.get_objects()` answers. The populations differ in one
+/// thing: `gc.get_objects()` leaves out the objects frozen by `gc.freeze()`, while
+/// the interpreter's walk visits them (every build with the GIL, and the
+/// free-threaded one since a patch release of 3.14).
 ///
 /// `gc.get_objects()` holds a strong reference to every object until the list is
 /// dropped. Taken from a thread other than the one using an object, the list can

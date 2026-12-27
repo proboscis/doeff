@@ -18,10 +18,12 @@ from pathlib import Path
 
 import doeff_hy  # noqa: F401  # enable the Hy import hook
 import pytest
-from doeff_hy import _wire_parity as wire_parity
 from doeff_hy._json_value import OpaqueJson
 from doeff_hy._wire_codec import codec_of
 from doeff_hy._wire_malformed import Malformed
+
+pytest.importorskip("pydantic", reason="venv without pydantic (the parity extra of doeff-hy; the Python Compatibility CI installs no extra of it)")
+from doeff_hy import _wire_parity as wire_parity  # noqa: E402 - after the skip above
 
 TESTS_DIR = Path(__file__).resolve().parent
 if str(TESTS_DIR) not in sys.path:

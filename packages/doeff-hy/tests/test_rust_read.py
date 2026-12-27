@@ -943,8 +943,7 @@ def test_defk_bakes_without_parsing_the_source_file(
 def _bake_calls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, modules: tuple[tuple[str, str], ...]
 ) -> dict[tuple[str | None, str], int]:
-    if hy.__version__ not in tree_rebuild.VERIFIED_HY_VERSIONS:
-        pytest.skip("an unverified Hy always uses the Python reader")
+    _require_rust_reader()
     importlib.import_module("doeff_hy")
     calls: dict[tuple[str | None, str], int] = {}
     orig_parse = HyReader.parse

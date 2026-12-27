@@ -56,8 +56,9 @@ def test_the_plugin_shows_only_the_two_declarations() -> None:
     modules starting with _, and there is no module without _ - the move of the old paths (budget, python_calls) was removed too."""
     import doeff_hy_pytest
 
+    # pytest's assert rewriting binds @py_builtins and @pytest_ar in a plugin module it loads from an installed wheel; no import can name them.
     shown = sorted(
-        name for name in vars(doeff_hy_pytest) if not name.startswith(("_", "pytest_"))
+        name for name in vars(doeff_hy_pytest) if name.isidentifier() and not name.startswith(("_", "pytest_"))
     )
     assert shown == ["declare_process_tree_cpu", "declare_step_budget"]
     assert callable(doeff_hy_pytest.pytest_terminal_summary)
