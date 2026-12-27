@@ -444,6 +444,14 @@ mod tests {
     }
 
     #[test]
+    fn a_field_read_only_after_the_dots_of_a_range_or_as_an_argument_of_a_number_is_used() {
+        let ranged = one("a.rs", "struct Read { pages: usize, ships: u8 }\nfn f(read: Read) { for _ in 0..read.pages { step(); } }\n");
+        assert_eq!(ranged.unused_fields, vec!["ships".to_string()]);
+        let argument = one("a.rs", "struct Read { pages: usize, ships: u8 }\nfn f(read: Read) -> usize { 1.max(read.pages) }\n");
+        assert_eq!(argument.unused_fields, vec!["ships".to_string()]);
+    }
+
+    #[test]
     fn a_field_no_function_touches_is_unused_and_a_types_only_module_is_not_judged() {
         let unused = one("a.rs", "struct S { a: u8, b: u8 }\nfn f(s: S) -> u8 { s.a }\n");
         assert_eq!(unused.unused_fields, vec!["b".to_string()]);

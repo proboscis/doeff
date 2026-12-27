@@ -357,10 +357,13 @@ pub(super) fn tokenize_rust(source: &str) -> Vec<Token> {
             tokens.push(Token { kind: TokenKind::Ident(text.to_string()), start, end: i });
             continue;
         }
-        // Number
+        // Number. A dot is part of it (`0.5`, `1.`) unless another dot or a name follows: `0..read.pages`, `1.max(x)`, `pair.0.name`.
         if b.is_ascii_digit() {
             let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_') {
+            let leaves_the_number = |next: Option<&u8>| next.is_some_and(|next| matches!(next, b'.' | b'_') || next.is_ascii_alphabetic());
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || (bytes[i] == b'.' && !leaves_the_number(bytes.get(i + 1))))
+            {
                 i += 1;
             }
             tokens.push(Token { kind: TokenKind::Literal, start, end: i });
@@ -1260,6 +1263,23 @@ mod tests {
         let literals: Vec<&str> = texts.iter().copied().filter(|text| text.starts_with('\'')).collect();
         assert_eq!(literals, ["'a", "'a", "'：'", "'x'", "'\\n'"]);
         assert_eq!(texts[texts.len() - 3..], ["}", "：", "é"], "a char outside ASCII outside a literal is one token");
+    }
+
+    #[test]
+    fn a_dot_before_another_dot_or_a_name_is_not_part_of_a_number() {
+        for (source, tokens) in [
+            ("0.5", vec!["0.5"]),
+            ("1.0e3", vec!["1.0e3"]),
+            ("0xff_u8", vec!["0xff_u8"]),
+            ("(1.)", vec!["(", "1.", ")"]),
+            ("0..read.pages", vec!["0", ".", ".", "read", ".", "pages"]),
+            ("0.5..=x", vec!["0.5", ".", ".", "=", "x"]),
+            ("1.max(x.len)", vec!["1", ".", "max", "(", "x", ".", "len", ")"]),
+            ("pair.0.name", vec!["pair", ".", "0", ".", "name"]),
+        ] {
+            let read: Vec<&str> = tokenize_rust(source).iter().map(|t| &source[t.start..t.end]).collect();
+            assert_eq!(read, tokens, "{source}");
+        }
     }
 
     #[test]
