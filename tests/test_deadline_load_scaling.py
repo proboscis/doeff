@@ -13,6 +13,8 @@ again, and the one that keeps the two deadlines from crossing.
 from __future__ import annotations
 
 import importlib.util
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -191,6 +193,42 @@ def test_watchdog_never_fires_before_the_per_test_deadline() -> None:
     assert conftest.scaled_watchdog_timeout(
         90.0, 60.0, 4.0
     ) > conftest.scaled_watchdog_timeout(90.0, 60.0, 1.0)
+
+
+# A test that waits in C code without letting go of the GIL (ctypes.PyDLL keeps it held during a call).
+_HOLDS_THE_GIL = """
+import ctypes, importlib.util, sys, types
+spec = importlib.util.spec_from_file_location("root_conftest", sys.argv[1])
+conftest = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(conftest)
+conftest._NATIVE_WATCHDOG_GRACE = 1
+config = types.SimpleNamespace(
+    pluginmanager=types.SimpleNamespace(getplugin=lambda name: None, get_plugin=lambda name: None)
+)
+
+def test_stuck():
+    ctypes.PyDLL(None).sleep(300)
+
+conftest._reset_watchdog(config, "test_stuck", 1)
+test_stuck()
+"""
+
+
+def test_a_test_stuck_with_the_gil_held_is_ended_and_named(deadline_scale_factor: float) -> None:
+    """Counterexample: a watchdog that is only a Python thread.
+
+    It never runs while the hung code holds the GIL, so the process stays silent until something
+    outside kills it (2026-12-27: the Python Compatibility runs, cancelled at their 30-minute limit).
+    """
+    done = subprocess.run(
+        [sys.executable, "-c", _HOLDS_THE_GIL, str(REPO_ROOT / "conftest.py")],
+        capture_output=True,
+        text=True,
+        timeout=40 * deadline_scale_factor,
+        check=False,
+    )
+    assert done.returncode == 1, done.stderr[-2000:]
+    assert "test_stuck" in done.stdout + done.stderr
 
 
 def test_explicit_caller_deadline_is_scaled_not_replaced(

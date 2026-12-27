@@ -1,3 +1,4 @@
+import faulthandler
 import importlib
 import importlib.util
 import os
@@ -219,6 +220,14 @@ with suppress(OSError, ValueError):
 # SIGKILL this watchdog used before made a hang look like an outside kill with
 # no test named.
 #
+# The watchdog is a Python thread, so it cannot run either while the hung code
+# holds the GIL: the Rust scheduler once waited for its own lock that way, and
+# five GitHub runs went silent until their 30-minute limit cancelled them.
+# faulthandler's timer is a C thread that needs no GIL.  It is armed behind the
+# watchdog, writes every thread's stack to the real stderr, and ends the
+# process with exit status 1.  It cannot write the FAILED line; the stack names
+# the test, and under xdist the controller names it too.
+#
 # The watchdog resets at the start and at the teardown of each test (via the
 # pytest hooks), so it measures one test's setup-call-teardown at a time.
 # ---------------------------------------------------------------------------
@@ -229,6 +238,11 @@ _DEADLINE_SCALE = 1.0
 # the ini — there is exactly one home for that number and it is pyproject.toml.
 _WATCHDOG_TIMEOUT = int(_WATCHDOG_BASE * _DEADLINE_SCALE)
 _watchdog_timer: threading.Timer | None = None
+# How long after the watchdog's deadline faulthandler's timer ends the process: the time the
+# watchdog has to name the test and end it itself (seconds).
+_NATIVE_WATCHDOG_GRACE = 30
+# The real stderr, kept from before a test's output is captured (pytest_configure).
+_native_watchdog_stderr: int | None = None
 
 
 # The pytest plugin name under which the daily run's session writer (dotfiles
@@ -286,6 +300,11 @@ def _reset_watchdog(
     )
     _watchdog_timer.daemon = True
     _watchdog_timer.start()
+    faulthandler.dump_traceback_later(
+        active_timeout + _NATIVE_WATCHDOG_GRACE,
+        exit=True,
+        file=sys.__stderr__ if _native_watchdog_stderr is None else _native_watchdog_stderr,
+    )
 
 
 def _stop_watchdog():
@@ -293,6 +312,7 @@ def _stop_watchdog():
     if _watchdog_timer is not None:
         _watchdog_timer.cancel()
         _watchdog_timer = None
+        faulthandler.cancel_dump_traceback_later()
 
 
 # ---------------------------------------------------------------------------
@@ -335,8 +355,10 @@ def pytest_configure(config):
     timeout`` — so it is read from there rather than mirrored here, and the
     watchdog is derived from the scaled value so the two can never cross.
     """
-    global _WATCHDOG_TIMEOUT, _WATCHDOG_BASE, _DEADLINE_SCALE  # noqa: PLW0603
+    global _WATCHDOG_TIMEOUT, _WATCHDOG_BASE, _DEADLINE_SCALE, _native_watchdog_stderr  # noqa: PLW0603
 
+    if _native_watchdog_stderr is None:
+        _native_watchdog_stderr = os.dup(2)
     _run_semgrep_without_io_uring(config)
     # The deadline scale is read from machine load, so read it after taking the slot (the load at the moment the run starts).
     _hold_check_slot(config)
