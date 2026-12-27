@@ -1028,25 +1028,58 @@ enum Outcome {
     },
 }
 
+/// The scheduler's lock, held by the thread `owner_thread` names for as long
+/// as this lives.
+struct StateGuard<'a> {
+    owner_thread: &'a AtomicU64,
+    state: MutexGuard<'a, State>,
+}
+
+impl<'a> StateGuard<'a> {
+    /// The guard of a state this thread has just locked.
+    fn of_this_thread(owner_thread: &'a AtomicU64, state: MutexGuard<'a, State>) -> Self {
+        owner_thread.store(thread_token(), Ordering::Release);
+        Self {
+            owner_thread,
+            state,
+        }
+    }
+}
+
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        self.owner_thread.store(0, Ordering::Release);
+    }
+}
+
 struct Locked<'a> {
     core: &'a Arc<Core>,
-    /// None only while `without_lock` runs.
-    guard: Option<MutexGuard<'a, State>>,
+    /// None only while a `Released` lives.
+    guard: Option<StateGuard<'a>>,
 }
 
 const GUARD_HELD: &str = "the scheduler state is read only while its lock is held";
 
-impl Locked<'_> {
-    /// The answer of `wait`, run with the scheduler's lock let go of and taken
-    /// again after it, as a condition variable does: another thread may read
-    /// `promise.future` or register `on_cancel` meanwhile. What the caller read
-    /// from the state before the wait may be out of date after it.
-    fn without_lock<T>(&mut self, py: Python<'_>, wait: impl FnOnce() -> T) -> T {
-        self.core.owner_thread.store(0, Ordering::Release);
-        drop(self.guard.take());
-        let answer = wait();
-        self.guard = Some(self.core.guard(py));
-        answer
+impl<'a> Locked<'a> {
+    /// The scheduler's lock let go of until the answer is dropped, as a
+    /// condition variable does for its wait: another thread may read
+    /// `promise.future` or register `on_cancel` meanwhile, so what was read
+    /// from the state before may be out of date after.
+    fn release<'l, 'py>(&'l mut self, py: Python<'py>) -> Released<'l, 'a, 'py> {
+        self.guard = None;
+        Released { locked: self, py }
+    }
+}
+
+/// The time the scheduler does not hold its lock; dropping it takes the lock again.
+struct Released<'l, 'a, 'py> {
+    locked: &'l mut Locked<'a>,
+    py: Python<'py>,
+}
+
+impl Drop for Released<'_, '_, '_> {
+    fn drop(&mut self) {
+        self.locked.guard = Some(self.locked.core.guard(self.py));
     }
 }
 
@@ -1088,22 +1121,15 @@ fn traceback_at_failure(py: Python<'_>, error: &Bound<'_, PyAny>) -> PyResult<Py
     Ok(traceback.map_or_else(|| py.None(), Bound::unbind))
 }
 
-impl Drop for Locked<'_> {
-    fn drop(&mut self) {
-        self.core.owner_thread.store(0, Ordering::Release);
-    }
-}
-
 impl Core {
-    /// The guard of the state, with this thread noted as its owner. The thread
-    /// lets go of the GIL while it waits: the owner may need it to go on.
-    fn guard<'a>(&'a self, py: Python<'_>) -> MutexGuard<'a, State> {
-        let guard = self
-            .state
-            .lock_py_attached(py)
-            .expect("scheduler state lock poisoned");
-        self.owner_thread.store(thread_token(), Ordering::Release);
-        guard
+    /// The scheduler's lock, waited for without the GIL: its owner may need the
+    /// GIL to go on.
+    fn guard<'a>(&'a self, py: Python<'_>) -> StateGuard<'a> {
+        let state = self.state.lock_py_attached(py);
+        StateGuard::of_this_thread(
+            &self.owner_thread,
+            state.expect("scheduler state lock poisoned"),
+        )
     }
 
     fn lock<'a>(self: &'a Arc<Self>, py: Python<'_>) -> PyResult<Locked<'a>> {
@@ -1426,13 +1452,13 @@ fn key_error(message: impl Into<String>) -> PyErr {
 impl std::ops::Deref for Locked<'_> {
     type Target = State;
     fn deref(&self) -> &State {
-        self.guard.as_ref().expect(GUARD_HELD)
+        &self.guard.as_ref().expect(GUARD_HELD).state
     }
 }
 
 impl std::ops::DerefMut for Locked<'_> {
     fn deref_mut(&mut self) -> &mut State {
-        self.guard.as_mut().expect(GUARD_HELD)
+        &mut self.guard.as_mut().expect(GUARD_HELD).state
     }
 }
 
@@ -2479,7 +2505,8 @@ impl Locked<'_> {
     fn pop_external_within(&mut self, py: Python<'_>, timeout: Duration) -> PyResult<Option<(Settle, u64, Py<PyAny>)>> {
         let deadline = Instant::now() + timeout;
         let queue = self.core.external.clone();
-        self.without_lock(py, || loop {
+        let _released = self.release(py);
+        loop {
             let now = Instant::now();
             if now >= deadline {
                 return Ok(None);
@@ -2489,7 +2516,7 @@ impl Locked<'_> {
                 return Ok(Some(item));
             }
             py.check_signals()?;
-        })
+        }
     }
 
     /// Whether blocking `grace` seconds with no external completion is a
@@ -2788,7 +2815,7 @@ impl Locked<'_> {
     /// Live semaphore waiters (pruning cancelled ones): sid → waiting task ids.
     /// Reads the task of each semaphore waiter, not every task row.
     fn live_semaphore_waiters(&mut self) -> BTreeMap<u64, Vec<Tid>> {
-        let state: &mut State = self.guard.as_mut().expect(GUARD_HELD);
+        let state: &mut State = self;
         let tasks = &state.tasks;
         let cancelled = |tid: Tid| tasks.get(&tid).is_some_and(|t| t.status == Status::Cancelled);
         let mut blocked = BTreeMap::new();
