@@ -15,9 +15,8 @@ The fences are read the same way as for the first post (tests/test_docs_article_
 
 The interpreter that runs the examples is, by default, the one running the tests (the repo's doeff). Setting
 DOEFF_ARTICLE_PYTHON to the python of an environment that holds only the doeff wheels runs the same tests with those
-wheels (the post says the examples run with doeff alone). The post writes await_handler in the form that needs no
-(), so the 0.8.0 wheels do not run it — use wheels built from main (doeff, doeff-core-effects, doeff-vm) or the next
-release. A --with environment is gone when the command ends, so run pytest inside it:
+wheels (the post says the examples run with doeff alone). tools/verify_core_install.py runs them on the published
+version every day. A --with environment is gone when the command ends, so run pytest inside it:
 
     uv run --no-project --with <doeff wheel> --with <doeff-core-effects wheel> --with <doeff-vm wheel> \\
         bash -c 'DOEFF_ARTICLE_PYTHON="$(python -c "import sys; print(sys.executable)")" \\
@@ -40,6 +39,7 @@ import pytest
 from doeff_core_effects import ReadEnvironment, subprocess_handler
 
 from doeff import run, with_handlers
+from tests.article_examples import WARNINGS
 from tests.cli.cli_child import with_settings
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -98,7 +98,7 @@ def _printed(name: str, deadline_scale_factor: float) -> str:
     """The output of `python <name>` run in the example directory, as a reader would run it (neither the repo's
     conftest nor any pytest plugin is loaded)."""
     done = subprocess.run(
-        with_settings([_python(), "-W", "error", name], {"DOEFF_PROFILE": None}),
+        with_settings([_python(), *WARNINGS, name], {"DOEFF_PROFILE": None}),
         cwd=EXAMPLES,
         capture_output=True,
         text=True,

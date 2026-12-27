@@ -34,6 +34,7 @@ import pytest
 from doeff_core_effects import ReadEnvironment, subprocess_handler
 
 from doeff import run, with_handlers
+from tests.article_examples import WARNINGS
 from tests.cli.cli_child import with_settings
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,11 +48,6 @@ TRADING_FILES = ("trading.py", "pytest.ini")
 LEFT_OUT = {"3"}
 # Per-child time limit, before scaling for load (seconds). trading.py takes about 2 seconds (mostly doeff's import).
 CHILD_DEADLINE_SECONDS = 50
-# Every warning of the example is an error but one. The tour also runs on the published doeff
-# (tools/verify_core_install.py), where await_handler is still a factory, so it writes `await_handler()`: the call that
-# this repository answers for one release with this DeprecationWarning (ADR-DOE-API-002, rule R3). Once a release has
-# await_handler as a value, the tour writes the value and this filter goes.
-WARNINGS = ("-W", "error", "-W", "ignore:await_handler() is deprecated:DeprecationWarning")
 
 _FENCE = re.compile(r"^~~~(?P<language>\w*)\n(?P<body>.*?)^~~~$", re.MULTILINE | re.DOTALL)
 _HEADER = re.compile(r"# (?P<name>\w+\.py)(?P<excerpt> \(excerpt\))?")

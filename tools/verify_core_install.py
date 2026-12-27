@@ -78,7 +78,7 @@ import sys
 import tempfile
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -373,6 +373,13 @@ TOUR_TEST_FILES = ("test_trading.py",)
 # The tests of the dir that need a package besides doeff (clocks.py needs doeff-time), so a core-only venv cannot run them:
 # tests/test_docs_article_algebraic_effects.py runs them against the repo.
 TOUR_TEST_FILES_BEYOND_CORE = ("test_clocks.py",)
+# The example dir of the second article, "yield and async", with the heading of each script's last part and its last line.
+YIELD_DIRECTORY = Path("examples/yield_and_async")
+YIELD_SCRIPTS = {
+    "greet.py": ("-- again: one program, run twice", "Hello, Grace"),
+    "drive.py": ("-- once: a coroutine object runs once", "RuntimeError: cannot reuse already awaited coroutine"),
+    "stream.py": ("-- in one: the waits stay inside asyncio", "'Hello, world' 1"),
+}
 
 
 @dataclass(frozen=True)
@@ -1347,12 +1354,13 @@ def check_article_examples(installed: Installed, place: Path, timeout: float) ->
     ]
 
 
-def tour_script_failure(name: str, result: subprocess.CompletedProcess[str]) -> str | None:
-    """Sentence saying one effects_tour script's outcome did not end with 0 and print the required last line (None when it did).
+def tour_script_failure(
+    name: str, last: tuple[str, str] | None, result: subprocess.CompletedProcess[str]
+) -> str | None:
+    """Sentence saying one article script's outcome did not end with 0 and print the heading and last line in `last` (None when it did).
 
     For stderr, allow only the DeprecationWarning the repo's older version emits for `await_handler()` calls (that line and the source line the warning echoes).
     """
-    last = TOUR_SCRIPTS[name]
     printed = result.stdout.splitlines()
     unexpected = [
         line for line in result.stderr.splitlines() if line.strip() and "await_handler" not in line
@@ -1368,35 +1376,43 @@ def tour_script_failure(name: str, result: subprocess.CompletedProcess[str]) -> 
     return f"{name} {problem}\n{result.stdout}{result.stderr}"
 
 
+def check_scripts(
+    installed: Installed, directory: Path, scripts: Mapping[str, tuple[str, str] | None], place: Path, timeout: float
+) -> list[str]:
+    """Run an article's scripts from a copy of its example dir (place / the dir's name) and return sentences naming what failed (empty when it passes)."""
+    copied = place / directory.name
+    shutil.copytree(REPO / directory, copied, ignore=shutil.ignore_patterns("__pycache__"))
+    print(f"  article examples ({directory} - what the article says runs with pip install doeff)", flush=True)
+    failures: list[str] = []
+    for name, last in scripts.items():
+        failure = _article_run_failure(
+            installed,
+            copied,
+            [name],
+            verify_release_install.example_environment(place),
+            functools.partial(tour_script_failure, name, last),
+            timeout,
+        )
+        print_result(f"{name} passes and prints through the article's last part", failure)
+        failures.extend([] if failure is None else [failure])
+    return failures
+
+
 def check_tour_examples(installed: Installed, place: Path, timeout: float) -> list[str]:
-    """Run the scripts of TOUR_SCRIPTS and the tests of TOUR_TEST_FILES from a copy of the article example dir in the core-only venv, and return sentences naming what failed (empty when it passes).
+    """Run the scripts of the first three articles and the tests of TOUR_TEST_FILES in the core-only venv, and return sentences naming what failed (empty when it passes).
 
     The tests use the pytest that check_article_examples added to the venv, so call it after that.
     """
-    directory = place / TOUR_DIRECTORY.name
-    shutil.copytree(REPO / TOUR_DIRECTORY, directory, ignore=shutil.ignore_patterns("__pycache__"))
-    print(
-        f"  first article examples ({TOUR_DIRECTORY} - what the article says runs with pip install doeff)", flush=True
-    )
-    environment = verify_release_install.example_environment(place)
-    failures: list[str] = []
-    for name in TOUR_SCRIPTS:
-        failure = _article_run_failure(
-            installed,
-            directory,
-            [name],
-            environment,
-            functools.partial(tour_script_failure, name),
-            timeout,
-        )
-        print_result(f"{name} passes and prints through the article's production stack", failure)
-        failures.extend([] if failure is None else [failure])
+    failures = [
+        *check_scripts(installed, TOUR_DIRECTORY, TOUR_SCRIPTS, place, timeout),
+        *check_scripts(installed, YIELD_DIRECTORY, YIELD_SCRIPTS, place, timeout),
+    ]
     for name in TOUR_TEST_FILES:
         failure = _article_run_failure(
             installed,
-            directory,
+            place / TOUR_DIRECTORY.name,
             ["-m", "pytest", "-q", "-W", "error", "-p", "no:cacheprovider", name],
-            environment,
+            verify_release_install.example_environment(place),
             functools.partial(example_tests_failure, TOUR_DIRECTORY / name),
             timeout,
         )

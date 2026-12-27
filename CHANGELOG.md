@@ -328,6 +328,9 @@
   longer stops the run for good. The scheduler kept its lock while it waited for an external completion; when the
   thread it waited for did either, each waited for the other (`run_apart` around `await_handler` stopped at the first
   `Await`). The scheduler now lets go of the lock for the wait, and both may be called on any thread.
+- **doeff-hy, doeff-vm:** on Python 3.13 and earlier, a `Table` row holding a dict of plain values stays in the cycle
+  collector. It was taken out while the dict was still untracked by CPython, so a cycle made later through that dict was
+  never collected.
 - **doeff-core-effects, doeff-vm:** a promise that nobody completes, waits for or holds any more is deleted while the
   run goes on. Its row, its wake and the weakrefs of its handles stayed until the run ended, so a host that ran
   conversations for 17 hours held 8 million of them. Its `on_cancel` callbacks are dropped uncalled.

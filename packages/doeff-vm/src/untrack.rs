@@ -143,15 +143,27 @@ unsafe extern "C" fn settle_visit(op: *mut ffi::PyObject, arg: *mut c_void) -> c
     }
 }
 
+/// Whether the untracked `op` can never be tracked again.
+///
+/// Up to Python 3.13 a dict of atomic values is untracked until a container is
+/// stored into it, so a mutable dict met untracked can still close a cycle
+/// through its holder. From 3.14 on a dict is untracked only by
+/// `untrack_sealed_parts`, whose caller promises it is never modified.
+///
+/// SAFETY: the caller holds the thread state and a strong reference to `op`.
+unsafe fn stays_untracked(op: *mut ffi::PyObject) -> bool {
+    cfg!(Py_3_14) || unsafe { ffi::PyDict_CheckExact(op) } == 0
+}
+
 /// Untrack `op` (after its referents) when it is immutable and holds only
-/// untracked objects. Answers whether `op` is untracked afterwards (objects of
-/// non-GC types such as str and int count as untracked).
+/// untracked objects. Answers whether `op` is untracked for good afterwards (objects
+/// of non-GC types such as str and int count as untracked).
 ///
 /// SAFETY: the caller holds the thread state and a strong reference to `op`.
 unsafe fn settle(op: *mut ffi::PyObject, depth: u32) -> bool {
     unsafe {
         if ffi::PyObject_GC_IsTracked(op) == 0 {
-            return true;
+            return stays_untracked(op);
         }
         if depth == 0 {
             return false;

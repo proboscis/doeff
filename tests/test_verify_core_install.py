@@ -409,7 +409,7 @@ def test_a_tour_script_passes_only_when_it_runs_through_the_production_stack(
     name: str, returncode: int, stdout: str, stderr: str, passes: bool
 ) -> None:
     result = subprocess.CompletedProcess(["python"], returncode, stdout, stderr)
-    assert (tool.tour_script_failure(name, result) is None) is passes
+    assert (tool.tour_script_failure(name, tool.TOUR_SCRIPTS[name], result) is None) is passes
 
 
 def test_the_tour_check_runs_the_files_whose_production_stack_the_article_shows() -> None:
@@ -420,6 +420,12 @@ def test_the_tour_check_runs_the_files_whose_production_stack_the_article_shows(
     main = (tour / "monitor.py").read_text(encoding="utf-8").split('if __name__ == "__main__":')[1]
     assert 'print("-- real: wall clock, async client")' in main
     assert "run(real(" in main
+
+
+def test_the_tool_runs_every_script_of_the_second_article() -> None:
+    # A script left out would break on the published doeff unseen: stream.py did, from a call form the published version refuses.
+    scripts = (ROOT / tool.YIELD_DIRECTORY).glob("*.py")
+    assert set(tool.YIELD_SCRIPTS) == {path.name for path in scripts}
 
 
 def test_the_tool_runs_every_test_file_of_the_tour_dir() -> None:
