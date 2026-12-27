@@ -55,14 +55,22 @@ def collector_paused() -> Iterator[None]:
             gc.enable()
 
 
-def _cyclic_garbage_of(build: Callable[[], object], times: int) -> int:
-    """The objects the cycle collector finds after ``times`` builds (one build first, outside the
-    count, for what the first call caches)."""
+def _cyclic_garbage_of(build: Callable[[], object], times: int) -> list[str]:
+    """What the cycle collector finds after ``times`` builds (one build first, outside the count,
+    for what the first call caches): the type and the start of the repr of each object, so that a
+    failure names what was left."""
     build()
     gc.collect()
+    flags = gc.get_debug()
     for _ in range(times):
         build()
-    return gc.collect()
+    gc.set_debug(flags | gc.DEBUG_SAVEALL)
+    try:
+        gc.collect()
+        return [f"{type(left).__name__}: {left!r:.120}" for left in gc.garbage]
+    finally:
+        gc.set_debug(flags)
+        gc.garbage.clear()
 
 
 def _state() -> object:
@@ -81,7 +89,7 @@ def _state() -> object:
 def test_a_handler_built_per_call_leaves_no_cyclic_garbage(
     collector_paused: None, build: Callable[[], object]
 ) -> None:
-    assert _cyclic_garbage_of(build, 200) == 0
+    assert _cyclic_garbage_of(build, 200) == []
 
 
 def test_a_former_factory_installer_still_answers_itself() -> None:
