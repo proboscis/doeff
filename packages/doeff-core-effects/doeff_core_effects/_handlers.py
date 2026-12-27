@@ -25,7 +25,7 @@ import threading as _threading
 import time as _time
 import types as _types
 from collections.abc import Awaitable, Generator, Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from doeff import do
 from doeff._vm import native, program_shown, uncalled_do_function_call
@@ -70,6 +70,9 @@ from doeff_core_effects._vm_probe_effects import (
     SetSchedulerStepBudgetArmed,
     SetSchedulerTraceInstalled,
 )
+
+if TYPE_CHECKING:
+    from doeff_core_effects._scheduler import ExternalPromise  # the scheduler module loads after this one
 
 
 def _refuse_program(factory: str, value: object, takes: str) -> None:
@@ -606,22 +609,40 @@ class _AwaitedValue:
 
 
 def _bridged_error(error: BaseException) -> BaseException:
-    """Drop the bridge coroutine's own frame from the head of ``error``'s traceback before it fails the promise.
-
-    The scheduler keeps a failed promise's error in its promise table until the
-    terminal-entry sweep finds every handle dead (#502). The head of the
-    traceback is the bridge frame that caught the error, and that frame's
-    closure holds the ExternalPromise (and the Await with its coroutine), so the
-    row kept its own handle alive and was never swept: every failed Await kept
-    its row, error, traceback, frames and the awaited coroutine's locals — an
-    httpx client's failed requests kept their httpcore connection each
-    (~0.8 a second in a messaging process). The
-    rest of the traceback (the awaited coroutine's frames) is kept.
-    """
+    """Drop the bridge coroutine's own frame from the head of ``error``'s traceback, so it starts at the program's code."""
     tb = error.__traceback__
     if tb is not None:
         error.__traceback__ = tb.tb_next
     return error
+
+
+async def _bridge(ep: "ExternalPromise", awaited: Awaitable[object]) -> None:
+    """The bridge coroutine of one Await, run on the shared loop: settle ``ep`` with what ``awaited`` answers.
+
+    It settles on EVERY exit — a swallowed BaseException (e.g. asyncio.CancelledError)
+    would otherwise park the scheduler forever (#494) — and never re-raises, not even
+    KeyboardInterrupt or SystemExit: asyncio would propagate it out of run_forever and
+    kill the SHARED loop thread, silently hanging every other in-flight Await in the
+    process. ``ep.fail`` already delivers it to the run() caller.
+
+    At its end the frame lets go of the promise and the awaited coroutine. The scheduler
+    keeps a failed promise's error in its promise table until the terminal-entry sweep
+    finds every handle dead (#502), and up to Python 3.12 the finished frames in that
+    error's traceback still lead back to this frame (``f_back``). A frame holding the
+    promise made the row keep its own handle alive: every failed Await kept its row, error,
+    traceback and frames — an httpx client's failed requests kept their httpcore connection
+    each (~0.8 a second in a messaging process).
+    """
+    try:
+        result = await awaited
+    except BaseException as e:  # noqa: BLE001 - delivered through the promise
+        ep.fail(_bridged_error(e))
+    else:
+        # Boxed so the scheduler's promise table does not keep
+        # the value after the hand-over (_AwaitedValue).
+        ep.complete(_AwaitedValue(result))
+    finally:
+        del ep, awaited
 
 
 # One book per process, like the bridge loop. Only the loop thread adds to it; the lock lets
@@ -779,26 +800,7 @@ def _await_handler(effect: Await, k):
         # Wrapped only when the tally is on; the cancel path below keeps the bare coroutine.
         awaited = _StepTimedAwaitable(effect.coroutine) if _await_step_tally_enabled() else effect.coroutine
 
-        async def run_coro():
-            try:
-                result = await awaited
-            except BaseException as e:
-                # Resolve the promise on EVERY exit — a swallowed
-                # BaseException (e.g. asyncio.CancelledError) would
-                # otherwise park the scheduler forever (#494).
-                # Never re-raise here, not even KeyboardInterrupt or
-                # SystemExit: asyncio would propagate it out of
-                # run_forever and kill the SHARED loop thread, silently
-                # hanging every other in-flight Await in the process.
-                # ep.fail already delivers it to the run() caller.
-                # The error goes without this bridge frame (_bridged_error).
-                ep.fail(_bridged_error(e))
-            else:
-                # Boxed so the scheduler's promise table does not keep
-                # the value after the hand-over (_AwaitedValue).
-                ep.complete(_AwaitedValue(result))
-
-        fut = asyncio.run_coroutine_threadsafe(run_coro(), loop)
+        fut = asyncio.run_coroutine_threadsafe(_bridge(ep, awaited), loop)
         fut.add_done_callback(_observe_await_bridge_future)
         # Thread-safe: schedules the bridge task's cancel on the loop.
         ep.on_cancel(functools.partial(_cancel_await_bridge, fut, loop, effect.coroutine))
