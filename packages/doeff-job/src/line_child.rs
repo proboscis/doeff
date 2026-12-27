@@ -102,6 +102,11 @@ impl LineChild {
         self.0.output.stderr_so_far()
     }
 
+    /// Whether the listener was told the end or is being told it.
+    pub fn end_told(&self) -> bool {
+        self.0.output.end_told()
+    }
+
     /// Queue one line for stdin, or drop it when the end of file was asked for. The error is that the child left too much unread.
     pub fn send(&self, line: String) -> Result<(), Full> {
         self.0.input.send(line)

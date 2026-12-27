@@ -1,7 +1,7 @@
 //! What a child writes, on its way to whoever owns the child.
 
 use std::io::{BufReader, Read};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -21,12 +21,13 @@ pub struct Output {
     refusal: OnceLock<String>,
     cut_lines: AtomicU64,
     stderr: StderrTail,
+    end_told: AtomicBool,
 }
 
 impl Output {
     /// The output `listener` is told, with nothing read yet.
     pub fn new(listener: Box<dyn Listener>) -> Self {
-        Output { listener, refusal: OnceLock::new(), cut_lines: AtomicU64::new(0), stderr: StderrTail::new() }
+        Output { listener, refusal: OnceLock::new(), cut_lines: AtomicU64::new(0), stderr: StderrTail::new(), end_told: AtomicBool::new(false) }
     }
 
     /// Tell every line of `stdout` until it ends or the listener refuses one. Returns whether none was refused.
@@ -54,7 +55,14 @@ impl Output {
 
     /// Tell the end with the exit code `code`, giving stderr a moment to end.
     pub fn tell_end(&self, code: Option<i32>) {
-        let _ = self.listener.tell(Event::Ended { code, stderr_tail: self.stderr_tail(STDERR_DRAIN) });
+        let stderr_tail = self.stderr_tail(STDERR_DRAIN);
+        self.end_told.store(true, Ordering::Release);
+        let _ = self.listener.tell(Event::Ended { code, stderr_tail });
+    }
+
+    /// Whether the end was told or is being told.
+    pub fn end_told(&self) -> bool {
+        self.end_told.load(Ordering::Acquire)
     }
 
     /// How many lines were over the cap.

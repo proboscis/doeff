@@ -59,6 +59,7 @@ fn it_answers_line_by_line_and_ends_on_end_of_file() {
     child.send("one".into()).unwrap();
     assert_eq!(next(&told), whole("one\n"));
     assert_eq!(child.process().exit_code(), None);
+    assert!(!child.end_told());
     child.send("two\n".into()).unwrap();
     child.retire().unwrap();
     child.send("after the end of file".into()).unwrap();
@@ -81,6 +82,7 @@ fn the_end_says_the_code_and_the_last_lines_of_stderr() {
     assert_eq!(tail.lines().count(), STDERR_TAIL_LINES);
     assert!(tail.ends_with("line 29"), "{tail}");
     assert_eq!(child.process().exit_code(), Some(3));
+    assert!(child.end_told());
 }
 
 #[test]

@@ -152,6 +152,11 @@ impl LineProcess {
         self.child.process().exit_code()
     }
 
+    /// Whether `on_exit` was called or is being called: the exit code and the last lines of stderr are complete.
+    fn exit_told(&self) -> bool {
+        self.child.end_told()
+    }
+
     /// The CPU time so far in milliseconds, or `None` where it cannot be read.
     fn cpu_ms(&self) -> Option<u64> {
         cpu_ms(self.child.process().pid())

@@ -35,10 +35,12 @@ def test_lines_go_both_ways_and_the_end_is_told_once():
     process, told = start(ECHO)
     process.send('{"text": "é"}')
     assert told.get(timeout=WAIT) == '{"text": "é"}\n'
-    assert process.alive() and process.exit_code() is None
+    assert process.alive() and process.exit_code() is None and not process.exit_told()
+    assert f"wchan=[{process.pid}:" in doeff_job.process_waits(process.pid)
     process.retire()
     assert told.get(timeout=WAIT) == (0, "")
-    assert not process.alive() and told.empty()
+    assert not process.alive() and process.exit_told() and told.empty()
+    assert "unreadable" in doeff_job.process_waits(process.pid)
 
 
 def test_a_line_over_the_cap_is_a_cut_line_here_and_from_another_process():

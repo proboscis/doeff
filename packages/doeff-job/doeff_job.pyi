@@ -22,6 +22,9 @@ class CutLine:
     @property
     def size(self) -> int: ...
 
+def process_waits(pid: int) -> str:
+    """The state, the pending signals and the wchan of the first 64 threads of a process, as one line for a log. What cannot be read says why."""
+
 def capped_line(line: str, *, cap: int, kept_head: int = 0) -> str | CutLine: ...
 
 @final
@@ -60,6 +63,8 @@ class LineProcess:
     def alive(self) -> bool: ...
     def exit_code(self) -> int | None:
         """The exit code, `-n` for a child ended by signal n, `None` while it runs."""
+    def exit_told(self) -> bool:
+        """Whether `on_exit` was called or is being called: the exit code and `stderr_tail()` are complete."""
     def cpu_ms(self) -> int | None:
         """The CPU time so far in milliseconds, `None` where it cannot be read."""
     def stderr_tail(self) -> str:

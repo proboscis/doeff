@@ -12,6 +12,7 @@ pub mod hy_import;
 pub mod lease;
 pub mod line_child;
 pub mod notice;
+pub mod process_waits;
 pub mod stop;
 
 #[cfg(feature = "python")]
@@ -87,6 +88,7 @@ fn version() -> &'static str {
 fn doeff_job(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(hy_import::hy_import_forms, m)?)?;
+    m.add_function(wrap_pyfunction!(process_waits::process_waits, m)?)?;
     m.add_function(wrap_pyfunction!(job_spec::spec_hash, m)?)?;
     m.add_function(wrap_pyfunction!(job_spec::set_default_handover, m)?)?;
     m.add_function(wrap_pyfunction!(wire::spec_json, m)?)?;
