@@ -15,16 +15,17 @@ import contextlib
 import io
 import json
 import shutil
+import sysconfig
 from dataclasses import dataclass
 from pathlib import Path
 
+import doeff_hy  # noqa: F401  # enable the Hy import hook
 import hy
 import pytest
-
-import doeff
-import doeff_hy  # noqa: F401  # enable the Hy import hook
 from doeff_hy import record
 from doeff_hy._static_check import without_bookkeeping
+
+import doeff
 
 needs_pyright = pytest.mark.skipif(shutil.which("pyright") is None, reason="pyright is not available")
 
@@ -132,7 +133,8 @@ def test_a_bookkeeping_import_with_no_reader_is_dropped() -> None:
 def test_the_stub_matches_record_hy() -> None:
     # The names record.pyi declares live in record.hy (declarations alone do not go ahead), and it declares no functions - record.hy shows nothing but macros
     # as functions (require_check is in the inner doeff_hy._record_check).
-    stub = ast.parse(Path(record.__file__).with_suffix(".pyi").read_text(encoding="utf-8"))
+    stub_path = Path(sysconfig.get_path("purelib")) / "doeff_hy-stubs" / "record.pyi"
+    stub = ast.parse(stub_path.read_text(encoding="utf-8"))
     declared = [
         alias.asname or alias.name
         for node in stub.body

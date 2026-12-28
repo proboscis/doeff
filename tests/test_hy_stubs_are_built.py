@@ -5,7 +5,8 @@ changed, the tool changed), and users' strict type checks read the new names as 
 nowhere to live — as long as no tool .pyi is tracked again and every package with tool .pyi runs the hook on the files it depends on.
 
 - No tracked .pyi carries the tool's mark (a tracked one would be the stale copy again; the build leaves files it did not make alone only if hand-written).
-- Every package dir holding a tool .pyi is under the stub-dirs of a package's build hook.
+- Every package dir holding a tool .pyi is under the stub-dirs of a package's build hook, and the venv's stubs packages hold exactly the .pyi
+  of the .hy (and the hand-written .pyi) under those dirs.
 - Each such package links the hook, lists its .hy and the doeff-hy tool and macros in uv's cache-keys (uv runs the build again only when a key
   changes), requires the third-party modules the expansion imports, puts the git-ignored .pyi into the wheel (artifacts), and ignores them in git.
 - An editable install never writes into the source tree (it may be read-only): the .pyi go to <package>-stubs packages of the venv (PEP 561),
@@ -18,6 +19,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -82,10 +84,30 @@ def test_no_tool_made_stub_is_committed() -> None:
     assert [name for name in tracked if (ROOT / name).read_text(encoding="utf-8").startswith(MARK_HEAD)] == []
 
 
+def _stubs_the_build_owes() -> set[Path]:
+    """Where the venv must hold a .pyi (relative to site-packages): one for each .hy and each hand-written .pyi under a hook's stub-dirs."""
+    relative = [
+        source.relative_to(package / made.stub_root).with_suffix(".pyi")
+        for package, made in _stub_packages().items()
+        for d in made.stub_dirs
+        for source in (package / d).rglob("*")
+        if source.suffix == ".hy" or (source.suffix == ".pyi" and not source.read_text(encoding="utf-8").startswith(MARK_HEAD))
+    ]
+    return {Path(f"{path.parts[0]}-stubs", *path.parts[1:]) for path in relative}
+
+
 def test_every_tool_stub_is_made_by_a_package_build() -> None:
+    # A .pyi the tool left in the source tree (a wheel build, or --write) must be under the stub-dirs of a hook. An editable install puts them in
+    # the venv instead, so there the test looks at the stubs packages: a venv without them, or a .hy the build left out, turns it red.
     covered = [package / d for package, made in _stub_packages().items() for d in made.stub_dirs]
-    stubs = [p for p in ROOT.glob("packages/*/**/*.pyi") if ".venv" not in p.parts and p.read_text(encoding="utf-8").startswith(MARK_HEAD)]
-    assert [str(p.relative_to(ROOT)) for p in stubs if not any(p.is_relative_to(d) for d in covered)] == []
+    beside = [p for p in ROOT.glob("packages/*/**/*.pyi") if ".venv" not in p.parts and p.read_text(encoding="utf-8").startswith(MARK_HEAD)]
+    assert [str(p.relative_to(ROOT)) for p in beside if not any(p.is_relative_to(d) for d in covered)] == []
+    site = Path(sysconfig.get_path("purelib"))
+    owed = _stubs_the_build_owes()
+    installed = {p.relative_to(site) for top in {path.parts[0] for path in owed} for p in (site / top).rglob("*.pyi")}
+    assert owed
+    assert sorted(owed - installed) == []
+    assert sorted(installed - owed) == []
 
 
 @pytest.mark.parametrize("package", sorted(_stub_packages()), ids=lambda p: p.name)
