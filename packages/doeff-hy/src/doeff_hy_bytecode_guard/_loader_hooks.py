@@ -840,7 +840,7 @@ def _expansion_recording(
 def _module_being_loaded(
     self: importlib.machinery.SourceFileLoader, path: str
 ) -> ModuleType | None:
-    """The module in which Hy compile expansion runs -- a require inside the compile puts macros in this module's table, and expansion looks up this table, so it is the source of the record.
+    """The module in which Hy compile expansion runs, which ``inspect`` answers for the file from then on -- a require inside the compile puts macros in this module's table, and expansion looks up this table, so it is the source of the record.
 
     The lookup is the same as Hy's compile entry (``hy.importer.loader_module_obj``): look up the loaded module from the file name
     (``inspect.getmodule`` -- if a module read the same file earlier under another name, that one), otherwise the module in the middle of importing
@@ -853,11 +853,24 @@ def _module_being_loaded(
         module = inspect.getmodule(None, _filename=self.path)
     except KeyError:  # same as Hy's entry -- a module that vanished from sys.modules during the lookup is treated as absent
         module = None
-    if module is None:
-        module = sys.modules.get(self.name)
+    if module is not None:
+        return module if vars(module).get("__file__") == path else None
+    module = sys.modules.get(self.name)
     if module is None or vars(module).get("__file__") != path:
         return None
+    _name_the_module_of_the_file(self.path, self.name)
     return module
+
+
+def _name_the_module_of_the_file(path: str, name: str) -> None:
+    """Make :func:`inspect.getmodule` answer the module ``name`` for the file ``path``.
+
+    Its table of files (``inspect.modulesbyfile``) keeps the first name a file was loaded under. When that module has left ``sys.modules``, the answer for the file is None. Hy's compile entry
+    (``hy.importer.loader_module_obj``) takes None as "no module is placed yet": it removes ``name`` from ``sys.modules`` when the compile ends, although the import had placed it. The module just loaded
+    could no longer be found by its name (a function of it could not be pickled)."""
+    import inspect  # load only when Hy source is encountered (Hy's compile entry also loads it)
+
+    inspect.modulesbyfile[path] = name
 
 
 def _expansion_or(

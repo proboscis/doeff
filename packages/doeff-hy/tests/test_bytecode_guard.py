@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import inspect
 import json
 import marshal
 import os
@@ -1464,6 +1465,33 @@ def test_a_read_outside_import_does_not_replace_another_files_module_of_the_same
     with loader_hooks._expansion_recording(loader, str(source)):
         assert sys.modules["clashing"] is other
     assert sys.modules["clashing"] is other
+
+
+def test_a_file_read_again_under_another_name_stays_in_the_module_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A file was loaded under one name, that module left ``sys.modules``, and the file is loaded under another name: the new module is still found by its name after the compile. ``inspect`` keeps
+    answering "no module" for the file (its table holds the first name), and Hy then removed the module the import had placed."""
+    import hy  # noqa: F401 — load the entry point that compiles Hy source
+
+    from doeff_hy_bytecode_guard import _code_store as code_store
+
+    monkeypatch.delenv(code_store.STORE_ENV, raising=False)
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)  # both loads compile
+    source = tmp_path / "readtwice.hy"
+    source.write_text("(setv value 1)\n")
+
+    def loaded_as(name: str) -> types.ModuleType:
+        spec = importlib.util.spec_from_file_location(name, source)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, name, module)
+        spec.loader.exec_module(module)
+        return module
+
+    loaded_as("readtwice_first")
+    assert inspect.getmodule(None, _filename=str(source)) is sys.modules["readtwice_first"]
+    monkeypatch.delitem(sys.modules, "readtwice_first")
+    second = loaded_as("readtwice_second")
+    assert sys.modules.get("readtwice_second") is second
 
 
 #: A value that checks, without reading the table's names, whether a name was brought into the user's table by Hy's ``(require provider *)`` — the user has a function of the same name, and calling it gives
