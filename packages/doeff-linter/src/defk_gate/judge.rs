@@ -75,13 +75,26 @@ pub(super) struct FileJudged {
     pub(super) base_had_hits: bool,
 }
 
-/// What every changed file of one gate is judged with.
-pub(super) struct FileJudge<'a> {
+/// What a one-file run of each changed file of one gate is made with.
+pub(super) struct OneFileRun<'a> {
     pub(super) root: &'a Path,
     pub(super) settings: &'a ProjectSettings,
     pub(super) named: &'a PathDependencyDirs,
     pub(super) callers: BaseCallers<'a>,
     pub(super) reads: Reads<'a>,
+}
+
+impl OneFileRun<'_> {
+    /// The DOEFF126 hits of the run on `source` as the file `rel` (the defks it needs are read from the working tree), or the reason the run cannot be trusted.
+    fn hits_in(&self, rel: &str, source: &str) -> Result<Vec<BareCallHit>, String> {
+        let (report, hits) = project::bare_call_hits(self.root, self.settings, self.named, self.callers, self.reads, self.root.join(rel), source);
+        trusted(&report, self.root).map(|()| hits)
+    }
+}
+
+/// The judge of the changed files of one gate: one run on each text, for as long as it may go on.
+pub(super) struct FileJudge<'a> {
+    pub(super) run: OneFileRun<'a>,
     /// Whether one more text may be judged, asked before each: a judgment made for another run is stopped when this process's CPU limit comes near.
     pub(super) may_go_on: fn() -> bool,
 }
@@ -104,7 +117,7 @@ impl FileJudge<'_> {
     /// The judgment of one changed file against its contents at the base (`fresh`: the defks the change made), or why it was not judged.
     fn judge(&self, changed: &ChangedFile, fresh: &BTreeSet<String>) -> Result<FileJudged, Stopped> {
         let file = changed.rel.as_str();
-        let source = std::fs::read_to_string(self.root.join(file)).map_err(|error| format!("cannot read {file}: {error}"))?;
+        let source = std::fs::read_to_string(self.run.root.join(file)).map_err(|error| format!("cannot read {file}: {error}"))?;
         let tip = crate::timing::timed("defk-calls.gate.file", || self.hits_in(file, &source, ""))?;
         // A file with no hit at the tip has nothing that can be new: its base blob is not judged (the usual case, and half of the gate's cost).
         if tip.is_empty() {
@@ -121,13 +134,12 @@ impl FileJudge<'_> {
         Ok(FileJudged { new: new_among(tip.into_iter().map(|hit| (hit.finding, hit.callee)).collect(), &had, fresh), base_judged: changed.at_base.is_some(), base_had_hits })
     }
 
-    /// The DOEFF126 hits of one one-file run of `source` as the file `rel` (the defks it needs are read from the working tree), or why there are none to trust (`which`: what the reason calls the text, put before `rel`).
+    /// The hits of the run on `source` as the file `rel`, or why there are none to trust (`which`: what the reason calls the text, put before `rel`).
     fn hits_in(&self, rel: &str, source: &str, which: &str) -> Result<Vec<BareCallHit>, Stopped> {
         if !(self.may_go_on)() {
             return Err(Stopped::NoRoom);
         }
-        let (report, hits) = project::bare_call_hits(self.root, self.settings, self.named, self.callers, self.reads, self.root.join(rel), source);
-        trusted(&report, self.root).map(|()| hits).map_err(|reason| Stopped::Cannot(format!("{which}{rel} cannot be judged: {reason}")))
+        self.run.hits_in(rel, source).map_err(|reason| Stopped::Cannot(format!("{which}{rel} cannot be judged: {reason}")))
     }
 }
 

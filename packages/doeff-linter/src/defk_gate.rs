@@ -29,13 +29,13 @@ use std::sync::Arc;
 
 use change::Change;
 use counts::BaseCounts;
-use judge::{FileJudge, Stopped};
+use judge::{FileJudge, OneFileRun, Stopped};
 use outcome::PREFIX;
 use reads_note::{JudgedBy, ReadsSince};
 
 use doeff_indexer::hy_index::source_forms::KeptForms;
 
-use crate::gate_share::{self, Asked, CpuBudget, Role, Said, Scope};
+use crate::gate_share::{self, Asked, CpuBudget, Role, Said, Scope, GUEST_THREADS};
 use crate::path_dep_flag::PathDependencyDirs;
 use crate::project::batch_memo::{BatchMemo, Reads};
 use crate::project::settings::ProjectSettings;
@@ -43,9 +43,6 @@ use crate::project::spelled_callers::BaseCallers;
 
 pub use counts::{count, count_to};
 pub use outcome::Outcome;
-
-/// How many files are judged at once for a guest: few, so little is still to come when the CPU limit comes near and the judgment is stopped (this run's own files are judged on every core).
-const GUEST_THREADS: usize = 4;
 
 /// One change of one tree under judgment, with what was read for it kept: the runs that share it (`gate_share`) differ only in the path dependencies and the counts file they are asked with.
 struct GateWork<'a> {
@@ -89,7 +86,8 @@ impl<'a> GateWork<'a> {
             JudgedBy::Itself => || true,
             JudgedBy::GateBeside(_) => || CpuBudget::of_this_process().may_go_on(),
         };
-        let judge = FileJudge { root: self.change.root, settings: self.settings, named, callers, reads: Reads::Shared(&self.memo), may_go_on };
+        let run = OneFileRun { root: self.change.root, settings: self.settings, named, callers, reads: Reads::Shared(&self.memo) };
+        let judge = FileJudge { run, may_go_on };
         let judged = judge.judge_all(touched)?;
         let reads = format!(
             "gate reads — paths={} judged={} base_blobs={} base_judged={} base_hit_files={} fresh_defks={} base_defks={} renamed={} whole_walk=no shared_reads_made={} shared_reads_kept={}",

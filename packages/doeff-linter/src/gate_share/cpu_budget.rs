@@ -1,8 +1,13 @@
 //! How much CPU time this process may still spend on others (`RLIMIT_CPU`, which the land gate sets on each linter).
 
-/// The CPU seconds kept free when a guest is judged: what the files under judgment when the limit comes near may still cost (`GUEST_THREADS` at a time, up to about 0.25 each as measured), so the host
-/// itself is never stopped by the kernel for a guest's sake.
-const KEPT_FREE: f64 = 1.0;
+/// How many files are judged at once for a guest: few, so little is still to come when the CPU limit comes near and the judgment is stopped (a run's own files are judged on every core).
+pub(crate) const GUEST_THREADS: usize = 4;
+
+/// The most CPU seconds one file's judgment is taken to cost (measured: up to 0.24 with the reads not kept, 26 changed Hy files).
+const ONE_FILE: f64 = 0.25;
+
+/// The CPU seconds kept free when a guest is judged: what the files under judgment when the limit comes near may still cost, so the host itself is never stopped by the kernel for a guest's sake.
+const KEPT_FREE: f64 = GUEST_THREADS as f64 * ONE_FILE;
 
 /// The CPU seconds the process has used and may use.
 #[derive(Debug, Clone, Copy)]

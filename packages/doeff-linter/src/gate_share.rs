@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 
 use crate::build_info::{BUILD_COMMIT, INPUT_KEY};
 use crate::path_dep_flag::PathDependencyDirs;
-pub(crate) use cpu_budget::CpuBudget;
+pub(crate) use cpu_budget::{CpuBudget, GUEST_THREADS};
 use socket::{Listener, SocketName};
 
 /// What a run says when it ends: the exit code with the text of stdout and of stderr.
@@ -117,8 +117,7 @@ impl Host {
     /// Answers the guests that have called by now, one after another, up to `MAX_GUESTS` or the end of the CPU limit's room (a guest is declined, its connection closed without an answer, when `answer`
     /// makes none or it cannot be understood).
     pub(crate) fn serve(self, answer: impl Fn(&Asked) -> Option<Said>) {
-        let Self(listener) = self;
-        for caller in listener.waiting_callers().take(MAX_GUESTS) {
+        for caller in self.0.waiting_callers().take(MAX_GUESTS) {
             if !CpuBudget::of_this_process().may_take_a_guest() {
                 break;
             }
