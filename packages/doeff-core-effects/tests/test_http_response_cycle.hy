@@ -101,7 +101,8 @@
 (deff answer-latin-1 [request]  ; cannot be a defk: a callback called by httpx's MockTransport
   {:pre [(: request httpx.Request)] :post [(: % httpx.Response)]}
   "The test's counterpart for a body in another charset - the header names the charset."
-  (httpx.Response 200 :headers {"Content-Type" "text/plain; charset=iso-8859-1"} :content (.encode "café" "iso-8859-1")))
+  (httpx.Response 200 :headers {"Content-Type" "text/plain; charset=iso-8859-1"}
+                  :stream (httpx.ByteStream (.encode "café" "iso-8859-1"))))
 
 
 (deftest test-the-text-is-decoded-with-the-charset-the-server-named

@@ -28,6 +28,7 @@
           self.headers headers
           self.content content
           self.text text
+          self.encoding "utf-8"
           self.url url
           self.elapsed elapsed)))
 
