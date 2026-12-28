@@ -142,7 +142,15 @@ mod tests {
             let Role::Answered(said) = guest.join().unwrap() else { panic!("the guest was not answered") };
             assert_eq!((said.code, said.out.as_str()), (1, "second"));
         });
-        assert!(matches!(join(scope(dir.path(), &paths), &asked("third")), Role::Host(_)), "the name goes away with the host");
+        // A child that another test is just starting holds a copy of the host's socket until it execs, so the name may outlive the host by that moment.
+        let freed = (0..100).any(|_| {
+            let free = matches!(join(scope(dir.path(), &paths), &asked("third")), Role::Host(_));
+            if !free {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            free
+        });
+        assert!(freed, "the name goes away with the host");
     }
 
     #[test]
