@@ -10,6 +10,8 @@ declarations reach them), not of the whole run:
   files that reach a distribution that requires it (its types may come from the required one).
 - An import that did not resolve and now resolves to a new distribution is checked again.
 - The pyright version and the pyright settings stay in the fingerprint: changing them still checks everything.
+- An editable distribution may install a <package>-stubs package into site-packages (the types of its Hy modules): a file that reaches a changed
+  declaration of it is checked again, although the distribution's identity (its name alone) does not change.
 """
 
 import venv
@@ -166,3 +168,43 @@ def test_the_pyright_version_and_settings_stay_in_the_fingerprint(site: _Site, t
         {"typeCheckingMode": "strict"}, str(site.python), str(_fake_pyright(tmp_path, "1.1.415")), "semantics", places_of(root)
     )
     assert other_pyright.fingerprint != base.fingerprint
+
+
+def _install_editable_with_stubs(site: _Site, source: Path) -> Path:
+    """An editable distribution `kappa`: a .pth to source (whose kappa/mod.hy pyright cannot read) and kappa-stubs/mod.pyi in site-packages.
+    Returns that .pyi."""
+    (source / "kappa").mkdir(parents=True)
+    (source / "kappa" / "__init__.py").write_text("", encoding="utf-8")
+    (source / "kappa" / "mod.hy").write_text("(defn f [] 1)\n", encoding="utf-8")
+    stubs = site.packages / "kappa-stubs"
+    stubs.mkdir()
+    (stubs / "py.typed").write_text("partial\n", encoding="utf-8")
+    (stubs / "mod.pyi").write_text("def f() -> int: ...\n", encoding="utf-8")
+    (site.packages / "_kappa.pth").write_text(f"{source}\n", encoding="utf-8")
+    info = site.packages / "kappa-1.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: kappa\nVersion: 1.0\n", encoding="utf-8")
+    (info / "direct_url.json").write_text(f'{{"url": "file://{source}", "dir_info": {{"editable": true}}}}', encoding="utf-8")
+    record = ["_kappa.pth,,", "kappa-stubs/py.typed,,", "kappa-stubs/mod.pyi,,", f"{info.name}/METADATA,,", f"{info.name}/RECORD,,"]
+    (info / "RECORD").write_text("\n".join(record) + "\n", encoding="utf-8")
+    return stubs / "mod.pyi"
+
+
+def test_a_changed_declaration_in_an_editable_stubs_package_checks_its_users_again(site: _Site, tmp_path: Path) -> None:
+    """The .pyi of an editable install live in site-packages, not on the source path: a change of one must still reach the files using it."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    stub = _install_editable_with_stubs(site, tmp_path / "source")
+    staged: Mapping[Path, str] = {root / "uses_kappa.hy": "from kappa.mod import f\n\nx = f()\n", root / "plain.hy": "w: int = 1\n"}
+
+    def planned(environment: Environment) -> tuple[FileInputs, ...]:
+        graph = InputGraph(root, [root], root / "typings", environment, staged, ())
+        return tuple(FileInputs(path.name, graph.inputs_of(path, f"own:{path.name}")) for path in sorted(staged))
+
+    before_env = _environment(site, root, tmp_path)
+    before = planned(before_env)
+    record, _ = next_record(plan_carry(None, before_env.fingerprint, before, 0), before_env.fingerprint, before, ())
+    stub.write_text("def f() -> str: ...\n", encoding="utf-8")
+    after_env = _environment(site, root, tmp_path)
+    assert after_env.fingerprint == before_env.fingerprint
+    assert plan_carry(record, after_env.fingerprint, planned(after_env), 0).checked_paths == {"uses_kappa.hy"}
