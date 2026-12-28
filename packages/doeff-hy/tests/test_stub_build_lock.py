@@ -35,7 +35,7 @@ def test_build_holds_the_lock_while_it_expands(monkeypatch: pytest.MonkeyPatch, 
     monkeypatch.setattr(_static_stub, "build_lock", lambda lock_dir, pid: lock_dir / lock_path.name)
     seen = types.SimpleNamespace(refused=False)
 
-    def build(root: Path, directories: list[Path]) -> _static_stub.Built:
+    def build(root: Path, directories: list[Path], out: Path | None = None) -> _static_stub.Built:
         with lock_path.open("a") as other:
             try:
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
