@@ -1,7 +1,7 @@
 //! missing-spec does not name a Python main guard: an `if __name__ == "__main__":` block cannot hold a docstring, and the function it calls carries the
 //! responsibility. A function without a doc is still named.
 
-use doeff_linter::project::entity_cohesion::{analyze, SpecProblem};
+use doeff_linter::project::entity_cohesion::{analyze, function_readers, read, SpecProblem};
 
 const SCRIPT: &str = r#""""Writes a calibration bundle."""
 
@@ -38,7 +38,7 @@ fn undocumented_function_keeps_missing_spec() {
 }
 
 #[test]
-fn read_by_other_excludes_main_guard_and_counts_other_defs() {
+fn function_readers_excludes_main_guard_and_lists_other_defs() {
     let source = r#""""A tool with a helper named test_env and an entry called only by main guard."""
 
 
@@ -72,11 +72,12 @@ class TestSuite:
 if __name__ == "__main__":
     test_only_in_main()
 "#;
-    let module = analyze("sample.py", source).expect("a Python source");
-    let flag = |name: &str| module.functions.iter().find(|f| f.name == name).map(|f| f.read_by_other);
-    assert_eq!(flag("test_env"), Some(true));
-    assert_eq!(flag("test_only_in_main"), Some(false));
-    assert_eq!(flag("TestSuite.test_case"), Some(false));
-    assert_eq!(flag("TestSuite.test_helper"), Some(true));
-    assert_eq!(flag("run"), Some(false));
+    let ir = read("sample.py", source).expect("a Python source");
+    let readers = function_readers(&ir);
+    let of = |name: &str| readers.iter().find(|f| f.name == name).map(|f| f.readers.as_slice());
+    assert_eq!(of("test_env"), Some(&["run".to_owned()][..]));
+    assert_eq!(of("test_only_in_main"), Some(&[][..]));
+    assert_eq!(of("TestSuite.test_case"), Some(&[][..]));
+    assert_eq!(of("TestSuite.test_helper"), Some(&["TestSuite.test_case".to_owned()][..]));
+    assert_eq!(of("run"), Some(&[][..]));
 }

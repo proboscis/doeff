@@ -31,6 +31,8 @@
 //! - a changed path a git link holds after the change (a symlink, mode 120000, or a submodule, 160000 — src/git.rs) has no source: it is not parsed, and
 //!   its entry carries `link` (`symlink` | `submodule`) with the measure of an empty module as `after`, nothing touched and no finding — the file a symlink
 //!   points at is measured under its own path when the change has it. A link at the base is no base;
+//! - each measured path carries `function_readers`: every function of the file after the change with the sorted names of the other non-main-guard
+//!   definitions in the same file that mention it (`entity_cohesion::function_readers`);
 //! - the outcome carries `measure_version` (`MEASURE_VERSION`), so a reader can refuse the facts of an older reading that lacks the fields above.
 //!
 //! The measures are facts: the exit code is 0 when they were written, 2 when the trees or the arguments cannot be read (a file one reader cannot parse is
@@ -42,7 +44,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use doeff_linter::project::entity_cohesion::{self, EntityKind, Language, ModuleCohesion, ModuleIr, SpecProblem};
+use doeff_linter::project::entity_cohesion::{self, EntityKind, FunctionReaders, Language, ModuleCohesion, ModuleIr, SpecProblem};
 use serde::Serialize;
 
 use crate::git::{BaseTree, ChangedTree, FileRead, LinkKind, ReadSource};
@@ -181,6 +183,7 @@ enum BaseState<'c> {
 enum Measure {
     Measured {
         after: ModuleCohesion,
+        function_readers: Vec<FunctionReaders>,
         #[serde(flatten)]
         origin: BaseOrigin,
         #[serde(flatten)]
@@ -399,7 +402,8 @@ fn changed_entry(rel: &str, base: BaseState, now: &str, reading: &Reading, repo:
     let operations = operations(base_shape.as_ref().map(|b| b.effects.as_slice()), &after_ir);
     let island_shift = island_shift(base_shape.as_ref(), &after_ir, &after.module.islands);
     let evidence = reading.evidence_of(rel, was, now, base_shape.as_ref().map(|b| b.islands.clone()));
-    let measure = Measure::Measured { after, origin, reshape: Reshape { operations, island_shift } };
+    let function_readers = entity_cohesion::function_readers(&after_ir);
+    let measure = Measure::Measured { after, function_readers, origin, reshape: Reshape { operations, island_shift } };
     ChangedEntry { path: rel.to_string(), measure, touched: touched.into_iter().collect(), new_findings, evidence }
 }
 

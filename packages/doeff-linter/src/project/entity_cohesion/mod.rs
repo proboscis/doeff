@@ -6,6 +6,7 @@
 //! - function: k_fn after Bag Unpacking and Helper Folding, branches on untransformed carriers, mode parameters (`function`);
 //! - type: LCOM4 (the number DOEFF217 judges), TCC, and k_type* without the hub methods (`types`);
 //! - module: k_mod over the top-level definitions and k_mod* with the Bag Hubs unpacked (`module`);
+//! - readers: the same-module non-main-guard definitions that mention each function (`readers`);
 //! - ResponsibilitySpec: the one-sentence, one-clause declaration of the module, each function, and each type (`responsibility`);
 //! - meso: across the modules of one crate, the types split over files, the `use super::*;`, and each boundary's effective depth (`meso::measure_meso`).
 //!
@@ -27,6 +28,7 @@ mod parts;
 mod python;
 mod python_expr;
 mod python_lambda;
+mod readers;
 mod responsibility;
 mod rust;
 mod rust_body;
@@ -39,6 +41,7 @@ pub use forward::{forwards, Forward};
 pub use ir::{EffectDecl, EntityKind, Language, MesoFacts, ModuleIr, Visibility};
 pub use meso::{in_subtree, measure_meso, MesoCohesion, ModuleBoundaryDepth, SplitImpl};
 pub use module::{module_graph, BagHub, ModuleGraph};
+pub use readers::{function_readers, FunctionReaders};
 pub use responsibility::{ResponsibilitySpec, SpecProblem};
 pub use rust::code_lines;
 pub use types::TypeCohesion;

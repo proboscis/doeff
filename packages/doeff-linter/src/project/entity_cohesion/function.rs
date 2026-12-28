@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use super::graph::UnionFind;
-use super::ir::{Access, CallSite, Content, Def, DefaultValue, EntityKind, ModuleIr, TraitOrigin, UnitKind};
+use super::ir::{Access, CallSite, Def, DefaultValue, EntityKind, ModuleIr, TraitOrigin, UnitKind};
 
 /// A record wider than this many fields is a bag (its fields are read as nodes of their own).
 pub(super) const WIDE_FIELDS: usize = 5;
@@ -68,8 +68,6 @@ pub struct FunctionCohesion {
     pub boundary: bool,
     pub carrier_branches: Vec<CarrierBranch>,
     pub mode_params: Vec<ModeParam>,
-    /// Whether another non-MainGuard definition in the same file reads this function's name.
-    pub read_by_other: bool,
 }
 
 /// What a helper does with its parameters: per component of its outputs, the parameter slots it reads and whether it returns or causes an effect.
@@ -392,7 +390,6 @@ impl Measurer<'_, '_> {
             boundary,
             carrier_branches,
             mode_params,
-            read_by_other: false,
         }
     }
 }
@@ -464,31 +461,5 @@ fn mode_params(def: &Def) -> Vec<ModeParam> {
 /// The function granularity of every function of the module (methods named `Type.method`).
 pub(super) fn functions(ctx: &Context<'_>) -> Vec<FunctionCohesion> {
     let mut measurer = Measurer { ctx, summaries: BTreeMap::new() };
-    let mut readers = BTreeMap::<String, BTreeSet<usize>>::new();
-    for (idx, def) in ctx.ir.defs.iter().enumerate() {
-        match &def.content {
-            Content::MainGuard(_) => {}
-            Content::Type(decl) => {
-                for name in &decl.names {
-                    readers.entry(name.clone()).or_default().insert(idx);
-                }
-            }
-            Content::Function(_) | Content::Value(_) => {
-                for name in def.names.iter().chain(&def.members) {
-                    readers.entry(name.clone()).or_default().insert(idx);
-                }
-            }
-        }
-    }
-    ctx.ir
-        .defs
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| matches!(d.content.kind(), EntityKind::Function | EntityKind::MainGuard))
-        .map(|(i, d)| {
-            let mut measured = measurer.measure(d);
-            measured.read_by_other = readers.get(&d.name).is_some_and(|set| set.iter().any(|&other| other != i));
-            measured
-        })
-        .collect()
+    ctx.ir.defs.iter().filter(|d| matches!(d.content.kind(), EntityKind::Function | EntityKind::MainGuard)).map(|d| measurer.measure(d)).collect()
 }
