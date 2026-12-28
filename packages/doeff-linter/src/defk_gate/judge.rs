@@ -62,6 +62,7 @@ pub(super) enum Stopped {
 }
 
 impl From<String> for Stopped {
+    /// The stop with `reason`, so a step that fails with a reason alone is passed on with `?`.
     fn from(reason: String) -> Self {
         Self::Cannot(reason)
     }
