@@ -237,6 +237,10 @@ user, it installs `doeff` from PyPI without extras into a fresh venv and checks 
 README. It does not install Rust tooling, and doeff-vm is accepted only as a wheel, so if PyPI has no wheel matching the platform and
 Python, it fails at the install stage.
 
+The daily run uses an Intel Mac. After a release, run it once on an arm64 Mac, which is what most users have:
+`gh workflow run core-install-from-pypi.yml -f macos=macos-latest`. A macOS job cancelled without running a step means GitHub had no
+free arm64 Mac; rerun the failed jobs until each one has run.
+
 ## When it fails
 
 | Where it failed | What happened | Action |

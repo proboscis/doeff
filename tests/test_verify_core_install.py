@@ -915,7 +915,10 @@ def test_the_daily_pypi_check_installs_every_promised_python_on_three_systems() 
     assert {"schedule", "workflow_dispatch"} <= triggers.keys()
     (job,) = workflow["jobs"].values()
     matrix = job["strategy"]["matrix"]
-    assert matrix["os"] == ["ubuntu-latest", "macos-latest", "windows-latest"]
+    label = triggers["workflow_dispatch"]["inputs"]["macos"]["default"]
+    # Scheduled runs have no inputs, so the label they fall back to must be the one a manual run starts with.
+    assert matrix["os"] == ["ubuntu-latest", f"${{{{ inputs.macos || '{label}' }}}}", "windows-latest"]
+    assert label.startswith("macos-")
     assert matrix["python"] == _promised_pythons()
     uses = [step.get("uses", "") for step in job["steps"]]
     # If Rust tooling is present, even a machine without a wheel builds doeff-vm from source and passes.

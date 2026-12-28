@@ -6,6 +6,8 @@
 # uv-managed Python installs a GIL build (the tool prints the interpreter build), and uv 0.13.1 has no download matching 3.14+gil
 # (the 2026-10-17 run failed with No interpreter found). doeff-vm is built from source, not taken as a PyPI wheel, just as when no
 # wheel matches a user's machine (build backend tools/doeff_cargo_backend.py — needs the Rust toolchain).
+# macOS is an Intel runner: GitHub is short of arm64 Macs, and 31 of the 92 macOS jobs up to 2026-12-28 were cancelled without
+# running a step, which reads as a failed check. The release wheels are still built on arm64 (build-vm.yml).
 name: Core install on macOS and Windows
 
 on:
@@ -30,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-15-intel, windows-latest]
         python: ["3.11", "3.14"]
 
     steps:

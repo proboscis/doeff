@@ -8,6 +8,8 @@
 # no Rust toolchain is installed and doeff-vm comes only as a PyPI wheel — if PyPI has no wheel for the machine and Python, the
 # install step fails. 3.14 is requested as plain 3.14 (reason in the header of core-install-macos-windows.yml). Also runs on
 # pushes to main that change the tool, the workflow, or the READMEs whose examples it runs (doeff and doeff-vm).
+# macOS is an Intel runner (reason in the header of core-install-macos-windows.yml). After a release, start it by hand with
+# macos=macos-latest to install the published arm64 wheels (docs/release-publish-runbook.md).
 name: Core install from PyPI
 
 on:
@@ -15,6 +17,10 @@ on:
     # Every day at 06:17 JST
     - cron: "17 21 * * *"
   workflow_dispatch:
+    inputs:
+      macos:
+        description: The macOS runner label (macos-latest is arm64)
+        default: macos-15-intel
   push:
     branches: [main]
     paths:
@@ -39,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, "${{ inputs.macos || 'macos-15-intel' }}", windows-latest]
         python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
 
     steps:
