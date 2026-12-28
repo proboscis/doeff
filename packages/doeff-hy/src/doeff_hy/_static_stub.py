@@ -1000,7 +1000,8 @@ def build_lock(lock_dir: Path, pid: int, read_stat: Callable[[int], str | None] 
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point: write .pyi (--write), build every .pyi of package dirs (--build), print to stdout (default)."""
+    """CLI entry point that returns the exit code after making .pyi: printed to stdout (default), written next to the .hy (--write), or built for
+    package dirs next to their sources (--build) or into a separate dir (--build-into)."""
     parser = argparse.ArgumentParser(
         prog="doeff-hy-stub", description="Build the type declarations (.pyi) of a Hy module from the expansion used for type checking"
     )

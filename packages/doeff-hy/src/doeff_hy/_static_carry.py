@@ -37,7 +37,7 @@ Inputs (digest per file: InputGraph.inputs_of):
   identity (name and version; editable: the name alone) of the distributions that own it and of everything they require (Requires-Dist, transitively: a distribution's types may come from the
   ones it requires). Before, the names of every item in site-packages were in the fingerprint, so adding one dependency to the lock checked every .hy again (about 9,700 files in
   agora-controllers' daily measurement); now it checks the files that reach the new or changed distributions and no other. A dist-info whose RECORD cannot be read owns nothing, and its
-  modules stay in the fingerprint (falling to the safe side). The `-stubs` packages an editable distribution installed (Environment.editable_stubs: the types
+  modules stay in the fingerprint (falling to the safe side). The `-stubs` packages an editable distribution installed (InstalledModule.editable_stubs: the types
   of its Hy modules) change while its identity does not, so a module of that name is also resolved there and read per declaration like a source file. Refresh (below) watches for a type that comes from a distribution not declared as a requirement. Search paths whose contents are looked at per file (the root, extraPaths, typings, directories outside the prefix: the checkout of
   doeff installed as editable) are not put into the fingerprint (for an editable dist-info, only the name without the version): even when the pin or version of doeff goes up, only the .hy files that use
   a changed declaration are checked again.
@@ -559,21 +559,31 @@ def places_of(root: Path) -> Places:
 
 
 @dataclass(frozen=True)
+class InstalledModule:
+    """A top-level module name the installed distributions provide, with the digest and the editable `-stubs` dirs that stand for its types."""
+
+    name: str
+    #: The digest of the identities of the distributions that decide its types.
+    digest: str
+    #: The directories under the prefix that hold a `<name>-stubs` package an editable distribution installed. Their contents change without the
+    #: distribution's version changing, so a module of this name is also resolved there and read file by file, like the editable sources.
+    editable_stubs: tuple[Path, ...] = ()
+
+
+@dataclass(frozen=True)
 class Environment:
-    """The environment fingerprint, the python search paths whose contents are looked at per file (directories outside the prefix: directories of editable checkouts), and the
-    place marks (places) inside the digest material."""
+    """One run's environment inputs that decide diagnostics (the fingerprint with its named parts, the per-file search paths, the installed modules, the place marks).
+
+    The searched paths are the directories outside the prefix (directories of editable checkouts); the places are the marks inside the digest material."""
 
     fingerprint: str
     searched: tuple[Path, ...]
     places: Places
-    #: Top-level module name in site-packages -> the digest of the distributions that decide its types (header comment "distributions"). A module of a
-    #: distribution resolves to a "dist" candidate carrying this digest, so the files that reach it are checked again when it changes.
-    distributions: tuple[tuple[str, str], ...] = ()
+    #: The modules in site-packages (header comment "distributions"). A module of a distribution resolves to a "dist" candidate carrying its digest, so
+    #: the files that reach it are checked again when it changes.
+    distributions: tuple[InstalledModule, ...] = ()
     #: The named parts of the fingerprint (part name -> digest): when the fingerprint differs from the previous run, the run names the parts that changed.
     parts: tuple[tuple[str, str], ...] = ()
-    #: (top-level module name, directory under the prefix) for each `<name>-stubs` package an editable distribution installed. Its contents change without
-    #: the distribution's version changing, so a module of that name is also resolved there and read file by file, like the editable sources.
-    editable_stubs: tuple[tuple[str, Path], ...] = ()
 
 
 def semantics_digest(functions: Iterable[Callable[..., object]]) -> str:
@@ -730,14 +740,6 @@ def probe_environment(
         [entry, _listing(Path(entry), found.owned)]
         for entry, found in zip(prefixed, installed, strict=True)
     ]
-    editable_stubs = tuple(
-        (top.removesuffix("-stubs"), Path(entry))
-        for entry, found in zip(prefixed, installed, strict=True)
-        for dist in found.distributions
-        if dist.editable
-        for top in dist.tops
-        if top.endswith("-stubs")
-    )
     searched = tuple(
         dict.fromkeys(
             Path(os.path.normpath(Path(e).absolute())) for e in entries if not under_prefix[e]
@@ -760,9 +762,8 @@ def probe_environment(
         fingerprint,
         searched,
         places,
-        _distribution_digests(installed),
+        _installed_modules(prefixed, installed),
         tuple((name, _digest((text,))) for name, text in parts),
-        editable_stubs,
     )
 
 
@@ -892,10 +893,12 @@ def _record_tops(record: Path) -> tuple[str, ...]:
     return tuple(sorted(tops))
 
 
-def _distribution_digests(installed: Sequence[_Installed]) -> tuple[tuple[str, str], ...]:
-    """Pure: for each top-level module name of an installed distribution, the digest of the identities of the distributions that own it or its `-stubs`
-    package, together with the distributions they require (transitively -- the types of a distribution may come from the ones it requires). A requirement that
-    is not installed adds nothing (an extra, or a marker for another platform)."""
+def _installed_modules(places: Sequence[str], installed: Sequence[_Installed]) -> tuple[InstalledModule, ...]:
+    """Pure: return one InstalledModule per top-level module name of the distributions installed in places (installed = what each place holds, in the same order).
+
+    The digest covers the identities of the distributions that own the name or its `-stubs` package, together with the distributions they require
+    (transitively -- the types of a distribution may come from the ones it requires). A requirement that is not installed adds nothing (an extra, or a
+    marker for another platform). The stubs dirs are the places where an editable distribution installed the `-stubs` package of the name."""
     by_key = {dist.key: dist for found in installed for dist in found.distributions}
     owners: dict[str, set[str]] = {}
     for dist in by_key.values():
@@ -913,8 +916,16 @@ def _distribution_digests(installed: Sequence[_Installed]) -> tuple[tuple[str, s
             pending.extend(by_key[key].requires)  # noqa: DOEFF007 - the walk keeps its own work list
         return frozenset(seen)
 
+    stubs = _grouped(
+        (top.removesuffix("-stubs"), Path(place))
+        for place, found in zip(places, installed, strict=True)
+        for dist in found.distributions
+        if dist.editable
+        for top in dist.tops
+        if top.endswith("-stubs")
+    )
     return tuple(
-        (top, _digest(sorted(by_key[key].identity for key in closure(keys))))
+        InstalledModule(top, _digest(sorted(by_key[key].identity for key in closure(keys))), stubs.get(top, ()))
         for top, keys in sorted(owners.items())
     )
 
@@ -1936,7 +1947,7 @@ class InputGraph:
         self._mut_local_dirs: dict[str, tuple[str, ...]] = {}
         self._mut_expanded: dict[_Node, _Expanded] = {}
         self._mut_markers: dict[str, str] = {}
-        self._distributions = dict(environment.distributions)
+        self._distributions = {module.name: module for module in environment.distributions}
         self._mut_reached: dict[str, frozenset[str]] = {}
 
     def flush_cache(self) -> FactsCacheCount | None:
@@ -2098,13 +2109,13 @@ class InputGraph:
         if not target.module:
             return ()
         top = target.module.split(".", 1)[0]
-        stubs_dirs = (str(place) for name, place in self._environment.editable_stubs if name == top)
+        installed = (self._distributions[top],) if top in self._distributions else ()
+        stubs_dirs = (str(place) for module in installed for place in module.editable_stubs)
         dirs = dict.fromkeys((*self._global_dirs, *self._local_dirs(directory), *stubs_dirs))
         found = tuple(
             dict.fromkeys(c for d in dirs for c in self._in_dir(d, target.module, stubs=True))
         )
-        installed = self._distributions.get(top)
-        return found if installed is None else (*found, Candidate(f"site:{top}", f"dist:{installed}"))
+        return (*found, *(Candidate(f"site:{top}", f"dist:{module.digest}") for module in installed))
 
     def _submodule(self, resolution: Resolution, name: str) -> Resolution:
         """The resolution of a module (name) under a resolved package (under the package directory and the directory with __init__): where to look when a name is not in the module."""
