@@ -849,6 +849,11 @@ def _write_atomically(path: Path, text: str) -> None:
         raise
 
 
+def _stubs_under(directories: list[Path]) -> tuple[Path, ...]:
+    """The .pyi files under directories, sorted within each directory."""
+    return tuple(stub for directory in directories for stub in sorted(_absolute(directory).rglob("*.pyi")))
+
+
 @dataclass(frozen=True)
 class BesideSources:
     """The destination that puts each .pyi next to its .hy."""
@@ -859,12 +864,7 @@ class BesideSources:
 
     def settle(self, root: Path, directories: list[Path]) -> tuple[Path, ...]:
         """Return the orphaned tool-made .pyi (no .hy left) under directories after removing them from disk."""
-        orphans = tuple(
-            stub
-            for directory in directories
-            for stub in sorted(_absolute(directory).rglob("*.pyi"))
-            if generated(stub) and not stub.with_suffix(".hy").exists()
-        )
+        orphans = tuple(stub for stub in _stubs_under(directories) if generated(stub) and not stub.with_suffix(".hy").exists())
         for stub in orphans:
             stub.unlink()
         return orphans
@@ -885,13 +885,12 @@ class SeparateTree:
 
         A stubs package must carry every .pyi the source tree has: pyright answers Unknown for an import of one it lacks, and for the later
         imports of the same package."""
-        for directory in directories:
-            for stub in sorted(_absolute(directory).rglob("*.pyi")):
-                if generated(stub):
-                    continue
-                target = self.stub_path(root, stub)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(stub, target)
+        for stub in _stubs_under(directories):
+            if generated(stub):
+                continue
+            target = self.stub_path(root, stub)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(stub, target)
         return ()
 
 
@@ -902,9 +901,9 @@ BESIDE_SOURCES = BesideSources()
 def build_stubs(
     root: Path, directories: list[Path], cache_dir: Path | None = None, destination: BesideSources | SeparateTree = BESIDE_SOURCES
 ) -> Built:
-    """Make the .pyi of every .hy under directories (root = the import root that gives the module names, e.g. packages/<name>/src) at destination.
+    """Write the .pyi of every .hy under directories at destination, returning the written, kept, hand-written and removed paths (StubUnmade when a .hy does not expand).
 
-    Expansions come from the expansion cache when their record still holds (cache_dir; default = the check's store, default_cache_dir), and the
+    root = the import root that gives the module names, e.g. packages/<name>/src. Expansions come from the expansion cache when their record still holds (cache_dir; default = the check's store, default_cache_dir), and the
     ones not found are expanded in parallel — a fresh doeff-cluster took 92 seconds file by file. A .hy that does not expand stops the build
     (StubUnmade): a package whose module cannot be read must not install with a missing or stale declaration."""
     root = _absolute(root)

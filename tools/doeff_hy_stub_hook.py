@@ -42,7 +42,7 @@ SOURCE_PATHS = (
 
 
 def _stub_packages(made: Path) -> dict[str, str]:
-    """Turn the top-level package dirs the tool made into partial stub packages keyed to their places in the venv."""
+    """Write a partial py.typed into each top-level package dir the tool made, returning the map of those dirs to their <package>-stubs places."""
     packages = sorted(path for path in made.iterdir() if path.is_dir())
     for package in packages:
         (package / "py.typed").write_text("partial\n", encoding="utf-8")
@@ -55,7 +55,9 @@ class HyStubHook(BuildHookInterface):
     _made: "tempfile.TemporaryDirectory[str] | None" = None
 
     def initialize(self, version: str, build_data: dict[str, object]) -> None:
-        """Make the package's .pyi before hatchling collects the files, so the editable install and the wheel both carry what the .hy declare."""
+        """Make the package's .pyi before hatchling collects the files, adding an editable install's stub packages to build_data (RuntimeError on a failed build).
+
+        The editable install and the wheel then both carry what the .hy declare. Nothing happens when the hook is turned off or the checkout has no doeff-hy."""
         inherited = dict(os.environ)  # the one place that reads the environment
         if inherited.get(STUBS_ENV) == "off":
             return
