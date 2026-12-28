@@ -94,6 +94,28 @@ fn char_name(c: char) -> String {
     name.to_lowercase().replace('-', "H").replace(' ', "_")
 }
 
+/// The Hy name that `hy_mangle` escaped to `mangled`, with every `-` it turned into `_` left as `_` (`hyx_is_okXquestion_markX` is `is_ok?`). None when nothing was escaped: a name that is its own
+/// mangle, also one spelled `hyx_…` in the source itself.
+pub(crate) fn unescaped(mangled: &str) -> Option<String> {
+    let stripped = mangled.trim_start_matches('_');
+    let mut plain = "_".repeat(mangled.len() - stripped.len());
+    let mut rest = stripped.strip_prefix("hyx_")?;
+    while let Some((before, escaped)) = rest.split_once('X') {
+        let (name, after) = escaped.split_once('X')?;
+        plain.push_str(before);
+        plain.push(named_char(name)?);
+        rest = after;
+    }
+    plain.push_str(rest);
+    (hy_mangle(&plain) == mangled).then_some(plain)
+}
+
+/// The character that `char_name` names `name`.
+fn named_char(name: &str) -> Option<char> {
+    let coded = name.strip_prefix('U').and_then(|hex| u32::from_str_radix(hex, 16).ok()).and_then(char::from_u32);
+    coded.or_else(|| (' '..='~').find(|&c| char_name(c) == name))
+}
+
 /// Turns a path from the repo root (`a/b/c.hy`) into a module spelling (`a.b.c`). Drops everything after the last `.` (the extension).
 pub fn module_of(rel: &str) -> String {
     let stem = match rel.rfind('.') {
@@ -152,6 +174,9 @@ mod tests {
             ("local-machine-handlers", "local_machine_handlers"),
             ("_-a", "_hyx_XhyphenHminusXa"),
             ("MODULE-TAGS", "MODULE_TAGS"),
+            ("Foo-bar", "Foo_bar"),
+            ("_a-b", "_a_b"),
+            ("\u{65e5}\u{672c}", "\u{65e5}\u{672c}"),
         ];
         for (input, expected) in cases {
             assert_eq!(hy_mangle(input), expected, "{}", input);

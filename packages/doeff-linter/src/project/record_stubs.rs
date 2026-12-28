@@ -18,6 +18,7 @@ use rustpython_ast::{Constant, Expr, Mod, Ranged, Stmt};
 use rustpython_parser::{parse, Mode};
 
 use super::architecture::FileSelection;
+use super::names::hy_mangle;
 use super::retired::{judge_files, selected};
 
 const DATACLASS_NAMES: &[&str] = &["dataclass", "dataclasses.dataclass"];
@@ -43,65 +44,6 @@ pub struct FileMismatches {
     pub path: PathBuf,
     pub source: String,
     pub mismatches: Vec<Mismatch>,
-}
-
-/// Turns a Hy name into a Python name (same as hy.mangle — a leading `_` is kept, `-` from the 2nd character on becomes `_`, and if the result is not an identifier, the `hyx_` form).
-pub fn mangle(name: &str) -> String {
-    if name.contains('.') && !name.trim_matches('.').is_empty() {
-        return name.split('.').map(|part| if part.is_empty() { String::new() } else { mangle(part) }).collect::<Vec<_>>().join(".");
-    }
-    let rest = name.trim_start_matches('_');
-    let leading = &name[..name.len() - rest.len()];
-    let mut chars = rest.chars();
-    let body: String = match chars.next() {
-        Some(first) => std::iter::once(first).chain(chars.map(|c| if c == '-' { '_' } else { c })).collect(),
-        None => String::new(),
-    };
-    let identifier = |text: &str| {
-        let mut cs = text.chars();
-        cs.next().is_some_and(|c| c == '_' || c.is_alphabetic()) && cs.all(|c| c == '_' || c.is_alphanumeric())
-    };
-    if identifier(&format!("{}{}", leading, body)) {
-        return format!("{}{}", leading, body);
-    }
-    let encoded: String = body
-        .chars()
-        .map(|c| {
-            if c != 'X' && (c == '_' || c.is_alphanumeric()) {
-                c.to_string()
-            } else {
-                format!("X{}X", char_name(c))
-            }
-        })
-        .collect();
-    format!("{}hyx_{}", leading, encoded)
-}
-
-/// The names of the characters hy.mangle uses (unicodedata.name lowercased, `-` becomes H and space becomes _ — characters not in the table become U<hex>).
-fn char_name(c: char) -> String {
-    let name = match c {
-        '!' => "exclamation mark",
-        '?' => "question mark",
-        '*' => "asterisk",
-        '+' => "plus sign",
-        '-' => "hyphen-minus",
-        '/' => "solidus",
-        '<' => "less-than sign",
-        '>' => "greater-than sign",
-        '=' => "equals sign",
-        '%' => "percent sign",
-        '&' => "ampersand",
-        '$' => "dollar sign",
-        '@' => "commercial at",
-        '^' => "circumflex accent",
-        '~' => "tilde",
-        '|' => "vertical line",
-        ':' => "colon",
-        '\'' => "apostrophe",
-        'X' => "latin capital letter x",
-        _ => return format!("U{:x}", c as u32),
-    };
-    name.replace('-', "H").replace(' ', "_")
 }
 
 /// Top-level forms of the .hy → an index of classes that accept fields only by name at runtime (Python name → how it is written).
@@ -130,15 +72,15 @@ fn hy_kw_only_classes(source: &str) -> Result<BTreeMap<String, &'static str>, St
                 && DATACLASS_NAMES.contains(&text(parts[0]).as_str())
                 && (1..parts.len().saturating_sub(1)).any(|i| {
                     matches!(parts[i].node, Node::Keyword)
-                        && mangle(text(parts[i]).trim_start_matches(':')) == "kw_only"
+                        && hy_mangle(text(parts[i]).trim_start_matches(':')) == "kw_only"
                         && symbol(parts[i + 1])
                         && text(parts[i + 1]) == "True"
                 })
         });
         if head == "defrecord" && symbol(items[1]) {
-            out.insert(mangle(&text(items[1])), DEFRECORD_FORM);
+            out.insert(hy_mangle(&text(items[1])), DEFRECORD_FORM);
         } else if kw_only_decorated && symbol(items[2]) {
-            out.insert(mangle(&text(items[2])), KW_ONLY_DEFCLASS_FORM);
+            out.insert(hy_mangle(&text(items[2])), KW_ONLY_DEFCLASS_FORM);
         }
     }
     Ok(out)
@@ -243,14 +185,6 @@ mod tests {
 
     fn names(hy: &str, stub: &str) -> Vec<(String, &'static str)> {
         judge(hy, stub, "a.pyi").expect("readable").into_iter().map(|m| (m.name, m.form)).collect()
-    }
-
-    #[test]
-    fn mangle_matches_hy() {
-        assert_eq!(mangle("Foo-bar"), "Foo_bar");
-        assert_eq!(mangle("_a-b"), "_a_b");
-        assert_eq!(mangle("foo?"), "hyx_fooXquestion_markX");
-        assert_eq!(mangle("\u{65e5}\u{672c}"), "\u{65e5}\u{672c}");
     }
 
     #[test]

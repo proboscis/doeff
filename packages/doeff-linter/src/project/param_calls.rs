@@ -236,14 +236,15 @@ impl ParamCall {
     }
 }
 
-/// The names and forms of top-level function definitions (including inside `do` and `eval-and-compile`).
+/// The names (mangled) and forms of top-level function definitions (including inside `do` and `eval-and-compile`). Other forms are not definitions, also ones whose third item is a list like a parameter
+/// list (`(defclass Row [Base] … (Base …))`): they have no name a caller could pass an argument to.
 fn top_definitions<'f>(hy: &Hy<'_>, forms: &'f [Form]) -> Vec<(String, &'f Form)> {
     let mut out = Vec::new();
     let mut pending: Vec<&Form> = forms.iter().rev().collect();
     while let Some(form) = pending.pop() {
         match hy.head(form) {
             Some("do" | "eval-and-compile" | "eval-when-compile") => pending.extend(live(form).unwrap_or_default().into_iter().skip(1).rev()),
-            Some(_) => out.push((definition_name(hy, form).map(hy_mangle).unwrap_or_else(|| "<module>".to_string()), form)),
+            Some(_) => out.extend(definition_name(hy, form).map(|name| (hy_mangle(name), form))),
             None => {}
         }
     }
@@ -255,7 +256,7 @@ pub fn definition_names_in(source: &str) -> Vec<String> {
     let (shared, _) = super::shared_forms::read(source);
     let forms: &Vec<Form> = &shared;
     let hy = Hy { src: source };
-    top_definitions(&hy, &forms).into_iter().map(|(name, _)| name).filter(|name| name != "<module>").collect()
+    top_definitions(&hy, &forms).into_iter().map(|(name, _)| name).collect()
 }
 
 /// The name of a definition form (`(defk [decorators]? name …)`, `#^ T name`). None if it is not a definition.
@@ -513,6 +514,15 @@ mod tests {
 (defk calm [xs] (safe xs payload-of))"#;
         // rows-by-text and pick call bare (a bind, a comprehension). safe takes it with (<- …) and (! …), so it is not picked up.
         assert_eq!(found(callee, caller), vec!["rows_by_text::field_of <- fnk", "pick::key_of <- payload-of"]);
+    }
+
+    #[test]
+    fn a_form_that_is_no_function_definition_asks_for_no_callers() {
+        // The bases of a class stand where a definition has its parameters, and a method calls one. A class has no name a caller passes an argument to, so only `pick` asks.
+        let source = "(defclass Row [Base]\n  (defn copied [self] (Base self.rows)))\n(defk pick [rows key-of] (key-of rows))\n";
+        let bindings = BTreeMap::new();
+        assert_eq!(asked_callees(source, Scope { module: "m", bindings: &bindings }, &DefkNames::default()), vec!["m.pick"]);
+        assert_eq!(definition_names_in(source), vec!["pick"]);
     }
 
     #[test]

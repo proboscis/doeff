@@ -4,7 +4,7 @@
 //! builds facts from all Hy calls in the repo (`program_params_for`), but following that approach in a single-file run would read all of the repo's Hy on the first run in a cold working tree
 //! (about 2,900 files, for defk names) and re-analyze all of them (8 to 13 seconds — the hook's deadline is 4 seconds). The facts to pull have fixed callees, so building everything is unnecessary.
 //!
-//! A caller's file always contains the spelling of the callee definition's name (already mangled) in its text (`spelling` — the shapes that can be spelled, and the rule that names whose spelling cannot be fixed are not narrowed). Only files that contain it are analyzed;
+//! A caller's file always contains the spelling of the callee definition's name (already mangled) in its text (`spelling` — the ways a name is spelled). Only files that contain it are analyzed;
 //! the others are read and then discarded.
 //!
 //! Pulling a caller's facts happens in a run after other tables are built, so the callees the written file may pull are estimated at the start of the run, and the repo read is started earlier on a separate thread
@@ -123,7 +123,7 @@ fn read_scans(root: &Path, callees: &[String]) -> Vec<(String, PathBuf, Scan)> {
 
 impl BaseCallers<'_> {
     /// What reading the repo would give for `callees` (`read_scans`), without reading it: the files that may spell a callee's name and the files that contain `(defk`, in the walk's order. The base files the
-    /// change left alone are named by the index (and checked against their text); the files the change touched are read from the tip. None when a callee's spelling is not fixed (the repo is read instead).
+    /// change left alone are named by the index (and checked against their text); the files the change touched are read from the tip. None when a callee is no mangled name (the repo is read instead).
     fn scans(&self, root: &Path, callees: &[String]) -> Option<Vec<(String, PathBuf, Scan)>> {
         let needles: Vec<Needle> = callees.iter().map(|callee| Needle::of(callee)).collect();
         let spellings: Vec<Spelling> = needles.iter().map(|needle| Spelling::of(needle.callee.rsplit('.').next().unwrap_or(&needle.callee))).collect();
@@ -187,7 +187,7 @@ impl<'a> SpelledCallers<'a> {
         self.analyzed.load(Ordering::SeqCst)
     }
 
-    /// The files that may hold callers of `callees`, each with what was read of it: from the base's index and the changed files (reading the repo instead when a callee's spelling is not fixed), or from the read
+    /// The files that may hold callers of `callees`, each with what was read of it: from the base's index and the changed files (reading the repo instead when a callee is no mangled name), or from the read
     /// of all the repo's Hy files that searched for the text of `callees` (the one started early when the callees fit, else read now).
     fn scans_for(&self, callees: &[String]) -> Vec<(String, PathBuf, Scan)> {
         match &self.lookup {
@@ -417,13 +417,15 @@ mod tests {
         assert_eq!(analyzed, 2, "only hof (the definition) and user_b spell safe-one");
     }
 
-    /// A name containing non-identifier characters (that mangle escaped to `hyx_`) cannot have its spelling fixed, so the text does not narrow it — the answer is still the same.
+    /// A name that mangle escaped (`check?` is `hyx_checkXquestion_markX`) is searched for under the text it was escaped from, so it narrows like any other name — and the answer is the same as from the whole repo.
     #[test]
-    fn a_name_that_mangle_escapes_is_not_narrowed_but_still_gives_the_same_facts() {
+    fn a_name_that_mangle_escapes_is_narrowed_to_its_spellings_and_gives_the_same_facts() {
         let dir = repo(&sample());
         let callee = "app.hof.hyx_checkXquestion_markX".to_string();
         let (facts, analyzed) = named(dir.path(), std::slice::from_ref(&callee));
-        assert_eq!(analyzed, sample().len());
+        let spelled = sample().iter().filter(|(_, text)| text.contains("check?")).count();
+        assert_eq!(analyzed, spelled, "only the files that spell check? are analyzed");
+        assert!(spelled < sample().len());
         assert_eq!(facts[0].as_slice(), whole(dir.path()).of(&callee));
     }
 
@@ -470,14 +472,19 @@ mod tests {
         assert!(!found[1].is_empty(), "the caller the change added is found");
     }
 
-    /// A callee whose spelling is not fixed is read from the repo as before, so the answer is the same.
+    /// A callee named `check?` reads only the files that spell it (it used to read and parse every file of the repo), and the answer is that of reading them all.
     #[test]
-    fn a_callee_the_base_index_cannot_answer_is_read_from_the_repo() {
+    fn a_callee_with_an_escaped_name_reads_only_the_files_that_spell_it() {
         let base = repo(&sample());
         let index = SpellIndex::build(base.path(), &named_files(base.path()));
         let callee = ["app.hof.hyx_checkXquestion_markX".to_string()];
-        assert!(index.spelling_any(&[Spelling::of("hyx_checkXquestion_markX")]).is_none());
-        assert_eq!(from_index(base.path(), &index, &[], &callee), named(base.path(), &callee).0);
+        let (found, analyzed) = named(base.path(), &callee);
+        assert_eq!(from_index(base.path(), &index, &[], &callee), found);
+        assert_eq!(found[0].as_slice(), whole(base.path()).of(&callee[0]));
+        assert!(!found[0].is_empty(), "not enough test material");
+        let spellers = sample().iter().filter(|(_, text)| text.contains("check?")).count();
+        assert_eq!(analyzed, spellers);
+        assert!(spellers < sample().len(), "not enough test material");
     }
 
     /// Using the read started early at the start of the run changes neither the facts nor their order. If the callee being pulled does not fit the estimate, it re-reads when pulling and returns the same answer.

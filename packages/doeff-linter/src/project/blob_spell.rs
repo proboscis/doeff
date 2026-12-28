@@ -125,12 +125,12 @@ impl BlobSpell {
 
     /// Whether it might spell `spelling`. If false it definitely does not spell it (`Spelling::in_source` is false).
     pub fn may_spell(&self, spelling: &Spelling) -> bool {
-        let Some(name) = spelling.folded_name() else { return true };
+        let Some(forms) = spelling.folded_forms() else { return true };
         let bits = self.bloom.len() * 8;
         if bits == 0 || !bits.is_power_of_two() {
             return true;
         }
-        positions(hash_of(name), bits).all(|at| self.bloom[at / 8] & (1 << (at % 8)) != 0)
+        forms.iter().any(|form| positions(hash_of(form), bits).all(|at| self.bloom[at / 8] & (1 << (at % 8)) != 0))
     }
 }
 

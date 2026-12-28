@@ -2,32 +2,34 @@
 //!
 //! The repo facts that a one-file check looks up (the Program a caller passes as an argument, the declaration of a failure type) have fixed names to look up. A file that holds such a fact always includes the spelling of the name's last segment in
 //! its text: a symbol is resolved to its module by `Scope::qualify` (the resolution lives in one place, `smells::Scope::qualify`), the last segment of the resolved name is the mangle of the symbol's last segment,
-//! and neither import bindings, aliases, nor module segments affect the last segment. Mangle only turns `-` into `_` (it leaves the run of leading `_` and the one character after it alone),
-//! so a `_` in a name can also be spelled `-`. When a name contains non-identifier characters (a name mangle escaped to `hyx_`), its spelling cannot be determined, so the text is not used to narrow (every file matches).
+//! and neither import bindings, aliases, nor module segments affect the last segment. Mangle turns `-` into `_` (it leaves the run of leading `_` and the one character after it alone), so a `_` in a name can also be
+//! spelled `-`, and it escapes the characters an identifier cannot hold (`ok?` is `hyx_okXquestion_markX`), so an escaped name is spelled either unescaped or as the escaped name itself (`spelled_forms`).
+//! Escaped names used to match every file: a change to one predicate that calls its own argument made the gate parse all 9,920 Hy files of agora-controllers, which defines 2,268 names with a `?`.
 
 use regex::Regex;
 
-use super::names::is_identifier;
+use super::names::{is_identifier, unescaped};
 
 /// How to look for the spelling of one name.
 pub struct Spelling {
-    /// A regex made of the name's spelling plus the trailing delimiter. None = a name whose spelling cannot be determined, treated as matching every file.
+    /// A regex made of the name's spellings plus the trailing delimiter. None = no mangled name (not an identifier), treated as matching every file.
     pattern: Option<Regex>,
-    /// For a name whose spelling can be determined, the spelling with `-` folded to `_` (= the name itself, since a mangled name has no `-`). Used by the memo lookup (`blob_spell`).
-    folded: Option<String>,
+    /// The spellings with `-` folded to `_` (`spelled_forms`). Used by the memo lookup (`blob_spell`) and the base's index (`spell_index`).
+    folded: Vec<String>,
 }
 
 impl Spelling {
     /// The spelling of a mangled name (the last segment, without module segments).
     pub fn of(name: &str) -> Spelling {
-        let pattern = spelling_pattern(name).and_then(|spelling| Regex::new(&format!("{spelling}{SYMBOL_END}")).ok());
-        let folded = pattern.as_ref().map(|_| name.to_string());
+        let folded = spelled_forms(name);
+        let any_form = folded.iter().map(|form| spelling_pattern(form)).collect::<Vec<_>>().join("|");
+        let pattern = if folded.is_empty() { None } else { Regex::new(&format!("(?:{any_form}){SYMBOL_END}")).ok() };
         Spelling { pattern, folded }
     }
 
-    /// The spelling of a name whose spelling can be determined (None for one that cannot, which matches every file).
-    pub fn folded_name(&self) -> Option<&str> {
-        self.folded.as_deref()
+    /// The spellings of the name with `-` folded to `_` (None for no mangled name, which matches every file).
+    pub fn folded_forms(&self) -> Option<&[String]> {
+        self.pattern.as_ref().map(|_| self.folded.as_slice())
     }
 
     /// Whether the source has a place that spells the name as the last segment of a symbol. A regex that starts with the spelling has a fixed first character and searches fast (putting the preceding delimiter
@@ -52,25 +54,17 @@ fn starts_a_segment(source: &str, at: usize) -> bool {
     }
 }
 
-/// A regex matching every spelling that mangles to the mangled name `name`. None for a name whose spelling cannot be determined.
-fn spelling_pattern(name: &str) -> Option<String> {
-    let stripped = name.trim_start_matches('_');
-    // Mangle escapes non-identifier characters to `hyx_` (the spelling before escaping cannot be recovered from the name).
-    if !is_identifier(name) || stripped.starts_with("hyx_") {
-        return None;
+/// Every way a source spells the mangled name `name`, with `-` folded to `_` (empty when `name` is no mangled name). An escaped name is spelled as itself or as the text it was escaped from.
+pub(super) fn spelled_forms(name: &str) -> Vec<String> {
+    if !is_identifier(name) {
+        return Vec::new();
     }
-    let mut pattern = "_".repeat(name.len() - stripped.len());
-    let mut rest = stripped.chars();
-    if let Some(first) = rest.next() {
-        pattern.push_str(&regex::escape(&first.to_string()));
-    }
-    for c in rest {
-        match c {
-            '_' => pattern.push_str("[-_]"),
-            c => pattern.push_str(&regex::escape(&c.to_string())),
-        }
-    }
-    Some(pattern)
+    std::iter::once(name.to_string()).chain(unescaped(name).map(|text| text.replace('-', "_"))).collect()
+}
+
+/// A regex matching every spelling that folds to `form`: each `_` may be a `-` (a leading one too, which mangle never makes from a `-` but which only adds matches).
+fn spelling_pattern(form: &str) -> String {
+    form.chars().map(|c| if c == '_' { "[-_]".to_string() } else { regex::escape(&c.to_string()) }).collect()
 }
 
 #[cfg(test)]
@@ -82,7 +76,7 @@ mod tests {
     #[test]
     fn the_spelling_pattern_matches_every_spelling_that_mangles_to_the_name() {
         for name in ["rows_by_text", "a", "a_b", "a__b", "_private_fn", "__dunder__", "x_1_y", "é_è", "ab_"] {
-            let pattern = Regex::new(&format!("^{}$", spelling_pattern(name).expect(name))).unwrap();
+            let pattern = Regex::new(&format!("^{}$", spelling_pattern(name))).unwrap();
             let underscores: Vec<usize> = name.char_indices().filter(|(_, c)| *c == '_').map(|(at, _)| at).collect();
             for mask in 0..(1u32 << underscores.len()) {
                 let mut spelling = name.to_string();
@@ -96,9 +90,23 @@ mod tests {
                 }
             }
         }
-        assert!(spelling_pattern("hyx_checkXquestion_markX").is_none());
-        assert!(spelling_pattern("_hyx_a").is_none());
-        assert!(spelling_pattern("").is_none());
+    }
+
+    /// An escaped name is found under every text that mangles to it, the escaped name itself included, and only there.
+    #[test]
+    fn an_escaped_name_is_found_under_the_text_it_was_escaped_from() {
+        for text in ["is-ok?", "is_ok?", "_kept?", "ok?", "a->b", "-dash?", "+", "Xs?", "x、y", "<=>", "a/b", "rows*"] {
+            let spelling = Spelling::of(&hy_mangle(text));
+            for hit in [format!("({text} x)"), format!("(app.hof.{text})"), hy_mangle(text)] {
+                assert!(spelling.in_source(&hit), "{hit:?} spells {text:?}");
+            }
+            for miss in [format!("({text}x 1)"), format!("(x{text} 1)"), "nothing here".to_string()] {
+                assert!(!spelling.in_source(&miss), "{miss:?} does not spell {text:?}");
+            }
+        }
+        // A name written escaped in the source is its own mangle, so it has only that spelling.
+        assert_eq!(spelled_forms("hyx_a"), vec!["hyx_a"]);
+        assert_eq!(spelled_forms("hyx_is_okXquestion_markX"), vec!["hyx_is_okXquestion_markX", "is_ok?"]);
     }
 
     /// Picks up only places spelled as the last segment of a symbol: it picks up a symbol's start, right after `.`, and next to various brackets and quotes, but not the middle of a longer symbol or a module path segment.
@@ -123,7 +131,7 @@ mod tests {
         for miss in ["(rows-by-text-all x)", "(all-rows-by-text x)", "(import controllers.rows-by-text.system)", "(rowsXby-text x)", "(x.rows-by-textx)", "xrows-by-text "] {
             assert!(!spelling.in_source(miss), "{miss:?}");
         }
-        // A name whose spelling cannot be determined matches every file.
-        assert!(Spelling::of("hyx_checkXquestion_markX").in_source("nothing here"));
+        // What is no mangled name matches every file.
+        assert!(Spelling::of("check?").in_source("nothing here"));
     }
 }

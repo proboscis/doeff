@@ -382,19 +382,25 @@ const HOF_CALLING: &str = "(defk apply-pick [rows pick-of]\n  {:pre [(: rows obj
 /// A caller that passes the defk `helper`.
 const PASSES_A_DEFK: &str = "(import controllers.lib [helper])\n(import controllers.hof [apply-pick])\n(defk go [x]\n  {:pre [(: x object)] :post [(: % object)]}\n  (<- r (apply-pick x helper))\n  r)\n";
 
+/// A class that calls its base inside: the bases stand where a definition has its parameters, but a class is no definition a caller passes an argument to.
+const CALLS_ITS_BASE: &str = "(defclass Row [Base]\n  (defn copied [self] (Base self.rows)))\n";
+
 /// A change that makes a definition call its argument bare is judged by the callers of the base — found from the index `count` wrote, in a file the change did not touch — and the gate reads no other
-/// file of the repo for it (the whole-repo read of the callers is not run, with or without a cache).
+/// file of the repo for it (the whole-repo read of the callers is not run, with or without a cache). That holds for a name mangle escapes, and with a class that calls its base in the same file.
 #[test]
 fn the_callers_of_a_changed_definition_come_from_the_counts_file_and_the_repo_is_not_read() {
-    let repo = repo(&[("controllers/lib.hy", LIB), ("controllers/hof.hy", HOF_QUIET), ("controllers/caller.hy", PASSES_A_DEFK), ("controllers/other.hy", USER_OK)]);
-    assert_eq!(code(&repo.count()), 0);
-    write(repo.root(), "controllers/hof.hy", HOF_CALLING);
-    let counts = repo.counts();
-    let args = ["defk-calls", "gate", "--base", &repo.base(), "--counts", counts.to_str().unwrap(), "--paths", "controllers/hof.hy"];
-    let rejected = Command::new(env!("CARGO_BIN_EXE_doeff-linter")).args(args).env("DOEFF_LINTER_TIMING", "1").env("DOEFF_LINTER_NO_CACHE", "1").current_dir(repo.root()).output().unwrap();
-    assert_eq!(code(&rejected), 1, "{}", describe(&rejected));
-    assert!(stdout(&rejected).contains("pick-of") || stdout(&rejected).contains("pick_of"), "{}", describe(&rejected));
-    assert!(!stderr(&rejected).contains("program-params.scan"), "the gate read the repo to find the callers: {}", stderr(&rejected));
+    for name in ["apply-pick", "picks?"] {
+        let named = |source: &str| source.replace("apply-pick", name);
+        let repo = repo(&[("controllers/lib.hy", LIB), ("controllers/hof.hy", &named(HOF_QUIET)), ("controllers/caller.hy", &named(PASSES_A_DEFK)), ("controllers/other.hy", USER_OK)]);
+        assert_eq!(code(&repo.count()), 0);
+        write(repo.root(), "controllers/hof.hy", &format!("{}{CALLS_ITS_BASE}", named(HOF_CALLING)));
+        let counts = repo.counts();
+        let args = ["defk-calls", "gate", "--base", &repo.base(), "--counts", counts.to_str().unwrap(), "--paths", "controllers/hof.hy"];
+        let rejected = Command::new(env!("CARGO_BIN_EXE_doeff-linter")).args(args).env("DOEFF_LINTER_TIMING", "1").env("DOEFF_LINTER_NO_CACHE", "1").current_dir(repo.root()).output().unwrap();
+        assert_eq!(code(&rejected), 1, "{}", describe(&rejected));
+        assert!(stdout(&rejected).contains("pick-of") || stdout(&rejected).contains("pick_of"), "{}", describe(&rejected));
+        assert!(!stderr(&rejected).contains("program-params.scan"), "the gate read the repo to find the callers: {}", stderr(&rejected));
+    }
     // Without a caller that passes a defk, the same change is not a hit.
     let quiet = repo_with_files_without_caller();
     assert_eq!(code(&quiet.count()), 0);
