@@ -31,13 +31,17 @@ jobs:
 
     steps:
       - name: Checkout repository
+        timeout-minutes: 15
         uses: actions/checkout@v4
 
       - name: Install uv
+        timeout-minutes: 2
         uses: astral-sh/setup-uv@v6
 
       - name: Install Rust toolchain
+        timeout-minutes: 3
         uses: dtolnay/rust-toolchain@stable
 
       - name: Check the type probes and the README examples in a fresh core-only venv
+        timeout-minutes: 8
         run: uv run --no-project python tools/verify_type_probes.py --python ${{ matrix.python }}

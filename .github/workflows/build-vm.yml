@@ -31,11 +31,14 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
 
       - name: Install uv
+        timeout-minutes: 3
         uses: astral-sh/setup-uv@v4
 
       - name: Check doeff-vm against PyPI
+        timeout-minutes: 5
         run: uv run --no-project python tools/check_pypi_unpublished.py packages/doeff-vm
 
   # aarch64 builds natively on an arm runner. Cross-compiling it on an x86_64 runner uses
@@ -53,8 +56,10 @@ jobs:
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
 
       - name: Build wheels
+        timeout-minutes: 45
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
@@ -66,6 +71,7 @@ jobs:
       # downloads all doeff-vm-* artifacts into one dir, and --find-interpreter in the free-threaded
       # jobs also builds the runner's GIL interpreters, so a same-named wheel would overwrite another.
       - name: Upload wheels
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: doeff-vm-wheels-linux-${{ matrix.target }}
@@ -84,10 +90,12 @@ jobs:
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
       # 3.14t and later only: maturin 1.15 refuses a named 3.13t interpreter in the manylinux images
       # ("Free-threaded Python interpreter is only supported on 3.14 and later"), and PyO3 0.29
       # builds no free-threaded CPython below 3.14.
       - name: Build free-threaded wheels
+        timeout-minutes: 45
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
@@ -95,6 +103,7 @@ jobs:
           working-directory: packages/doeff-vm
           manylinux: auto
       - name: Upload wheels
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: doeff-vm-wheels-linux-freethreaded-${{ matrix.target }}
@@ -118,8 +127,10 @@ jobs:
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
 
       - name: Build wheels
+        timeout-minutes: 45
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
@@ -129,6 +140,7 @@ jobs:
           container: quay.io/pypa/musllinux_1_2_${{ matrix.target }}:latest
 
       - name: Upload wheels
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: doeff-vm-wheels-musllinux-${{ matrix.target }}
@@ -147,7 +159,9 @@ jobs:
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
       - name: Build free-threaded wheels
+        timeout-minutes: 45
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
@@ -156,6 +170,7 @@ jobs:
           manylinux: musllinux_1_2
           container: quay.io/pypa/musllinux_1_2_${{ matrix.target }}:latest
       - name: Upload wheels
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: doeff-vm-wheels-musllinux-freethreaded-${{ matrix.target }}
@@ -170,13 +185,16 @@ jobs:
         target: [x86_64, aarch64]
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
 
       - name: Setup Rust
+        timeout-minutes: 3
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}-apple-darwin
 
       - name: Setup Python versions
+        timeout-minutes: 5
         uses: actions/setup-python@v5
         with:
           python-version: |
@@ -187,6 +205,7 @@ jobs:
             3.15
 
       - name: Build wheels
+        timeout-minutes: 40
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
@@ -194,6 +213,7 @@ jobs:
           working-directory: packages/doeff-vm
 
       - name: Upload wheels
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: doeff-vm-wheels-macos-${{ matrix.target }}
@@ -208,23 +228,28 @@ jobs:
         target: [x86_64, aarch64]
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
       - name: Setup Rust
+        timeout-minutes: 3
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}-apple-darwin
       - name: Setup free-threaded Python
+        timeout-minutes: 5
         uses: actions/setup-python@v5
         with:
           python-version: |
             3.14t
             3.15t
       - name: Build free-threaded wheels
+        timeout-minutes: 40
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
           args: --release --out dist --find-interpreter
           working-directory: packages/doeff-vm
       - name: Upload wheels
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: doeff-vm-wheels-macos-freethreaded-${{ matrix.target }}
@@ -236,8 +261,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
 
       - name: Setup Python versions
+        timeout-minutes: 5
         uses: actions/setup-python@v5
         with:
           python-version: |
@@ -248,12 +275,14 @@ jobs:
             3.15
 
       - name: Build wheels
+        timeout-minutes: 40
         uses: PyO3/maturin-action@v1
         with:
           args: --release --out dist --find-interpreter
           working-directory: packages/doeff-vm
 
       - name: Upload wheels
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: doeff-vm-wheels-windows
@@ -265,18 +294,22 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
       - name: Setup free-threaded Python
+        timeout-minutes: 5
         uses: actions/setup-python@v5
         with:
           python-version: |
             3.14t
             3.15t
       - name: Build free-threaded wheels
+        timeout-minutes: 40
         uses: PyO3/maturin-action@v1
         with:
           args: --release --out dist --find-interpreter
           working-directory: packages/doeff-vm
       - name: Upload wheels
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: doeff-vm-wheels-windows-freethreaded
@@ -288,8 +321,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
 
       - name: Build sdist
+        timeout-minutes: 20
         uses: PyO3/maturin-action@v1
         with:
           command: sdist
@@ -297,6 +332,7 @@ jobs:
           working-directory: packages/doeff-vm
 
       - name: Upload sdist
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: doeff-vm-sdist
@@ -315,6 +351,7 @@ jobs:
       id-token: write
     steps:
       - name: Download doeff-vm artifacts
+        timeout-minutes: 5
         uses: actions/download-artifact@v4
         with:
           pattern: doeff-vm-*
@@ -322,9 +359,11 @@ jobs:
           merge-multiple: true
 
       - name: List artifacts
+        timeout-minutes: 1
         run: ls -la dist/
 
       - name: Publish to PyPI
+        timeout-minutes: 20
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/

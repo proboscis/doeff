@@ -31,11 +31,14 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
 
       - name: Install uv
+        timeout-minutes: 3
         uses: astral-sh/setup-uv@v4
 
       - name: Check doeff-indexer against PyPI
+        timeout-minutes: 5
         run: uv run --no-project python tools/check_pypi_unpublished.py packages/doeff-indexer
 
   build-linux:
@@ -46,13 +49,16 @@ jobs:
         target: [x86_64, aarch64]
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
 
       - name: Setup Python
+        timeout-minutes: 3
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
       - name: Build wheels
+        timeout-minutes: 40
         uses: PyO3/maturin-action@v1
         with:
           maturin-version: v1.15.0
@@ -75,6 +81,7 @@ jobs:
             fi
 
       - name: Upload wheels
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: doeff-indexer-wheels-linux-${{ matrix.target }}
@@ -88,7 +95,9 @@ jobs:
         target: [x86_64, aarch64]
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
       - name: Build free-threaded wheels
+        timeout-minutes: 40
         uses: PyO3/maturin-action@v1
         with:
           # maturin 1.14 and later reject `-i python3.13t` ("only supported on 3.14 and later"); 1.13.1 accepts it.
@@ -111,6 +120,7 @@ jobs:
               cp target/release/doeff-indexer python/doeff_indexer/bin/
             fi
       - name: Upload wheels
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: doeff-indexer-wheels-linux-freethreaded-${{ matrix.target }}
@@ -124,13 +134,16 @@ jobs:
         target: [x86_64, aarch64]
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
 
       - name: Setup Rust
+        timeout-minutes: 3
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}-apple-darwin
 
       - name: Build native binary
+        timeout-minutes: 20
         working-directory: packages/doeff-indexer
         run: |
           cargo build --release --no-default-features --target ${{ matrix.target }}-apple-darwin
@@ -138,6 +151,7 @@ jobs:
           cp target/${{ matrix.target }}-apple-darwin/release/doeff-indexer python/doeff_indexer/bin/
 
       - name: Build wheels
+        timeout-minutes: 25
         uses: PyO3/maturin-action@v1
         with:
           maturin-version: v1.15.0
@@ -146,6 +160,7 @@ jobs:
           working-directory: packages/doeff-indexer
 
       - name: Upload wheels
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: doeff-indexer-wheels-macos-${{ matrix.target }}
@@ -159,23 +174,28 @@ jobs:
         target: [x86_64, aarch64]
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
       - name: Setup Rust
+        timeout-minutes: 3
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}-apple-darwin
       - name: Setup free-threaded Python
+        timeout-minutes: 3
         uses: actions/setup-python@v5
         with:
           python-version: |
             3.13t
             3.14t
       - name: Build native binary
+        timeout-minutes: 20
         working-directory: packages/doeff-indexer
         run: |
           cargo build --release --no-default-features --target ${{ matrix.target }}-apple-darwin
           mkdir -p python/doeff_indexer/bin
           cp target/${{ matrix.target }}-apple-darwin/release/doeff-indexer python/doeff_indexer/bin/
       - name: Build free-threaded wheels
+        timeout-minutes: 20
         uses: PyO3/maturin-action@v1
         with:
           # See build-linux-freethreaded: 1.13.1 accepts python3.13t, 1.14 and later do not. 1.13.x does not find
@@ -186,6 +206,7 @@ jobs:
           args: --release --out dist -i python3.13t python3.14t
           working-directory: packages/doeff-indexer
       - name: Upload wheels
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: doeff-indexer-wheels-macos-freethreaded-${{ matrix.target }}
@@ -196,18 +217,22 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
 
       # requires-python is >=3.11 (doeff-indexer 0.2.0), so maturin only accepts a 3.11+ interpreter here;
       # with only 3.10 on the runner it stops with "Need a Python interpreter to compile for Windows".
       - name: Setup Python
+        timeout-minutes: 3
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
       - name: Setup Rust
+        timeout-minutes: 3
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build native binary
+        timeout-minutes: 20
         working-directory: packages/doeff-indexer
         shell: bash
         run: |
@@ -216,6 +241,7 @@ jobs:
           cp target/release/doeff-indexer.exe python/doeff_indexer/bin/
 
       - name: Build wheels
+        timeout-minutes: 20
         uses: PyO3/maturin-action@v1
         with:
           maturin-version: v1.15.0
@@ -223,6 +249,7 @@ jobs:
           working-directory: packages/doeff-indexer
 
       - name: Upload wheels
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: doeff-indexer-wheels-windows
@@ -233,15 +260,19 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
       - name: Setup free-threaded Python
+        timeout-minutes: 3
         uses: actions/setup-python@v5
         with:
           python-version: |
             3.13t
             3.14t
       - name: Setup Rust
+        timeout-minutes: 3
         uses: dtolnay/rust-toolchain@stable
       - name: Build native binary
+        timeout-minutes: 20
         working-directory: packages/doeff-indexer
         shell: bash
         run: |
@@ -249,6 +280,7 @@ jobs:
           mkdir -p python/doeff_indexer/bin
           cp target/release/doeff-indexer.exe python/doeff_indexer/bin/
       - name: Build free-threaded wheels
+        timeout-minutes: 20
         uses: PyO3/maturin-action@v1
         with:
           # See build-macos-freethreaded.
@@ -256,6 +288,7 @@ jobs:
           args: --release --out dist -i python3.13t python3.14t
           working-directory: packages/doeff-indexer
       - name: Upload wheels
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: doeff-indexer-wheels-windows-freethreaded
@@ -267,8 +300,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
 
       - name: Build sdist
+        timeout-minutes: 20
         uses: PyO3/maturin-action@v1
         with:
           maturin-version: v1.15.0
@@ -277,6 +312,7 @@ jobs:
           working-directory: packages/doeff-indexer
 
       - name: Upload sdist
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: doeff-indexer-sdist
@@ -298,8 +334,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
 
       - name: Download doeff-indexer wheels
+        timeout-minutes: 5
         uses: actions/download-artifact@v4
         with:
           pattern: doeff-indexer-wheels-*
@@ -307,6 +345,7 @@ jobs:
           merge-multiple: true
 
       - name: Check every wheel and run the command from the Linux x86_64 one
+        timeout-minutes: 20
         run: >-
           python3 tools/verify_indexer_wheel.py
           --expect-all
@@ -326,6 +365,7 @@ jobs:
       id-token: write
     steps:
       - name: Download doeff-indexer artifacts
+        timeout-minutes: 5
         uses: actions/download-artifact@v4
         with:
           pattern: doeff-indexer-*
@@ -333,9 +373,11 @@ jobs:
           merge-multiple: true
 
       - name: List artifacts
+        timeout-minutes: 1
         run: ls -la dist/
 
       - name: Publish to PyPI
+        timeout-minutes: 20
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/

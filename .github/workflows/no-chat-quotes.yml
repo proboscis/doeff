@@ -21,13 +21,16 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 2
         with:
           fetch-depth: 0
 
       - name: Tracked files carry no dated quote
+        timeout-minutes: 1
         run: python3 scripts/check_no_operator_quotes.py
 
       - name: New commit messages carry no dated quote
+        timeout-minutes: 1
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}

@@ -426,3 +426,49 @@ def test_runbook_documents_both_pypi_credentials() -> None:
     assert "| Workflow name | `publish.yml` |" in runbook
     assert f"| Environment name | `{PYPI_ENVIRONMENT}` |" in runbook
     assert "`PYPI_API_TOKEN`" in runbook
+
+
+def _step_limit_errors(job: dict) -> list[str]:
+    """What lets the job's own time limit end it before a step's limit does."""
+    steps = job.get("steps", [])
+    limits = [step.get("timeout-minutes") for step in steps]
+    missing = [
+        str(step.get("name") or step.get("uses") or step.get("run"))
+        for step, limit in zip(steps, limits, strict=True)
+        if limit is None
+    ]
+    if missing:
+        return [f"no timeout-minutes: {name}" for name in missing]
+    if steps and sum(limits) >= job["timeout-minutes"]:
+        return [f"the steps may take {sum(limits)} minutes, the job {job['timeout-minutes']}"]
+    return []
+
+
+def test_a_step_that_hangs_fails_its_job() -> None:
+    """GitHub marks a job stopped by its own limit cancelled, like a job that got no machine.
+
+    A step stopped by its limit fails the job, so every step needs a limit, and together they must
+    end before the job's limit.
+    """
+    errors = {
+        (workflow.name, name): found
+        for workflow in WORKFLOWS.glob("*.yml")
+        for name, job in _workflow_jobs(workflow).items()
+        if (found := _step_limit_errors(job))
+    }
+
+    assert errors == {}
+
+
+def test_step_limit_errors_name_a_missing_limit_and_a_sum_at_the_job_limit() -> None:
+    checkout = {"uses": "actions/checkout@v4", "timeout-minutes": 5}
+    build = {"name": "Build", "timeout-minutes": 25}
+
+    assert _step_limit_errors({"timeout-minutes": 31, "steps": [checkout, build]}) == []
+    assert _step_limit_errors({"uses": "./.github/workflows/build-vm.yml"}) == []
+    assert _step_limit_errors({"timeout-minutes": 31, "steps": [checkout, {"name": "Build"}]}) == [
+        "no timeout-minutes: Build"
+    ]
+    assert _step_limit_errors({"timeout-minutes": 30, "steps": [checkout, build]}) == [
+        "the steps may take 30 minutes, the job 30"
+    ]

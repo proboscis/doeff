@@ -39,14 +39,17 @@ jobs:
     steps:
       # Fetch the full history and all tags (tests read git history and tags — the rollback tag in tests/test_agentd_retirement.py).
       - name: Checkout repository
+        timeout-minutes: 3
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
       - name: Install uv
+        timeout-minutes: 1
         uses: astral-sh/setup-uv@v6
 
       - name: Install Rust toolchain
+        timeout-minutes: 2
         uses: dtolnay/rust-toolchain@stable
 
       # Test tooling added to the 5 core packages: pytest plugins, the doeff-adr plugin that collects Hy test files (test_*.hy), parts
@@ -56,6 +59,7 @@ jobs:
       # httpx, aiohttp and psycopg (httpx is in the http extra, not a default dependency).
       # Put the venv bin on PATH so the python, hy and doeff the tests call are this venv's.
       - name: Install the core packages into a fresh venv
+        timeout-minutes: 3
         id: install
         run: |
           uv venv --python ${{ matrix.python-version }} .venv-ci
@@ -67,6 +71,7 @@ jobs:
             pytest pytest-asyncio pytest-timeout pytest-xdist cloudpickle pyyaml maturin pyright
 
       - name: Verify doeff-vm import
+        timeout-minutes: 1
         run: .venv-ci/bin/python -c "import doeff_vm; import doeff_vm.doeff_vm"
 
       # Tests marked semgrep (checking the repo rules with semgrep) are excluded — they check repo rules, not version differences, and
@@ -76,6 +81,7 @@ jobs:
       # table — in a venv with only the 5 core packages the non-core dependencies are missing, modules fail to import and names are read
       # textually, so it diverges from the table (the daily and pre-landing checks own it).
       - name: Run tests (doeff and doeff-vm)
+        timeout-minutes: 5
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           .venv-ci/bin/python -m pytest -q -n auto -m "not e2e and not semgrep" \
@@ -86,10 +92,12 @@ jobs:
             --ignore=tests/test_nested_definition_scope.py
 
       - name: Run tests (doeff-core-effects)
+        timeout-minutes: 5
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: .venv-ci/bin/python -m pytest -q -n auto -m "not e2e and not semgrep" packages/doeff-core-effects/tests
 
       - name: Run tests (doeff-hy)
+        timeout-minutes: 5
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           .venv-ci/bin/python -m pytest -q -n auto -m "not e2e and not semgrep" packages/doeff-hy/tests \
@@ -97,6 +105,7 @@ jobs:
             --ignore=packages/doeff-hy/tests/test_conductor_dsl.py
 
       - name: Run tests (doeff-hy-pytest)
+        timeout-minutes: 2
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           .venv-ci/bin/python -m pytest -q -n auto -m "not e2e and not semgrep" packages/doeff-hy-pytest/tests \
@@ -104,6 +113,7 @@ jobs:
 
       # The cargo bench test binary embeds CPython, so pass the venv's Python and its libpython dir (same as test-rust in the Makefile).
       - name: Run benchmark smoke checks
+        timeout-minutes: 2
         if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.python-version == '3.12' }}
         run: |
           .venv-ci/bin/python benchmarks/benchmark_runner.py --smoke --no-output
@@ -129,14 +139,18 @@ jobs:
 
     steps:
       - name: Checkout repository
+        timeout-minutes: 15
         uses: actions/checkout@v4
 
       - name: Install uv
+        timeout-minutes: 2
         uses: astral-sh/setup-uv@v6
 
       # Build doeff-vm (the PyO3 extension) from the checkout.
       - name: Install Rust toolchain
+        timeout-minutes: 3
         uses: dtolnay/rust-toolchain@stable
 
       - name: Check the core-only install
+        timeout-minutes: 8
         run: uv run --no-project python tools/verify_core_install.py --python ${{ matrix.python-version }}

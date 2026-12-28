@@ -40,17 +40,22 @@ jobs:
       # Git on Windows defaults to core.symlinks=false, which turns the symlink into a file holding the target path; the build backend
       # then cannot be read and doeff-vm cannot be built.
       - name: Check out symlinks as symlinks
+        timeout-minutes: 1
         if: runner.os == 'Windows'
         run: git config --global core.symlinks true
 
       - name: Checkout repository
+        timeout-minutes: 10
         uses: actions/checkout@v4
 
       - name: Install uv
+        timeout-minutes: 2
         uses: astral-sh/setup-uv@v6
 
       - name: Install Rust toolchain
+        timeout-minutes: 4
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install the core four into a fresh venv and run the README examples
+        timeout-minutes: 12
         run: uv run --no-project --python ${{ matrix.python }} python tools/verify_core_install.py --python ${{ matrix.python }}

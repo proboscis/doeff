@@ -51,8 +51,10 @@ jobs:
             container: ""
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 10
 
       - name: Build the Python 3.14 wheel
+        timeout-minutes: 40
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
@@ -62,6 +64,7 @@ jobs:
           container: ${{ matrix.container }}
 
       - name: Upload the wheel
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: doeff-vm-${{ matrix.platform }}
@@ -88,8 +91,10 @@ jobs:
             image: ghcr.io/astral-sh/uv:python3.14-bookworm-slim
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 10
 
       - name: Download the wheel
+        timeout-minutes: 5
         uses: actions/download-artifact@v4
         with:
           name: doeff-vm-${{ matrix.platform }}
@@ -105,6 +110,7 @@ jobs:
       # PyPI. The demo runs from /tmp so that `-m doeff`
       # imports the installed package, not the checkout.
       - name: Install into a fresh venv and run python -m doeff demo
+        timeout-minutes: 10
         run: |
           docker run --rm -v "$PWD:/src" -w /tmp "${{ matrix.image }}" sh -euxc '
             uname -m

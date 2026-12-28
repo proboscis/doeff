@@ -50,10 +50,13 @@ jobs:
 
     steps:
       - name: Checkout repository
+        timeout-minutes: 10
         uses: actions/checkout@v4
 
       - name: Install uv
+        timeout-minutes: 3
         uses: astral-sh/setup-uv@v6
 
       - name: Install doeff from PyPI into a fresh venv and run the README examples
+        timeout-minutes: 15
         run: uv run --no-project --python ${{ matrix.python }} python tools/verify_core_install.py --pypi latest --python ${{ matrix.python }}

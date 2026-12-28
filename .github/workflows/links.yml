@@ -29,11 +29,14 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 2
 
       - name: Install uv
+        timeout-minutes: 1
         uses: astral-sh/setup-uv@v6
 
       - name: Check links against the tree
+        timeout-minutes: 1
         run: uv run --no-project python tools/check_links.py
 
   external:
@@ -43,9 +46,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 3
 
       - name: Install uv
+        timeout-minutes: 1
         uses: astral-sh/setup-uv@v6
 
       - name: Ask every external link for an answer
+        timeout-minutes: 10
         run: uv run --no-project python tools/check_links.py --external
