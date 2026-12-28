@@ -334,8 +334,8 @@ by default (the default since 0.7.0; it ran the Python one up to 0.6.0). Select 
 How the numbers were measured:
 
 - **Machine**: an Intel Core i9-7980XE (18 cores, 2.6 GHz) under Linux, with CPython 3.14.7, on
-  2026-10-17 at commit
-  [`d40d0ab`](https://github.com/proboscis/doeff/commit/d40d0ab9576cf5671d95caf1f85062d8630d6d6a).
+  2026-10-17. Commit
+  [`2bfcb71`](https://github.com/proboscis/doeff/commit/2bfcb711a4d56eecf43a093f22b88f619df6d968) added the numbers here.
 - **Method**:
   [`benchmarks/compare_libraries.py`](https://github.com/proboscis/doeff/blob/main/benchmarks/compare_libraries.py)
   takes 50 samples of each case and reports the median and the 90th percentile of the process CPU

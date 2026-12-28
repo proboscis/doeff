@@ -20,7 +20,7 @@ Two checks:
   - The READMEs that become PyPI pages (the 5 core packages -- defined by CORE in tools/verify_release_install.py) must contain no
     relative-path links. PyPI resolves a relative path against the PyPI page URL, not the GitHub tree, so it breaks on the PyPI page. Write
     them as GitHub links pointing at main. A link that is only `#heading` also works on PyPI (give the heading an anchor and point the link at it).
-- External (`--external` -- goes to the network. It fluctuates with the other site's conditions, so it is not run on every push; the job external of links.yml runs it
+- External (`--external` -- goes to the network. It fluctuates with the other site's conditions, so it is not run on every push; links-external.yml runs it
   weekly and on manual trigger): send a request to http and https links and expect a response. Ask with HEAD, and if the result is not 2xx or 3xx,
   ask again with GET. 404, 410, and unresolvable hosts are broken links. 429, 5xx, 403, and
   timeouts are reported as "unconfirmed" if asking again after a pause gives the same result, but are not counted in the exit code (they fluctuate with the other side).

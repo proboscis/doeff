@@ -1,0 +1,30 @@
+# Asks every external link in the docs for an answer (tools/check_links.py --external, standard library only -- does not sync the
+# workspace). Results vary with the remote sites, so it does not run on push; it runs weekly (Mondays 03:17 UTC) and on manual
+# dispatch. Only 404, 410 and unresolvable hosts are red; 429, 5xx, 403 and timeouts are printed as "could not verify".
+# It is a workflow of its own because the latest run speaks for a workflow: in links.yml, the next push's green run hid a red week.
+name: External links
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  external:
+    name: External links
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 3
+
+      - name: Install uv
+        timeout-minutes: 1
+        uses: astral-sh/setup-uv@v6
+
+      - name: Ask every external link for an answer
+        timeout-minutes: 10
+        run: uv run --no-project python tools/check_links.py --external
