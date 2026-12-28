@@ -94,7 +94,6 @@ pub(super) struct Context<'a> {
     values: BTreeSet<String>,
     helpers: BTreeMap<String, usize>,
     caller_of: BTreeMap<String, String>,
-    readers: BTreeMap<String, BTreeSet<usize>>,
 }
 
 fn is_word_in(text: &str, word: &str) -> bool {
@@ -140,13 +139,7 @@ impl<'a> Context<'a> {
                 _ => {}
             }
         }
-        let readers = other_readers(ir);
-        Context { ir, wide, values, helpers, caller_of, readers }
-    }
-
-    /// Whether another non-MainGuard definition in the module reads this definition's name.
-    fn is_read_by_other(&self, idx: usize, def: &Def) -> bool {
-        self.readers.get(&def.name).is_some_and(|set| set.iter().any(|&other| other != idx))
+        Context { ir, wide, values, helpers, caller_of }
     }
 
     /// The bags of a function: its carriers, `self`, and its parameters of a wide record.
@@ -370,7 +363,7 @@ impl Measurer<'_, '_> {
         (Slices { outputs, groups, keys, unit_count }, folded)
     }
 
-    fn measure(&mut self, idx: usize, def: &Def) -> FunctionCohesion {
+    fn measure(&mut self, def: &Def) -> FunctionCohesion {
         let (slices, mut folded) = self.slices(def);
         folded.sort();
         folded.dedup();
@@ -399,30 +392,9 @@ impl Measurer<'_, '_> {
             boundary,
             carrier_branches,
             mode_params,
-            read_by_other: self.ctx.is_read_by_other(idx, def),
+            read_by_other: false,
         }
     }
-}
-
-/// Maps each referenced name or member name to the indices of non-MainGuard definitions that read it.
-fn other_readers(ir: &ModuleIr) -> BTreeMap<String, BTreeSet<usize>> {
-    let mut readers = BTreeMap::<String, BTreeSet<usize>>::new();
-    for (idx, def) in ir.defs.iter().enumerate() {
-        match &def.content {
-            Content::MainGuard(_) => {}
-            Content::Type(decl) => {
-                for name in &decl.names {
-                    readers.entry(name.clone()).or_default().insert(idx);
-                }
-            }
-            Content::Function(_) | Content::Value(_) => {
-                for name in def.names.iter().chain(&def.members) {
-                    readers.entry(name.clone()).or_default().insert(idx);
-                }
-            }
-        }
-    }
-    readers
 }
 
 pub(super) fn qualified(def: &Def) -> String {
@@ -492,11 +464,31 @@ fn mode_params(def: &Def) -> Vec<ModeParam> {
 /// The function granularity of every function of the module (methods named `Type.method`).
 pub(super) fn functions(ctx: &Context<'_>) -> Vec<FunctionCohesion> {
     let mut measurer = Measurer { ctx, summaries: BTreeMap::new() };
+    let mut readers = BTreeMap::<String, BTreeSet<usize>>::new();
+    for (idx, def) in ctx.ir.defs.iter().enumerate() {
+        match &def.content {
+            Content::MainGuard(_) => {}
+            Content::Type(decl) => {
+                for name in &decl.names {
+                    readers.entry(name.clone()).or_default().insert(idx);
+                }
+            }
+            Content::Function(_) | Content::Value(_) => {
+                for name in def.names.iter().chain(&def.members) {
+                    readers.entry(name.clone()).or_default().insert(idx);
+                }
+            }
+        }
+    }
     ctx.ir
         .defs
         .iter()
         .enumerate()
         .filter(|(_, d)| matches!(d.content.kind(), EntityKind::Function | EntityKind::MainGuard))
-        .map(|(i, d)| measurer.measure(i, d))
+        .map(|(i, d)| {
+            let mut measured = measurer.measure(d);
+            measured.read_by_other = readers.get(&d.name).is_some_and(|set| set.iter().any(|&other| other != i));
+            measured
+        })
         .collect()
 }
