@@ -4,7 +4,7 @@
 //! method calls or exclude `__main__` entries without breaking `k_mod*`. This module keeps the directed per-function reader list separate from both
 //! `ModuleGraph` and `FunctionCohesion`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -19,46 +19,66 @@ pub struct FunctionReaders {
     pub readers: Vec<String>,
 }
 
-/// Indexes every non-main-guard definition by the unqualified names it mentions.
-fn mention_index(ir: &ModuleIr) -> BTreeMap<&str, Vec<(usize, String)>> {
-    let mut by_name: BTreeMap<&str, Vec<(usize, String)>> = BTreeMap::new();
+/// Indexes non-main-guard definitions by each mentioned function name in qualified-name order.
+fn mention_index<'a>(ir: &'a ModuleIr, fn_names: &HashSet<&str>, names: &[String]) -> HashMap<&'a str, Vec<usize>> {
+    let mut by_name: HashMap<&'a str, Vec<usize>> = HashMap::with_capacity(fn_names.len());
     for (idx, def) in ir.defs.iter().enumerate() {
-        let reader = qualified(def);
+        let mut record = |name: &'a str| {
+            if fn_names.contains(name) {
+                let list = by_name.entry(name).or_default();
+                if list.last() != Some(&idx) {
+                    list.push(idx);
+                }
+            }
+        };
         match &def.content {
             Content::MainGuard(_) => {}
             Content::Type(decl) => {
                 for name in &decl.names {
-                    by_name.entry(name.as_str()).or_default().push((idx, reader.clone()));
+                    record(name.as_str());
                 }
             }
             Content::Function(_) | Content::Value(_) => {
                 for name in def.names.iter().chain(&def.members) {
-                    by_name.entry(name.as_str()).or_default().push((idx, reader.clone()));
+                    record(name.as_str());
                 }
             }
         }
+    }
+    for indices in by_name.values_mut() {
+        indices.sort_by(|&a, &b| names[a].cmp(&names[b]));
     }
     by_name
 }
 
 /// Lists each function of `ir` with the sorted names of the other non-main-guard definitions that mention it.
 pub fn function_readers(ir: &ModuleIr) -> Vec<FunctionReaders> {
-    let by_name = mention_index(ir);
+    let fn_names: HashSet<&str> =
+        ir.defs.iter().filter(|def| def.content.kind() == EntityKind::Function).map(|def| def.name.as_str()).collect();
+    if fn_names.is_empty() {
+        return Vec::new();
+    }
+    let names: Vec<String> =
+        ir.defs.iter().map(|def| if matches!(def.content, Content::MainGuard(_)) { String::new() } else { qualified(def) }).collect();
+    let by_name = mention_index(ir, &fn_names, &names);
     ir.defs
         .iter()
         .enumerate()
         .filter(|(_, def)| def.content.kind() == EntityKind::Function)
         .map(|(idx, def)| {
-            let readers: Vec<String> = by_name
-                .get(def.name.as_str())
-                .into_iter()
-                .flatten()
-                .filter(|(other, _)| *other != idx)
-                .map(|(_, reader)| reader.clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            FunctionReaders { name: qualified(def), line: def.line, readers }
+            let mut readers = Vec::new();
+            if let Some(indices) = by_name.get(def.name.as_str()) {
+                for &other in indices {
+                    if other == idx {
+                        continue;
+                    }
+                    let reader = &names[other];
+                    if readers.last() != Some(reader) {
+                        readers.push(reader.clone());
+                    }
+                }
+            }
+            FunctionReaders { name: names[idx].clone(), line: def.line, readers }
         })
         .collect()
 }
