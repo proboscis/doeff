@@ -12,6 +12,7 @@
 //! The generator lives in Python on purpose: CPython's `yield from` over a
 //! Python generator returns the sent value without raising StopIteration.
 
+use crate::python_call::PythonCall;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyType;
@@ -26,7 +27,7 @@ pub fn bind_iter<'py>(node: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
             .and_then(|m| m.getattr("bind"))
             .map(Bound::unbind)
     })?;
-    bind.bind(py).call1((node,))
+    bind.bind(py).call_python((node,))
 }
 
 pub fn class_getitem<'py>(
@@ -39,5 +40,5 @@ pub fn class_getitem<'py>(
             .and_then(|m| m.getattr("GenericAlias"))
             .map(Bound::unbind)
     })?;
-    generic_alias.bind(py).call1((cls, item))
+    generic_alias.bind(py).call_python((cls, item))
 }

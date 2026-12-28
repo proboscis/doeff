@@ -8,6 +8,7 @@
 //! filter by their annotation, and Python writes the line naming the ones that left
 //! the effect out.
 
+use crate::python_call::PythonCall;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyTuple;
@@ -41,7 +42,7 @@ pub fn skipped_by_annotation(
         .and_then(|skipped| {
             skipped
                 .bind(py)
-                .call1((shared.inner().bind(py), typed_handlers))
+                .call_python((shared.inner().bind(py), typed_handlers))
         })
         .and_then(|line| line.extract::<Option<String>>());
     match looked_up {
@@ -63,7 +64,7 @@ pub fn unhandled_hint(py: Python<'_>, effect: &Value) -> Option<String> {
                 .and_then(|m| m.getattr("hint_for"))
                 .map(Bound::unbind)
         })
-        .and_then(|hint_for| hint_for.bind(py).call1((shared.inner().bind(py),)))
+        .and_then(|hint_for| hint_for.bind(py).call_python((shared.inner().bind(py),)))
         .and_then(|hint| hint.extract::<Option<String>>());
     match looked_up {
         Ok(hint) => hint,

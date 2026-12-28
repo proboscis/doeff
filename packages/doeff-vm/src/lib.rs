@@ -14,6 +14,7 @@ pub mod do_expr;
 pub mod gc;
 pub mod untrack;
 pub mod python_generator_stream;
+mod python_call;
 pub mod pyvm;
 pub mod run_limits;
 pub mod result;

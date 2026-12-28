@@ -5,6 +5,7 @@
 //! crate does not import the package above it, and there is no limit without an exception to
 //! report it.
 
+use crate::python_call::PythonCall;
 use std::sync::{Mutex, PoisonError};
 
 use pyo3::prelude::*;
@@ -77,8 +78,8 @@ pub(crate) fn run_limit_error(
             "run limit exceeded: {counted:?} {count}, limit {limit}"
         ));
     };
-    match error_type.call1(py, (count, limit, innermost_call(context))) {
-        Ok(error) => PyErr::from_value(error.into_bound(py)),
+    match error_type.bind(py).call_python((count, limit, innermost_call(context))) {
+        Ok(error) => PyErr::from_value(error),
         Err(error) => error,
     }
 }

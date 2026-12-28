@@ -6,6 +6,7 @@
 //! The key operation: generator.send(value) → classify the yielded Python object → DoCtrl.
 
 use crate::gc::visit_py_field;
+use crate::python_call::{self, PythonCall};
 use pyo3::exceptions::{PyStopIteration, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
@@ -212,7 +213,7 @@ fn generator_function_stream(
     kwargs: Option<&Bound<'_, pyo3::types::PyDict>>,
     tail_resume_lines: &[u32],
 ) -> Result<Value, doeff_vm_core::VMError> {
-    let result = function.bind(py).call(args, kwargs).map_err(|err| {
+    let result = function.bind(py).call_python_with(args, kwargs).map_err(|err| {
         let err = explained_call_error(py, function.bind(py), args, kwargs, err);
         doeff_vm_core::VMError::uncaught_exception(Value::Opaque(PyShared::new(raised_object(
             py, &err,
@@ -258,7 +259,7 @@ fn explained_call_error(
         .and_then(|explain| {
             explain
                 .bind(py)
-                .call1((function, args, kwargs))?
+                .call_python((function, args, kwargs))?
                 .extract::<Option<String>>()
         });
     match message {
@@ -650,7 +651,7 @@ fn resolved_handler_spec(
     let answer = spec_rule(py)?
         .resolve
         .bind(py)
-        .call1((handler,))
+        .call_python((handler,))
         .map_err(|e| format!("WithHandler: resolving the handler spec failed: {e}"))?;
     let kind = answer
         .get_type()
@@ -677,7 +678,7 @@ fn returning_stream<'py>(
         .map_err(|e| doeff_vm_core::VMError::python_error(format!("{e}")))?;
     returning
         .bind(py)
-        .call1((value,))
+        .call_python((value,))
         .map_err(|e| doeff_vm_core::VMError::python_error(format!("{e}")))
 }
 
@@ -691,11 +692,8 @@ impl doeff_vm_core::value::Callable for PythonCallable {
             let py_tuple = pyo3::types::PyTuple::new(py, &py_args)
                 .map_err(|e| doeff_vm_core::VMError::python_error(format!("{e}")))?;
 
-            match self.callable.call(py, py_tuple, None) {
-                Ok(result) => {
-                    let bound = result.bind(py);
-                    Ok(python_to_value(py, bound))
-                }
+            match self.callable.bind(py).call_python_with(&py_tuple, None) {
+                Ok(result) => Ok(python_to_value(py, &result)),
                 Err(err) => Err(doeff_vm_core::VMError::uncaught_exception(Value::Opaque(
                     PyShared::new(raised_object(py, &err)),
                 ))),
@@ -781,16 +779,13 @@ impl doeff_vm_core::value::Callable for PythonCallable {
                 }
             }
 
-            match self.callable.call(py, py_tuple, None) {
-                Ok(result) => {
-                    let bound = result.bind(py);
-                    classify_python_object(py, &bound).map_err(|msg| {
-                        doeff_vm_core::VMError::type_error(format!(
-                            "handler must return DoExpr: {}",
-                            msg
-                        ))
-                    })
-                }
+            match self.callable.bind(py).call_python_with(&py_tuple, None) {
+                Ok(result) => classify_python_object(py, &result).map_err(|msg| {
+                    doeff_vm_core::VMError::type_error(format!(
+                        "handler must return DoExpr: {}",
+                        msg
+                    ))
+                }),
                 Err(err) => Err(doeff_vm_core::VMError::uncaught_exception(Value::Opaque(
                     PyShared::new(raised_object(py, &err)),
                 ))),
@@ -845,11 +840,9 @@ fn send_into<'py>(
     generator: &Bound<'py, PyAny>,
     value: &Bound<'py, PyAny>,
 ) -> Sent<'py> {
-    let mut result: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
-    // SAFETY: `generator` and `value` are live objects held by the caller. On
-    // PYGEN_NEXT and PYGEN_RETURN `result` is a new reference we own; on PYGEN_ERROR
-    // it is NULL and the error indicator is set.
-    let status = unsafe { pyo3::ffi::PyIter_Send(generator.as_ptr(), value.as_ptr(), &mut result) };
+    // On PYGEN_NEXT and PYGEN_RETURN `result` is a new reference we own; on PYGEN_ERROR it is NULL
+    // and the error indicator is set.
+    let (status, result) = python_call::send(generator, value);
     match status {
         // SAFETY: a new reference (see above).
         pyo3::ffi::PySendResult::PYGEN_NEXT => {
@@ -869,7 +862,7 @@ fn throw_into<'py>(
     generator: &Bound<'py, PyAny>,
     error: &Bound<'py, PyAny>,
 ) -> Sent<'py> {
-    match generator.call_method1("throw", (error,)) {
+    match generator.call_python_method(pyo3::intern!(py, "throw"), (error,)) {
         Ok(yielded) => Sent::Yielded(yielded),
         Err(err) if err.is_instance_of::<PyStopIteration>(py) => Sent::Returned(
             err.value(py)
@@ -947,7 +940,7 @@ fn started_call<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>) -> Option<PyResul
         definition
             .function
             .bind(py)
-            .call(call.args.bind(py), kwargs)
+            .call_python_with(call.args.bind(py), kwargs)
             .map_err(|err| {
                 explained_call_error(
                     py,
@@ -1225,7 +1218,7 @@ fn yielded_not_a_program(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Value {
                 .and_then(|m| m.getattr("yielded_not_a_program"))
                 .map(Bound::unbind)
         })
-        .and_then(|explain| explain.bind(py).call1((obj,))?.extract::<String>())
+        .and_then(|explain| explain.bind(py).call_python((obj,))?.extract::<String>())
         .unwrap_or_else(|e| {
             format!(
                 "yield got {:?}, which is neither an effect nor a program (explaining it failed: {e})",

@@ -41,6 +41,7 @@
 //! `task-leave` and drain. While no sink is installed every event site reads
 //! one process-wide flag (`TRACE_INSTALLED`) and nothing else.
 
+use crate::python_call::PythonCall;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -306,7 +307,7 @@ impl Spec {
     }
 
     fn cancelled_error(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        Ok(self.task_cancelled_error.bind(py).call0()?.unbind())
+        Ok(self.task_cancelled_error.bind(py).call_python(())?.unbind())
     }
 }
 
@@ -1132,7 +1133,7 @@ impl Drop for Graveyard {
             Python::attach(|py| {
                 let drop_waiter_frames = drop_waiter_frames.bind(py);
                 for (error, kept_from) in waiter_frames {
-                    if let Err(err) = drop_waiter_frames.call1((error, kept_from)) {
+                    if let Err(err) = drop_waiter_frames.call_python((error, kept_from)) {
                         err.write_unraisable(py, None);
                     }
                 }
@@ -1395,7 +1396,7 @@ fn finish_cancel(
 ) -> DoCtrl {
     let mut errors: Vec<Py<PyAny>> = Vec::new();
     for callback in callbacks {
-        if let Err(err) = callback.bind(py).call0() {
+        if let Err(err) = callback.bind(py).call_python(()) {
             if err.is_instance_of::<PyException>(py) {
                 errors.push(raised_object(py, &err));
             } else {
@@ -1415,7 +1416,7 @@ fn finish_cancel(
     }
     let exception = (|| -> PyResult<Py<PyAny>> {
         let list = PyList::new(py, errors.iter().map(|e| e.bind(py)))?;
-        let error = spec.callback_error_cls.bind(py).call1((list,))?;
+        let error = spec.callback_error_cls.bind(py).call_python((list,))?;
         error.setattr("__cause__", errors[0].bind(py))?;
         Ok(error.unbind())
     })()
@@ -1438,13 +1439,13 @@ fn finish_recancel(
     error: Py<PyAny>,
 ) -> DoCtrl {
     for callback in callbacks {
-        if let Err(err) = callback.bind(py).call0() {
+        if let Err(err) = callback.bind(py).call_python(()) {
             if !err.is_instance_of::<PyException>(py) {
                 // A BaseException escapes the Python version's `except Exception`.
                 return throw_or_empty(k, raised_object(py, &err));
             }
-            let logged = spec.logger.bind(py).call_method1(
-                "warning",
+            let logged = spec.logger.bind(py).call_python_method(
+                pyo3::intern!(py, "warning"),
                 (
                     "task %s: an on_cancel callback of an external promise it was about \
                      to wait on failed: %r",
@@ -1773,7 +1774,7 @@ impl Locked<'_> {
     /// The TypeError the Python `_not_a_waitable` words for `obj`, which `effect` (a Wait /
     /// Gather / Race / Cancel / Discard) was given where it takes a task.
     fn not_a_waitable_error(&self, py: Python<'_>, effect: &Bound<'_, PyAny>, obj: &Bound<'_, PyAny>) -> PyResult<PyErr> {
-        let error = self.spec().not_a_waitable.bind(py).call1((effect, obj))?;
+        let error = self.spec().not_a_waitable.bind(py).call_python((effect, obj))?;
         Ok(PyErr::from_value(error))
     }
 
@@ -2050,7 +2051,7 @@ impl Locked<'_> {
              ready_push/ready_pop/ready_remove_at/drop_claimed_marks",
             drifts.join(", ")
         );
-        let error = self.spec().index_drift_error_cls.bind(py).call1((message,))?;
+        let error = self.spec().index_drift_error_cls.bind(py).call_python((message,))?;
         Err(PyErr::from_value(error))
     }
 
@@ -2147,7 +2148,7 @@ impl Locked<'_> {
             self.spec()
                 .trace
                 .bind(py)
-                .call((event, self.spec().trace_run), Some(&kwargs))?;
+                .call_python_with(&(event, self.spec().trace_run).into_pyobject(py)?, Some(&kwargs))?;
             Ok(())
         })();
         if let Err(err) = emitted {
@@ -2193,7 +2194,7 @@ impl Locked<'_> {
                 .spec()
                 .trace_step_boundary
                 .bind(py)
-                .call1((previous, event, self.spec().trace_run, tid, kwargs))?
+                .call_python((previous, event, self.spec().trace_run, tid, kwargs))?
                 .unbind())
         })();
         match crossed {
@@ -2505,15 +2506,15 @@ impl Locked<'_> {
                 .spec()
                 .stall_waiters_digest
                 .bind(py)
-                .call1((PyList::new(py, parked)?,))?
+                .call_python((PyList::new(py, parked)?,))?
                 .unbind();
             let blocked_obj: Py<PyAny> = if blocked.is_empty() {
                 "none".into_pyobject(py)?.into_any().unbind()
             } else {
                 blocked_dict(py, &blocked)?.into_any().unbind()
             };
-            self.spec().logger.bind(py).call_method1(
-                "warning",
+            self.spec().logger.bind(py).call_python_method(
+                pyo3::intern!(py, "warning"),
                 (
                     "scheduler stalled %.0fs waiting on external completions; \
                      parked waiters: %s; semaphore waiters: %s",
@@ -2541,7 +2542,7 @@ impl Locked<'_> {
         self.spec()
             .external_wait_is_stall
             .bind(py)
-            .call1((wakes, grace))?
+            .call_python((wakes, grace))?
             .extract()
     }
 
@@ -2550,7 +2551,7 @@ impl Locked<'_> {
     /// one check (`_check_armed_step_budget`), so both implementations fail a
     /// run past the budget with the same error.
     fn check_step_budget(&self, py: Python<'_>, owner: Owner) -> PyResult<()> {
-        self.spec().check_step_budget.bind(py).call1((owner,))?;
+        self.spec().check_step_budget.bind(py).call_python((owner,))?;
         Ok(())
     }
 
@@ -2886,8 +2887,8 @@ impl Locked<'_> {
                     .spec()
                     .deadlock_error_cls
                     .bind(py)
-                    .call1((dict, PyList::new(py, parked)?))?,
-                None => self.spec().deadlock_error_cls.bind(py).call1((dict,))?,
+                    .call_python((dict, PyList::new(py, parked)?))?,
+                None => self.spec().deadlock_error_cls.bind(py).call_python((dict,))?,
             };
             Ok(PyErr::from_value(error))
         };
@@ -3331,7 +3332,7 @@ impl Locked<'_> {
                     .spec()
                     .promise_cls
                     .bind(py)
-                    .call((pid,), Some(&kwargs))?;
+                    .call_python_with(&(pid,).into_pyobject(py)?, Some(&kwargs))?;
                 self.register_handle(
                     py,
                     WKey {
@@ -3346,7 +3347,7 @@ impl Locked<'_> {
             Kind::FailPromise => self.on_settle_promise(py, current, effect, k, false),
             Kind::CreateExternalPromise => {
                 let pid = self.alloc_promise(py, true);
-                let wake = self.spec().external_wake_of.bind(py).call1((effect,))?;
+                let wake = self.spec().external_wake_of.bind(py).call_python((effect,))?;
                 if !wake.is_none() {
                     if let Some(promise) = self.promises.get_mut(&pid) {
                         promise.wake = Some(wake.unbind());
@@ -3361,7 +3362,7 @@ impl Locked<'_> {
                     .spec()
                     .external_promise_cls
                     .bind(py)
-                    .call((pid, self.core.queue_obj(py)?), Some(&kwargs))?;
+                    .call_python_with(&(pid, self.core.queue_obj(py)?).into_pyobject(py)?, Some(&kwargs))?;
                 self.register_handle(
                     py,
                     WKey {
@@ -3401,7 +3402,7 @@ impl Locked<'_> {
                         holders: Vec::new(),
                     },
                 );
-                let handle = self.spec().semaphore_cls.bind(py).call1((sid,))?.unbind();
+                let handle = self.spec().semaphore_cls.bind(py).call_python((sid,))?.unbind();
                 self.resume_now(py, k, handle)
             }
             Kind::AcquireSemaphore => {
@@ -3525,7 +3526,7 @@ impl Locked<'_> {
             });
         }
         self.enqueue(ReadyEntry::New { tid }, priority);
-        let handle = self.spec().task_cls.bind(py).call1((tid,))?;
+        let handle = self.spec().task_cls.bind(py).call_python((tid,))?;
         self.register_handle(
             py,
             WKey {
@@ -3552,7 +3553,7 @@ impl Locked<'_> {
         } else if let Ok(err) = r.cast::<PyResultErr>() {
             Some(err.get().error.bind(py).clone())
         } else {
-            let is_ok = r.hasattr("is_ok")? && r.call_method0("is_ok")?.is_truthy()?;
+            let is_ok = r.hasattr("is_ok")? && r.call_python_method(pyo3::intern!(py, "is_ok"), ())?.is_truthy()?;
             if is_ok {
                 None
             } else if r.hasattr("error")? {
@@ -3623,7 +3624,7 @@ impl Locked<'_> {
                                 self.spec()
                                     .describe_unretrieved_exception
                                     .bind(py)
-                                    .call1((tid, definition, site, &error))?
+                                    .call_python((tid, definition, site, &error))?
                                     .extract::<String>()?,
                             )
                         }
@@ -3634,7 +3635,7 @@ impl Locked<'_> {
                             entry.set_item("kind", "spawn_boundary")?;
                             entry.set_item("task_id", tid)?;
                             entry.set_item("spawn_site", spawn_site)?;
-                            tb.call_method1("insert", (0, entry))?;
+                            tb.call_python_method(pyo3::intern!(py, "insert"), (0, entry))?;
                         }
                     }
                     // The failure site's frames; the sweep lets go only of the
@@ -3921,8 +3922,8 @@ impl Locked<'_> {
                 let parked_keys = self.keys_parked_by(tid);
                 match self.detach_parked_continuation(tid) {
                     None => {
-                        self.spec().logger.bind(py).call_method1(
-                            "warning",
+                        self.spec().logger.bind(py).call_python_method(
+                            pyo3::intern!(py, "warning"),
                             (
                                 "Cancel(task %s): the scheduler does not hold its continuation; \
                                  the task is dropped without running its except/finally blocks",
@@ -4161,7 +4162,7 @@ impl std::fmt::Debug for TaskWrapStream {
 impl TaskWrapStream {
     fn task_completed(&self, py: Python<'_>, result: Bound<'_, PyAny>) -> PyResult<DoCtrl> {
         let cls = self.core.spec.effect_types[1].bind(py);
-        let effect = cls.call1((self.tid, result))?;
+        let effect = cls.call_python((self.tid, result))?;
         Ok(DoCtrl::Perform {
             effect: Value::Opaque(PyShared::new(effect.unbind())),
         })
@@ -4306,7 +4307,7 @@ impl IRStream for TaskWrapStream {
                         .spec
                         .enrich_traceback
                         .bind(py)
-                        .call1((error.bind(py), py.None(), ctx));
+                        .call_python((error.bind(py), py.None(), ctx));
                     self.complete_with_error(py, error)
                 }
                 Phase::CompletedOk | Phase::CompletedErr | Phase::Done => {
@@ -4653,7 +4654,7 @@ impl CancelBinder {
             }
         };
         if run_now {
-            callback.bind(py).call0()?;
+            callback.bind(py).call_python(())?;
         }
         Ok(())
     }

@@ -100,6 +100,22 @@ def test_vm_failfast_rust_rules_detect_known_bad_examples() -> None:
     assert all(_has_rule(check_ids, rule_id) for rule_id in expected)
 
 
+def test_a_python_call_past_the_guard_is_found_and_a_guarded_one_is_not() -> None:
+    results = _semgrep_results(
+        REPO_ROOT / "packages/doeff-vm/.semgrep.yaml",
+        "packages/doeff-vm/src/unguarded_python_call_sample.rs",
+        cwd=REPO_ROOT / "tests/semgrep/fixtures/rust",
+    )
+
+    assert _rule_start_lines(results, "doeff-vm-python-is-called-guarded") == {2, 3, 4, 5, 7, 9, 10}
+
+
+def test_the_vm_calls_python_only_through_the_guard() -> None:
+    results = _semgrep_results(REPO_ROOT / "packages/doeff-vm/.semgrep.yaml", "packages/doeff-vm/src", cwd=REPO_ROOT)
+
+    assert _rule_start_lines(results, "doeff-vm-python-is-called-guarded") == set()
+
+
 def test_vm_failfast_python_rules_detect_known_bad_examples() -> None:
     fixture_root = REPO_ROOT / "tests/semgrep/fixtures/python"
     check_ids = _semgrep_rule_ids(

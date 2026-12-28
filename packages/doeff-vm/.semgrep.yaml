@@ -569,3 +569,20 @@ rules:
     metadata:
       category: spec-enforcement
       issue: ISSUE-VM-APPLY-AUTOEVAL
+
+  # ---------------------------------------------------------------------------
+  # Python code is called through python_call.rs
+  # ---------------------------------------------------------------------------
+
+  - id: doeff-vm-python-is-called-guarded
+    pattern-regex: '\.(call0|call1|call_method|call_method0|call_method1)\(|\.bind\([^()]*\)\s*\.call\(|ffi::(PyObject_Call\w*|PyObject_Vectorcall\w*|PyIter_Send)\('
+    message: |
+      Call Python objects with PythonCall (call_python, call_python_with, call_python_method) from python_call.rs. Up to 3.13 Python ends a
+      daemon thread inside such a call with an unwind; the pyo3 calls let it reach Rust frames, and the process ends with SIGABRT.
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include:
+        - "**/doeff-vm/src/**/*.rs"
+      exclude:
+        - "**/doeff-vm/src/python_call.rs"

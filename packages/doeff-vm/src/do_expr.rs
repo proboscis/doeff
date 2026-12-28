@@ -27,6 +27,7 @@
 //! `__traverse__` in pyo3 0.28, so a cycle routed exclusively through a
 //! program node's instance `__dict__` is still invisible to the GC.
 
+use crate::python_call::PythonCall;
 use crate::gc::visit_py_field;
 use doeff_vm_core::continuation::PyK;
 use pyo3::prelude::*;
@@ -471,7 +472,7 @@ impl PyBindOpener {
         }
         let passes = passes_through
             .bind(operand_type.py())
-            .call1((operand_type,))?
+            .call_python((operand_type,))?
             .is_truthy()?;
         self.keep(operand_type, passes);
         Ok(Some(passes))
@@ -532,10 +533,10 @@ impl PyBindOpener {
                     let value = definition
                         .function
                         .bind(py)
-                        .call(call.args.bind(py), Some(call.kwargs.bind(py)))?;
+                        .call_python_with(call.args.bind(py), Some(call.kwargs.bind(py)))?;
                     // SAFETY: `value` is a live object held by this frame.
                     if unsafe { pyo3::ffi::PyGen_CheckExact(value.as_ptr()) } != 0 {
-                        return Ok(self.generator_program.bind(py).call1((value,))?.unbind());
+                        return Ok(self.generator_program.bind(py).call_python((value,))?.unbind());
                     }
                     return Ok(Py::new(
                         py,
@@ -553,8 +554,8 @@ impl PyBindOpener {
             }
         }
         match absent {
-            None => Ok(self.fallback.bind(py).call1((expr,))?.unbind()),
-            Some(absent) => Ok(self.fallback.bind(py).call1((expr, absent))?.unbind()),
+            None => Ok(self.fallback.bind(py).call_python((expr,))?.unbind()),
+            Some(absent) => Ok(self.fallback.bind(py).call_python((expr, absent))?.unbind()),
         }
     }
 
