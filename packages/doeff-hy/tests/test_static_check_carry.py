@@ -1270,6 +1270,9 @@ def test_analysis_closure_is_discovered_from_imports_and_ignores_comments(
     names = {entry.name for entry in closure}
     assert {"_static_carry", "_carry_members", "_carry_reads"}.issubset(names)
 
+    pkg = "fake_carry_pkg"
+    root = tmp_path / "case"
+    monkeypatch.syspath_prepend(str(root))
     for label, members_src, reads_src in (
         ("base", "def split_it(x: int) -> int:\n    return x + 1\n", "def read_it(x: int) -> int:\n    return x * 2\n"),
         (
@@ -1280,8 +1283,6 @@ def test_analysis_closure_is_discovered_from_imports_and_ignores_comments(
         ("members_changed", "def split_it(x: int) -> int:\n    return x + 99\n", "def read_it(x: int) -> int:\n    return x * 2\n"),
         ("reads_changed", "def split_it(x: int) -> int:\n    return x + 1\n", "def read_it(x: int) -> int:\n    return x * 99\n"),
     ):
-        root = tmp_path / label
-        pkg = f"fake_carry_{label}"
         _write_fake_package(
             root,
             pkg,
@@ -1292,7 +1293,6 @@ def test_analysis_closure_is_discovered_from_imports_and_ignores_comments(
                 "reads.py": reads_src,
             },
         )
-        monkeypatch.syspath_prepend(str(root))
         importlib.invalidate_caches()
         if label == "base":
             base_digest = static_carry._package_closure_digest(pkg, "entry")

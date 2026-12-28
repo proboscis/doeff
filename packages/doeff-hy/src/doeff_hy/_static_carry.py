@@ -73,7 +73,10 @@ the next run checked everything again and could never finish measuring (13 daily
 """
 
 import ast
+import functools
 import hashlib
+import importlib.abc
+import importlib.util
 import inspect
 import json
 import keyword
@@ -92,7 +95,7 @@ from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
 from types import MappingProxyType
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 from doeff_hy._carry_members import assigned_attributes, member_name, split_class
 from doeff_hy._carry_reads import attribute_names, implicit
@@ -586,15 +589,172 @@ class Environment:
     parts: tuple[tuple[str, str], ...] = ()
 
 
+class CarryDigestError(RuntimeError):
+    """The import closure of the carry analysis code cannot be determined (unreadable or unparsable module,
+    dynamic import, relative import leaving the package, or an external import without source). Raised loudly
+    instead of silently falling back to a narrower digest that could reuse stale cached results."""
+
+
+@dataclass(frozen=True)
+class _ClosureModule:
+    """One module in the analysis import closure: its module name (or `<name>@outside`) and syntax digest."""
+
+    name: str
+    syntax_digest: str
+
+
+_ImportKind = Literal["module", "member", "outside", "stdlib"]
+
+
+@dataclass(frozen=True)
+class _Import:
+    """One import edge discovered by walking a module's syntax tree."""
+
+    kind: _ImportKind
+    module: str
+
+
+def _module_source(fullname: str) -> str:
+    """Read a module's source via importlib without referencing module location attributes."""
+    try:
+        spec = importlib.util.find_spec(fullname)
+    except (ImportError, ValueError) as error:
+        raise CarryDigestError(f"cannot locate {fullname} for the carry digest: {error}") from error
+    if spec is None or spec.loader is None or not isinstance(spec.loader, importlib.abc.InspectLoader):
+        raise CarryDigestError(f"{fullname} has no readable source for the carry digest")
+    try:
+        source = spec.loader.get_source(fullname)
+    except (OSError, ImportError, UnicodeDecodeError) as error:
+        raise CarryDigestError(f"cannot read {fullname} for the carry digest: {error}") from error
+    if source is None:
+        raise CarryDigestError(f"{fullname} returned no source for the carry digest")
+    return source
+
+
+def _module_exists(fullname: str) -> bool:
+    """Whether fullname resolves to an importable module spec."""
+    try:
+        return importlib.util.find_spec(fullname) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _classified(module: str, package: str) -> _Import:
+    """Classify an absolute import as same-package, stdlib, or outside the package."""
+    top, _, rest = module.partition(".")
+    if top == package:
+        return _Import("module", rest.split(".")[0] if rest else "__init__")
+    if top in sys.stdlib_module_names or top == "__future__":
+        return _Import("stdlib", module)
+    return _Import("outside", module)
+
+
+def _imports_of(tree: ast.AST, name: str, package: str) -> tuple[_Import, ...]:
+    """Return every non-stdlib import edge from a parsed module tree, rejecting unfollowable imports."""
+    return tuple(
+        imported
+        for imported in _iter_imports_of(tree, name, package)
+        if imported.kind != "stdlib"
+    )
+
+
+def _iter_imports_of(tree: ast.AST, name: str, package: str) -> Iterator[_Import]:
+    """Yield every import edge found in a parsed module tree so unfollowable imports fail loudly."""
+    for node in ast.walk(tree):
+        match node:
+            case ast.Import(names=aliases):
+                yield from (_classified(alias.name, package) for alias in aliases)
+            case ast.ImportFrom(level=0, module=module, names=aliases) if module == package:
+                yield from (_Import("member", alias.name) for alias in aliases)
+            case ast.ImportFrom(level=0, module=str(module)):
+                yield _classified(module, package)
+            case ast.ImportFrom(level=1, module=None, names=aliases):
+                yield from (_Import("member", alias.name) for alias in aliases)
+            case ast.ImportFrom(level=1, module=str(module)):
+                yield _Import("module", module.split(".")[0])
+            case ast.ImportFrom():
+                raise CarryDigestError(
+                    f"{name}:{node.lineno}: a relative import out of the package cannot be followed"
+                )
+            case ast.Name(id="__import__") | ast.Attribute(attr="import_module"):
+                raise CarryDigestError(f"{name}:{node.lineno}: a dynamic import cannot be followed")
+            case _:
+                pass
+
+
+def _parse_module_source(source: str, name: str) -> ast.Module:
+    """Parse one module's source into a syntax tree for both import discovery and syntax hashing."""
+    try:
+        return ast.parse(textwrap.dedent(source), filename=name)
+    except (SyntaxError, ValueError) as error:
+        raise CarryDigestError(f"cannot parse {name} for the carry digest: {error}") from error
+
+
+def _package_closure(package: str, start: str) -> tuple[_ClosureModule, ...]:
+    """Walk imports from `package.start` inside `package` and return sorted syntax digests of every reached module.
+    External (non-stdlib, non-package) modules are digested by their own syntax tree without following their imports."""
+    found: dict[str, _ClosureModule] = {}
+    outside: set[str] = set()
+    pending: tuple[str, ...] = (start,)
+    while pending:
+        module, *rest = pending
+        pending = tuple(rest)
+        if module in found:
+            continue
+        fullname = f"{package}.{module}"
+        tree = _parse_module_source(_module_source(fullname), module)
+        found[module] = _ClosureModule(module, _digest((ast.dump(tree),)))
+        edges = _imports_of(tree, module, package)
+        next_modules = tuple(
+            edge.module
+            if edge.kind == "module"
+            else (edge.module if edge.module != "*" and _module_exists(f"{package}.{edge.module}") else "__init__")
+            for edge in edges
+            if edge.kind in ("module", "member")
+        )
+        outside.update(edge.module for edge in edges if edge.kind == "outside")
+        pending = (*pending, *next_modules)
+    for external in sorted(outside):
+        ext_tree = _parse_module_source(_module_source(external), external)
+        key = f"{external}@outside"
+        found[key] = _ClosureModule(key, _digest((ast.dump(ext_tree),)))
+    return tuple(found[name] for name in sorted(found))
+
+
+def _package_closure_digest(package: str, start: str) -> str:
+    """Digest the sorted syntax trees of `package.start` and every module in its import closure."""
+    return _digest(
+        f"{entry.name}={entry.syntax_digest}" for entry in _package_closure(package, start)
+    )
+
+
+@functools.cache
+def _analysis_closure_digest() -> str:
+    """Cache the import-closure digest of this carry module so every check pays the AST walk once."""
+    package, _, start = __name__.rpartition(".")
+    return _package_closure_digest(package, start)
+
+
+@functools.lru_cache(maxsize=4)
+def _facts_code_digest(parser: Callable[[str], "Facts"]) -> str:
+    """Digest of the facts parser function and this module's import closure (recomputed if the parser is replaced)."""
+    try:
+        parser_syntax = _syntax_of(inspect.getsource(parser))
+    except (OSError, TypeError, SyntaxError, ValueError) as error:
+        raise CarryDigestError(f"cannot read the facts parser source for the carry digest: {error}") from error
+    return _digest((_analysis_closure_digest(), parser_syntax))
+
+
 def semantics_digest(functions: Iterable[Callable[..., object]]) -> str:
-    """Build the digest of the source of the functions that produce pyright diagnostics and map them back to .hy positions, and of this module's source (if either changes,
-    the previous run's diagnostics are not carried). This module's source is also read by inspect like the functions (the file is not read from a place path; tested by
-    test_doeff_hy_sources_do_not_read_their_place in tests/test_static_cache.py). The material is the syntax tree (_syntax_of), and a rewrite of comments, indentation, or
-    blank lines alone does not change the fingerprint (on 2026-10-17 adding four `# noqa` comment lines made every .hy be checked again)."""
+    """Build the digest of the source of the functions that produce pyright diagnostics and map them back to .hy positions,
+    and of the import closure of this module inside its package (if any of them changes, the previous run's diagnostics are not carried).
+    Module sources are discovered by walking imports and read via importlib (not from a place path; tested by
+    test_doeff_hy_sources_do_not_read_their_place in tests/test_static_cache.py). The material is the syntax tree (_syntax_of), and a rewrite
+    of comments, indentation, or blank lines alone does not change the fingerprint (on 2026-10-17 adding four `# noqa` comment lines made every .hy be checked again)."""
     return _digest(
         (
             *(_syntax_of(inspect.getsource(function)) for function in functions),
-            _syntax_of(inspect.getsource(sys.modules[__name__])),
+            _analysis_closure_digest(),
         )
     )
 
@@ -608,8 +768,6 @@ def _pyright_version(pyright: str) -> str:
     """Read pyright version directly from installed package.json when using the default 'pyright' command (~0.001s, no Node spawn); otherwise run `<pyright> --version`."""
     if pyright == "pyright":
         try:
-            import importlib.util
-
             spec = importlib.util.find_spec("pyright")
             pkg_origin = spec.origin if spec is not None else None
             if isinstance(pkg_origin, str):
@@ -1719,8 +1877,10 @@ def _join(base: str, *parts: str) -> str:
     return "/".join((base.rstrip("/"), *parts)) if parts else base
 
 
+#: Version of the facts cache storage format (bump only when the SQLite schema or JSON row shape changes).
+#: Analysis code changes are tracked automatically by _facts_code_digest.
 _FACTS_CACHE_VERSION = 4
-_FACTS_CACHE_FILE = "carry-facts-v4.sqlite3"
+_FACTS_CACHE_FILE = f"carry-facts-v{_FACTS_CACHE_VERSION}.sqlite3"
 
 
 def _imported_to_list(imp: Imported) -> list[object]:
@@ -2150,7 +2310,7 @@ class InputGraph:
             facts = _VOLATILE
         elif self._facts_cache is not None:
             cache_key = hashlib.sha256(
-                f"v{CARRY_VERSION}.{_FACTS_CACHE_VERSION}\0{text}".encode("utf-8")
+                f"v{_FACTS_CACHE_VERSION}\0{_facts_code_digest(module_facts)}\0{text}".encode("utf-8")
             ).hexdigest()
             cached = self._facts_cache.get(cache_key)
             if cached is not None:
