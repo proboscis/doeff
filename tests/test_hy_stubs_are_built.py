@@ -8,9 +8,17 @@ nowhere to live — as long as no tool .pyi is tracked again and every package w
 - Every package dir holding a tool .pyi is under the stub-dirs of a package's build hook.
 - Each such package links the hook, lists its .hy and the doeff-hy tool and macros in uv's cache-keys (uv runs the build again only when a key
   changes), requires the third-party modules the expansion imports, puts the git-ignored .pyi into the wheel (artifacts), and ignores them in git.
+- An editable install never writes into the source tree (it may be read-only): the .pyi go to <package>-stubs packages of the venv (PEP 561),
+  where a type checker reads them, and a .hy that cannot be expanded stops the install with the reason.
 """
 
+import json
+import os
+import shutil
+import stat
 import subprocess
+import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -86,6 +94,8 @@ def test_the_package_build_runs_the_hook_on_what_the_stubs_depend_on(package: Pa
     assert (package / "hatch_build.py").resolve() == HOOK.resolve()
     wanted = {"pyproject.toml", "hatch_build.py"}
     wanted |= {"src/**/*.hy", "src/**/*.py"} if package.name == "doeff-hy" else {"../doeff-hy/src/**/*.hy", "../doeff-hy/src/**/*.py"}
+    # The hand-written .pyi are copied into the stubs package, so an edit of one must rebuild it (or the venv keeps the old copy).
+    wanted |= {f"{d}/**/*.pyi" for d in ([made.stub_root] if made.stub_root != "." else made.stub_dirs)}
     assert wanted <= made.cache_keys
     hy_keys = [Path(k.removesuffix("**/*.hy")) for k in made.cache_keys if k.endswith("**/*.hy") and not k.startswith("..")]
     assert all(any(Path(d).is_relative_to(k) for k in hy_keys) for d in made.stub_dirs), made.cache_keys
@@ -147,3 +157,107 @@ def test_the_hook_starts_no_expansion_when_turned_off(monkeypatch: pytest.Monkey
     assert command[2:4] == ("doeff_hy._static_stub", "--build")
     monkeypatch.setenv(STUBS_ENV, "off")
     assert _hook_command(monkeypatch, package) is None
+
+
+#: The names a user imports, one list per package: the hand-written .pyi first (pyright answers Unknown for every later import of the package
+#: when the stubs package lacks a .pyi that the source tree has), then a name whose .pyi the build makes from the .hy.
+PROBE = """\
+from doeff_core_effects._http_handlers import HttpAsyncClient
+from doeff_core_effects._process_effects import RunProcess
+from doeff_hy._frozen import FrozenMap
+from doeff_hy._json_lines import jsonl_lines
+
+reveal_type(HttpAsyncClient)
+reveal_type(RunProcess(argv=("true",)).argv)
+reveal_type(FrozenMap)
+reveal_type(jsonl_lines)
+"""
+
+
+def _files(tree: Path) -> dict[str, tuple[int, int]]:
+    """Every file of the tree with its size and modification time (a write, a new file or a removal changes this)."""
+    return {
+        str(path.relative_to(tree)): (path.lstat().st_size, path.lstat().st_mtime_ns)
+        for path in sorted(tree.rglob("*"))
+        if not path.is_dir()
+    }
+
+
+def _set_writable(tree: Path, writable: bool) -> None:
+    for directory, subdirs, files in os.walk(tree):
+        for name in [".", *subdirs, *files]:
+            path = Path(directory) / name
+            if path.is_symlink():
+                continue
+            mode = path.stat().st_mode
+            path.chmod(mode | stat.S_IWUSR if writable else mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+
+
+@pytest.fixture
+def source_copy(tmp_path: Path) -> Iterator[Path]:
+    """A copy of this checkout's files (tracked and untracked non-ignored ones: no .pyi made by an earlier build)."""
+    tree = tmp_path / "source"
+    listed = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=ROOT, capture_output=True, check=True
+    ).stdout.decode()
+    for name in filter(None, listed.split("\0")):
+        source = ROOT / name
+        if not source.is_symlink() and not source.is_file():
+            continue
+        target = tree / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target, follow_symlinks=False)
+    try:
+        yield tree
+    finally:
+        _set_writable(tree, True)
+
+
+def _install_editable(tree: Path, venv: Path) -> subprocess.CompletedProcess[str]:
+    """`uv sync` of doeff-core-effects[hy] (and so doeff-hy) from the read-only tree, into a venv outside it."""
+    _set_writable(tree, False)
+    if os.access(tree / "packages" / "doeff-hy" / "src" / "doeff_hy", os.W_OK):
+        pytest.fail("the source tree is still writable without write permission (running as root?): a write into it would not be seen")
+    dropped = {"PYTHONPATH", "VIRTUAL_ENV", STUBS_ENV}
+    environment = {k: v for k, v in os.environ.items() if k not in dropped}
+    environment |= {"UV_PROJECT_ENVIRONMENT": str(venv), "PYTHONDONTWRITEBYTECODE": "1"}
+    command = ["uv", "sync", "--frozen", "--no-default-groups", "--package", "doeff-core-effects", "--extra", "hy", "--python", sys.executable]
+    return subprocess.run(command, cwd=tree, env=environment, capture_output=True, text=True, timeout=800, check=False)
+
+
+@pytest.mark.timeout(900)
+def test_an_editable_install_leaves_a_read_only_source_alone_and_its_types_readable(source_copy: Path, tmp_path: Path) -> None:
+    before = _files(source_copy)
+    venv = tmp_path / "venv"
+    done = _install_editable(source_copy, venv)
+    assert done.returncode == 0, done.stderr
+    assert _files(source_copy) == before
+    (site,) = venv.glob("lib/python*/site-packages")
+    # The configured force-include of doeff-hy (the bytecode guard's .pth) stays in the editable wheel next to the stubs packages.
+    assert (site / "doeff_hy_bytecode_guard.pth").is_file()
+    assert (site / "doeff_hy-stubs" / "py.typed").read_text(encoding="utf-8") == "partial\n"
+
+    use = tmp_path / "use"
+    use.mkdir()
+    (use / "probe.py").write_text(PROBE, encoding="utf-8")
+    (use / "pyrightconfig.json").write_text('{"typeCheckingMode": "strict"}', encoding="utf-8")
+    checked = subprocess.run(
+        [sys.executable, "-m", "pyright", "--outputjson", "--pythonpath", str(venv / "bin" / "python"), "probe.py"],
+        cwd=use, capture_output=True, text=True, timeout=240, check=False,
+    )
+    diagnostics = json.loads(checked.stdout)["generalDiagnostics"]
+    assert [d["message"] for d in diagnostics if d["severity"] == "error"] == []
+    assert [d["message"] for d in diagnostics if d.get("rule") == "reportMissingTypeStubs"] == []
+    revealed = [d["message"] for d in diagnostics if d["severity"] == "information"]
+    assert len(revealed) == 4
+    assert [message for message in revealed if "Unknown" in message] == []
+    assert any('is "tuple[str, ...]"' in message for message in revealed), revealed
+
+
+@pytest.mark.timeout(900)
+def test_an_editable_install_fails_with_the_reason_when_a_stub_cannot_be_made(source_copy: Path, tmp_path: Path) -> None:
+    (source_copy / "packages" / "doeff-core-effects" / "doeff_core_effects" / "_unreadable.hy").write_text("(defn unclosed [\n", encoding="utf-8")
+    done = _install_editable(source_copy, tmp_path / "venv")
+    assert done.returncode != 0
+    assert "doeff-hy-stub: could not generate" in done.stderr
+    assert "_unreadable.hy" in done.stderr
