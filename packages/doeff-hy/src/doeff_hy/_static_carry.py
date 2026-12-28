@@ -95,7 +95,7 @@ from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal, TypeVar
+from typing import TypeVar
 
 from doeff_hy._carry_members import assigned_attributes, member_name, split_class
 from doeff_hy._carry_reads import attribute_names, implicit
@@ -603,15 +603,33 @@ class _ClosureModule:
     syntax_digest: str
 
 
-_ImportKind = Literal["module", "member", "outside", "stdlib"]
+@dataclass(frozen=True)
+class _PackageModule:
+    """An import targeting a module inside the analyzed package."""
+
+    module: str
 
 
 @dataclass(frozen=True)
-class _Import:
-    """One import edge discovered by walking a module's syntax tree."""
+class _PackageMember:
+    """A named import from the analyzed package root (either a submodule or an `__init__` binding)."""
 
-    kind: _ImportKind
+    name: str
+
+
+@dataclass(frozen=True)
+class _PackageStar:
+    """A star import from the analyzed package root, resolved to `__init__`."""
+
+
+@dataclass(frozen=True)
+class _OutsideModule:
+    """An import targeting a non-stdlib module outside the analyzed package."""
+
     module: str
+
+
+_FollowableImport = _PackageModule | _PackageMember | _PackageStar | _OutsideModule
 
 
 def _module_source(fullname: str) -> str:
@@ -639,39 +657,45 @@ def _module_exists(fullname: str) -> bool:
         return False
 
 
-def _classified(module: str, package: str) -> _Import:
-    """Classify an absolute import as same-package, stdlib, or outside the package."""
+def _classified(module: str, package: str) -> _PackageModule | _OutsideModule | None:
+    """Classify an absolute import as same-package, outside, or None for stdlib and `__future__`."""
     top, _, rest = module.partition(".")
     if top == package:
-        return _Import("module", rest.split(".")[0] if rest else "__init__")
+        return _PackageModule(rest.split(".")[0] if rest else "__init__")
     if top in sys.stdlib_module_names or top == "__future__":
-        return _Import("stdlib", module)
-    return _Import("outside", module)
+        return None
+    return _OutsideModule(module)
 
 
-def _imports_of(tree: ast.AST, name: str, package: str) -> tuple[_Import, ...]:
-    """Return every non-stdlib import edge from a parsed module tree, rejecting unfollowable imports."""
-    return tuple(
-        imported
-        for imported in _iter_imports_of(tree, name, package)
-        if imported.kind != "stdlib"
-    )
+def _member_edge(name: str) -> _PackageMember | _PackageStar:
+    """Convert a package-root import alias into a typed member or star edge."""
+    return _PackageStar() if name == "*" else _PackageMember(name)
 
 
-def _iter_imports_of(tree: ast.AST, name: str, package: str) -> Iterator[_Import]:
-    """Yield every import edge found in a parsed module tree so unfollowable imports fail loudly."""
+def _imports_of(tree: ast.AST, name: str, package: str) -> tuple[_FollowableImport, ...]:
+    """Return every followable import edge from a parsed module tree, rejecting unfollowable imports."""
+    return tuple(_iter_imports_of(tree, name, package))
+
+
+def _iter_imports_of(tree: ast.AST, name: str, package: str) -> Iterator[_FollowableImport]:
+    """Yield every followable import edge found in a parsed module tree so unfollowable imports fail loudly."""
     for node in ast.walk(tree):
         match node:
             case ast.Import(names=aliases):
-                yield from (_classified(alias.name, package) for alias in aliases)
+                for alias in aliases:
+                    classified = _classified(alias.name, package)
+                    if classified is not None:
+                        yield classified
             case ast.ImportFrom(level=0, module=module, names=aliases) if module == package:
-                yield from (_Import("member", alias.name) for alias in aliases)
+                yield from (_member_edge(alias.name) for alias in aliases)
             case ast.ImportFrom(level=0, module=str(module)):
-                yield _classified(module, package)
+                classified = _classified(module, package)
+                if classified is not None:
+                    yield classified
             case ast.ImportFrom(level=1, module=None, names=aliases):
-                yield from (_Import("member", alias.name) for alias in aliases)
+                yield from (_member_edge(alias.name) for alias in aliases)
             case ast.ImportFrom(level=1, module=str(module)):
-                yield _Import("module", module.split(".")[0])
+                yield _PackageModule(module.split(".")[0])
             case ast.ImportFrom():
                 raise CarryDigestError(
                     f"{name}:{node.lineno}: a relative import out of the package cannot be followed"
@@ -683,11 +707,16 @@ def _iter_imports_of(tree: ast.AST, name: str, package: str) -> Iterator[_Import
 
 
 def _parse_module_source(source: str, name: str) -> ast.Module:
-    """Parse one module's source into a syntax tree for both import discovery and syntax hashing."""
+    """Parse one module's source through the shared syntax parser for import discovery and hashing."""
     try:
-        return ast.parse(textwrap.dedent(source), filename=name)
+        return _parse_syntax(source, name)
     except (SyntaxError, ValueError) as error:
         raise CarryDigestError(f"cannot parse {name} for the carry digest: {error}") from error
+
+
+def _module_digest(tree: ast.AST) -> str:
+    """Digest a parsed module tree through the shared syntax-tree normalization."""
+    return _digest((_syntax_of_tree(tree),))
 
 
 def _package_closure(package: str, start: str) -> tuple[_ClosureModule, ...]:
@@ -703,21 +732,21 @@ def _package_closure(package: str, start: str) -> tuple[_ClosureModule, ...]:
             continue
         fullname = f"{package}.{module}"
         tree = _parse_module_source(_module_source(fullname), module)
-        found[module] = _ClosureModule(module, _digest((ast.dump(tree),)))
-        edges = _imports_of(tree, module, package)
-        next_modules = tuple(
-            edge.module
-            if edge.kind == "module"
-            else (edge.module if edge.module != "*" and _module_exists(f"{package}.{edge.module}") else "__init__")
-            for edge in edges
-            if edge.kind in ("module", "member")
-        )
-        outside.update(edge.module for edge in edges if edge.kind == "outside")
-        pending = (*pending, *next_modules)
+        found[module] = _ClosureModule(module, _module_digest(tree))
+        for edge in _imports_of(tree, module, package):
+            match edge:
+                case _PackageModule(module=target):
+                    pending = (*pending, target)
+                case _PackageMember(name=member):
+                    pending = (*pending, member if _module_exists(f"{package}.{member}") else "__init__")
+                case _PackageStar():
+                    pending = (*pending, "__init__")
+                case _OutsideModule(module=external):
+                    outside.add(external)
     for external in sorted(outside):
         ext_tree = _parse_module_source(_module_source(external), external)
         key = f"{external}@outside"
-        found[key] = _ClosureModule(key, _digest((ast.dump(ext_tree),)))
+        found[key] = _ClosureModule(key, _module_digest(ext_tree))
     return tuple(found[name] for name in sorted(found))
 
 
@@ -735,16 +764,6 @@ def _analysis_closure_digest() -> str:
     return _package_closure_digest(package, start)
 
 
-@functools.lru_cache(maxsize=4)
-def _facts_code_digest(parser: Callable[[str], "Facts"]) -> str:
-    """Digest of the facts parser function and this module's import closure (recomputed if the parser is replaced)."""
-    try:
-        parser_syntax = _syntax_of(inspect.getsource(parser))
-    except (OSError, TypeError, SyntaxError, ValueError) as error:
-        raise CarryDigestError(f"cannot read the facts parser source for the carry digest: {error}") from error
-    return _digest((_analysis_closure_digest(), parser_syntax))
-
-
 def semantics_digest(functions: Iterable[Callable[..., object]]) -> str:
     """Build the digest of the source of the functions that produce pyright diagnostics and map them back to .hy positions,
     and of the import closure of this module inside its package (if any of them changes, the previous run's diagnostics are not carried).
@@ -759,9 +778,19 @@ def semantics_digest(functions: Iterable[Callable[..., object]]) -> str:
     )
 
 
+def _parse_syntax(source: str, filename: str = "<unknown>") -> ast.Module:
+    """Pure: parse dedented Python source into a syntax tree for digesting."""
+    return ast.parse(textwrap.dedent(source), filename=filename)
+
+
+def _syntax_of_tree(tree: ast.AST) -> str:
+    """Pure: render a syntax tree without comments, indentation, or blank lines."""
+    return ast.dump(tree)
+
+
 def _syntax_of(source: str) -> str:
     """Pure: the spelling of the syntax tree of the source (ast.dump, dropping comments, indentation, and blank lines), so a rewrite that does not change meaning does not change the fingerprint."""
-    return ast.dump(ast.parse(textwrap.dedent(source)))
+    return _syntax_of_tree(_parse_syntax(source))
 
 
 def _pyright_version(pyright: str) -> str:
@@ -1878,7 +1907,7 @@ def _join(base: str, *parts: str) -> str:
 
 
 #: Version of the facts cache storage format (bump only when the SQLite schema or JSON row shape changes).
-#: Analysis code changes are tracked automatically by _facts_code_digest.
+#: Analysis code changes are tracked automatically by _analysis_closure_digest.
 _FACTS_CACHE_VERSION = 4
 _FACTS_CACHE_FILE = f"carry-facts-v{_FACTS_CACHE_VERSION}.sqlite3"
 
@@ -2310,7 +2339,7 @@ class InputGraph:
             facts = _VOLATILE
         elif self._facts_cache is not None:
             cache_key = hashlib.sha256(
-                f"v{_FACTS_CACHE_VERSION}\0{_facts_code_digest(module_facts)}\0{text}".encode("utf-8")
+                f"v{_FACTS_CACHE_VERSION}\0{_analysis_closure_digest()}\0{text}".encode("utf-8")
             ).hexdigest()
             cached = self._facts_cache.get(cache_key)
             if cached is not None:
