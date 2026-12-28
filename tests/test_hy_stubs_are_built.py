@@ -165,12 +165,12 @@ PROBE = """\
 from doeff_core_effects._http_handlers import HttpAsyncClient
 from doeff_core_effects._process_effects import RunProcess
 from doeff_hy._frozen import FrozenMap
-from doeff_hy._json_lines import jsonl_lines
+from doeff_hy._json_lines import whole_lines_end
 
 reveal_type(HttpAsyncClient)
 reveal_type(RunProcess(argv=("true",)).argv)
 reveal_type(FrozenMap)
-reveal_type(jsonl_lines)
+reveal_type(whole_lines_end)
 """
 
 
