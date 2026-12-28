@@ -236,14 +236,21 @@ def source_copy(tmp_path: Path) -> Iterator[Path]:
 
 
 def _install_editable(tree: Path, venv: Path) -> subprocess.CompletedProcess[str]:
-    """`uv sync` of doeff-core-effects[hy] (and so doeff-hy) from the read-only tree, into a venv outside it."""
+    """Editable install of doeff-core-effects[hy] (and so doeff-hy) from the read-only tree, into a venv outside it.
+
+    Installs the package with `uv pip install`, not the workspace with `uv sync`: a sync refuses the Pythons below the highest requires-python
+    of all members (3.12, from doeff-docker), while these packages support 3.11. The third-party versions are the ones in uv.lock.
+    """
     _set_writable(tree, False)
     if os.access(tree / "packages" / "doeff-hy" / "src" / "doeff_hy", os.W_OK):
         pytest.fail("the source tree is still writable without write permission (running as root?): a write into it would not be seen")
-    dropped = {"PYTHONPATH", "VIRTUAL_ENV", STUBS_ENV}
-    environment = {k: v for k, v in os.environ.items() if k not in dropped}
-    environment |= {"UV_PROJECT_ENVIRONMENT": str(venv), "PYTHONDONTWRITEBYTECODE": "1"}
-    command = ["uv", "sync", "--frozen", "--no-default-groups", "--package", "doeff-core-effects", "--extra", "hy", "--python", sys.executable]
+    dropped = {"PYTHONPATH", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", STUBS_ENV}
+    environment = {k: v for k, v in os.environ.items() if k not in dropped} | {"PYTHONDONTWRITEBYTECODE": "1"}
+    pins = venv.with_name("pins.txt")
+    export = ["uv", "export", "--frozen", "--no-hashes", "--no-emit-workspace", "--no-default-groups", "--package", "doeff-core-effects", "--extra", "hy"]
+    for prepare in ([*export, "--quiet", "--output-file", str(pins)], ["uv", "venv", "--quiet", "--python", sys.executable, str(venv)]):
+        subprocess.run(prepare, cwd=tree, env=environment, check=True, timeout=120)
+    command = ["uv", "pip", "install", "--python", str(venv / "bin" / "python"), "-c", str(pins), "-e", "./packages/doeff-core-effects[hy]"]
     return subprocess.run(command, cwd=tree, env=environment, capture_output=True, text=True, timeout=800, check=False)
 
 
