@@ -83,8 +83,8 @@ def _burn_cpu(ms: float) -> None:
         pass
 
 
-def _cpu_by_task(events: list[dict[str, Any]]) -> dict[Any, int]:
-    """Bill the CPU before each ``task-leave`` to the leaving task, when the event before it is
+def _step_cpu_by_task(events: list[dict[str, Any]]) -> dict[Any, list[int]]:
+    """The CPU of each step by task: bill the CPU before each ``task-leave`` to the leaving task, when the event before it is
     that same task's ``task-enter`` or ``task-leave`` (the scheduler picking the next task in
     between is billed to nobody)."""
     steps = [e for e in events if e["event"] in ("task-enter", "task-leave")]
@@ -93,7 +93,7 @@ def _cpu_by_task(events: list[dict[str, Any]]) -> dict[Any, int]:
         for prev, cur in zip(steps, steps[1:], strict=False)
         if cur["event"] == "task-leave" and prev["tid"] == cur["tid"]
     ]
-    return {tid: sum(ns for owner, ns in billed if owner == tid) for tid, _ in billed}
+    return {tid: [ns for owner, ns in billed if owner == tid] for tid, _ in billed}
 
 
 def _cpu_by_span(events: list[dict[str, Any]], tid: Any) -> int:
@@ -152,8 +152,11 @@ def _busy_and_idle_ping_pong():
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
 def test_task_cpu_bills_only_the_task_that_computed(events: list[dict[str, Any]], implementation: str) -> None:
     busy_tid, idle_tid = run(scheduled(_busy_and_idle_ping_pong(), implementation=implementation))
-    by_task = _cpu_by_task(events)
-    busy_ns, idle_ns = by_task[busy_tid], by_task[idle_tid]
+    steps_by_task = _step_cpu_by_task(events)
+    busy_ns = sum(steps_by_task[busy_tid])
+    # Leave out the idle task's largest step: a garbage collection or another one-time cost of the process can land in any one step.
+    # The busy task's work, if it were billed to the idle task, would be in every turn.
+    idle_ns = sum(sorted(steps_by_task[idle_tid])[:-1])
     assert busy_ns >= STEPS * BUSY_CPU_MS * 1_000_000
     assert idle_ns < busy_ns / 10, (busy_ns, idle_ns)
     # The comparison: the plain span of the idle task covers the busy task's steps between its

@@ -8,6 +8,7 @@ import sys
 import threading
 
 from doeff_core_effects import scheduled
+from doeff_core_effects._offloaded_call import ReusedThreads, ThreadPerCall
 
 from doeff import do, run
 
@@ -88,6 +89,8 @@ SCENES = {
     "nested": lambda: run(runs_another()),
     "without_yield": lambda: run(calls_without_yield()),
     "scheduled": lambda: run(scheduled(caller())),
+    "reused_threads": lambda: ReusedThreads().submit(run, body()),
+    "thread_per_call": lambda: ThreadPerCall().submit(run, body()),
 }
 
 threading.Thread(target=SCENES[sys.argv[1]], daemon=True).start()
