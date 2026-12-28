@@ -108,6 +108,9 @@
 
 ### Changed
 
+- **doeff-core-effects:** `HttpResponse.text` is decoded the first time it is read, so an HTTP answer with a binary body
+  no longer also holds the body as a `str`. The constructor takes `text=None` (decode `content` when read) and `encoding`
+  (default `"utf-8"`); passing a `str` works as before.
 - **doeff-linter, doeff-design-gate:** the module cohesion (`k_mod*`, the finding `module-islands`) counts a type together
   with its parts: the types and values without a function that only the type's field declarations read. Gathering the
   fields of a wide record into record types of the same file no longer makes a Bag Hub of the record or raises `k_mod*`.

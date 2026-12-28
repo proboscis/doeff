@@ -384,7 +384,8 @@
     (setv answer (HttpResponse :status response.status-code
                                :headers (dict response.headers)
                                :content response.content
-                               :text response.text
+                               :text None  ; decoded when read — a binary body stays bytes only
+                               :encoding (or response.encoding "utf-8")
                                :url (str response.url)
                                :elapsed-seconds (.total-seconds response.elapsed)
                                :phases phases))

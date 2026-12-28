@@ -3,6 +3,7 @@
 (import collections.abc [Mapping])
 (import dataclasses [dataclass])
 (import enum [StrEnum])
+(import functools [cached-property])
 (import doeff [EffectBase])
 
 
@@ -28,24 +29,31 @@
 
 (defclass HttpResponse []
   "Result of HttpRequest. Plain data -- not an effect. phases = the exchange's timed phases when the request set trace-phases
-   (None otherwise)."
+   (None otherwise). text = the body as a str: the one given, or, when None was given, content decoded with encoding the first
+   time it is read — a binary body that nobody reads as text is never copied into a str."
   (#^ int status)
   (#^ (get dict #(str str)) headers)
   (#^ bytes content)
-  (#^ str text)
   (#^ str url)
   (#^ float elapsed-seconds)
   (#^ (| HttpPhases None) phases)
+  (#^ str encoding)
 
-  (defn #^ None __init__ [self #^ int status #^ (get dict #(str str)) headers #^ bytes content #^ str text #^ str url
-                          #^ float elapsed-seconds * #^ (| HttpPhases None) [phases None]]
+  (defn #^ None __init__ [self #^ int status #^ (get dict #(str str)) headers #^ bytes content #^ (| str None) text #^ str url
+                          #^ float elapsed-seconds * #^ (| HttpPhases None) [phases None] #^ str [encoding "utf-8"]]
     (setv self.status status
           self.headers headers
           self.content content
-          self.text text
           self.url url
           self.elapsed-seconds elapsed-seconds
-          self.phases phases))
+          self.phases phases
+          self.encoding encoding)
+    (when (is-not text None)
+      (setv self.text text)))
+
+  (defn [cached-property] #^ str text [self]
+    "The body decoded with encoding (undecodable bytes become the replacement character), kept after the first read."
+    (.decode self.content self.encoding :errors "replace"))
 
   (defn #^ None raise-for-status [self]
     (when (>= self.status 400)
