@@ -405,6 +405,46 @@ def test_os_watch_closed_by_another_task_during_a_wait_ends_the_wait_without_a_p
         assert run_scheduled(os_file_watch_handler()(program(after))) == FilesChanged(()), round_
 
 
+@pytest.mark.realtime
+@pytest.mark.usefixtures("each_feed")
+def test_a_write_at_the_moment_of_a_close_ends_that_wait_and_still_reaches_the_other_watch(tmp_path: Path) -> None:
+    """A file is written and one of two watches on the directory is closed right after it, with no step in between.
+    The closed watch's wait ends, with that file or with nothing, and the other watch is told of the file. The delay
+    before the write varies from round to round, because where the write meets the wait is a race."""
+    import asyncio
+
+    from doeff_core_effects import Await, Spawn, Wait
+
+    @do
+    def write_and_close(target: Path, watch: FileWatch, after: float) -> "EffectGenerator[None]":
+        yield Await(asyncio.sleep(after))
+        target.write_text("line 1\n", encoding="utf-8")
+        yield CloseFileWatch(watch)
+
+    @do
+    def program(directory: Path, target: Path, after: float) -> "EffectGenerator[object]":
+        closed = yield WatchFiles(str(directory))
+        kept = yield WatchFiles(str(directory))
+        task = yield Spawn(write_and_close(target, closed, after))
+        ended = yield NextFileChanges(closed)
+        yield Wait(task)
+        later = yield NextFileChanges(closed)
+        told = yield NextFileChanges(kept)
+        yield CloseFileWatch(kept)
+        return ended, later, told
+
+    for round_ in range(20):
+        directory = tmp_path / str(round_)
+        directory.mkdir()
+        target = directory / "1-7.log"
+        ended, later, told = run_scheduled(
+            os_file_watch_handler()(program(directory, target, (round_ % 8) * 0.013))
+        )
+        assert set(ended.paths) <= {str(target)}, (round_, ended)
+        assert later == FilesChanged(()), (round_, later)
+        assert str(target) in told.paths, (round_, told)
+
+
 def test_os_watch_waits_leave_the_default_executor_free(
     tmp_path: Path, monkeypatch: "pytest.MonkeyPatch"
 ) -> None:
