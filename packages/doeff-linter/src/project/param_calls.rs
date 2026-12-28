@@ -60,8 +60,8 @@ fn each_argument<'s>(source: &'s str, rel: &str, scope: Scope<'_>, wants: &dyn F
     let (shared, _) = super::shared_forms::read(source);
     let forms: &Vec<Form> = &shared;
     let hy = Hy { src: source };
-    for (definition, form) in top_definitions(&hy, &forms) {
-        let caller = format!("{} in {}", rel, definition);
+    for (definition, form) in top_forms(&hy, &forms) {
+        let caller = format!("{} in {}", rel, definition.as_deref().unwrap_or("<module>"));
         arguments_in(&hy, form, scope, wants, &caller, visit);
     }
 }
@@ -236,15 +236,15 @@ impl ParamCall {
     }
 }
 
-/// The names (mangled) and forms of top-level function definitions (including inside `do` and `eval-and-compile`). Other forms are not definitions, also ones whose third item is a list like a parameter
-/// list (`(defclass Row [Base] … (Base …))`): they have no name a caller could pass an argument to.
-fn top_definitions<'f>(hy: &Hy<'_>, forms: &'f [Form]) -> Vec<(String, &'f Form)> {
+/// The top-level forms (including inside `do` and `eval-and-compile`), each with the name (mangled) of the function it defines — None for a form that defines no function, such as a class or a `val`. Such a form
+/// may hold callers, but nothing calls it: it has no name a caller could pass an argument to, also when its third item is a list like a parameter list (`(defclass Row [Base] … (Base …))`).
+fn top_forms<'f>(hy: &Hy<'_>, forms: &'f [Form]) -> Vec<(Option<String>, &'f Form)> {
     let mut out = Vec::new();
     let mut pending: Vec<&Form> = forms.iter().rev().collect();
     while let Some(form) = pending.pop() {
         match hy.head(form) {
             Some("do" | "eval-and-compile" | "eval-when-compile") => pending.extend(live(form).unwrap_or_default().into_iter().skip(1).rev()),
-            Some(_) => out.extend(definition_name(hy, form).map(|name| (hy_mangle(name), form))),
+            Some(_) => out.push((definition_name(hy, form).map(hy_mangle), form)),
             None => {}
         }
     }
@@ -256,7 +256,7 @@ pub fn definition_names_in(source: &str) -> Vec<String> {
     let (shared, _) = super::shared_forms::read(source);
     let forms: &Vec<Form> = &shared;
     let hy = Hy { src: source };
-    top_definitions(&hy, &forms).into_iter().map(|(name, _)| name).collect()
+    top_forms(&hy, &forms).into_iter().filter_map(|(name, _)| name).collect()
 }
 
 /// The name of a definition form (`(defk [decorators]? name …)`, `#^ T name`). None if it is not a definition.
@@ -324,7 +324,8 @@ struct Asking<'a, 'f> {
 /// Definitions that call some of their own arguments bare outside a Program position — definitions that look up the caller's facts.
 fn asking_definitions<'a, 'f>(hy: &Hy<'a>, forms: &'f [Form], scope: Scope<'_>, defks: &DefkNames) -> Vec<Asking<'a, 'f>> {
     let mut asking = Vec::new();
-    for (definition, form) in top_definitions(hy, forms) {
+    for (name, form) in top_forms(hy, forms) {
+        let Some(definition) = name else { continue };
         let items = live(form).unwrap_or_default();
         let container = items.first().and_then(|h| hy.symbol(h)).unwrap_or("").to_string();
         let list_at = match items.get(1) {
@@ -514,6 +515,15 @@ mod tests {
 (defk calm [xs] (safe xs payload-of))"#;
         // rows-by-text and pick call bare (a bind, a comprehension). safe takes it with (<- …) and (! …), so it is not picked up.
         assert_eq!(found(callee, caller), vec!["rows_by_text::field_of <- fnk", "pick::key_of <- payload-of"]);
+    }
+
+    #[test]
+    fn a_caller_outside_a_function_definition_is_found() {
+        // A top-level expression, a `val` and a method of a class pass a function too, although nothing can call these forms themselves.
+        let callee = "(defk rows-by-text [rows field-of] (field-of rows))";
+        for caller in ["(when ready (rows-by-text tags payload-of))", "(val ROWS (rows-by-text tags payload-of))", "(defclass Row [Base] (defn read [self] (rows-by-text self.tags payload-of)))"] {
+            assert_eq!(found(callee, caller), vec!["rows_by_text::field_of <- payload-of"], "{caller}");
+        }
     }
 
     #[test]
