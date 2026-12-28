@@ -176,7 +176,7 @@ def test_the_hook_starts_no_expansion_when_turned_off(monkeypatch: pytest.Monkey
     monkeypatch.delenv(STUBS_ENV, raising=False)
     command = _hook_command(monkeypatch, package)
     assert command is not None
-    assert command[2:4] == ("doeff_hy._static_stub", "--build")
+    assert command[2:4] == ("doeff_hy._static_stub", "--build-into")
     monkeypatch.setenv(STUBS_ENV, "off")
     assert _hook_command(monkeypatch, package) is None
 

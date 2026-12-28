@@ -18,7 +18,7 @@ Declaration shapes:
 
 The .pyi are not committed: each package's build (tools/doeff_hy_stub_hook.py, the hatch build hook of `uv sync` and of the wheel build) makes them with
 build_stubs (CLI --build), so a .hy change cannot reach main with a stale .pyi (committed .pyi lagged their .hy more than 10 times).
-An editable build asks for them in another dir (--out): the source tree may be read-only, and the hook puts that dir into the venv as
+An editable build asks for them in another dir (--build-into): the source tree may be read-only, and the hook puts that dir into the venv as
 <package>-stubs packages.
 build_stubs reads the expansion cache (static_cache), whose record already names what an expansion depended on (the .hy, the macros it used and the
 modules they read, the post-processing), so only the .hy whose expansion changed are expanded again; the declarations are rendered from every expansion
@@ -851,14 +851,14 @@ def _write_atomically(path: Path, text: str) -> None:
 
 @dataclass(frozen=True)
 class BesideSources:
-    """Each .pyi goes next to its .hy, and a tool-made .pyi whose .hy is gone is removed."""
+    """The destination that puts each .pyi next to its .hy."""
 
     def stub_path(self, root: Path, beside: Path) -> Path:
         """Where the declaration that would sit at `beside` is written."""
         return beside
 
     def settle(self, root: Path, directories: list[Path]) -> tuple[Path, ...]:
-        """Remove the tool-made .pyi under directories whose .hy is gone and return them."""
+        """Return the orphaned tool-made .pyi (no .hy left) under directories after removing them from disk."""
         orphans = tuple(
             stub
             for directory in directories
@@ -872,7 +872,7 @@ class BesideSources:
 
 @dataclass(frozen=True)
 class SeparateTree:
-    """Each .pyi goes under `out` at the path it has relative to root; the source tree is only read."""
+    """The destination that puts each .pyi under `out` at its path relative to root, leaving the source tree as it is."""
 
     out: Path
 
@@ -881,8 +881,10 @@ class SeparateTree:
         return self.out / beside.relative_to(root)
 
     def settle(self, root: Path, directories: list[Path]) -> tuple[Path, ...]:
-        """Copy the hand-written .pyi under directories (next to a .hy, a .py or alone) under out and return no removed path. A stubs package must
-        carry every .pyi the source tree has: pyright answers Unknown for an import of one it lacks, and for the later imports of the same package."""
+        """Copy the hand-written .pyi under directories (next to a .hy, a .py or alone) into `out`, giving an empty tuple of removed paths.
+
+        A stubs package must carry every .pyi the source tree has: pyright answers Unknown for an import of one it lacks, and for the later
+        imports of the same package."""
         for directory in directories:
             for stub in sorted(_absolute(directory).rglob("*.pyi")):
                 if generated(stub):
@@ -1008,19 +1010,20 @@ def main(argv: list[str] | None = None) -> int:
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--write", action="store_true", help="write the .pyi next to the .hy")
     action.add_argument(
-        "--build", action="store_true", help="make the .pyi of every .hy under the given dirs, expanding only what the expansion cache lacks"
+        "--build",
+        action="store_const",
+        const=BESIDE_SOURCES,
+        help="make the .pyi of every .hy under the given dirs, expanding only what the expansion cache lacks",
+    )
+    action.add_argument(
+        "--build-into",
+        dest="build",
+        metavar="DIR",
+        type=lambda given: SeparateTree(_absolute(Path(given))),
+        help="like --build, but write the .pyi under DIR at their path relative to --root and copy the hand-written ones there; the source tree is only read",
     )
     parser.add_argument("--replace", action="store_true", help="with --write, also replace hand-written .pyi files")
-    parser.add_argument(
-        "--out",
-        dest="destination",
-        type=lambda given: SeparateTree(_absolute(Path(given))),
-        default=BESIDE_SOURCES,
-        help="with --build, write the .pyi under this dir at their path relative to --root and copy the hand-written ones there; the source tree is only read",
-    )
     args = parser.parse_args(argv)
-    if args.destination is not BESIDE_SOURCES and not args.build:
-        parser.error("--out goes with --build")
     root = _absolute(args.root)
     if args.build:
         lock_dir = default_cache_dir()
@@ -1031,7 +1034,7 @@ def main(argv: list[str] | None = None) -> int:
                 # /proc either, so build_lock names a file of this run alone and there is no other run to wait for.
                 if fcntl is not None:
                     fcntl.flock(lock, fcntl.LOCK_EX)
-                built = build_stubs(root, [p if p.is_absolute() else Path.cwd() / p for p in args.paths], destination=args.destination)
+                built = build_stubs(root, [p if p.is_absolute() else Path.cwd() / p for p in args.paths], destination=args.build)
         except StubUnmade as error:
             print(f"doeff-hy-stub: could not generate: {error}", file=sys.stderr)
             return 2

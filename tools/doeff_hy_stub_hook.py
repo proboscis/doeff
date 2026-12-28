@@ -73,22 +73,24 @@ class HyStubHook(BuildHookInterface):
             # The sources are the shared checkout's: compiling them must not leave __pycache__ there.
             "PYTHONDONTWRITEBYTECODE": "1",
         }
+        if version == "editable":
+            self._made = tempfile.TemporaryDirectory(prefix="doeff-hy-stubs-")
+            build = ("--build-into", self._made.name)
+        else:
+            build = ("--build",)
         command = [
             sys.executable,
             "-m",
             "doeff_hy._static_stub",
-            "--build",
+            *build,
             "--root",
             str(root),
             *dirs,
         ]
-        if version == "editable":
-            self._made = tempfile.TemporaryDirectory(prefix="doeff-hy-stubs-")
-            command += ["--out", self._made.name]
         done = subprocess.run(command, cwd=package, env=environment, check=False)
         if done.returncode != 0:
             raise RuntimeError(
-                f"doeff_hy._static_stub --build failed for {package.name} (exit {done.returncode}), so no .pyi were made; the reason is above"
+                f"doeff_hy._static_stub could not build for {package.name} (exit {done.returncode}), so no .pyi were made; the reason is above"
             )
         if self._made is not None:
             # force_include_editable replaces the configured force-include of an editable wheel, so the configured entries are repeated here.
