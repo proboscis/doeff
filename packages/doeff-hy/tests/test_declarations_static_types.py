@@ -13,6 +13,7 @@ import inspect
 import io
 import json
 import shutil
+import sysconfig
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -91,7 +92,8 @@ def test_deff_tags_and_effects_have_no_unreadable_red(tmp_path: Path) -> None:
 def test_the_stub_matches_declarations_hy() -> None:
     # The names declared by declarations.pyi exist in declarations.hy, and the function parameter names and order and the DefinitionTags fields are the same as the implementation
     # (the declarations alone do not get ahead).
-    stub = ast.parse(Path(declarations.__file__).with_suffix(".pyi").read_text(encoding="utf-8"))
+    stub_path = Path(sysconfig.get_path("purelib")) / "doeff_hy-stubs" / "_declarations.pyi"
+    stub = ast.parse(stub_path.read_text(encoding="utf-8"))
     constants = [
         node.target.id
         for node in stub.body

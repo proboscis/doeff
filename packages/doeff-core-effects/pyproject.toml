@@ -70,12 +70,15 @@ stub-dirs = ["doeff_core_effects", "doeff_lifeline"]
 
 [tool.uv]
 # uv builds a path install again (and so runs the build hook) only when a file listed here changes: the .hy, the hook, and the tool and macros of
-# doeff-hy that make the .pyi. Listing keys replaces uv's default keys, so pyproject.toml is listed too.
+# doeff-hy that make the .pyi, and the hand-written .pyi that are copied into the stubs package. Listing keys replaces uv's default keys, so
+# pyproject.toml is listed too.
 cache-keys = [
     { file = "pyproject.toml" },
     { file = "hatch_build.py" },
     { file = "doeff_core_effects/**/*.hy" },
     { file = "doeff_lifeline/**/*.hy" },
+    { file = "doeff_core_effects/**/*.pyi" },
+    { file = "doeff_lifeline/**/*.pyi" },
     { file = "../doeff-hy/src/**/*.hy" },
     { file = "../doeff-hy/src/**/*.py" },
 ]

@@ -326,6 +326,11 @@
 
 ### Fixed
 
+- **doeff-hy, doeff-core-effects:** an editable install no longer writes into the source tree, so `uv sync` works on a
+  checkout mounted read-only. The `.pyi` of the Hy modules (and the hand-written ones) are installed into the venv as
+  `<package>-stubs` packages (PEP 561, partial). A `.pyi` left next to a `.hy` by an earlier build is overridden by the
+  one in the stubs package. Tools that read a generated `.pyi` next to the source must read it from the venv instead;
+  a wheel build is unchanged.
 - **doeff-core-effects, doeff-vm:** `promise.future` read, or `ExternalPromise.on_cancel` called, on another thread no
   longer stops the run for good. The scheduler kept its lock while it waited for an external completion; when the
   thread it waited for did either, each waited for the other (`run_apart` around `await_handler` stopped at the first

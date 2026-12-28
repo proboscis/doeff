@@ -16,6 +16,7 @@ import enum
 import importlib
 import inspect
 import sys
+import sysconfig
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,6 +30,9 @@ from doeff_hy._static_stub import hidden_name
 pytestmark = pytest.mark.skipif(sys.version_info < (3, 12), reason="the type-parameter syntax of the stub needs Python 3.12 or later")
 
 PACKAGE = Path(__file__).resolve().parent.parent / "doeff_core_effects"
+
+#: The .pyi the editable install made (PEP 561 stub package in the venv).
+STUB_PACKAGE = Path(sysconfig.get_path("purelib")) / "doeff_core_effects-stubs"
 
 #: Hy modules that have a type declaration (list them here when you add a declaration).
 STUBBED_MODULES = (
@@ -129,7 +133,7 @@ def _hy_defined_names(module: str) -> tuple[str, ...]:
 
 
 def _stub_tree(module: str) -> ast.Module:
-    return ast.parse((PACKAGE / f"{module}.pyi").read_text(encoding="utf-8"))
+    return ast.parse((STUB_PACKAGE / f"{module}.pyi").read_text(encoding="utf-8"))
 
 
 def _declared_name(node: ast.stmt) -> str | None:

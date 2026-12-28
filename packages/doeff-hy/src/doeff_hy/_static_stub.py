@@ -18,6 +18,8 @@ Declaration shapes:
 
 The .pyi are not committed: each package's build (tools/doeff_hy_stub_hook.py, the hatch build hook of `uv sync` and of the wheel build) makes them with
 build_stubs (CLI --build), so a .hy change cannot reach main with a stale .pyi (committed .pyi lagged their .hy more than 10 times).
+An editable build asks for them in another dir (--out): the source tree may be read-only, and the hook puts that dir into the venv as
+<package>-stubs packages.
 build_stubs reads the expansion cache (static_cache), whose record already names what an expansion depended on (the .hy, the macros it used and the
 modules they read, the post-processing), so only the .hy whose expansion changed are expanded again; the declarations are rendered from every expansion
 each time, so a change of this file reaches every .pyi. A hand-written .pyi (one without MARK_HEAD at the top) is never overwritten unless --replace is given;
@@ -30,6 +32,7 @@ import builtins
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -846,8 +849,23 @@ def _write_atomically(path: Path, text: str) -> None:
         raise
 
 
-def build_stubs(root: Path, directories: list[Path], cache_dir: Path | None = None) -> Built:
+def _copy_hand_written(root: Path, directories: list[Path], out: Path) -> None:
+    """Copy the hand-written .pyi under directories (next to a .hy, a .py or alone) into out. A stubs package must carry every .pyi the source
+    tree has: pyright answers Unknown for an import of one it lacks, and for the later imports of the same package."""
+    for directory in directories:
+        for stub in sorted(_absolute(directory).rglob("*.pyi")):
+            if generated(stub):
+                continue
+            target = out / stub.relative_to(root)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(stub, target)
+
+
+def build_stubs(root: Path, directories: list[Path], cache_dir: Path | None = None, out: Path | None = None) -> Built:
     """Make the .pyi of every .hy under directories (root = the import root that gives the module names, e.g. packages/<name>/src).
+
+    With out, the source tree is only read: each .pyi is written under out at the path it has relative to root, the hand-written .pyi are copied
+    there too, and nothing is removed. Without it, each .pyi is written next to its .hy.
 
     Expansions come from the expansion cache when their record still holds (cache_dir; default = the check's store, default_cache_dir), and the
     ones not found are expanded in parallel — a fresh doeff-cluster took 92 seconds file by file. A .hy that does not expand stops the build
@@ -864,16 +882,21 @@ def build_stubs(root: Path, directories: list[Path], cache_dir: Path | None = No
     kept: list[Path] = []
     hand_written: list[Path] = []
     for source in sources:
-        stub = source.with_suffix(".pyi")
-        if stub.exists() and not generated(stub):
-            hand_written.append(stub)
+        beside = source.with_suffix(".pyi")
+        if beside.exists() and not generated(beside):
+            hand_written.append(beside)
             continue
+        stub = beside if out is None else out / beside.relative_to(root)
         text = stub_from(closure.projections[source]).text
         if stub.exists() and stub.read_text(encoding="utf-8") == text:
             kept.append(stub)
         else:
+            stub.parent.mkdir(parents=True, exist_ok=True)
             _write_atomically(stub, text)
             written.append(stub)
+    if out is not None:
+        _copy_hand_written(root, directories, out)
+        return Built(tuple(written), tuple(kept), tuple(hand_written), ())
     removed = [
         stub
         for directory in directories
@@ -963,7 +986,14 @@ def main(argv: list[str] | None = None) -> int:
         "--build", action="store_true", help="make the .pyi of every .hy under the given dirs, expanding only what the expansion cache lacks"
     )
     parser.add_argument("--replace", action="store_true", help="with --write, also replace hand-written .pyi files")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        help="with --build, write the .pyi under this dir at their path relative to --root and copy the hand-written ones there; the source tree is only read",
+    )
     args = parser.parse_args(argv)
+    if args.out is not None and not args.build:
+        parser.error("--out goes with --build")
     root = _absolute(args.root)
     if args.build:
         lock_dir = default_cache_dir()
@@ -974,7 +1004,11 @@ def main(argv: list[str] | None = None) -> int:
                 # /proc either, so build_lock names a file of this run alone and there is no other run to wait for.
                 if fcntl is not None:
                     fcntl.flock(lock, fcntl.LOCK_EX)
-                built = build_stubs(root, [p if p.is_absolute() else Path.cwd() / p for p in args.paths])
+                built = build_stubs(
+                    root,
+                    [p if p.is_absolute() else Path.cwd() / p for p in args.paths],
+                    out=None if args.out is None else _absolute(args.out),
+                )
         except StubUnmade as error:
             print(f"doeff-hy-stub: could not generate: {error}", file=sys.stderr)
             return 2

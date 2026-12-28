@@ -7,7 +7,7 @@ The remaining 4 public modules (offloaded_call, pooled_postgres_sql, python_byte
 pyright and mypy (gap 8 in the pre-publication type report, 2026-10-17).
 
 - In a probe module that binds, one by one, the names users import, no "type is unknown" red appears (removing the .pyi makes it red).
-- Every public .hy (name not starting with _) has a tool-generated .pyi next to it (inward-facing ones such as _memo_handlers_impl are excluded).
+- Every public .hy (name not starting with _) has a tool-generated .pyi in the stubs package (inward-facing ones such as _memo_handlers_impl are excluded).
 - The .pyi are not committed: the build hook makes them from the .hy at every install (`uv sync`, the wheel build — tools/doeff_hy_stub_hook.py).
 """
 
@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,9 @@ from doeff_hy._static_stub import generated
 pytestmark = pytest.mark.skipif(sys.version_info < (3, 12), reason="the stub's type-parameter syntax needs Python 3.12 or later")
 
 SOURCE = Path(__file__).resolve().parents[1]
+
+#: The .pyi the editable install made (PEP 561 stub package in the venv).
+STUB_PACKAGE = Path(sysconfig.get_path("purelib")) / "doeff_core_effects-stubs"
 
 needs_pyright = pytest.mark.skipif(shutil.which("pyright") is None, reason="pyright is not available")
 
@@ -102,7 +106,7 @@ def test_every_public_hy_module_has_a_generated_stub() -> None:
     stubless = [
         source.name
         for source in sorted(package.glob("*.hy"))
-        if not source.name.startswith("_") and not generated(source.with_suffix(".pyi"))
+        if not source.name.startswith("_") and not generated(STUB_PACKAGE / f"{source.stem}.pyi")
     ]
     assert stubless == []
 

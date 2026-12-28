@@ -14,12 +14,16 @@ import contextlib
 import io
 import json
 import shutil
+import sysconfig
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
 PACKAGE = Path(__file__).resolve().parent.parent / "doeff_core_effects"
+
+#: The .pyi the editable install made (PEP 561 stub package in the venv).
+STUB_PACKAGE = Path(sysconfig.get_path("purelib")) / "doeff_core_effects-stubs"
 
 needs_pyright = pytest.mark.skipif(shutil.which("pyright") is None, reason="pyright is not available")
 
@@ -95,6 +99,7 @@ def _copy_renamed(target: Path, *, with_stubs: bool) -> None:
     (the .hy with the declarations removed) with the declarations on the installed side, and reads the declarations that should have been removed. Under another name it resolves within the copy alone.
     """
     shutil.copytree(PACKAGE, target, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(STUB_PACKAGE, target, ignore=shutil.ignore_patterns("py.typed"), dirs_exist_ok=True)
     if not with_stubs:
         for name in STUBS:
             (target / name).unlink()

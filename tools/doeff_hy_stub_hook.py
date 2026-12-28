@@ -3,8 +3,12 @@
 The .pyi of a .hy are not committed: a committed .pyi could reach main stale whenever a commit changed a .hy without
 regenerating it (no commit hook ran, another .hy's macro changed, the tool changed), and users' strict type checks then read the new names as
 Unknown. Every install of the package builds it — the editable build of `uv sync` / `make sync` in this repo and in users that take the package by
-path, and the wheel build of users that take it by git — so the hook runs `python -m doeff_hy._static_stub --build` there and the .pyi next to each
-.hy is what the tool makes from that .hy. The tool reads the expansion cache, so a build expands only the .hy whose expansion changed.
+path, and the wheel build of users that take it by git — so the hook runs `python -m doeff_hy._static_stub --build` there and every .pyi is what the
+tool makes from its .hy. The tool reads the expansion cache, so a build expands only the .hy whose expansion changed.
+
+An editable install must not write into the source tree (it may be mounted read-only): the tool writes the .pyi into a temporary dir, and the hook
+installs each top-level package of it into the venv as `<package>-stubs` (PEP 561 stub-only package; py.typed is partial, so the .py modules are
+still read from the package itself). The wheel build writes the .pyi next to the .hy of the tree it builds from and packs them with the sources.
 
 The hook runs in the isolated build environment, which holds only the third-party modules the expansion imports (build-system.requires: hy,
 frozendict, doeff-vm). doeff, doeff-hy and doeff-core-effects are read from this checkout's sources instead of being build requirements: doeff-hy and
@@ -19,6 +23,7 @@ A worker that prepares roots only to run programs turns the hook off (STUBS_ENV)
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
@@ -36,11 +41,21 @@ SOURCE_PATHS = (
 )
 
 
+def _stub_packages(made: Path) -> dict[str, str]:
+    """Mark each top-level package dir the tool made as a partial stub package, and map it to its place in the venv."""
+    packages = sorted(path for path in made.iterdir() if path.is_dir())
+    for package in packages:
+        (package / "py.typed").write_text("partial\n", encoding="utf-8")
+    return {str(package): f"{package.name}-stubs" for package in packages}
+
+
 class HyStubHook(BuildHookInterface):
     PLUGIN_NAME = "custom"
+    #: The dir the .pyi of an editable install are made in (kept until hatchling has put them into the wheel).
+    _made: "tempfile.TemporaryDirectory[str] | None" = None
 
     def initialize(self, version: str, build_data: dict[str, object]) -> None:
-        """Make the package's .pyi before hatchling collects the files, so the editable install and the wheel both see what the .hy declare."""
+        """Make the package's .pyi before hatchling collects the files, so the editable install and the wheel both carry what the .hy declare."""
         inherited = dict(os.environ)  # the one place that reads the environment
         if inherited.get(STUBS_ENV) == "off":
             return
@@ -67,8 +82,19 @@ class HyStubHook(BuildHookInterface):
             str(root),
             *dirs,
         ]
+        if version == "editable":
+            self._made = tempfile.TemporaryDirectory(prefix="doeff-hy-stubs-")
+            command += ["--out", self._made.name]
         done = subprocess.run(command, cwd=package, env=environment, check=False)
         if done.returncode != 0:
             raise RuntimeError(
-                f"doeff_hy._static_stub --build failed for {package.name} (exit {done.returncode}); the .hy above did not expand"
+                f"doeff_hy._static_stub --build failed for {package.name} (exit {done.returncode}), so no .pyi were made; the reason is above"
             )
+        if self._made is not None:
+            # force_include_editable replaces the configured force-include of an editable wheel, so the configured entries are repeated here.
+            build_data["force_include_editable"] = {**self.build_config.get_force_include(), **_stub_packages(Path(self._made.name))}
+
+    def finalize(self, version: str, build_data: dict[str, object], artifact_path: str) -> None:
+        """Remove the temporary dir once hatchling has written the wheel."""
+        if self._made is not None:
+            self._made.cleanup()
