@@ -691,7 +691,7 @@ def _parse_module_source(source: str, name: str) -> ast.Module:
 
 
 def _package_closure(package: str, start: str) -> tuple[_ClosureModule, ...]:
-    """Walk imports from `package.start` inside `package` and return sorted syntax digests of every reached module.
+    """Return sorted syntax digests of every module reached by following imports from `package.start` inside `package`.
     External (non-stdlib, non-package) modules are digested by their own syntax tree without following their imports."""
     found: dict[str, _ClosureModule] = {}
     outside: set[str] = set()
