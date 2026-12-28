@@ -8,8 +8,8 @@
 //!   host, so nothing is left on disk and a dead host is never found.
 //! - The host prints its own answer first and serves the guests that called meanwhile after that. It never waits for a guest.
 //! - A guest that gets no whole answer (the host was gone, died, or declined) judges for itself, exactly as a run alone does. Sharing changes what a gate costs, never what it answers.
-//! - The host's CPU limit (`RLIMIT_CPU`, which the land gate sets on each linter) holds for the guests' work too, so a host that has used much of it declines, the sooner when the guest reads path
-//!   dependencies the host left out (`CpuBudget`). A host that judged no file serves nobody.
+//! - The host's CPU limit (`RLIMIT_CPU`, which the land gate sets on each linter) holds for the guests' work too. What a guest will cost is not known before it is judged, so a host with room for the
+//!   usual cost starts, and stops on the way (declining the guest) when the limit comes near (`CpuBudget`). A host that judged no file serves nobody.
 //! - Off Linux there is no such namespace and every run is alone.
 
 mod cpu_budget;
@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 
 use crate::build_info::{BUILD_COMMIT, INPUT_KEY};
 use crate::path_dep_flag::PathDependencyDirs;
-use cpu_budget::{CpuBudget, GuestCost};
+pub(crate) use cpu_budget::CpuBudget;
 use socket::{Listener, SocketName};
 
 /// What a run says when it ends: the exit code with the text of stdout and of stderr.
@@ -111,26 +111,21 @@ pub(crate) enum Role {
 const MAX_GUESTS: usize = 8;
 
 /// The run whose reads the guests share.
-pub(crate) struct Host {
-    listener: Listener,
-    /// What this run is told about the path dependencies: what it read, by which a guest's cost is told.
-    named: PathDependencyDirs,
-}
+pub(crate) struct Host(Listener);
 
 impl Host {
-    /// Answers the guests that have called by now, one after another, up to `MAX_GUESTS` or the end of the CPU limit's room (a guest is declined, its connection closed without an answer, when there is no
-    /// room for what it asks or it cannot be understood).
-    pub(crate) fn serve(self, answer: impl Fn(&Asked) -> Said) {
-        let Self { listener, named } = self;
+    /// Answers the guests that have called by now, one after another, up to `MAX_GUESTS` or the end of the CPU limit's room (a guest is declined, its connection closed without an answer, when `answer`
+    /// makes none or it cannot be understood).
+    pub(crate) fn serve(self, answer: impl Fn(&Asked) -> Option<Said>) {
+        let Self(listener) = self;
         for caller in listener.waiting_callers().take(MAX_GUESTS) {
-            if !CpuBudget::of_this_process().has_room(GuestCost::WithinHost) {
+            if !CpuBudget::of_this_process().may_take_a_guest() {
                 break;
             }
             // A guest that is not answered judges for itself, so there is nothing to report here.
             let _ = caller.answer(|asked| {
                 let asked: Asked = serde_json::from_slice(asked).ok()?;
-                let cost = if asked.named.reads_no_more_than(&named) { GuestCost::WithinHost } else { GuestCost::BeyondHost };
-                CpuBudget::of_this_process().has_room(cost).then(|| answer(&asked)).and_then(|said| serde_json::to_vec(&said).ok())
+                serde_json::to_vec(&answer(&asked)?).ok()
             });
         }
     }
@@ -140,7 +135,7 @@ impl Host {
 pub(crate) fn join(scope: Option<Scope<'_>>, asked: &Asked) -> Role {
     let Some(name) = scope.and_then(|scope| scope.name()).and_then(|name| SocketName::of(&name)) else { return Role::Alone };
     if let Some(listener) = name.hold() {
-        return Role::Host(Host { listener, named: asked.named.clone() });
+        return Role::Host(Host(listener));
     }
     let said = serde_json::to_vec(asked).ok().and_then(|asked| name.call(&asked)).and_then(|answer| serde_json::from_slice(&answer).ok());
     said.map_or(Role::Alone, Role::Answered)
@@ -168,7 +163,7 @@ mod tests {
             let guest = threads.spawn(|| join(scope(dir.path(), &paths), &asked("second")));
             // The host is still judging: the guest calls meanwhile.
             std::thread::sleep(Duration::from_millis(200));
-            host.serve(|asked| Said { code: 1, out: asked.counts.display().to_string(), err: String::new() });
+            host.serve(|asked| Some(Said { code: 1, out: asked.counts.display().to_string(), err: String::new() }));
             let Role::Answered(said) = guest.join().unwrap() else { panic!("the guest was not answered") };
             assert_eq!((said.code, said.out.as_str()), (1, "second"));
         });
@@ -185,6 +180,19 @@ mod tests {
             let guest = threads.spawn(|| join(scope(dir.path(), &paths), &asked("second")));
             std::thread::sleep(Duration::from_millis(200));
             drop(host);
+            assert!(matches!(guest.join().unwrap(), Role::Alone));
+        });
+    }
+
+    #[test]
+    fn a_guest_whose_judgment_the_host_stops_on_the_way_is_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vec!["a.hy".to_string()];
+        let Role::Host(host) = join(scope(dir.path(), &paths), &asked("first")) else { panic!("the first run is not the host") };
+        std::thread::scope(|threads| {
+            let guest = threads.spawn(|| join(scope(dir.path(), &paths), &asked("second")));
+            std::thread::sleep(Duration::from_millis(200));
+            host.serve(|_| None);
             assert!(matches!(guest.join().unwrap(), Role::Alone));
         });
     }

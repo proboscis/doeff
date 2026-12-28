@@ -29,13 +29,13 @@ use std::sync::Arc;
 
 use change::Change;
 use counts::BaseCounts;
-use judge::FileJudge;
+use judge::{FileJudge, Stopped};
 use outcome::PREFIX;
 use reads_note::{JudgedBy, ReadsSince};
 
 use doeff_indexer::hy_index::source_forms::KeptForms;
 
-use crate::gate_share::{self, Asked, Role, Said, Scope};
+use crate::gate_share::{self, Asked, CpuBudget, Role, Said, Scope};
 use crate::path_dep_flag::PathDependencyDirs;
 use crate::project::batch_memo::{BatchMemo, Reads};
 use crate::project::settings::ProjectSettings;
@@ -43,6 +43,9 @@ use crate::project::spelled_callers::BaseCallers;
 
 pub use counts::{count, count_to};
 pub use outcome::Outcome;
+
+/// How many files are judged at once for a guest: few, so little is still to come when the CPU limit comes near and the judgment is stopped (this run's own files are judged on every core).
+const GUEST_THREADS: usize = 4;
 
 /// One change of one tree under judgment, with what was read for it kept: the runs that share it (`gate_share`) differ only in the path dependencies and the counts file they are asked with.
 struct GateWork<'a> {
@@ -63,13 +66,18 @@ impl<'a> GateWork<'a> {
         Ok(Self { settings, change, counts, memo: BatchMemo::default(), forms: KeptForms::open() })
     }
 
-    /// The outcome of judging the changed files against the base's hits with the path dependencies `named` and the counts file at `counts_path` (what it read and the new hits, or why it cannot judge).
-    fn judge(&self, named: &PathDependencyDirs, counts_path: &Path, by: JudgedBy) -> Outcome {
-        self.judged(named, counts_path, by).unwrap_or_else(Outcome::Unjudgeable)
+    /// The outcome of judging the changed files against the base's hits as it was asked (what it read and the new hits, or why it cannot judge), or None when it was judged for a guest and this process's
+    /// CPU limit came near.
+    fn judge(&self, asked: &Asked, by: JudgedBy) -> Option<Outcome> {
+        match self.judged(&asked.named, &asked.counts, by) {
+            Ok(outcome) => Some(outcome),
+            Err(Stopped::Cannot(reason)) => Some(Outcome::Unjudgeable(reason)),
+            Err(Stopped::NoRoom) => None,
+        }
     }
 
-    /// The outcome of a judgment that could be made, or the reason it could not.
-    fn judged(&self, named: &PathDependencyDirs, counts_path: &Path, by: JudgedBy) -> Result<Outcome, String> {
+    /// The outcome of a judgment that could be made with the path dependencies `named` and the counts file at `counts_path`, or why it was not.
+    fn judged(&self, named: &PathDependencyDirs, counts_path: &Path, by: JudgedBy) -> Result<Outcome, Stopped> {
         let since = ReadsSince::now(self.forms.reads());
         let counts = self.counts.at(counts_path)?;
         if self.change.files.is_empty() {
@@ -77,7 +85,11 @@ impl<'a> GateWork<'a> {
         }
         let touched = self.change.touched()?;
         let callers = BaseCallers { index: &counts.callers, changed: &touched.changed };
-        let judge = FileJudge { root: self.change.root, settings: self.settings, named, callers, reads: Reads::Shared(&self.memo) };
+        let may_go_on: fn() -> bool = match by {
+            JudgedBy::Itself => || true,
+            JudgedBy::GateBeside(_) => || CpuBudget::of_this_process().may_go_on(),
+        };
+        let judge = FileJudge { root: self.change.root, settings: self.settings, named, callers, reads: Reads::Shared(&self.memo), may_go_on };
         let judged = judge.judge_all(touched)?;
         let reads = format!(
             "gate reads — paths={} judged={} base_blobs={} base_judged={} base_hit_files={} fresh_defks={} base_defks={} renamed={} whole_walk=no shared_reads_made={} shared_reads_kept={}",
@@ -95,11 +107,12 @@ impl<'a> GateWork<'a> {
         Ok(Outcome::Judged { reads, note: since.note(by), new: judged.into_iter().flat_map(|one| one.new).collect() })
     }
 
-    /// What a gate started beside this one says: its judgment made from the reads kept here, with a line on stderr that tells so.
-    fn said_to_guest(&self, asked: &Asked) -> Said {
-        let mut said = self.judge(&asked.named, &asked.counts, JudgedBy::GateBeside(std::process::id())).said();
+    /// What a gate started beside this one says: its judgment made from the reads kept here, with a line on stderr that tells so (None when it was not judged to the end: the guest judges for itself).
+    fn said_to_guest(&self, asked: &Asked) -> Option<Said> {
+        let few = rayon::ThreadPoolBuilder::new().num_threads(GUEST_THREADS).build().ok()?;
+        let mut said = few.install(|| self.judge(asked, JudgedBy::GateBeside(std::process::id())))?.said();
         said.err.push_str(&format!("{PREFIX}judged by the gate run {} started beside this one, with the reads it had made\n", std::process::id()));
-        said
+        Some(said)
     }
 }
 
@@ -115,7 +128,8 @@ pub fn gate(root: &Path, settings: &ProjectSettings, named: &PathDependencyDirs,
         Ok(work) => work,
         Err(reason) => return Outcome::Unjudgeable(reason).finish(),
     };
-    let outcome = work.judge(named, counts_path, JudgedBy::Itself);
+    // A run is never stopped on the way of its own judgment (`JudgedBy::Itself`).
+    let outcome = work.judge(&asked, JudgedBy::Itself).unwrap_or_else(|| Outcome::Unjudgeable("the CPU limit came near".to_string()));
     // A run that judged no file has no reads to share, nor a cost to tell a guest's by.
     let host = host.filter(|_| matches!(outcome, Outcome::Judged { .. }));
     let code = outcome.finish();

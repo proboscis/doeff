@@ -1895,15 +1895,18 @@ fn judge_layer_file(
     }
     let mut crossings = Vec::new();
     if let Some(architecture) = &settings.architecture {
-        let (found, crossed) = judge.service_dependencies(
-            &facts,
-            index,
-            architecture,
-            enabled.contains(&ProjectRule::ServiceDependency),
-            enabled.contains(&ProjectRule::LayerImportDirection),
-        );
-        drafts.extend(found);
-        crossings = crossed;
+        // Finding the service of each import looks its file up on disk: it is not done in a run where no rule asks for it (the land gate's DOEFF126 run).
+        if [ProjectRule::ServiceDependency, ProjectRule::UnusedDependency].iter().any(|rule| enabled.contains(rule)) {
+            let (found, crossed) = judge.service_dependencies(
+                &facts,
+                index,
+                architecture,
+                enabled.contains(&ProjectRule::ServiceDependency),
+                enabled.contains(&ProjectRule::LayerImportDirection),
+            );
+            drafts.extend(found);
+            crossings = crossed;
+        }
         if enabled.contains(&ProjectRule::PlacedDependency) {
             drafts.extend(judge.placed_dependencies(&facts, index, architecture));
         }

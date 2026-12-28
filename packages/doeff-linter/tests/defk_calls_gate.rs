@@ -648,3 +648,41 @@ fn two_gates_started_side_by_side_answer_as_they_do_alone_and_one_judges_for_bot
     }
     panic!("no two gates shared their reads in 20 turns ({shared} did)");
 }
+
+/// A gate whose CPU limit is near declines the one started beside it on the way (`CpuBudget` keeps a second free, all this limit has), and both still answer as they do alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_gate_near_its_cpu_limit_leaves_the_one_beside_it_to_judge_for_itself_with_the_same_answer() {
+    use std::os::unix::process::CommandExt;
+    const RUN_FIRST: &str = "(defk dump-json [value]\n  {:pre [(: value object)] :post [(: % str)]}\n  \"x\")\n(defk record-text [value]\n  {:pre [(: value object)] :post [(: % str)]}\n  (<- text (dump-json value))\n  text)\n";
+    let names: Vec<String> = (0..12).map(|n| format!("controllers/user_{n:02}.hy")).collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), RUN_FIRST)).collect();
+    let repo = repo(&files);
+    let (counts, base) = (repo.counts(), repo.base());
+    assert_eq!(code(&repo.count()), 0);
+    let bare = RUN_FIRST.replace("  (<- text (dump-json value))\n  text)", "  (dump-json value))");
+    names.iter().for_each(|name| write(repo.root(), name, &bare));
+    let gate = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_doeff-linter"));
+        command.args(["defk-calls", "gate", "--base", &base, "--counts", counts.to_str().unwrap(), "--paths"]).args(&names).current_dir(repo.root());
+        command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        // SAFETY: setrlimit is async-signal-safe and reads only the value given.
+        unsafe {
+            command.pre_exec(|| {
+                let limit = libc::rlimit { rlim_cur: 1, rlim_max: 10 };
+                if libc::setrlimit(libc::RLIMIT_CPU, &limit) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+            });
+        }
+        command
+    };
+    let alone = gate().output().unwrap();
+    assert_eq!(code(&alone), 1, "{}", describe(&alone));
+    for _ in 0..6 {
+        let running = [gate().spawn().unwrap(), gate().spawn().unwrap()];
+        for child in running {
+            let out = child.wait_with_output().unwrap();
+            assert_eq!((code(&out), stdout(&out)), (code(&alone), stdout(&alone)), "{}", describe(&out));
+            assert!(!stderr(&out).contains("judged by the gate run"), "{}", describe(&out));
+        }
+    }
+}
