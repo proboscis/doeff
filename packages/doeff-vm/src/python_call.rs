@@ -5,6 +5,8 @@
 //! when a daemon thread was still inside a run. The calls here stop such a thread for good where the unwind enters Rust, as Python 3.14
 //! does by itself. pyo3 guards the two functions that take the GIL the same way (rust-lang/rust#135929), but not the ones that run code.
 
+use std::mem::ManuallyDrop;
+
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString, PyTuple};
@@ -63,12 +65,11 @@ fn address_of<F: Copy>(function: &'static F) -> F {
     unsafe { std::ptr::read_volatile(function) }
 }
 
-/// The answer of `call`; the current thread stops for good when an unwind comes out of it.
+/// The answer of `call`, whose unwind stops the current thread for good.
 fn guarded<R>(call: impl FnOnce() -> R) -> R {
     let guard = StopThread;
-    let answer = call();
-    std::mem::forget(guard);
-    answer
+    // The guard is given up only after the call has returned.
+    (call(), ManuallyDrop::new(guard)).0
 }
 
 /// Calls of a Python object from the VM.
