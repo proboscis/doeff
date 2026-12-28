@@ -8,6 +8,7 @@
 (import collections.abc [Callable])
 (import functools)
 (import gc)
+(import tracemalloc)
 (import weakref)
 (import httpx)
 (import doeff_core_effects [await-handler])
@@ -66,3 +67,46 @@
     (assert (is ((get seen "first")) None) "The first httpx response remains (a cycle with the body stream, or the Await promise table)")
     (finally
       (gc.enable))))
+
+
+;; A binary body to answer with: 0xff never decodes as UTF-8, so its str (one replacement character per byte) is larger than the bytes.
+(val BINARY-BODY-BYTES (* 64 1024 1024))
+
+
+(deff answer-binary [body request]  ; cannot be a defk: a callback called by httpx's MockTransport (body is bound with functools.partial)
+  {:pre [(: body bytes) (: request httpx.Request)] :post [(: % httpx.Response)]}
+  "The test's counterpart for a download - answer every request with 200 and body as octet-stream."
+  (httpx.Response 200 :headers {"Content-Type" "application/octet-stream"} :stream (httpx.ByteStream body)))
+
+
+(deftest test-a-binary-body-is-not-decoded-until-its-text-is-read
+  ;; Failure case: before the fix the handler read response.text for every answer, so a 57 MB download raised the resident peak of its process by about 400 MiB.
+  ;; The peak may hold the body once and one copy being joined, but no str of it. Reading text afterwards still gives the decoded body, decoded once.
+  (val body (* b"\xff" BINARY-BODY-BYTES))
+  (val factory (fn [] (httpx.AsyncClient :transport (httpx.MockTransport (functools.partial answer-binary body)))))
+  (tracemalloc.start)
+  (try
+    (val before (get (tracemalloc.get-traced-memory) 0))
+    (<- answer HttpResponse (with-handler [await-handler (http-production-handler :client-factory factory)]
+                              (HttpRequest "GET" URL :max-retries 0)))
+    (val grown (- (get (tracemalloc.get-traced-memory) 1) before))
+    (finally
+      (tracemalloc.stop)))
+  (assert (= (len answer.content) BINARY-BODY-BYTES))
+  (assert (< grown (* 2 BINARY-BODY-BYTES)) f"the peak grew by {grown} bytes for a body of {BINARY-BODY-BYTES} bytes")
+  (assert (= answer.text (* "\ufffd" BINARY-BODY-BYTES)))
+  (assert (is answer.text answer.text)))
+
+
+(deff answer-latin-1 [request]  ; cannot be a defk: a callback called by httpx's MockTransport
+  {:pre [(: request httpx.Request)] :post [(: % httpx.Response)]}
+  "The test's counterpart for a body in another charset - the header names the charset."
+  (httpx.Response 200 :headers {"Content-Type" "text/plain; charset=iso-8859-1"} :content (.encode "café" "iso-8859-1")))
+
+
+(deftest test-the-text-is-decoded-with-the-charset-the-server-named
+  ;; Failure case: decoding late as UTF-8 only would turn the é of a Latin-1 answer into a replacement character.
+  (val factory (fn [] (httpx.AsyncClient :transport (httpx.MockTransport answer-latin-1))))
+  (<- answer HttpResponse (with-handler [await-handler (http-production-handler :client-factory factory)]
+                            (HttpRequest "GET" URL :max-retries 0)))
+  (assert (= answer.text "café")))
