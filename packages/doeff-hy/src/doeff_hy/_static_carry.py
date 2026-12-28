@@ -1937,7 +1937,6 @@ class InputGraph:
         self._mut_expanded: dict[_Node, _Expanded] = {}
         self._mut_markers: dict[str, str] = {}
         self._distributions = dict(environment.distributions)
-        self._editable_stubs = _grouped((top, str(place)) for top, place in environment.editable_stubs)
         self._mut_reached: dict[str, frozenset[str]] = {}
 
     def flush_cache(self) -> FactsCacheCount | None:
@@ -2099,7 +2098,8 @@ class InputGraph:
         if not target.module:
             return ()
         top = target.module.split(".", 1)[0]
-        dirs = dict.fromkeys((*self._global_dirs, *self._local_dirs(directory), *self._editable_stubs.get(top, ())))
+        stubs_dirs = (str(place) for name, place in self._environment.editable_stubs if name == top)
+        dirs = dict.fromkeys((*self._global_dirs, *self._local_dirs(directory), *stubs_dirs))
         found = tuple(
             dict.fromkeys(c for d in dirs for c in self._in_dir(d, target.module, stubs=True))
         )

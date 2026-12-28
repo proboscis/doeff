@@ -42,7 +42,7 @@ SOURCE_PATHS = (
 
 
 def _stub_packages(made: Path) -> dict[str, str]:
-    """Mark each top-level package dir the tool made as a partial stub package, and map it to its place in the venv."""
+    """Turn the top-level package dirs the tool made into partial stub packages keyed to their places in the venv."""
     packages = sorted(path for path in made.iterdir() if path.is_dir())
     for package in packages:
         (package / "py.typed").write_text("partial\n", encoding="utf-8")
