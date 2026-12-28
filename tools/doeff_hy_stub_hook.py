@@ -84,7 +84,7 @@ class WheelBuild:
         """Leave build_data as it is, since the .pyi are collected with the sources."""
 
     def discard(self) -> None:
-        """Do nothing, since a wheel build made no temporary dir."""
+        """Return without removing anything (a wheel build made no temporary dir)."""
 
 
 class HyStubHook(BuildHookInterface):
