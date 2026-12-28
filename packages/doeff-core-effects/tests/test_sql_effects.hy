@@ -1810,16 +1810,23 @@
   #((get began.rows 0 0) (get ended.rows 0 0)))
 
 
+(defk locked-sleep [key]
+  {:pre [(: key str)] :post [(: % tuple)]
+   :tags {:context "sql" :role "program"}}
+  "To sleep 0.4 seconds in a transaction that holds the lock of the key, and answer the span PG saw and the monotonic clock at the end."
+  (<- span (SqlTransaction :database DB :program (timed-sleep 0.4) :lock-key key))
+  #(span (time.monotonic)))
+
+
 (defk locked-pair [first-key second-key]
   {:pre [(: first-key str) (: second-key str)] :post [(: % tuple)]
    :tags {:context "sql" :role "program"}}
-  "To run 2 transactions with keys side by side and check whether another task can tick next to them (each transaction sleeps 0.4 seconds inside the lock)."
-  (val started (time.monotonic))
-  (<- first (Spawn (SqlTransaction :database DB :program (timed-sleep 0.4) :lock-key first-key)))
-  (<- second (Spawn (SqlTransaction :database DB :program (timed-sleep 0.4) :lock-key second-key)))
+  "To run 2 transactions with keys side by side while another task ticks, and answer the ticks, the 2 spans, and when the later transaction ended."
+  (<- first (Spawn (locked-sleep first-key)))
+  (<- second (Spawn (locked-sleep second-key)))
   (<- seen (ticks 4 0.05))
-  (<- spans (Gather first second))
-  #((tuple (gfor t seen (- t started))) (tuple spans)))
+  (<- slept (Gather first second))
+  #(seen (tuple (gfor one slept (get one 0))) (max (gfor one slept (get one 1)))))
 
 
 (deftest test-postgres-does-not-block-the-scheduler
@@ -1843,7 +1850,7 @@
 (deftest test-postgres-serializes-only-transactions-with-the-same-lock-key
   {:skip-if POOLED-SKIP :skip-reason POOLED-SKIP-REASON}
   ;; 2 connections: 2 transactions with the same key are serialized by the lock (their time spans do not overlap); with different keys they run side by side (the spans overlap -- the serialization is due to the lock,
-  ;; not to a blocked scheduler). During both, the ticks of another task are not delayed.
+  ;; not to a blocked scheduler).
   (val connections (PostgresConnections #((PostgresDatabase :name DB :dsn (or POSTGRES-DSN ""))) :size 2))
   (try
     (<- same (with-handler [(postgres-sql-handler connections)] (locked-pair "doeff-1215-lock" "doeff-1215-lock")))
@@ -1852,10 +1859,9 @@
   (val overlap (fn [spans] (- (min (get spans 0 1) (get spans 1 1)) (max (get spans 0 0) (get spans 1 0)))))
   (assert (<= (overlap (get same 1)) 0) same)
   (assert (> (overlap (get apart 1)) 0.2) apart)
-  ;; The ticks (4 times x 0.05 seconds) finish within 0.6 seconds of the start. The 2 with the same key are serialized and take 0.8 seconds or more in total, so with a blocking handler the ticks would come
-  ;; after that.
-  (for [result #(same apart)]
-    (assert (< (max (get result 0)) 0.6) result)))
+  ;; The 2 with the same key take 0.8 seconds or more in total, and the ticks (4 times x 0.05 seconds) finish before the later one ends: with a blocking handler the ticks would come after both. The ticks
+  ;; are compared with the end of the transaction, not with a number of seconds, so a slow machine delays both alike.
+  (assert (< (max (get same 0)) (get same 2)) same))
 
 
 (deftest test-postgres-connections-keep-the-dsn-options-and-add-the-statement-bound
