@@ -4245,3 +4245,15 @@ rules:
         - /tests/semgrep/**/*.py
       exclude:
         - "**/fixtures/**"
+
+  # Keep the facts cache storage format version in one constant (_FACTS_CACHE_VERSION).
+  - id: doeff-hy-facts-cache-file-uses-version
+    languages: [python]
+    severity: ERROR
+    message: >
+      Build _FACTS_CACHE_FILE from _FACTS_CACHE_VERSION (e.g. f"carry-facts-v{_FACTS_CACHE_VERSION}.sqlite3")
+      instead of duplicating the version number in a literal string.
+    pattern-regex: '^_FACTS_CACHE_FILE\s*=\s*["'']carry-facts-v\d+'
+    paths:
+      include:
+        - "**/doeff_hy/_static_carry.py"

@@ -60,6 +60,7 @@
     "doeff-handler-stack-takes-only-handlers",
     "doeff-handler-yields-its-control",
     "doeff-hy-defhandler-must-be-top-level",
+    "doeff-hy-facts-cache-file-uses-version",
     "doeff-hy-no-bang-in-native-comprehension",
     "doeff-hy-no-bang-in-plain-nested-function",
     "doeff-job-path-imports-no-pydantic",
