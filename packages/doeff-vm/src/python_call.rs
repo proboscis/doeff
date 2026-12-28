@@ -13,6 +13,7 @@ use pyo3::types::{PyDict, PyString, PyTuple};
 struct StopThread;
 
 impl Drop for StopThread {
+    /// Parks the current thread and never returns.
     fn drop(&mut self) {
         loop {
             std::thread::park();
@@ -20,11 +21,13 @@ impl Drop for StopThread {
     }
 }
 
+/// The type of `PyObject_Call`, declared as a function that an unwind can come out of.
 type CallFunction = unsafe extern "C-unwind" fn(
     *mut ffi::PyObject,
     *mut ffi::PyObject,
     *mut ffi::PyObject,
 ) -> *mut ffi::PyObject;
+/// The type of `PyIter_Send`, declared as a function that an unwind can come out of.
 type SendFunction = unsafe extern "C-unwind" fn(
     *mut ffi::PyObject,
     *mut ffi::PyObject,
@@ -32,11 +35,13 @@ type SendFunction = unsafe extern "C-unwind" fn(
 ) -> ffi::PySendResult;
 
 unsafe extern "C-unwind" {
+    /// Calls `callable(*args, **kwargs)`: a new reference to the answer, or NULL with the error set.
     fn PyObject_Call(
         callable: *mut ffi::PyObject,
         args: *mut ffi::PyObject,
         kwargs: *mut ffi::PyObject,
     ) -> *mut ffi::PyObject;
+    /// Sends `value` into `iter`: the status, with a new reference to what it yielded or returned in `result` (NULL on an error).
     fn PyIter_Send(
         iter: *mut ffi::PyObject,
         value: *mut ffi::PyObject,
@@ -44,18 +49,24 @@ unsafe extern "C-unwind" {
     ) -> ffi::PySendResult;
 }
 
+/// `PyObject_Call`, kept in a static so that `address_of` can read it.
 static CALL: CallFunction = PyObject_Call;
+/// `PyIter_Send`, kept in a static so that `address_of` can read it.
 static SEND: SendFunction = PyIter_Send;
 
-/// The answer of `function`, called with a guard around it that stops the thread when an unwind comes out.
+/// The address in `function`, read so that the compiler cannot see which function it is.
 ///
-/// The address is read with a volatile load so that the compiler cannot see which function it calls: pyo3-ffi declares the same symbols as
-/// "C", which says that no unwind comes out of them, and link-time optimization then drops the guard of a direct call.
-fn guarded<F: Copy, R>(function: &'static F, call: impl FnOnce(F) -> R) -> R {
+/// pyo3-ffi declares the same symbols as "C", which says that no unwind comes out of them, and link-time optimization then drops the guard
+/// around a direct call.
+fn address_of<F: Copy>(function: &'static F) -> F {
     // SAFETY: a reference to a static is valid and aligned.
-    let function = unsafe { std::ptr::read_volatile(function) };
+    unsafe { std::ptr::read_volatile(function) }
+}
+
+/// The answer of `call`; the current thread stops for good when an unwind comes out of it.
+fn guarded<R>(call: impl FnOnce() -> R) -> R {
     let guard = StopThread;
-    let answer = call(function);
+    let answer = call();
     std::mem::forget(guard);
     answer
 }
@@ -69,31 +80,38 @@ pub(crate) trait PythonCall<'py> {
         kwargs: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>>;
 
-    /// The answer of `self(*args)`, or the error it raised.
+    /// The answer of `self(*args)`, or the error that building `args` or the call raised.
     fn call_python<A>(&self, args: A) -> PyResult<Bound<'py, PyAny>>
     where
         A: IntoPyObject<'py, Target = PyTuple, Output = Bound<'py, PyTuple>>;
 
-    /// The answer of `self.name(*args)`, or the error the lookup or the call raised.
-    fn call_python_method<A>(&self, name: &Bound<'py, PyString>, args: A) -> PyResult<Bound<'py, PyAny>>
+    /// The answer of `self.name(*args)`, or the error that the lookup, building `args` or the call raised.
+    fn call_python_method<A>(
+        &self,
+        name: &Bound<'py, PyString>,
+        args: A,
+    ) -> PyResult<Bound<'py, PyAny>>
     where
         A: IntoPyObject<'py, Target = PyTuple, Output = Bound<'py, PyTuple>>;
 }
 
 impl<'py> PythonCall<'py> for Bound<'py, PyAny> {
+    /// The answer of `self(*args, **kwargs)`, or the error it raised.
     fn call_python_with(
         &self,
         args: &Bound<'py, PyTuple>,
         kwargs: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let kwargs = kwargs.map_or(std::ptr::null_mut(), |kwargs| kwargs.as_ptr());
+        let call = address_of(&CALL);
         // SAFETY: the arguments are live objects held by the caller; the answer is a new reference, or NULL with the error set.
         unsafe {
-            let answer = guarded(&CALL, |call| call(self.as_ptr(), args.as_ptr(), kwargs));
+            let answer = guarded(|| call(self.as_ptr(), args.as_ptr(), kwargs));
             Bound::from_owned_ptr_or_err(self.py(), answer)
         }
     }
 
+    /// The answer of `self(*args)`, or the error that building `args` or the call raised.
     fn call_python<A>(&self, args: A) -> PyResult<Bound<'py, PyAny>>
     where
         A: IntoPyObject<'py, Target = PyTuple, Output = Bound<'py, PyTuple>>,
@@ -102,7 +120,12 @@ impl<'py> PythonCall<'py> for Bound<'py, PyAny> {
         self.call_python_with(&args, None)
     }
 
-    fn call_python_method<A>(&self, name: &Bound<'py, PyString>, args: A) -> PyResult<Bound<'py, PyAny>>
+    /// The answer of `self.name(*args)`, or the error that the lookup, building `args` or the call raised.
+    fn call_python_method<A>(
+        &self,
+        name: &Bound<'py, PyString>,
+        args: A,
+    ) -> PyResult<Bound<'py, PyAny>>
     where
         A: IntoPyObject<'py, Target = PyTuple, Output = Bound<'py, PyTuple>>,
     {
@@ -116,9 +139,8 @@ pub(crate) fn send(
     value: &Bound<'_, PyAny>,
 ) -> (ffi::PySendResult, *mut ffi::PyObject) {
     let mut result: *mut ffi::PyObject = std::ptr::null_mut();
+    let send = address_of(&SEND);
     // SAFETY: `generator` and `value` are live objects held by the caller.
-    let status = guarded(&SEND, |send| unsafe {
-        send(generator.as_ptr(), value.as_ptr(), &mut result)
-    });
+    let status = guarded(|| unsafe { send(generator.as_ptr(), value.as_ptr(), &mut result) });
     (status, result)
 }
