@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-15-intel, macos-26-intel]
         python: ["3.11", "3.14"]
 
     steps:
