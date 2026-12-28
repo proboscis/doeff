@@ -24,6 +24,7 @@ pub mod facts;
 pub mod deferred;
 pub mod hy_files;
 mod source_files;
+mod thread_sleep;
 pub mod macro_reach;
 mod module_index;
 mod named_walk;
@@ -1711,17 +1712,7 @@ fn classify_layer_file(rel: &str, layers: &LayerSettings) -> Option<(ModuleSite,
 /// Infers the layer of a module outside the declared locations (under architecture.hy's root) from the :role tag. If one layer allows the role, that layer;
 /// if two or more, the layer with the same name in a path segment (a layer-first dir), if any. None if it cannot be inferred (it is not in the population of the layer rules).
 fn infer_layer_site(rel: &str, source: &str, layers: &LayerSettings) -> Option<(ModuleSite, Language)> {
-    let infer_root = layers.infer_root.as_ref()?;
-    let language = language_of(Path::new(rel))?;
-    let extension = Path::new(rel).extension()?.to_str()?;
-    if !rel.starts_with(&format!("{}/", infer_root)) || !layers.extensions.contains(extension) || rel.split('/').any(|part| layers.exclude.contains(part)) {
-        return None;
-    }
-    // Only modules of layer-first dirs (a layer name appears in a segment under root — controllers/core/… etc.) are inferred. Dirs of old features are not put into the population of the layer rules
-    // (what was not in it before is not added).
-    let parts: Vec<&str> = rel.split('/').collect();
-    let dirs = &parts[..parts.len().saturating_sub(1)];
-    let by_path = (0..layers.layers.len()).map(LayerId).find(|id| dirs.contains(&layers.layers[id.0].name.as_str()))?;
+    let (by_path, language) = layer_first_dir(rel, layers)?;
     let facts = read_facts(language, source, &module_of(rel), &layers.tags);
     let roles: Vec<String> = facts.tag_sets().iter().filter_map(|t| t.role.clone()).filter(|r| !r.is_empty()).collect();
     let candidates: Vec<LayerId> = (0..layers.layers.len())
@@ -1737,6 +1728,22 @@ fn infer_layer_site(rel: &str, source: &str, layers: &LayerSettings) -> Option<(
         many => (many.iter().copied().find(|id| *id == by_path).unwrap_or(many[0]), true),
     };
     Some((ModuleSite { layer, dir, service: None, by_tags }, language))
+}
+
+/// The layer named by a dir on the path of a source file under the infer root, None for a file `infer_layer_site` leaves out by its path alone.
+fn layer_first_dir(rel: &str, layers: &LayerSettings) -> Option<(LayerId, Language)> {
+    let infer_root = layers.infer_root.as_ref()?;
+    let language = language_of(Path::new(rel))?;
+    let extension = Path::new(rel).extension()?.to_str()?;
+    if !rel.starts_with(&format!("{}/", infer_root)) || !layers.extensions.contains(extension) || rel.split('/').any(|part| layers.exclude.contains(part)) {
+        return None;
+    }
+    // Only modules of layer-first dirs (a layer name appears in a segment under root — controllers/core/… etc.) are inferred. Dirs of old features are not put into the population of the layer rules
+    // (what was not in it before is not added).
+    let parts: Vec<&str> = rel.split('/').collect();
+    let dirs = &parts[..parts.len().saturating_sub(1)];
+    let by_path = (0..layers.layers.len()).map(LayerId).find(|id| dirs.contains(&layers.layers[id.0].name.as_str()))?;
+    Some((by_path, language))
 }
 
 /// Collects all modules under the layer locations (in layer order, and in path order within a layer). With a read range (`scope`, file_local_scope), only the ones under it,
@@ -1761,6 +1768,8 @@ fn collect_layer_files(root: &Path, layers: &LayerSettings, scope: Option<&[Path
         for start in named_walk::starts(&root.join(infer_root), scope, |_| true) {
             let inferred = source_files::under_reading(&start, |path| {
                 let rel = relative_path(root, path).filter(|rel| !found.contains_key(rel))?;
+                // Only a file its path does not leave out is read.
+                layer_first_dir(&rel, layers)?;
                 let source = std::fs::read_to_string(path).ok()?;
                 infer_layer_site(&rel, &source, layers).map(|(site, language)| (rel, site, language))
             });

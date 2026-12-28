@@ -15,6 +15,7 @@ pub(super) const GENERATED_DIRS: &[&str] = &["node_modules", "target", "__pycach
 
 const HIDDEN_AND_GENERATED_LEFT_OUT: WalkRules = WalkRules { descend: |name| !(name.starts_with('.') || GENERATED_DIRS.contains(&name)), take: is_source };
 
+/// Whether a file with this extension is a source file.
 fn is_source(extension: &str) -> bool {
     language_of_extension(extension).is_some()
 }

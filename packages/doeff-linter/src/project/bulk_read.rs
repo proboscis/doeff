@@ -14,6 +14,9 @@
 //! Overlapping waits is worthwhile only when the wait is a disk wait: starting 128 threads while reads can be served from the page cache does not speed the work up and only adds CPU (`Widen`).
 //! So it starts with a small number, and if long-waiting work continues, it grows to the number the caller decided.
 
+use super::thread_sleep::slept;
+#[cfg(test)]
+use super::thread_sleep::{thread_scheduled, SLEPT};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::Scope;
@@ -42,12 +45,11 @@ const SERIAL_BELOW: usize = 4;
 /// it grew to 128 threads, and the stage that collects the repo's Hy used 0.6-4.9 seconds of sys CPU. Only machines where the count cannot be read judge by time.
 ///
 /// A file system served by another process (FUSE) reads the disk or the network in that process, so the count of the waiting thread stays at 0 however long it waits: walks of about 5,600 dirs kept
-/// `WARM_READERS` threads on such a working tree. So work also counts as slow when the thread slept through `SLEPT` or more of it: the time that passed without the CPU and without waiting for a CPU turn
-/// (`thread_scheduled`), which a busy machine does not lengthen.
+/// `WARM_READERS` threads on such a working tree. So work also counts as slow when the thread slept through `thread_sleep::SLEPT` or more of it: the time that passed without the CPU and without waiting for a CPU turn
+/// (`thread_sleep`), which a busy machine does not lengthen.
 const WARM_READERS: usize = 4;
 const SLOW_ITEM: Duration = Duration::from_micros(500);
 const SLOW_IN_ROW: usize = 3;
-const SLEPT: Duration = Duration::from_millis(5);
 
 /// Number of block reads this thread has requested so far (in 512-byte units; ru_inblock of `getrusage(RUSAGE_THREAD)`). None on machines where it cannot be read.
 #[cfg(target_os = "linux")]
@@ -62,30 +64,6 @@ fn thread_reads() -> Option<u64> {
 #[cfg(not(target_os = "linux"))]
 fn thread_reads() -> Option<u64> {
     None
-}
-
-/// The time this thread has been on the CPU or waiting for a CPU turn so far (the first two fields of `/proc/thread-self/schedstat`, in ns). None on machines where it cannot be read.
-fn thread_scheduled() -> Option<Duration> {
-    let text = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
-    let mut fields = text.split_whitespace().map(|field| field.parse::<u64>().ok());
-    Some(Duration::from_nanos(fields.next()??.checked_add(fields.next()??)?))
-}
-
-thread_local! {
-    /// `thread_scheduled` when this thread was last asked whether it slept (None before the first work).
-    static SCHEDULED: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
-}
-
-/// Whether this thread slept through `SLEPT` or more of the work that took `took` and has just finished.
-///
-/// All the time scheduled since the last ask is taken off, also that of work between: `/proc` is read only for work long enough to matter, and a sleep is never told where there was none.
-fn slept(took: Duration) -> bool {
-    if took < SLEPT {
-        return false;
-    }
-    let Some(now) = thread_scheduled() else { return false };
-    let before = SCHEDULED.replace(Some(now)).unwrap_or_default();
-    took.saturating_sub(now.saturating_sub(before)) >= SLEPT
 }
 
 /// The marker taken when one piece of work starts (the time, and that thread's number of block reads).
