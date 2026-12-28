@@ -37,7 +37,8 @@ Inputs (digest per file: InputGraph.inputs_of):
   identity (name and version; editable: the name alone) of the distributions that own it and of everything they require (Requires-Dist, transitively: a distribution's types may come from the
   ones it requires). Before, the names of every item in site-packages were in the fingerprint, so adding one dependency to the lock checked every .hy again (about 9,700 files in
   agora-controllers' daily measurement); now it checks the files that reach the new or changed distributions and no other. A dist-info whose RECORD cannot be read owns nothing, and its
-  modules stay in the fingerprint (falling to the safe side). Refresh (below) watches for a type that comes from a distribution not declared as a requirement. Search paths whose contents are looked at per file (the root, extraPaths, typings, directories outside the prefix: the checkout of
+  modules stay in the fingerprint (falling to the safe side). The `-stubs` packages an editable distribution installed (Environment.editable_stubs: the types
+  of its Hy modules) change while its identity does not, so a module of that name is also resolved there and read per declaration like a source file. Refresh (below) watches for a type that comes from a distribution not declared as a requirement. Search paths whose contents are looked at per file (the root, extraPaths, typings, directories outside the prefix: the checkout of
   doeff installed as editable) are not put into the fingerprint (for an editable dist-info, only the name without the version): even when the pin or version of doeff goes up, only the .hy files that use
   a changed declaration are checked again.
 - Place marks (Places): a daily run puts the root under a per-task working directory and puts the checkout of the doeff pin next to the root (the path differs on every run).
@@ -140,8 +141,8 @@ class Candidate:
     kind: str
 
 
-#: Where a module resolves: in search-path order, the sequence of existing candidates. Empty = not on the root or the editable search paths (site-packages, the standard library: covered by the fingerprint,
-#: or unresolvable).
+#: Where a module resolves: in search-path order, the sequence of existing candidates. Empty = not on the root, the editable search paths or a stubs package of an
+#: editable distribution (the rest of site-packages and the standard library: covered by the fingerprint, or unresolvable).
 Resolution = tuple[Candidate, ...]
 
 _V = TypeVar("_V")
@@ -570,6 +571,9 @@ class Environment:
     distributions: tuple[tuple[str, str], ...] = ()
     #: The named parts of the fingerprint (part name -> digest): when the fingerprint differs from the previous run, the run names the parts that changed.
     parts: tuple[tuple[str, str], ...] = ()
+    #: (top-level module name, directory under the prefix) for each `<name>-stubs` package an editable distribution installed. Its contents change without
+    #: the distribution's version changing, so a module of that name is also resolved there and read file by file, like the editable sources.
+    editable_stubs: tuple[tuple[str, Path], ...] = ()
 
 
 def semantics_digest(functions: Iterable[Callable[..., object]]) -> str:
@@ -720,11 +724,20 @@ def probe_environment(
     under_prefix = {
         entry: any(Path(entry).resolve().is_relative_to(f) for f in fixed) for entry in entries
     }
-    installed = [_installed(Path(entry)) for entry in entries if under_prefix[entry]]
+    prefixed = tuple(entry for entry in entries if under_prefix[entry])
+    installed = [_installed(Path(entry)) for entry in prefixed]
     listings = [
         [entry, _listing(Path(entry), found.owned)]
-        for entry, found in zip((e for e in entries if under_prefix[e]), installed, strict=True)
+        for entry, found in zip(prefixed, installed, strict=True)
     ]
+    editable_stubs = tuple(
+        (top.removesuffix("-stubs"), Path(entry))
+        for entry, found in zip(prefixed, installed, strict=True)
+        for dist in found.distributions
+        if dist.editable
+        for top in dist.tops
+        if top.endswith("-stubs")
+    )
     searched = tuple(
         dict.fromkeys(
             Path(os.path.normpath(Path(e).absolute())) for e in entries if not under_prefix[e]
@@ -749,6 +762,7 @@ def probe_environment(
         places,
         _distribution_digests(installed),
         tuple((name, _digest((text,))) for name, text in parts),
+        editable_stubs,
     )
 
 
@@ -780,12 +794,13 @@ def _listing(place: Path, owned: frozenset[str] = frozenset()) -> list[str]:
 @dataclass(frozen=True)
 class _Distribution:
     """One installed distribution: key = the normalized name; identity = name and version (editable: the name alone); requires = normalized names of Requires-Dist;
-    tops = the top-level module names its RECORD lists."""
+    tops = the top-level module names its RECORD lists; editable = installed from a source checkout."""
 
     key: str
     identity: str
     requires: tuple[str, ...]
     tops: tuple[str, ...]
+    editable: bool
 
 
 @dataclass(frozen=True)
@@ -840,13 +855,10 @@ def _installed(place: Path) -> _Installed:
                 }
             )
         )
-        identity = (
-            f"editable:{_normalized(dist_name)}"
-            if _editable(info)
-            else f"{_normalized(dist_name)}=={version}"
-        )
+        editable = _editable(info)
+        identity = f"editable:{_normalized(dist_name)}" if editable else f"{_normalized(dist_name)}=={version}"
         tops = _record_tops(info / "RECORD")
-        found.append(_Distribution(_normalized(dist_name), identity, requires, tops))
+        found.append(_Distribution(_normalized(dist_name), identity, requires, tops, editable))
         owned.add(name)
         owned.update(tops)
     return _Installed(tuple(found), frozenset(owned))
@@ -1925,6 +1937,7 @@ class InputGraph:
         self._mut_expanded: dict[_Node, _Expanded] = {}
         self._mut_markers: dict[str, str] = {}
         self._distributions = dict(environment.distributions)
+        self._editable_stubs = _grouped((top, str(place)) for top, place in environment.editable_stubs)
         self._mut_reached: dict[str, frozenset[str]] = {}
 
     def flush_cache(self) -> FactsCacheCount | None:
@@ -2085,11 +2098,11 @@ class InputGraph:
             )
         if not target.module:
             return ()
-        dirs = dict.fromkeys((*self._global_dirs, *self._local_dirs(directory)))
+        top = target.module.split(".", 1)[0]
+        dirs = dict.fromkeys((*self._global_dirs, *self._local_dirs(directory), *self._editable_stubs.get(top, ())))
         found = tuple(
             dict.fromkeys(c for d in dirs for c in self._in_dir(d, target.module, stubs=True))
         )
-        top = target.module.split(".", 1)[0]
         installed = self._distributions.get(top)
         return found if installed is None else (*found, Candidate(f"site:{top}", f"dist:{installed}"))
 
