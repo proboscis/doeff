@@ -729,6 +729,20 @@ rules:
         - "**/packages/doeff-vm/src/**/*.rs"
         - "**/packages/doeff-vm-core/src/**/*.rs"
 
+  - id: doeff-vm-python-is-called-guarded
+    languages: [rust]
+    severity: ERROR
+    message: |
+      Call Python objects with PythonCall (call_python, call_python_with, call_python_method) from
+      python_call.rs. Up to 3.13 Python ends a daemon thread inside such a call with an unwind; the
+      pyo3 calls let it reach Rust frames, and the process ends with SIGABRT.
+    pattern-regex: \.(call0|call1|call_method|call_method0|call_method1)\(|\.bind\([^()]*\)\s*\.call\(|ffi::(PyObject_Call\w*|PyObject_Vectorcall\w*|PyIter_Send)\(
+    paths:
+      include:
+        - "**/packages/doeff-vm/src/**/*.rs"
+      exclude:
+        - "**/packages/doeff-vm/src/python_call.rs"
+
   - id: doeff-watch-threads-and-poll-have-one-entry
     languages: [rust]
     severity: ERROR
