@@ -27,6 +27,7 @@ impl CpuBudget {
         Self { used, limit: (read == 0 && limit.rlim_cur != libc::RLIM_INFINITY).then_some(limit.rlim_cur as f64) }
     }
 
+    /// Returns a test budget with `used` CPU seconds already spent against a finite `limit` in seconds.
     #[cfg(test)]
     pub(super) fn spent(used: f64, limit: f64) -> Self {
         Self { used, limit: Some(limit) }
