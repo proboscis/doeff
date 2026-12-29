@@ -245,7 +245,7 @@ def _install_editable(tree: Path, venv: Path) -> subprocess.CompletedProcess[str
     if os.access(tree / "packages" / "doeff-hy" / "src" / "doeff_hy", os.W_OK):
         pytest.fail("the source tree is still writable without write permission (running as root?): a write into it would not be seen")
     dropped = {"PYTHONPATH", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", STUBS_ENV}
-    environment = {k: v for k, v in os.environ.items() if k not in dropped} | {"PYTHONDONTWRITEBYTECODE": "1"}
+    environment = {k: v for k, v in os.environ.items() if k not in dropped} | {"PYTHONDONTWRITEBYTECODE": "1"}  # noqa: DOEFF004 -- the one place where the test strips parent venv variables for the child uv process
     pins = venv.with_name("pins.txt")
     export = ["uv", "export", "--frozen", "--no-hashes", "--no-emit-workspace", "--no-default-groups", "--package", "doeff-core-effects", "--extra", "hy"]
     for prepare in ([*export, "--quiet", "--output-file", str(pins)], ["uv", "venv", "--quiet", "--python", sys.executable, str(venv)]):
