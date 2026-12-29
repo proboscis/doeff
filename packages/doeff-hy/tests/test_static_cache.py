@@ -964,6 +964,40 @@ def test_twenty_consecutive_single_file_edits_write_at_most_twice_the_bundle_siz
         _forget("large_bundle_pkg")
 
 
+def test_updating_a_bundle_row_updates_in_place_without_reallocating_rowid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Editing an existing module updates its rows/bodies entries in place (ON CONFLICT DO UPDATE) rather than DELETE+INSERT via INSERT OR REPLACE, avoiding index churn and extra rollback journal pages."""
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    monkeypatch.setenv("DOEFF_HY_CODE_STORE", "off")
+    root = tmp_path / "proj"
+    cache = tmp_path / ".cache"
+    generated = _make_large_closure(root, count=10)
+    entry, leaves = generated.entry, generated.leaves
+    monkeypatch.syspath_prepend(str(root))
+    try:
+        static_check.project_closure(root, [root], [entry], cache, 1)
+        bundle_db = next((cache / "bundles").glob("*.sqlite3"))
+        target = leaves[0]
+        rel = str(target.relative_to(root))
+        with sqlite3.connect(bundle_db) as connection:
+            before_row = connection.execute("SELECT rowid FROM rows WHERE relative = ?", (rel,)).fetchone()
+            before_body = connection.execute("SELECT rowid FROM bodies WHERE relative = ?", (rel,)).fetchone()
+        assert before_row is not None and before_body is not None
+
+        target.write_text(target.read_text(encoding="utf-8") + "(defn edited_in_place [x] (+ x 1))\n", encoding="utf-8")
+        os.utime(target, ns=(1_000_000_000_000_000_001, 1_000_000_000_000_000_001))
+        static_check.project_closure(root, [root], [entry], cache, 1)
+
+        with sqlite3.connect(bundle_db) as connection:
+            after_row = connection.execute("SELECT rowid FROM rows WHERE relative = ?", (rel,)).fetchone()
+            after_body = connection.execute("SELECT rowid FROM bodies WHERE relative = ?", (rel,)).fetchone()
+        assert after_row == before_row
+        assert after_body == before_body
+    finally:
+        _forget("large_bundle_pkg")
+
+
 def test_editing_one_file_reexpands_only_that_file_and_warm_run_expands_zero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

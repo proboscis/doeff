@@ -844,8 +844,15 @@ def _write_bundle_db(
                 cached = rows[rel].cached
                 entry_json = json.dumps(_meta_payload(cached), ensure_ascii=False)
                 connection.execute(
-                    "INSERT OR REPLACE INTO rows (relative, module, place, record_fp, stat_size, stat_mtime_ns, entry) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO rows (relative, module, place, record_fp, stat_size, stat_mtime_ns, entry) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(relative) DO UPDATE SET "
+                    "module = excluded.module, "
+                    "place = excluded.place, "
+                    "record_fp = excluded.record_fp, "
+                    "stat_size = excluded.stat_size, "
+                    "stat_mtime_ns = excluded.stat_mtime_ns, "
+                    "entry = excluded.entry",
                     (
                         rel,
                         mod,
@@ -878,7 +885,8 @@ def _write_bundle_db(
                     else:
                         body_text, body_spans = cached.text, cached.spans_payload()
                     connection.execute(
-                        "INSERT OR REPLACE INTO bodies (relative, text, spans) VALUES (?, ?, ?)",
+                        "INSERT INTO bodies (relative, text, spans) VALUES (?, ?, ?) "
+                        "ON CONFLICT(relative) DO UPDATE SET text = excluded.text, spans = excluded.spans",
                         (rel, body_text, body_spans),
                     )
             connection.execute("COMMIT")
