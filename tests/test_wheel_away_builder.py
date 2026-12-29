@@ -57,7 +57,9 @@ def _wheel_bytes(native: bytes, broken: bool = False, tag: str = f"py3-none-{PLA
             info = zipfile.ZipInfo(member)
             info.external_attr = (0o755 if member.endswith(".so") else 0o644) << 16
             archive.writestr(info, data)
-        archive.writestr("probe-0.1.0.dist-info/RECORD", record)
+        record_info = zipfile.ZipInfo("probe-0.1.0.dist-info/RECORD")
+        record_info.external_attr = 0o644 << 16
+        archive.writestr(record_info, record)
     return out.getvalue()
 
 

@@ -84,7 +84,9 @@ class FakeCompile:
                 info = zipfile.ZipInfo(member)
                 info.external_attr = (0o755 if member.endswith(".so") else 0o644) << 16
                 archive.writestr(info, data)
-            archive.writestr("probe-0.1.0.dist-info/RECORD", record)
+            record_info = zipfile.ZipInfo("probe-0.1.0.dist-info/RECORD")
+            record_info.external_attr = 0o644 << 16
+            archive.writestr(record_info, record)
         return name
 
 
@@ -97,6 +99,7 @@ def backend(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ModuleType:
     monkeypatch.setenv("DOEFF_WHEEL_REMOTE", "")
     monkeypatch.setattr(module.tempfile, "tempdir", str(tmp_path))
     monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+    monkeypatch.delenv("DOEFF_WHEEL_BUILDER", raising=False)
     return module
 
 
@@ -314,6 +317,7 @@ def test_the_store_answers_without_rustc_on_the_path_and_without_a_child_process
     monkeypatch.setenv("DOEFF_WHEEL_REMOTE", "")
     monkeypatch.setattr(module.tempfile, "tempdir", str(tmp_path))
     monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+    monkeypatch.delenv("DOEFF_WHEEL_BUILDER", raising=False)
     no_tools = tmp_path / "no-tools"
     no_tools.mkdir()
     monkeypatch.setenv("PATH", str(no_tools))

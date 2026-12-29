@@ -73,7 +73,9 @@ def _wheel_bytes(native: bytes, broken: bool = False, platform: str = PLATFORM) 
             info = zipfile.ZipInfo(member)
             info.external_attr = (0o755 if member.endswith(".so") else 0o644) << 16
             archive.writestr(info, data)
-        archive.writestr("probe-0.1.0.dist-info/RECORD", record)
+        record_info = zipfile.ZipInfo("probe-0.1.0.dist-info/RECORD")
+        record_info.external_attr = 0o644 << 16
+        archive.writestr(record_info, record)
     return out.getvalue()
 
 
@@ -151,6 +153,7 @@ def backend(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, remote: RemoteStore
     monkeypatch.setattr(module.tempfile, "tempdir", str(tmp_path))
     monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
     monkeypatch.delenv("DOEFF_WHEEL_REPORT", raising=False)
+    monkeypatch.delenv("DOEFF_WHEEL_BUILDER", raising=False)
     return module
 
 
