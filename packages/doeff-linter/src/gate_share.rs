@@ -166,7 +166,17 @@ mod tests {
             let Role::Answered(said) = guest.join().unwrap() else { panic!("the guest was not answered") };
             assert_eq!((said.code, said.out.as_str()), (1, "second"));
         });
-        assert!(matches!(join(scope(dir.path(), &paths), &asked("third")), Role::Host(_)), "the name goes away with the host");
+        // A child process another test thread is starting holds a SOCK_CLOEXEC copy of the listener
+        // descriptor between its fork and its exec, keeping the abstract socket name alive until exec.
+        let third_name = scope(dir.path(), &paths).and_then(|s| s.name()).and_then(|n| SocketName::of(&n)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let _third = loop {
+            if let Some(listener) = third_name.hold() {
+                break listener;
+            }
+            assert!(std::time::Instant::now() < deadline, "the name goes away with the host");
+            std::thread::sleep(Duration::from_millis(10));
+        };
     }
 
     #[test]
