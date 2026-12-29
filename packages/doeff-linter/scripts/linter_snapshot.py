@@ -16,8 +16,8 @@ read files in the middle of a fast-forward, old and new got mixed. The build inp
 What it does:
   * Input = a cross-section extracted from doeff's git objects with `git archive <sha>` (packages/doeff-linter and its path dependency
     packages/doeff-indexer). It does not read working-tree files, so nothing gets mixed even in the middle of a fast-forward.
-  * Store = `<store>/<40-digit sha>/doeff-linter` (the default store = $XDG_CACHE_HOME/doeff-linter-snapshots, or under ~/.cache if unset;
-    override with env DOEFF_LINTER_SNAPSHOT_DIR). If it exists, it is returned without building.
+  * Store = `<store>/<40-digit sha>/doeff-linter` (the default store = `<passwd home>/.cache/doeff-linter-snapshots`, independent of session
+    XDG_CACHE_HOME/HOME; override with env DOEFF_LINTER_SNAPSHOT_DIR). If it exists, it is returned without building.
   * Reuse by input key (over the 70 commits of pins 6ee873af3 to 697796697 on 2026-10-03 the linter's input never changed once, yet
     the daily machine rebuilt the same linter with release and lto at every pin [about 8 minutes each], and the test that fires the commit hook first was cut off at the 300-second limit):
     ask for the sha's build-input key (decided in one place = the `key <commit>` entry of doeff's scripts/doeff_linter_locked.py — the object ids of the crate and path-dependency
@@ -27,7 +27,7 @@ What it does:
     (same input means same linter). For a checkout with no key entry (old doeff), the key is not asked and it builds per sha.
   * Lock = flock on `<store>/<sha>.lock` — per sha, not per path. A second process building the same sha waits for the first and uses what was built.
   * Build method = `cargo build --release --locked`. The cargo target is a shared dir under the machine's cache root (`<cache root>/cargo-target/doeff-linter`;
-    cache root = $XDG_CACHE_HOME, or ~/.cache if unset — the same single rule `cache_root` as the store default), and does not move even if the store (env
+    cache root = $XDG_CACHE_HOME, or ~/.cache if unset — `cache_root`), and does not move even if the store (env
     DOEFF_LINTER_SNAPSHOT_DIR) is changed — even on a machine that keeps ~/.cache matched to the reader of the store, the large target goes to the cache
     declaration's location. It is not deleted after the build — dependency crates are reused across shas, and for a new sha
     only the doeff-linter and doeff-indexer crates and the link are built (before, a temporary dir was used and every build started cold; the first seat
@@ -71,6 +71,7 @@ import fcntl
 import json
 import os
 import posixpath
+import pwd
 import re
 import shutil
 import subprocess
@@ -134,17 +135,28 @@ def git_environ(environ: dict[str, str]) -> dict[str, str]:
 
 
 def cache_root(environ: dict[str, str]) -> Path:
-    """Decide the machine's cache root from env (XDG_CACHE_HOME, or .cache under HOME) — the store default and the cargo target are derived from this one place."""
+    """Return the cargo cache root from XDG_CACHE_HOME or HOME/.cache."""
     cache = environ.get("XDG_CACHE_HOME", "")
     return Path(cache) if cache else Path(environ.get("HOME", "~")).expanduser() / ".cache"
 
 
+def _user_home(environ: dict[str, str]) -> Path:
+    """Return the current user's passwd home directory, falling back to HOME from environ with a stderr note if passwd has no entry."""
+    uid = os.getuid()
+    try:
+        return Path(pwd.getpwuid(uid).pw_dir)
+    except KeyError:
+        fallback = Path(environ.get("HOME", "~")).expanduser()
+        print(f"linter_snapshot: uid {uid} is not in passwd — using HOME ({fallback})", file=sys.stderr)
+        return fallback
+
+
 def snapshot_store(environ: dict[str, str]) -> Path:
-    """Decide the store dir from env (DOEFF_LINTER_SNAPSHOT_DIR, or under the cache root)."""
+    """Return the snapshot store directory from DOEFF_LINTER_SNAPSHOT_DIR or .cache/doeff-linter-snapshots under the user's passwd home."""
     given = environ.get(STORE_ENV, "")
     if given:
         return Path(given)
-    return cache_root(environ) / "doeff-linter-snapshots"
+    return _user_home(environ) / ".cache" / "doeff-linter-snapshots"
 
 
 def names_commit(printed: str, sha: str) -> bool:

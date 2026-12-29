@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import pwd
 import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
+
+import pytest
 
 SCRIPT = Path(__file__).resolve().parent.parent / "packages" / "doeff-linter" / "scripts" / "linter_snapshot.py"
 
@@ -178,6 +181,28 @@ def test_the_cargo_target_follows_the_cache_root_not_the_snapshot_store(tmp_path
     # On a machine with no cache root declaration, it is under HOME's .cache.
     unset = {"HOME": str(home), "DOEFF_LINTER_SNAPSHOT_DIR": str(home / ".cache" / "doeff-linter-snapshots")}
     assert SNAPSHOT.shared_cargo_target(unset) == home / ".cache" / "cargo-target" / "doeff-linter"
+
+
+def test_snapshot_store_default_uses_passwd_home_regardless_of_session_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Failing case: when a session sets XDG_CACHE_HOME or HOME differently from the machine user's passwd home,
+    # the default snapshot store still resolves under passwd home/.cache while cargo's target stays under XDG_CACHE_HOME.
+    other_home = tmp_path / "other-home"
+    other_xdg = tmp_path / "other-xdg"
+    session_env = {"HOME": str(other_home), "XDG_CACHE_HOME": str(other_xdg)}
+    passwd_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    assert SNAPSHOT.snapshot_store(session_env) == passwd_home / ".cache" / "doeff-linter-snapshots"
+    assert SNAPSHOT.shared_cargo_target(session_env) == other_xdg / "cargo-target" / "doeff-linter"
+    # Explicit override via DOEFF_LINTER_SNAPSHOT_DIR still wins.
+    explicit = tmp_path / "explicit-store"
+    assert SNAPSHOT.snapshot_store({**session_env, "DOEFF_LINTER_SNAPSHOT_DIR": str(explicit)}) == explicit
+    # When passwd has no entry for current uid, falls back to HOME and prints one note to stderr.
+    def _missing_uid(uid: int) -> object:
+        raise KeyError(uid)
+    monkeypatch.setattr(SNAPSHOT.pwd, "getpwuid", _missing_uid)
+    assert SNAPSHOT.snapshot_store(session_env) == other_home / ".cache" / "doeff-linter-snapshots"
+    assert "not in passwd" in capsys.readouterr().err
 
 
 def test_a_linter_not_naming_the_sha_is_not_placed(tmp_path: Path) -> None:
