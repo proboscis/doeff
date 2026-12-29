@@ -591,12 +591,9 @@ fn run_pairing(
             semantic_files = layer_files.iter().filter(|f| in_scope(&f.file.path, focus)).map(|f| (f.clone(), None)).collect();
             let wants_plain = settings.semantic.as_ref().is_some_and(|s| s.plain_callable.is_some() || s.class_role.is_some() || s.mixed_concerns.is_some());
             plain_files = crate::timing::timed("collect-plain-files", || match (&settings.definitions, wants_plain) {
-                (Some(definitions), true) => named_walk::hy(root, focus)
+                (Some(definitions), true) => hy_files::walked(root, &[], focus)
                     .into_iter()
-                    .filter_map(|path| {
-                        let rel = relative_path(root, &path)?;
-                        is_definition_file(&rel, definitions).then_some((SourceFile { rel, path, language: Language::Hy }, None))
-                    })
+                    .filter_map(|(rel, path)| is_definition_file(&rel, definitions).then_some((SourceFile { rel, path, language: Language::Hy }, None)))
                     .collect(),
                 _ => Vec::new(),
             });
@@ -1485,7 +1482,7 @@ fn whole_hy_index(
     // The same construction as hy_index::index_root / index_paths (read each file in the collected order and annotate raw side effects) — except that the per-file read is
     // drawn from the cache (cached_hy_files). The walk through calls is built every time because its answer changes with the contents of other files and the catalog.
     let (paths, via) = if (enabled.contains(&ProjectRule::RawSideEffectVia) && settings.raw.is_some()) || wants_classes || wants_tests {
-        (crate::timing::timed("hy-index.collect", || named_walk::hy(root, scope)), true)
+        (crate::timing::timed("hy-index.collect", || hy_files::walked(root, &[], scope).into_iter().map(|(_, path)| path).collect()), true)
     } else {
         let paths: BTreeSet<PathBuf> = layer_files
             .iter()
@@ -1729,7 +1726,7 @@ fn infer_layer_site(rel: &str, source: &str, layers: &LayerSettings) -> Option<(
 /// Collects all modules under the layer locations (in layer order, and in path order within a layer). With a read range (`scope`, file_local_scope), only the ones under it,
 /// opening nothing else.
 fn collect_layer_files(root: &Path, layers: &LayerSettings, scope: Option<&[PathBuf]>) -> Vec<LayerFile> {
-    let under = |dir: PathBuf| named_walk::starts(&dir, scope).into_iter().flat_map(|start| walk_files(&start));
+    let under = |dir: PathBuf| named_walk::starts(&dir, scope, |_| true).into_iter().flat_map(|start| walk_files(&start));
     let mut found: BTreeMap<String, LayerFile> = BTreeMap::new();
     let bases: BTreeSet<String> = layers.layers.iter().flat_map(|layer| layer.places.iter().map(|place| place.base())).collect();
     for base in bases {
@@ -6367,19 +6364,23 @@ fn module_pattern_matches(pattern: &str, module: &str) -> bool {
     segments_match(&pattern, &module)
 }
 
+/// Whether a directory name is descended into when collecting the DOEFF120 population (neither hidden nor in `JSON_VALUE_SKIPPED_DIRS`).
+fn is_json_value_dir(name: &str) -> bool {
+    !(name.starts_with('.') || JSON_VALUE_SKIPPED_DIRS.contains(&name))
+}
+
 /// Whether a file is in the DOEFF120 population — a Hy or Python file not under a hidden dir or `JSON_VALUE_SKIPPED_DIRS`.
 fn is_json_value_file(rel: &str) -> bool {
     let parts: Vec<&str> = rel.split('/').collect();
     let dirs = &parts[..parts.len().saturating_sub(1)];
-    language_of(Path::new(rel)).is_some() && !dirs.iter().any(|dir| dir.starts_with('.') || JSON_VALUE_SKIPPED_DIRS.contains(dir))
+    language_of(Path::new(rel)).is_some() && dirs.iter().all(|dir| is_json_value_dir(dir))
 }
 
-/// The DOEFF120 population (all the repo's Hy and Python files — in path order). If paths are named (`focus`), only the ones under them, walking nothing else.
+/// The DOEFF120 population (all the repo's Hy and Python files — in path order). If paths are named (`focus`), only the ones under them, pruning excluded dirs before opening them.
 fn collect_json_value_files(root: &Path, focus: Option<&[PathBuf]>) -> Vec<SourceFile> {
-    let walker = named_walk::starts(root, focus).into_iter().flat_map(|start| {
+    let walker = named_walk::starts(root, focus, is_json_value_dir).into_iter().flat_map(|start| {
         WalkDir::new(start).follow_links(false).into_iter().filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            entry.depth() == 0 || !entry.file_type().is_dir() || !(name.starts_with('.') || JSON_VALUE_SKIPPED_DIRS.contains(&name.as_ref()))
+            entry.depth() == 0 || !entry.file_type().is_dir() || is_json_value_dir(&entry.file_name().to_string_lossy())
         })
     });
     let mut files: Vec<SourceFile> = walker
@@ -6560,7 +6561,7 @@ fn collect_environment_files(root: &Path, env: &EnvironmentSettings, scope: Opti
             Some(prefix) => prefix.rsplit_once('/').map(|(dir, _)| dir.to_string()).unwrap_or_default(),
             None => place.clone(),
         };
-        for path in named_walk::starts(&root.join(&base), scope).into_iter().flat_map(|start| walk_files(&start)) {
+        for path in named_walk::starts(&root.join(&base), scope, |_| true).into_iter().flat_map(|start| walk_files(&start)) {
             let Some(rel) = relative_path(root, &path) else { continue };
             if !is_environment_file(&rel, env) {
                 continue;
@@ -6934,5 +6935,73 @@ mod judged_rules_tests {
             whole.judged,
             [ProjectRule::UnreadableFile, ProjectRule::DefnForbidden, ProjectRule::RegistryEntryStale].into_iter().collect::<BTreeSet<_>>()
         );
+    }
+
+    #[test]
+    fn named_site_index_without_own_matches_whole_table_for_inferred_import_target() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let arch_path = root.join("architecture.hy");
+        std::fs::write(
+            &arch_path,
+            "(defarchitecture sample\n  :root \"app\"\n  :layers [(layer core :roles [judgment] :imports [core])\n           (layer entry :roles [entry] :imports [core entry])])\n(defservice billing \"Billing\" {:layers [core entry]})\n",
+        )
+        .unwrap();
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let core_source = "(val MODULE-TAGS {:context \"billing\" :role \"judgment\"})\n(import app.helpers.outer.entry_mod [RUN])\n";
+        let core_path = write("app/billing/core/service.hy", core_source);
+        let inferred_path = write("app/helpers/outer/entry_mod.hy", "(val MODULE-TAGS {:context \"billing\" :role \"entry\"})\n(val RUN 1)\n");
+        let _unrelated_path = write("app/helpers/outer/unrelated.hy", "(val MODULE-TAGS {:context \"billing\" :role \"entry\"})\n(val OTHER 2)\n");
+
+        let arch = architecture::Architecture::load(&arch_path, root).unwrap();
+        let settings = crate::config::Config::default().project_settings_with(Some(arch)).unwrap();
+        let layers = settings.layers.as_ref().unwrap();
+        let enabled: BTreeSet<ProjectRule> = [ProjectRule::LayerImportDirection].into_iter().collect();
+
+        // Scoped collection reads only the named path and still infers the layer of a file outside declared places.
+        let scoped_core = collect_layer_files(root, layers, Some(&[core_path.clone()]));
+        assert_eq!(scoped_core.iter().map(|f| f.file.rel.as_str()).collect::<Vec<_>>(), vec!["app/billing/core/service.hy"]);
+        let scoped_inferred = collect_layer_files(root, layers, Some(&[inferred_path.clone()]));
+        assert_eq!(scoped_inferred.iter().map(|f| f.file.rel.as_str()).collect::<Vec<_>>(), vec!["app/helpers/outer/entry_mod.hy"]);
+        assert!(scoped_inferred[0].site.by_tags);
+        assert_eq!(layers.layers[scoped_inferred[0].site.layer.0].name, "entry");
+
+        // Judging DOEFF101 (core -> inferred entry) with `named_site_index(..., None)` matches the whole layer table.
+        let whole_files = collect_layer_files(root, layers, None);
+        let whole_index = SiteIndex::whole(whole_files.iter().map(|f| (f.module.clone(), f.site.clone())));
+        let named_index = named_site_index(root, layers, None);
+        let summary = |index: &SiteIndex<'_>| -> Vec<(ProjectRule, String, Option<String>)> {
+            judge_layer_file(&scoped_core[0], core_source, layers, &settings, &enabled, index, None)
+                .drafts
+                .into_iter()
+                .map(|d| (d.rule, d.rel, d.detail))
+                .collect()
+        };
+        let expected = summary(&whole_index);
+        assert!(!expected.is_empty() && expected.iter().all(|(rule, _, _)| *rule == ProjectRule::LayerImportDirection), "{expected:?}");
+        assert_eq!(summary(&named_index), expected);
+    }
+
+    #[test]
+    fn collect_json_value_files_prunes_skipped_and_hidden_dirs_in_focus() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        for rel in ["app/ok.hy", "app/.hidden_file.hy", "app/.hidden/skip.hy", "app/node_modules/skip.py"] {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let whole: Vec<String> = collect_json_value_files(root, None).into_iter().map(|f| f.rel).collect();
+        assert_eq!(whole, vec!["app/.hidden_file.hy", "app/ok.hy"]);
+        let skipped = [root.join("app/.hidden"), root.join("app/.hidden/skip.hy"), root.join("app/node_modules"), root.join("app/node_modules/skip.py")];
+        assert!(named_walk::starts(root, Some(&skipped), is_json_value_dir).is_empty());
+        assert!(collect_json_value_files(root, Some(&skipped)).is_empty());
+        let focused = [root.join("app/.hidden_file.hy"), root.join("app/ok.hy"), root.join("app/.hidden")];
+        assert_eq!(collect_json_value_files(root, Some(&focused)).into_iter().map(|f| f.rel).collect::<Vec<_>>(), whole);
     }
 }

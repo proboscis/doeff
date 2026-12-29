@@ -45,17 +45,21 @@ impl<'a, S: Clone> ModuleIndex<'a, S> {
         ModuleIndex::Whole(entries.into_iter().collect())
     }
 
-    /// An index that looks up only the modules that were looked up. `own` = the written file of a one-file run (its module and the location judged from its pre-save contents);
-    /// None = every file is as it is on disk (a named run), and the answers are those of the whole table. `bases` = the base dirs of the place declarations,
-    /// `infer_root` = the root from which the layer of modules outside the declarations is inferred from the tag's role.
-    pub(super) fn named(root: &Path, bases: Vec<String>, infer_root: Option<String>, own: Option<(String, S)>, resolver: Resolver<'a, S>) -> ModuleIndex<'a, S> {
+    /// Builds an index resolving looked-up modules under `root` from `bases` or `infer_root` with pre-seeded `(module, site)` overrides from `seeded`.
+    pub(super) fn named(
+        root: &Path,
+        bases: Vec<String>,
+        infer_root: Option<String>,
+        seeded: impl IntoIterator<Item = (String, S)>,
+        resolver: Resolver<'a, S>,
+    ) -> ModuleIndex<'a, S> {
+        let memo: HashMap<String, Option<S>> = seeded.into_iter().map(|(module, site)| (module, Some(site))).collect();
         ModuleIndex::Named(NamedIndex {
-            own,
             probe: ModuleProbe::new(root, &["py", "hy", "hyk", "hyp"], &[]),
             bases,
             infer_root,
             resolver,
-            memo: Mutex::new(HashMap::new()),
+            memo: Mutex::new(memo),
         })
     }
 
@@ -69,13 +73,12 @@ impl<'a, S: Clone> ModuleIndex<'a, S> {
 }
 
 pub(super) struct NamedIndex<'a, S> {
-    own: Option<(String, S)>,
     /// Finds the files matching a module's spelling (Hy and Python files that can be in the layer population; the tree is not walked).
     probe: ModuleProbe,
     bases: Vec<String>,
     infer_root: Option<String>,
     resolver: Resolver<'a, S>,
-    /// Answers for modules already looked up (the same module is not judged twice).
+    /// Answers for modules already looked up or pre-seeded with the written file's own location (the same module is not judged twice).
     memo: Mutex<HashMap<String, Option<S>>>,
 }
 
@@ -86,9 +89,6 @@ fn under(rel: &str, dir: &str) -> bool {
 
 impl<S: Clone> NamedIndex<'_, S> {
     fn get(&self, module: &str) -> Option<S> {
-        if let Some((_, site)) = self.own.as_ref().filter(|(own, _)| own == module) {
-            return Some(site.clone());
-        }
         if let Some(known) = self.memo.lock().expect("module index memo").get(module) {
             return known.clone();
         }
@@ -157,7 +157,7 @@ mod tests {
     #[test]
     fn when_one_module_has_several_files_the_last_in_layer_then_path_order_wins() {
         let dir = tree(&["app/core/m.hy", "app/core/m.py"]);
-        let index = ModuleIndex::named(dir.path(), vec!["app".to_string()], None, None, resolver());
+        let index = ModuleIndex::named(dir.path(), vec!["app".to_string()], None, [], resolver());
         // Within the same layer the last in path order (m.py) wins: the same as the order of insertion into the HashMap after the whole table's `sort_by (layer, path)`.
         assert_eq!(index.get("app.core.m").as_deref(), Some("by-path:app/core/m.py"));
     }

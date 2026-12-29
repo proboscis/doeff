@@ -158,17 +158,26 @@ pub fn by_module(root: &Path) -> Arc<ModuleFiles> {
     )
 }
 
+/// Returns `collect(root)` narrowed to Hy files under optional `focus` paths, walking only allowed start paths without descending excluded directories.
+fn hy(root: &Path, focus: Option<&[PathBuf]>) -> Vec<PathBuf> {
+    named_walk::starts(root, focus, HY_WALK.descend)
+        .iter()
+        .flat_map(|start| if start == root { collect(root) } else { hy_index::collect_hy_files(start) })
+        .filter(|path| path.strip_prefix(root).is_ok_and(|rel| walks_to(&HY_WALK, &rel.to_string_lossy())))
+        .collect()
+}
+
 /// The Hy files in the walked range and their claimed names (relative to the root) -- under the root (`collect(root)`, names relative to the root), and under the dirs of the config's `include`
 /// (names relative to the root, including `..` = `paths::declared_rel` -- the same form as the key of a declaration file). A single definition of the walked range, which the population of the rules on how definitions are written
 /// and the judgment of "outside the target" read. If the same file is in both, only the root side.
-/// With named paths (`focus`), only the files under them, walking nothing else (`named_walk`).
+/// With named paths (`focus`), only the files under them, walking nothing else (`hy`).
 pub fn walked(root: &Path, include: &[PathBuf], focus: Option<&[PathBuf]>) -> Vec<(String, PathBuf)> {
     let under_root: Vec<(String, PathBuf)> =
-        named_walk::hy(root, focus).into_iter().filter_map(|path| super::paths::relative_path(root, &path).map(|rel| (rel, path))).collect();
+        hy(root, focus).into_iter().filter_map(|path| super::paths::relative_path(root, &path).map(|rel| (rel, path))).collect();
     let seen: BTreeSet<String> = under_root.iter().map(|(rel, _)| rel.clone()).collect();
     let extra: Vec<(String, PathBuf)> = include
         .iter()
-        .flat_map(|dir| named_walk::hy(dir, focus))
+        .flat_map(|dir| hy(dir, focus))
         .map(|path| (super::paths::declared_rel(root, &path), path))
         .filter(|(rel, _)| !seen.contains(rel))
         .collect();
@@ -308,5 +317,34 @@ mod tests {
             }
         }
         assert_eq!(collect(dir.path()), walked);
+    }
+
+    /// Walking only the named paths lists what the whole walk lists under them: files and dirs, overlapping names, a dir that holds the root, dirs not descended into and symlinks.
+    #[test]
+    fn walking_the_named_paths_lists_what_the_whole_walk_lists_under_them() {
+        let dir = tree(&["app/core/a.hy", "app/core/deep/b.hy", "app/other/c.hy", "app/.venv/d.hy", "app/core/notes.txt", "top.hy"]);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("app/core"), dir.path().join("app/linked")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("top.hy"), dir.path().join("app/alias.hy")).unwrap();
+        }
+        let whole = hy_index::collect_hy_files(dir.path());
+        let named: [&[&str]; 8] = [
+            &["app/core"],
+            &["app/core/a.hy", "app/core", "top.hy"],
+            &["app/other/c.hy", "app/missing.hy"],
+            &["app/.venv/d.hy", "app/.venv"],
+            &["app/linked", "app/linked/a.hy"],
+            &["app/alias.hy", "app/core/notes.txt"],
+            &["."],
+            &[],
+        ];
+        for names in named {
+            let focus: Vec<PathBuf> = names.iter().map(|name| if *name == "." { dir.path().to_path_buf() } else { dir.path().join(name) }).collect();
+            let expected: Vec<PathBuf> = whole.iter().filter(|path| focus.iter().any(|p| path.starts_with(p))).cloned().collect();
+            assert_eq!(hy(dir.path(), Some(&focus)), expected, "{names:?}");
+        }
+        let parent = vec![dir.path().parent().unwrap().to_path_buf()];
+        assert_eq!(hy(dir.path(), Some(&parent)), whole);
     }
 }

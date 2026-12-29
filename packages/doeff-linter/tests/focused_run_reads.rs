@@ -83,15 +83,20 @@ fn hit_keys(root: &Path, cache: &Path, paths: &[&str]) -> Vec<String> {
     keys
 }
 
-/// Files (among FILES) whose spelling remains in the cache's Hy index (chunks of `hy-index.bin.d/`).
-fn indexed_files(cache: &Path) -> Vec<&'static str> {
+/// Files (among candidates) whose spelling remains in the cache's Hy index (chunks of `hy-index.bin.d/`).
+fn indexed_among<'a>(cache: &Path, candidates: &[&'a str]) -> Vec<&'a str> {
     let shards: Vec<Vec<u8>> = walkdir::WalkDir::new(cache)
         .into_iter()
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_file() && e.path().parent().and_then(|p| p.file_name()).is_some_and(|n| n == "hy-index.bin.d"))
         .map(|e| std::fs::read(e.path()).unwrap())
         .collect();
-    FILES.into_iter().filter(|rel| shards.iter().any(|bytes| bytes.windows(rel.len()).any(|w| w == rel.as_bytes()))).collect()
+    candidates.iter().copied().filter(|rel| shards.iter().any(|bytes| bytes.windows(rel.len()).any(|w| w == rel.as_bytes()))).collect()
+}
+
+/// Files (among FILES) whose spelling remains in the cache's Hy index (chunks of `hy-index.bin.d/`).
+fn indexed_files(cache: &Path) -> Vec<&'static str> {
+    indexed_among(cache, &FILES)
 }
 
 #[test]
@@ -174,23 +179,25 @@ fn a_named_run_that_asks_for_whole_repo_rules_says_it_reads_the_whole_repo() {
     assert_eq!(indexed_files(cache.path()), FILES.to_vec());
 }
 
-/// A named run classifies only the named files and looks up their import targets one by one. A target outside the declared places (its layer is inferred from its contents) must
-/// give the same hits as the whole run, which lists every layer file first.
+/// A named run infers the layer of a named file outside declared places under `infer_root` and emits the same layer-judged hits as the whole run, without reading unmentioned files outside declared places.
 #[test]
-fn a_named_run_answers_like_the_whole_run_when_an_import_target_is_outside_the_declared_places() {
+fn a_named_run_infers_layer_for_named_file_outside_declared_places_without_reading_others() {
     let dir = repo();
-    let outside = dir.path().join("app/helpers/core/limits.hy");
-    std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
-    std::fs::write(outside, tags("billing", "judgment") + "(val LIMIT 1)\n").unwrap();
-    let main = "app/billing/entry/fake_charge.hy";
-    std::fs::write(
-        dir.path().join(main),
-        tags("billing", "entry") + "(import app.helpers.core.limits [LIMIT])\n(defhandler fake-charge [] (Charge [e k] (k LIMIT)))\n",
-    )
-    .unwrap();
+    let target = "app/helpers/outside/inferred_entry.hy";
+    let unmentioned = "app/helpers/outside/unmentioned.hy";
+    let source = tags("billing", "entry") + "(import httpx)\n(defn fetch [] (httpx.get \"http://x\"))\n";
+    for rel in [target, unmentioned] {
+        let path = dir.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, &source).unwrap();
+    }
     let whole_cache = tempfile::TempDir::new().unwrap();
-    let expected: Vec<String> = hit_keys(dir.path(), whole_cache.path(), &[]).into_iter().filter(|key| key.contains(main)).collect();
-    assert!(!expected.is_empty(), "the fixture file has no hit to compare");
+    let expected: Vec<String> = hit_keys(dir.path(), whole_cache.path(), &[]).into_iter().filter(|key| key.starts_with(&format!("{target}::"))).collect();
+    assert!(expected.iter().any(|key| key.contains("::DOEFF106::")), "expected DOEFF106 on inferred-layer file: {expected:?}");
     let cache = tempfile::TempDir::new().unwrap();
-    assert_eq!(hit_keys(dir.path(), cache.path(), &[main]), expected);
+    assert_eq!(hit_keys(dir.path(), cache.path(), &[target]), expected);
+    let mut candidates: Vec<&str> = FILES.to_vec();
+    candidates.extend([target, unmentioned]);
+    let others: Vec<&str> = indexed_among(cache.path(), &candidates).into_iter().filter(|rel| *rel != target).collect();
+    assert!(others.is_empty(), "files outside the named one were read into the index: {others:?}");
 }

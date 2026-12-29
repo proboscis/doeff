@@ -1,15 +1,8 @@
-//! Walking only what a run names (`focus` = the paths named on the command line; None = none is named, so everything is walked). A named run (the commit hook) opens no dir or
-//! file of the rest of the repo through these.
-use std::path::{Path, PathBuf};
+//! Computes deduplicated start paths to walk under a directory for optional CLI focus paths, dropping paths through symlinks or excluded directories before opening them.
+use std::path::{Component, Path, PathBuf};
 
-use doeff_indexer::hy_index;
-
-use super::hy_files;
-
-/// Where to start walking `dir` when a run names paths (`focus`; None = no path is named, so `dir` itself): the named paths under `dir`, or `dir` itself when a named path holds it.
-/// A named run walks only these, so it does not open the dirs of the rest of the repo. A path reached through a symlink below `dir` is left out, as a walk of `dir` (which follows
-/// no symlink) would not reach it. In path order, and a path under another kept one is dropped, so walking them in turn lists each file once.
-pub fn starts(dir: &Path, focus: Option<&[PathBuf]>) -> Vec<PathBuf> {
+/// Returns sorted deduplicated start paths under `dir` for `focus` (`None` returns `[dir]`), omitting missing paths, symlinked paths below `dir` or paths inside directories rejected by `descend`.
+pub fn starts(dir: &Path, focus: Option<&[PathBuf]>, descend: fn(&str) -> bool) -> Vec<PathBuf> {
     let Some(focus) = focus else { return vec![dir.to_path_buf()] };
     let linked = |path: &Path| {
         path.ancestors().take_while(|at| *at != dir).any(|at| at.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink()))
@@ -17,7 +10,7 @@ pub fn starts(dir: &Path, focus: Option<&[PathBuf]>) -> Vec<PathBuf> {
     let mut starts: Vec<PathBuf> = focus
         .iter()
         .filter_map(|path| match path.strip_prefix(dir) {
-            Ok(_) => (!linked(path)).then(|| path.clone()),
+            Ok(rel) => start_under_dir(dir, path, rel, &linked, descend),
             Err(_) => dir.starts_with(path).then(|| dir.to_path_buf()),
         })
         .collect();
@@ -26,13 +19,27 @@ pub fn starts(dir: &Path, focus: Option<&[PathBuf]>) -> Vec<PathBuf> {
     starts
 }
 
-/// `hy_files::collect(root)` narrowed to the files under the named paths, walking only those paths.
-pub fn hy(root: &Path, focus: Option<&[PathBuf]>) -> Vec<PathBuf> {
-    starts(root, focus)
-        .iter()
-        .flat_map(|start| if start == root { hy_files::collect(root) } else { hy_index::collect_hy_files(start) })
-        .filter(|path| path.strip_prefix(root).is_ok_and(|rel| hy_files::walks_to(&hy_files::HY_WALK, &rel.to_string_lossy())))
-        .collect()
+/// Validates a `focus` path under `dir`, returning `None` when it is missing, passes through a symlink below `dir`, or lies in a directory rejected by `descend`.
+fn start_under_dir(dir: &Path, path: &Path, rel: &Path, linked: &impl Fn(&Path) -> bool, descend: fn(&str) -> bool) -> Option<PathBuf> {
+    if rel.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    let names: Vec<_> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    if names.is_empty() {
+        return Some(dir.to_path_buf());
+    }
+    if linked(path) {
+        return None;
+    }
+    let meta = path.symlink_metadata().ok()?;
+    let dir_count = if meta.is_dir() { names.len() } else { names.len().saturating_sub(1) };
+    names[..dir_count].iter().all(|name| descend(&name.to_string_lossy())).then(|| path.clone())
 }
 
 #[cfg(test)]
@@ -49,32 +56,45 @@ mod tests {
         dir
     }
 
-    /// Walking only the named paths lists what the whole walk lists under them: files and dirs, overlapping names, a dir that holds the root, dirs not descended into and symlinks.
+    fn no_hidden_or_venv(name: &str) -> bool {
+        !name.starts_with('.') && name != "node_modules"
+    }
+
     #[test]
-    fn walking_the_named_paths_lists_what_the_whole_walk_lists_under_them() {
-        let dir = tree(&["app/core/a.hy", "app/core/deep/b.hy", "app/other/c.hy", "app/.venv/d.hy", "app/core/notes.txt", "top.hy"]);
+    fn starts_drops_excluded_dirs_symlinks_and_missing_paths_before_walking() {
+        let dir = tree(&[
+            "app/core/a.hy",
+            "app/core/.hidden_file.hy",
+            "app/.venv/sub/d.hy",
+            "app/node_modules/pkg/e.py",
+        ]);
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(dir.path().join("app/core"), dir.path().join("app/linked")).unwrap();
-            std::os::unix::fs::symlink(dir.path().join("top.hy"), dir.path().join("app/alias.hy")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("app/core/a.hy"), dir.path().join("app/alias.hy")).unwrap();
         }
-        let whole = hy_index::collect_hy_files(dir.path());
-        let named: [&[&str]; 8] = [
-            &["app/core"],
-            &["app/core/a.hy", "app/core", "top.hy"],
-            &["app/other/c.hy", "app/missing.hy"],
-            &["app/.venv/d.hy", "app/.venv"],
-            &["app/linked", "app/linked/a.hy"],
-            &["app/alias.hy", "app/core/notes.txt"],
-            &["."],
-            &[],
+        let root = dir.path();
+        assert_eq!(starts(root, None, no_hidden_or_venv), vec![root.to_path_buf()]);
+        assert_eq!(starts(root, Some(&[root.parent().unwrap().to_path_buf()]), no_hidden_or_venv), vec![root.to_path_buf()]);
+        // Excluded dirs and anything under them are dropped before opening them; a hidden regular file under an allowed dir is kept.
+        let excluded = [
+            root.join("app/.venv"),
+            root.join("app/.venv/sub"),
+            root.join("app/.venv/sub/d.hy"),
+            root.join("app/node_modules"),
+            root.join("app/node_modules/pkg/e.py"),
+            root.join("app/missing.hy"),
+            root.join("app/linked"),
+            root.join("app/linked/a.hy"),
+            root.join("app/alias.hy"),
         ];
-        for names in named {
-            let focus: Vec<PathBuf> = names.iter().map(|name| if *name == "." { dir.path().to_path_buf() } else { dir.path().join(name) }).collect();
-            let expected: Vec<PathBuf> = whole.iter().filter(|path| focus.iter().any(|p| path.starts_with(p))).cloned().collect();
-            assert_eq!(hy(dir.path(), Some(&focus)), expected, "{names:?}");
-        }
-        let parent = vec![dir.path().parent().unwrap().to_path_buf()];
-        assert_eq!(hy(dir.path(), Some(&parent)), whole);
+        assert!(starts(root, Some(&excluded), no_hidden_or_venv).is_empty());
+        // Overlapping paths collapse to the kept ancestor dir, while allowed hidden regular files remain.
+        let mixed = [root.join("app/core/a.hy"), root.join("app/core"), root.join("app/.venv")];
+        assert_eq!(starts(root, Some(&mixed), no_hidden_or_venv), vec![root.join("app/core")]);
+        assert_eq!(
+            starts(root, Some(&[root.join("app/core/.hidden_file.hy")]), no_hidden_or_venv),
+            vec![root.join("app/core/.hidden_file.hy")]
+        );
     }
 }
