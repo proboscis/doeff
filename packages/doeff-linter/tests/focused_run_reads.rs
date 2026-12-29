@@ -65,8 +65,8 @@ fn repo() -> tempfile::TempDir {
 const FILES: [&str; 5] =
     ["app/foundation/host.hy", "app/foundation/sockets.hy", "app/billing/entry/main.hy", "app/billing/entry/fake_charge.hy", "app/tools/probe.hy"];
 
-/// Runs the binary at root (naming a path makes it a named run) and lists the keys of the hits of the 3 rules.
-fn hit_keys(root: &Path, cache: &Path, paths: &[&str]) -> Vec<String> {
+/// Runs the binary at root (naming a path makes it a named run) and parses the editor-json report.
+fn editor_report(root: &Path, cache: &Path, paths: &[&str]) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_doeff-linter"))
         .args(["--enable", RULES, "--output-format", "editor-json", "--no-log", "--"])
         .args(paths)
@@ -76,8 +76,13 @@ fn hit_keys(root: &Path, cache: &Path, paths: &[&str]) -> Vec<String> {
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let report: Value = serde_json::from_str(&stdout)
-        .unwrap_or_else(|e| panic!("not JSON ({}): {}\n{}", e, stdout, String::from_utf8_lossy(&output.stderr)));
+    serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("not JSON ({}): {}\n{}", e, stdout, String::from_utf8_lossy(&output.stderr)))
+}
+
+/// Runs the binary at root (naming a path makes it a named run) and lists the keys of the hits of the 3 rules.
+fn hit_keys(root: &Path, cache: &Path, paths: &[&str]) -> Vec<String> {
+    let report = editor_report(root, cache, paths);
     let mut keys: Vec<String> = report["violations"].as_array().unwrap().iter().map(|v| v["key"].as_str().unwrap_or("").to_string()).collect();
     keys.sort();
     keys
@@ -179,25 +184,48 @@ fn a_named_run_that_asks_for_whole_repo_rules_says_it_reads_the_whole_repo() {
     assert_eq!(indexed_files(cache.path()), FILES.to_vec());
 }
 
-/// A named run infers the layer of a named file outside declared places under `infer_root` and emits the same layer-judged hits as the whole run, without reading unmentioned files outside declared places.
+/// A named run infers the layer of a named layer-first file outside declared places in the editor-json report (both `modules` and the DOEFF106 `message` match the whole run, excluding unmentioned files) without writing unmentioned files into the Hy index cache.
 #[test]
-fn a_named_run_infers_layer_for_named_file_outside_declared_places_without_reading_others() {
+fn a_named_run_infers_layer_for_named_file_outside_declared_places_in_editor_report() {
     let dir = repo();
-    let target = "app/helpers/core/inferred_entry.hy";
-    let unmentioned = "app/helpers/core/unmentioned.hy";
+    // Layer-first paths (`app/core/...`) do not match `app/*/core`, so `infer_layer_site` infers `entry` from `:role "entry"`.
+    let target = "app/core/inferred_entry.hy";
+    let unmentioned = "app/core/unmentioned.hy";
     let source = tags("billing", "entry") + "(import httpx)\n(defn fetch [] (httpx.get \"http://x\"))\n";
     for rel in [target, unmentioned] {
         let path = dir.path().join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, &source).unwrap();
     }
+    let violation_pairs = |report: &Value| -> Vec<(String, String)> {
+        let mut pairs: Vec<(String, String)> = report["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| {
+                let key = v["key"].as_str().unwrap_or("");
+                key.starts_with(&format!("{target}::")).then(|| (key.to_string(), v["message"].as_str().unwrap_or("").to_string()))
+            })
+            .collect();
+        pairs.sort();
+        pairs
+    };
     let whole_cache = tempfile::TempDir::new().unwrap();
-    let expected: Vec<String> = hit_keys(dir.path(), whole_cache.path(), &[]).into_iter().filter(|key| key.starts_with(&format!("{target}::"))).collect();
-    assert!(expected.iter().any(|key| key.contains("::DOEFF106::")), "expected DOEFF106 on inferred-layer file: {expected:?}");
+    let whole_report = editor_report(dir.path(), whole_cache.path(), &[]);
+    let expected = violation_pairs(&whole_report);
+    assert!(
+        expected.iter().any(|(key, msg)| key.contains("::DOEFF106::") && msg.contains("(entry)") && !msg.contains("(outside the layer locations)")),
+        "expected layer-inferred DOEFF106 on {target}: {expected:?}"
+    );
     let cache = tempfile::TempDir::new().unwrap();
-    assert_eq!(hit_keys(dir.path(), cache.path(), &[target]), expected);
+    let named_report = editor_report(dir.path(), cache.path(), &[target]);
+    assert_eq!(violation_pairs(&named_report), expected);
+    let modules = named_report["modules"].as_array().unwrap();
+    let target_module = modules.iter().find(|m| m["path"].as_str().is_some_and(|p| p.ends_with(target))).expect("target missing from modules");
+    assert_eq!(target_module["layer"].as_str(), Some("entry"), "{target_module}");
+    assert!(!modules.iter().any(|m| m["path"].as_str().is_some_and(|p| p.ends_with(unmentioned))), "unmentioned file entered modules: {modules:?}");
     let mut candidates: Vec<&str> = FILES.to_vec();
     candidates.extend([target, unmentioned]);
     let others: Vec<&str> = indexed_among(cache.path(), &candidates).into_iter().filter(|rel| *rel != target).collect();
-    assert!(others.is_empty(), "files outside the named one were read into the index: {others:?}");
+    assert!(others.is_empty(), "files outside the named one were written into the Hy index cache: {others:?}");
 }
