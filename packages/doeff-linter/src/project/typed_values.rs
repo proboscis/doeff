@@ -27,6 +27,7 @@
 //! Hy reading is aligned to the same tree as the lexical reading of the original judgment — quote symbols are dropped, `#*` and reader macro tags are listed as one name,
 //! `#{…}` is counted as the same brackets as a mapping, and a bracket string is made one string per delimiter.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use doeff_indexer::hy_index::reader::{Delim, Form, Node, Prefix, Reader, StrKind};
@@ -1185,14 +1186,14 @@ fn py_relays_opaque_json(node: &Expr) -> bool {
 /// declaration also takes effect only outside that layer). The reason if it cannot be read.
 pub fn dict_smell_hits(source: &str, fields: bool) -> Result<Vec<DictSmellHit>, String> {
     let forms = read_hy(source)?;
-    let boundary_classes: Vec<&str> = forms.iter().filter_map(tagged_boundary_class).collect();
+    let boundary_classes: HashSet<&str> = if fields { forms.iter().filter_map(tagged_boundary_class).collect() } else { HashSet::new() };
     let mut out = Vec::new();
     for form in &forms {
         let Some(items) = form.expression() else { continue };
         match form.head() {
             "defwire" if fields && wire_boundary_form(items).is_some() => {}
             // A TypedDict declared to be an external shape: its instances are the dicts handed to the outside, so its mapping fields are the shape itself.
-            "defclass" if fields && typed_dict_class(form).is_some_and(|name| boundary_classes.contains(&name)) => {}
+            "defclass" if fields && typed_dict_class(form).is_some_and(|name| boundary_classes.contains(name)) => {}
             "defclass" | "defrecord" | "defwire" if fields => {
                 out.extend(field_sites(source, form).into_iter().filter(|(_, node)| !relays_opaque_json(node)).filter_map(|(name, node)| {
                     let problem = mapping_problem(node)?;
