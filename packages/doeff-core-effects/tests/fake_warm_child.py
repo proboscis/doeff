@@ -11,6 +11,7 @@ The warm child does not wait for A's end (it discards SIGCHLD and reaps automati
 
 from __future__ import annotations
 
+import contextlib
 import os
 import runpy
 import signal
@@ -78,6 +79,11 @@ def become_a(listener: socket.socket, connection: socket.socket, request: WarmRe
     b = os.fork()
     if b == 0:
         os._exit(run_entry(request.entry, tuple(request.args), request.cwd))
+    # POSIX fork clears the child's pending signal set, so a TERM delivered to the
+    # group between writing ready and forking B stays pending on A only; forward it.
+    if signal.SIGTERM in signal.sigpending():
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(b, signal.SIGTERM)
     _, status = os.waitpid(b, 0)
     write_exit(request.exit_path, os.waitstatus_to_exitcode(status))
     os._exit(0)
