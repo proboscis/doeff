@@ -39,7 +39,7 @@ fn start_under_dir(dir: &Path, path: &Path, rel: &Path, linked: &impl Fn(&Path) 
     }
     let meta = path.symlink_metadata().ok()?;
     let dir_count = if meta.is_dir() { names.len() } else { names.len().saturating_sub(1) };
-    names[..dir_count].iter().all(|name| descend(&name.to_string_lossy())).then(|| path.clone())
+    names[..dir_count].iter().all(|name| descend(&name.to_string_lossy())).then(|| path.to_path_buf())
 }
 
 #[cfg(test)]
