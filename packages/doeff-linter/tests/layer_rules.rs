@@ -6515,6 +6515,62 @@ fn dict_smells_skip_the_contract_after_a_docstring_and_honour_spells_outside_cor
     );
 }
 
+/// A TypedDict declared as an external shape via top-level `(setattr Name "__doeff_tags__" (DefinitionTags ... :spells|:reads ...))`
+/// does not emit DOEFF172 outside wire-free layers; undeclared TypedDicts, shapes outside BOUNDARY_FORMS, ordinary classes,
+/// defrecords, and wire-free layers (DOEFF171) are judged as before.
+#[test]
+fn dict_smells_honour_declared_typed_dict_outside_core_only() {
+    let files = [
+        (
+            "app/billing/entry/wire.hy",
+            tags("billing", "entry")
+                + "(import typing [TypedDict])\n\
+                   (import doeff_hy._declarations [DefinitionTags])\n\
+                   (defclass RunSpec [TypedDict] (#^ str name) (#^ (of dict str str) environ))\n\
+                   (setattr RunSpec \"__doeff_tags__\" (DefinitionTags :context \"billing\" :role \"entry\" :spells \"json\"))\n\
+                   (defclass PartialSpec [TypedDict :total False] (#^ (of dict str str) headers))\n\
+                   (setattr PartialSpec \"__doeff_tags__\" (doeff_hy._declarations.DefinitionTags :context \"billing\" :role \"entry\" :reads \"http\"))\n\
+                   (defclass Undeclared [TypedDict] (#^ (of dict str str) environ))\n\
+                   (defclass UnknownShape [TypedDict] (#^ (of dict str str) environ))\n\
+                   (setattr UnknownShape \"__doeff_tags__\" (DefinitionTags :context \"billing\" :role \"entry\" :spells \"yaml\"))\n\
+                   (defclass Plain [] (#^ (of dict str str) environ))\n\
+                   (setattr Plain \"__doeff_tags__\" (DefinitionTags :context \"billing\" :role \"entry\" :spells \"json\"))\n\
+                   (defrecord Rec (#^ (of dict str str) environ))\n\
+                   (setattr Rec \"__doeff_tags__\" (DefinitionTags :context \"billing\" :role \"entry\" :spells \"json\"))\n",
+        ),
+        (
+            "app/billing/core/rules.hy",
+            tags("billing", "judgment")
+                + "(import typing [TypedDict])\n\
+                   (import doeff_hy._declarations [DefinitionTags])\n\
+                   (defclass CoreSpec [TypedDict] (#^ (of dict str str) environ))\n\
+                   (setattr CoreSpec \"__doeff_tags__\" (DefinitionTags :context \"billing\" :role \"judgment\" :spells \"json\"))\n",
+        ),
+    ];
+    let dir = world_repo_with(&files, "", "[\"DOEFF171\", \"DOEFF172\"]");
+    let path = dir.path().join("architecture.hy");
+    let declared = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, declared.replace("(layer core :roles [judgment] :imports [core])", "(layer core :roles [judgment] :imports [core] :wire-free True)")).unwrap();
+    let (_, report) = editor(dir.path());
+    assert_eq!(
+        keys(&report, "DOEFF172"),
+        vec![
+            "app/billing/entry/wire.hy::DOEFF172::field:Plain.environ",
+            "app/billing/entry/wire.hy::DOEFF172::field:Rec.environ",
+            "app/billing/entry/wire.hy::DOEFF172::field:Undeclared.environ",
+            "app/billing/entry/wire.hy::DOEFF172::field:UnknownShape.environ",
+        ],
+        "declared TypedDicts are exempt from DOEFF172 outside core; undeclared, invalid shape, plain class, and defrecord still hit: {}",
+        report
+    );
+    assert_eq!(
+        keys(&report, "DOEFF171"),
+        vec!["app/billing/core/rules.hy::DOEFF171::field:CoreSpec.environ"],
+        "wire-free core still flags a declared TypedDict with DOEFF171: {}",
+        report
+    );
+}
+
 /// A boundary part names the allowed kinds (:touches — a closed vocabulary) and a reason (:reason). A missing one and a word outside the vocabulary are config errors that stop the run.
 #[test]
 fn boundary_parts_need_touches_and_a_reason() {

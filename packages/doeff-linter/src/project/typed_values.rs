@@ -1076,10 +1076,41 @@ fn boundary_form_of(items: &[Hy]) -> Option<String> {
 /// The shape name of the :tags boundary declaration of a head dict (the contract dict, or the head dict of a defwire).
 fn tags_boundary_form(head: &[Hy]) -> Option<String> {
     let tags = (0..head.len().saturating_sub(1)).step_by(2).find_map(|i| head[i + 1].form(Kind::Brace).filter(|_| head[i].is(":tags")))?;
-    (0..tags.len().saturating_sub(1)).step_by(2).find_map(|i| match &tags[i + 1] {
-        Hy::Text { value, .. } if (tags[i].is(":spells") || tags[i].is(":reads")) && BOUNDARY_FORMS.contains(&value.as_str()) => Some(value.clone()),
+    declared_form(tags)
+}
+
+/// The shape name declared by `:spells` / `:reads` in a flat list of keyword-value pairs (the contents of a `:tags` dict, or the arguments of `DefinitionTags`).
+/// Only a string literal in the closed list counts. This is the one judgment shared by every way of writing a boundary declaration.
+fn declared_form(pairs: &[Hy]) -> Option<String> {
+    (0..pairs.len().saturating_sub(1)).step_by(2).find_map(|i| match &pairs[i + 1] {
+        Hy::Text { value, .. } if (pairs[i].is(":spells") || pairs[i].is(":reads")) && BOUNDARY_FORMS.contains(&value.as_str()) => Some(value.clone()),
         _ => None,
     })
+}
+
+/// Whether the name is `word`, written bare or behind a module name (`typing.TypedDict`).
+fn named_or_dotted(node: &Hy, word: &str) -> bool {
+    node.name().is_some_and(|name| name == word || (!name.starts_with('.') && name.rsplit('.').next() == Some(word)))
+}
+
+/// The class name when a top-level form is `(setattr Name "__doeff_tags__" (DefinitionTags … :spells "json"))` with a shape name from the closed list.
+/// This is the attribute the expansions of defrecord and defwire already set, so a TypedDict carries its declaration in the same place.
+fn tagged_boundary_class(form: &Hy) -> Option<&str> {
+    let [head, class, attribute, tags] = form.expression()? else { return None };
+    let sets_tags = head.is("setattr") && matches!(attribute, Hy::Text { value, .. } if value == "__doeff_tags__");
+    let call = tags.expression().filter(|call| sets_tags && named_or_dotted(&call[0], "DefinitionTags"))?;
+    let kw_start = call[1..].iter().position(|arg| arg.name().is_some_and(|name| name.starts_with(':'))).unwrap_or(call.len() - 1);
+    declared_form(&call[1 + kw_start..]).and(class.name())
+}
+
+/// The class name when the form is a defclass with TypedDict itself among its bases (a class that inherits another TypedDict is not one, nor is a keyword argument's value).
+fn typed_dict_class(form: &Hy) -> Option<&str> {
+    let items = form.expression().filter(|_| form.head() == "defclass")?;
+    // The decorator list, when present, comes before the name.
+    let at = if items.get(1)?.form(Kind::Bracket).is_some() { 2 } else { 1 };
+    let bases = items.get(at + 1)?.form(Kind::Bracket)?;
+    let positional = bases.iter().take_while(|base| !base.name().is_some_and(|name| name.starts_with(':')));
+    positional.into_iter().any(|base| named_or_dotted(base, "TypedDict")).then(|| items[at].name())?
 }
 
 /// The shape name of the boundary declaration of the head dict of a defwire (the {…} after the name and docstring) (a wire type that has fields of mappings in the contract's external shape
@@ -1154,11 +1185,14 @@ fn py_relays_opaque_json(node: &Expr) -> bool {
 /// declaration also takes effect only outside that layer). The reason if it cannot be read.
 pub fn dict_smell_hits(source: &str, fields: bool) -> Result<Vec<DictSmellHit>, String> {
     let forms = read_hy(source)?;
+    let boundary_classes: Vec<&str> = forms.iter().filter_map(tagged_boundary_class).collect();
     let mut out = Vec::new();
     for form in &forms {
         let Some(items) = form.expression() else { continue };
         match form.head() {
             "defwire" if fields && wire_boundary_form(items).is_some() => {}
+            // A TypedDict declared to be an external shape: its instances are the dicts handed to the outside, so its mapping fields are the shape itself.
+            "defclass" if fields && typed_dict_class(form).is_some_and(|name| boundary_classes.contains(&name)) => {}
             "defclass" | "defrecord" | "defwire" if fields => {
                 out.extend(field_sites(source, form).into_iter().filter(|(_, node)| !relays_opaque_json(node)).filter_map(|(name, node)| {
                     let problem = mapping_problem(node)?;
@@ -1609,6 +1643,67 @@ mod tests {
 "#;
         let found: Vec<String> = dict_smell_hits(source, true).expect("readable").into_iter().map(|h| h.detail()).collect();
         assert_eq!(found, vec!["field:Plain.counts", "field:Yaml.counts", "field:Rec.counts"]);
+    }
+
+    /// One `[TypedDict]`-like class with a mapping field, followed by `after`.
+    fn class_then(bases: &str, after: &str) -> String {
+        format!("(import doeff_hy._declarations [DefinitionTags])\n(defclass Row [{}] (#^ str name) (#^ (of dict str str) environ))\n{}\n", bases, after)
+    }
+
+    fn field_smells(source: &str) -> Vec<String> {
+        dict_smell_hits(source, true).expect("readable").into_iter().map(|h| h.detail()).collect()
+    }
+
+    #[test]
+    fn dict_smell_does_not_count_a_typed_dict_declared_as_an_external_shape() {
+        for form in BOUNDARY_FORMS {
+            for key in [":spells", ":reads"] {
+                let tags = format!("(setattr Row \"__doeff_tags__\" (DefinitionTags :context \"x\" :role \"intent\" {} \"{}\"))", key, form);
+                assert!(field_smells(&class_then("TypedDict", &tags)).is_empty(), "{} {}", key, form);
+            }
+        }
+        let bare = r#"(setattr Row "__doeff_tags__" (DefinitionTags :context "x" :role "intent" :spells "json"))"#;
+        let dotted = r#"(setattr Row "__doeff_tags__" (doeff_hy._declarations.DefinitionTags :context "x" :role "intent" :spells "json"))"#;
+        let positional = r#"(setattr Row "__doeff_tags__" (DefinitionTags "x" :role "intent" :spells "json"))"#;
+        for (bases, tags) in [("TypedDict :total False", bare), ("typing.TypedDict", bare), ("TypedDict", dotted), ("TypedDict", positional)] {
+            assert!(field_smells(&class_then(bases, tags)).is_empty(), "{} / {}", bases, tags);
+        }
+    }
+
+    #[test]
+    fn dict_smell_counts_a_typed_dict_without_a_valid_declaration() {
+        // Each of these is not a declaration, so the mapping field is still counted.
+        for after in [
+            "",
+            r#"(setattr Row "__doeff_tags__" (DefinitionTags :context "x" :role "intent"))"#,
+            r#"(setattr Row "__doeff_tags__" (DefinitionTags :context "x" :role "intent" :spells "yaml"))"#,
+            r#"(setattr Row "__doeff_tags__" (DefinitionTags :context "x" :role "intent" :spells SHAPE))"#,
+            r#"(setattr Row "__other__" (DefinitionTags :context "x" :role "intent" :spells "json"))"#,
+            r#"(setattr Row "__doeff_tags__" (OtherTags :context "x" :role "intent" :spells "json"))"#,
+            r#"(setattr Row "__doeff_tags__" (.DefinitionTags obj :context "x" :role "intent" :spells "json"))"#,
+            r#"(setattr Row "__doeff_tags__" TAGS)"#,
+            r#"(when True (setattr Row "__doeff_tags__" (DefinitionTags :context "x" :role "intent" :spells "json")))"#,
+            r#"(defclass Other [TypedDict] (#^ str name)) (setattr Other "__doeff_tags__" (DefinitionTags :context "x" :role "intent" :spells "json"))"#,
+        ] {
+            assert_eq!(field_smells(&class_then("TypedDict", after)), vec!["field:Row.environ"], "{}", after);
+        }
+    }
+
+    #[test]
+    fn dict_smell_ignores_the_external_shape_declaration_on_other_classes() {
+        let tags = r#"(setattr Row "__doeff_tags__" (DefinitionTags :context "x" :role "intent" :spells "json"))"#;
+        // An ordinary class, a class that inherits another TypedDict, and a class that only names TypedDict in a keyword argument.
+        for bases in ["", "Base", "BaseRow", "Base :shape TypedDict"] {
+            assert_eq!(field_smells(&class_then(bases, tags)), vec!["field:Row.environ"], "[{}]", bases);
+        }
+        let record = format!("(defrecord Row (#^ (of dict str str) environ))\n{}\n", tags);
+        assert_eq!(field_smells(&record), vec!["field:Row.environ"]);
+    }
+
+    #[test]
+    fn wire_free_layer_counts_a_typed_dict_even_when_declared_as_an_external_shape() {
+        let tags = r#"(setattr Row "__doeff_tags__" (DefinitionTags :context "x" :role "intent" :spells "json"))"#;
+        assert_eq!(wire_free(&class_then("TypedDict", tags)), vec!["field:Row.environ"]);
     }
 
     /// The list of details of the hits of the layer that passes values only by type.
