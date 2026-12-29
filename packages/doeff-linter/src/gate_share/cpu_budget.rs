@@ -27,6 +27,11 @@ impl CpuBudget {
         Self { used, limit: (read == 0 && limit.rlim_cur != libc::RLIM_INFINITY).then_some(limit.rlim_cur as f64) }
     }
 
+    #[cfg(test)]
+    pub(super) fn spent(used: f64, limit: f64) -> Self {
+        Self { used, limit: Some(limit) }
+    }
+
     /// Whether a guest's judgment is worth starting: with the host's reads kept it usually costs a third to a half of the host's own run (measured: 0.34 of 1.28 CPU seconds, 24 changed Hy files). One that
     /// turns out to cost more is stopped on the way (`may_go_on`), so this asks for no more than the usual.
     pub(super) fn may_take_a_guest(self) -> bool {

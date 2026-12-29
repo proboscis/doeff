@@ -7,95 +7,31 @@
 //! - Who may share: runs with the same parent process, user, linter build, tree, base and paths (`Scope`). The name is a hash of these, in Linux's abstract socket namespace: it goes away with the
 //!   host, so nothing is left on disk and a dead host is never found.
 //! - The host prints its own answer first and serves the guests that called meanwhile after that. It never waits for a guest.
+//! - The run that reads the most should host, since what it read answers the others cheaply. A host that finds a guest reading more than itself before it starts to judge changes places with it
+//!   (`Host::hand_over`).
+//! - A guest never waits for an answer it will not get: the host looks at its guests while it judges and declines at once one that reads more than itself, or any when there is no room left
+//!   (`Host::watch_while`). Declined only at the end, the two runs of a large change ran one after the other (60 files: the land gate's wall ran past 5 seconds).
 //! - A guest that gets no whole answer (the host was gone, died, or declined) judges for itself, exactly as a run alone does. Sharing changes what a gate costs, never what it answers.
-//! - The host's CPU limit (`RLIMIT_CPU`, which the land gate sets on each linter) holds for the guests' work too. What a guest will cost is not known before it is judged, so a host with room for the
-//!   usual cost starts, and stops on the way (declining the guest) when the limit comes near (`CpuBudget`). A host that judged no file serves nobody.
+//! - The host's CPU limit (`RLIMIT_CPU`, which the land gate sets on each linter) holds for the guests' work too, so a host that has used much of it declines (`CpuBudget`). A host that judged no file serves nobody.
 //! - Off Linux there is no such namespace and every run is alone.
 
 mod cpu_budget;
+mod guests;
+mod scope;
 #[cfg_attr(target_os = "linux", path = "gate_share/abstract_socket.rs")]
 #[cfg_attr(not(target_os = "linux"), path = "gate_share/no_socket.rs")]
 mod socket;
+mod wire;
 
-use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-
-use crate::build_info::{BUILD_COMMIT, INPUT_KEY};
-use crate::path_dep_flag::PathDependencyDirs;
 pub(crate) use cpu_budget::{CpuBudget, GUEST_THREADS};
-use socket::{Listener, SocketName};
-
-/// What a run says when it ends: the exit code with the text of stdout and of stderr.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Said {
-    pub(crate) code: u8,
-    pub(crate) out: String,
-    pub(crate) err: String,
-}
-
-/// What a guest asks: the two things that may differ between the runs of one scope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Asked {
-    pub(crate) named: PathDependencyDirs,
-    pub(crate) counts: PathBuf,
-}
-
-/// The process a run is, as far as runs that may share are alike.
-#[derive(Debug, Serialize)]
-struct Runner {
-    parent: u32,
-    user: u32,
-    linter: String,
-}
-
-impl Runner {
-    /// This process (None when it cannot tell its build).
-    fn this_process() -> Option<Self> {
-        // SAFETY: getuid takes nothing and cannot fail.
-        let user = unsafe { libc::getuid() };
-        Some(Self { parent: std::os::unix::process::parent_id(), user, linter: this_build()? })
-    }
-}
-
-/// What a run is asked to judge, as far as runs that may share are alike.
-#[derive(Debug, Serialize)]
-struct Subject<'a> {
-    root: PathBuf,
-    base: &'a str,
-    paths: &'a [String],
-}
-
-/// What the runs that may share have in common.
-#[derive(Debug, Serialize)]
-pub(crate) struct Scope<'a> {
-    runner: Runner,
-    subject: Subject<'a>,
-}
-
-impl<'a> Scope<'a> {
-    /// The scope of this process judging `paths` of the tree `root` against `base` (None when the process cannot tell its build or tree, so it does not share).
-    pub(crate) fn of_this_run(root: &Path, base: &'a str, paths: &'a [String]) -> Option<Self> {
-        Some(Self { runner: Runner::this_process()?, subject: Subject { root: root.canonicalize().ok()?, base, paths } })
-    }
-
-    /// The socket name of the scope (None when the scope cannot be spelled): a hash, since the name has room for about 100 bytes.
-    fn name(&self) -> Option<String> {
-        let spelled = serde_json::to_vec(self).ok()?;
-        Some(format!("doeff-linter-gate-{}", Sha256::digest(spelled).iter().map(|byte| format!("{byte:02x}")).collect::<String>()))
-    }
-}
-
-/// What tells this build of the linter from another (None when the process cannot find its own file). The land gate gives each row its own copy of one binary, so a clean build is told by its commit; a build of a dirty tree only by its file.
-fn this_build() -> Option<String> {
-    if !BUILD_COMMIT.is_empty() && BUILD_COMMIT != "unknown" && !BUILD_COMMIT.contains("+dirty") {
-        return Some(format!("{BUILD_COMMIT}/{INPUT_KEY}"));
-    }
-    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    let stamp = crate::project::file_stamp::stamp_of(&exe)?;
-    Some(format!("{}/{stamp:?}", exe.display()))
-}
+use guests::Guests;
+pub(crate) use scope::Scope;
+use socket::SocketName;
+use wire::{reply_of, Call, Reply};
+pub(crate) use wire::{Asked, Said};
 
 /// How this run goes on.
 pub(crate) enum Role {
@@ -107,43 +43,66 @@ pub(crate) enum Role {
     Answered(Said),
 }
 
-/// How many guests one host answers at most (the land gate starts two runs side by side).
-const MAX_GUESTS: usize = 8;
+/// How often a host that judges looks at its guests.
+const WATCH_EVERY: Duration = Duration::from_millis(10);
 
 /// The run whose reads the guests share.
-pub(crate) struct Host(Listener);
+pub(crate) struct Host {
+    guests: Guests,
+}
 
 impl Host {
-    /// Answers the guests that have called by now, one after another, up to `MAX_GUESTS` or the end of the CPU limit's room (a guest is declined, its connection closed without an answer, when `answer`
-    /// makes none or it cannot be understood).
-    pub(crate) fn serve(self, answer: impl Fn(&Asked) -> Option<Said>) {
-        for caller in self.0.waiting_callers().take(MAX_GUESTS) {
-            if !CpuBudget::of_this_process().may_take_a_guest() {
-                break;
-            }
-            // A guest that is not answered judges for itself, so there is nothing to report here.
-            let _ = caller.answer(|asked| {
-                let asked: Asked = serde_json::from_slice(asked).ok()?;
-                serde_json::to_vec(&answer(&asked)?).ok()
+    /// The answer to `asked` by a guest that took this host's place (None when no guest did or it gave no answer, so that this run is the host still).
+    ///
+    /// To be called before the run judges, so that nothing is judged twice.
+    pub(crate) fn hand_over(&mut self, asked: &Asked) -> Option<Said> {
+        let host = self.guests.give_place()?;
+        reply_of(&host, &Call { asked: asked.clone(), hosts_at: None })?.said()
+    }
+
+    /// What `judge` returns, with the guests looked at every `WATCH_EVERY` meanwhile so that each is let go as soon as it is known to get no answer (up to when there is none to look at any more).
+    pub(crate) fn watch_while<T>(&mut self, judge: impl FnOnce() -> T) -> T {
+        let guests = &mut self.guests;
+        std::thread::scope(|threads| {
+            // Dropped however `judge` ends, also when it panics: the watcher ends by it, for which the scope waits.
+            let (_judging, over) = channel::<()>();
+            threads.spawn(move || {
+                while over.recv_timeout(WATCH_EVERY) == Err(RecvTimeoutError::Timeout) && guests.look() {}
             });
-        }
+            judge()
+        })
+    }
+
+    /// Answers the guests that have called by now with `answer`, one after another, up to the end of the CPU limit's room.
+    pub(crate) fn serve(mut self, answer: impl Fn(&Asked) -> Option<Said>) {
+        self.guests.look();
+        self.guests.answer_all(answer);
     }
 }
 
-/// The part this run takes in `scope`: its host when no other run has the scope's socket name, else a guest answered by the host that has it (`Role::Alone` when anything goes wrong on the way).
+/// The part this run takes in `scope` (`Role::Alone` when anything goes wrong on the way).
+///
+/// It is the host when no other run holds the scope's first name or when the host that holds it gives its place to this run, else a guest answered by that host.
 pub(crate) fn join(scope: Option<Scope<'_>>, asked: &Asked) -> Role {
-    let Some(name) = scope.and_then(|scope| scope.name()).and_then(|name| SocketName::of(&name)) else { return Role::Alone };
-    if let Some(listener) = name.hold() {
-        return Role::Host(Host(listener));
+    let Some(names) = scope.and_then(|scope| scope.names()) else { return Role::Alone };
+    let Some(first) = SocketName::of(&names.first) else { return Role::Alone };
+    let host_at = |listener| Role::Host(Host { guests: Guests::of(listener, asked.named.clone()) });
+    if let Some(listener) = first.hold() {
+        return host_at(listener);
     }
-    let said = serde_json::to_vec(asked).ok().and_then(|asked| name.call(&asked)).and_then(|answer| serde_json::from_slice(&answer).ok());
-    said.map_or(Role::Alone, Role::Answered)
+    let second = SocketName::of(&names.second).and_then(|second| second.hold());
+    match (reply_of(&first, &Call { asked: asked.clone(), hosts_at: second.is_some().then_some(names.second) }), second) {
+        (Some(Reply::Said(said)), _) => Role::Answered(said),
+        (Some(Reply::HostInstead), Some(listener)) => host_at(listener),
+        _ => Role::Alone,
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use crate::path_dep_flag::PathDependencyDirs;
+    use std::path::{Path, PathBuf};
 
     fn asked(name: &str) -> Asked {
         Asked { named: PathDependencyDirs::default(), counts: PathBuf::from(name) }
@@ -168,7 +127,7 @@ mod tests {
         });
         // A child process another test thread is starting holds a SOCK_CLOEXEC copy of the listener
         // descriptor between its fork and its exec, keeping the abstract socket name alive until exec.
-        let third_name = scope(dir.path(), &paths).and_then(|s| s.name()).and_then(|n| SocketName::of(&n)).unwrap();
+        let third_name = scope(dir.path(), &paths).and_then(|s| s.names()).and_then(|n| SocketName::of(&n.first)).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let _third = loop {
             if let Some(listener) = third_name.hold() {
@@ -193,6 +152,111 @@ mod tests {
         });
     }
 
+    /// What a run is told that leaves the package `dep` out, and what one is told that reads it.
+    fn narrow_and_wide(dep: &Path) -> (PathDependencyDirs, PathDependencyDirs) {
+        let declared = [("dep".to_string(), "../dep".to_string())];
+        let narrow = PathDependencyDirs::parse(&declared, dep, &[], &["dep".to_string()]).unwrap();
+        (narrow, PathDependencyDirs::parse(&declared, dep, &[format!("dep={}", dep.display())], &[]).unwrap())
+    }
+
+    fn told(named: &PathDependencyDirs, counts: &str) -> Asked {
+        Asked { named: named.clone(), counts: PathBuf::from(counts) }
+    }
+
+    /// The run that leaves a dependency out came first, so the guest that reads it would cost more than the host's own run. They change places before either judges.
+    #[test]
+    fn a_host_gives_its_place_to_a_guest_that_reads_more_and_is_answered_by_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vec!["a.hy".to_string()];
+        let (narrow, wide) = narrow_and_wide(dir.path());
+        let Role::Host(mut host) = join(scope(dir.path(), &paths), &told(&narrow, "narrow")) else { panic!("the first run is not the host") };
+        std::thread::scope(|threads| {
+            let guest = threads.spawn(|| {
+                let Role::Host(mut host) = join(scope(dir.path(), &paths), &told(&wide, "wide")) else { panic!("the wider run did not take the host's place") };
+                host.watch_while(|| std::thread::sleep(Duration::from_millis(100)));
+                host.serve(|asked| Some(Said { code: 1, out: asked.counts.display().to_string(), err: String::new() }));
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            let said = host.hand_over(&told(&narrow, "narrow"));
+            assert_eq!(said.map(|said| said.out).as_deref(), Some("narrow"));
+            guest.join().unwrap();
+        });
+    }
+
+    /// A guest that reads no more than the host has nothing to take over: the host stays and answers it.
+    #[test]
+    fn a_host_keeps_its_place_before_a_guest_that_reads_less() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vec!["a.hy".to_string()];
+        let (narrow, wide) = narrow_and_wide(dir.path());
+        let Role::Host(mut host) = join(scope(dir.path(), &paths), &told(&wide, "wide")) else { panic!("the first run is not the host") };
+        std::thread::scope(|threads| {
+            let guest = threads.spawn(|| join(scope(dir.path(), &paths), &told(&narrow, "narrow")));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(host.hand_over(&told(&wide, "wide")).is_none());
+            host.serve(|asked| Some(Said { code: 0, out: asked.counts.display().to_string(), err: String::new() }));
+            assert!(matches!(guest.join().unwrap(), Role::Answered(said) if said.out == "narrow"));
+        });
+    }
+
+    /// A guest that reads more came too late to take the host's place. It judges beside the host, whatever room is left.
+    #[test]
+    fn a_wider_guest_that_comes_while_the_host_judges_is_let_go_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vec!["a.hy".to_string()];
+        let (narrow, wide) = narrow_and_wide(dir.path());
+        let Role::Host(mut host) = join(scope(dir.path(), &paths), &told(&narrow, "narrow")) else { panic!("the first run is not the host") };
+        assert!(host.hand_over(&told(&narrow, "narrow")).is_none(), "no guest has called yet");
+        std::thread::scope(|threads| {
+            let (let_go, gone) = std::sync::mpsc::channel();
+            let (dir, paths, wide) = (&dir, &paths, &wide);
+            threads.spawn(move || let_go.send(matches!(join(scope(dir.path(), paths), &told(wide, "wide")), Role::Alone)).unwrap());
+            assert_eq!(host.watch_while(|| gone.recv_timeout(Duration::from_secs(10))), Ok(true));
+        });
+    }
+
+    /// The guest goes on alone while the host still judges; declined only after the host's judgment, it would start when the host is done.
+    #[test]
+    fn a_guest_there_is_no_room_for_is_let_go_while_the_host_still_judges() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vec!["a.hy".to_string()];
+        let Role::Host(mut host) = join(scope(dir.path(), &paths), &asked("first")) else { panic!("the first run is not the host") };
+        host.guests.budget = || cpu_budget::CpuBudget::spent(4.0, 5.0);
+        std::thread::scope(|threads| {
+            let (let_go, gone) = std::sync::mpsc::channel();
+            let (dir, paths) = (&dir, &paths);
+            threads.spawn(move || let_go.send(matches!(join(scope(dir.path(), paths), &asked("second")), Role::Alone)).unwrap());
+            // The guest calls before the host first looks: with no room the host lets the name go at once, and a run that comes after that is a host itself.
+            std::thread::sleep(Duration::from_millis(200));
+            // The judgment lasts until the guest is on its own (a host that looks only at the end never lets it go).
+            assert_eq!(host.watch_while(|| gone.recv_timeout(Duration::from_secs(10))), Ok(true));
+        });
+    }
+
+    /// Reading a caller costs the host, so it takes in a fixed number of them over its whole run, also when it lets each go at once. After that the name is free.
+    #[test]
+    fn a_host_takes_in_a_fixed_number_of_callers_however_many_it_lets_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vec!["a.hy".to_string()];
+        let (narrow, wide) = narrow_and_wide(dir.path());
+        let Role::Host(mut host) = join(scope(dir.path(), &paths), &told(&narrow, "narrow")) else { panic!("the first run is not the host") };
+        let let_go = host.watch_while(|| (0..20).take_while(|_| matches!(join(scope(dir.path(), &paths), &told(&wide, "wide")), Role::Alone)).count());
+        assert_eq!(let_go, 8);
+    }
+
+    /// The last guest the host has a place for is answered like the first, though no more are taken in after it.
+    #[test]
+    fn guests_that_took_the_last_places_are_still_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vec!["a.hy".to_string()];
+        let Role::Host(mut host) = join(scope(dir.path(), &paths), &asked("first")) else { panic!("the first run is not the host") };
+        std::thread::scope(|threads| {
+            let guests: Vec<_> = (0..8).map(|_| threads.spawn(|| join(scope(dir.path(), &paths), &asked("guest")))).collect();
+            host.watch_while(|| std::thread::sleep(Duration::from_millis(300)));
+            host.serve(|asked| Some(Said { code: 0, out: asked.counts.display().to_string(), err: String::new() }));
+            assert!(guests.into_iter().all(|guest| matches!(guest.join().unwrap(), Role::Answered(said) if said.out == "guest")));
+        });
+    }
     #[test]
     fn a_guest_whose_judgment_the_host_stops_on_the_way_is_alone() {
         let dir = tempfile::tempdir().unwrap();

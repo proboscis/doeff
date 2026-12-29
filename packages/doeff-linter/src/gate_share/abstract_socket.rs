@@ -25,7 +25,10 @@ impl SocketName {
 
     /// The holder of the name from now on (None when another process holds it, or it cannot be taken).
     pub(super) fn hold(&self) -> Option<Listener> {
-        UnixListener::bind_addr(&self.0).ok().map(Listener)
+        let listener = UnixListener::bind_addr(&self.0).ok()?;
+        // Looked at between other work, never waited for: a socket that cannot be asked without waiting is not held.
+        listener.set_nonblocking(true).ok()?;
+        Some(Listener(listener))
     }
 
     /// The answer of the name's holder to `asked`, waited for up to `ANSWER_WAIT` (None when nobody of this user holds it, the connection failed, or the answer is over `MAX_ANSWER_BYTES`; empty when the holder declined).
@@ -45,10 +48,9 @@ impl SocketName {
 pub(super) struct Listener(UnixListener);
 
 impl Listener {
-    /// The callers waiting for an answer, up to the moment none is left (it never waits for one: a socket that cannot be asked without waiting has none).
-    pub(super) fn waiting_callers(self) -> impl Iterator<Item = Caller> {
-        let ready = self.0.set_nonblocking(true).is_ok();
-        std::iter::from_fn(move || if ready { self.0.accept().ok() } else { None }).map(|(stream, _)| Caller(stream))
+    /// The next caller that waits for an answer (None when none does now).
+    pub(super) fn next_caller(&self) -> Option<Caller> {
+        self.0.accept().ok().map(|(stream, _)| Caller(stream))
     }
 }
 
@@ -56,16 +58,21 @@ impl Listener {
 pub(super) struct Caller(UnixStream);
 
 impl Caller {
-    /// Sends the caller what `answer` makes of its question (None when it got no answer: it runs as another user, the connection failed, the question is over `MAX_ASK_BYTES`, or `answer` made none).
-    pub(super) fn answer(self, answer: impl FnOnce(&[u8]) -> Option<Vec<u8>>) -> Option<()> {
-        let Self(mut stream) = self;
-        if !same_user(&stream) {
+    /// The caller's question, waited for up to `ASK_WAIT` (None when it runs as another user, the connection failed, or the question is over `MAX_ASK_BYTES`).
+    pub(super) fn asked(&mut self) -> Option<Vec<u8>> {
+        let Self(stream) = self;
+        if !same_user(stream) {
             return None;
         }
         stream.set_nonblocking(false).ok()?;
         stream.set_read_timeout(Some(ASK_WAIT)).ok()?;
-        let asked = read_whole(&stream, MAX_ASK_BYTES)?;
-        stream.write_all(&answer(&asked)?).ok()
+        read_whole(&*stream, MAX_ASK_BYTES)
+    }
+
+    /// Sends the caller `reply` and closes the connection (None when it could not be sent).
+    pub(super) fn reply(self, reply: &[u8]) -> Option<()> {
+        let Self(mut stream) = self;
+        stream.write_all(reply).ok()
     }
 }
 

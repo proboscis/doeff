@@ -24,9 +24,9 @@ impl SocketName {
 pub(super) enum Listener {}
 
 impl Listener {
-    /// The callers of a holder that cannot be.
-    pub(super) fn waiting_callers(self) -> impl Iterator<Item = Caller> {
-        std::iter::empty()
+    /// The next caller of a holder that cannot be.
+    pub(super) fn next_caller(&self) -> Option<Caller> {
+        match *self {}
     }
 }
 
@@ -34,8 +34,13 @@ impl Listener {
 pub(super) enum Caller {}
 
 impl Caller {
-    /// The answer to a caller that cannot be.
-    pub(super) fn answer(self, _answer: impl FnOnce(&[u8]) -> Option<Vec<u8>>) -> Option<()> {
+    /// The question of a caller that cannot be.
+    pub(super) fn asked(&mut self) -> Option<Vec<u8>> {
+        match *self {}
+    }
+
+    /// The reply to a caller that cannot be.
+    pub(super) fn reply(self, _reply: &[u8]) -> Option<()> {
         match self {}
     }
 }

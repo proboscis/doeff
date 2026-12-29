@@ -49,6 +49,11 @@ impl PathDependencyDirs {
         &self.absent
     }
 
+    /// Returns whether a run told this reads no path dependency that a run told `other` does not: every dir named here is named there, with no package left out there but read here.
+    pub(crate) fn reads_no_more_than(&self, other: &Self) -> bool {
+        self.dirs.iter().all(|dir| other.dirs.contains(dir)) && other.absent.iter().all(|package| self.is_absent(package))
+    }
+
     /// Returns whether the path dependency `package` is said to be absent.
     pub(crate) fn is_absent(&self, package: &str) -> bool {
         self.absent.iter().any(|name| name == package)
@@ -62,5 +67,23 @@ impl PathDependencyDirs {
             .filter_map(|(declared, dir)| path.strip_prefix(declared).ok().map(|rest| (declared.components().count(), dir.join(rest))))
             .max_by_key(|(depth, _)| *depth)
             .map(|(_, dir)| dir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_told_of_fewer_path_dependencies_reads_no_more_and_one_told_of_another_reads_more() {
+        let told = |dirs: &[(&str, &str)], absent: &[&str]| PathDependencyDirs {
+            dirs: dirs.iter().map(|(path, dir)| (PathBuf::from(path), PathBuf::from(dir))).collect(),
+            absent: absent.iter().map(|name| name.to_string()).collect(),
+        };
+        let (without, with) = (told(&[("../a", "/a")], &["b"]), told(&[("../a", "/a"), ("../b", "/b")], &[]));
+        assert!(without.reads_no_more_than(&with) && with.reads_no_more_than(&with));
+        assert!(!with.reads_no_more_than(&without));
+        assert!(!told(&[("../a", "/elsewhere")], &[]).reads_no_more_than(&with), "another dir of the same dependency is another read");
+        assert!(!told(&[], &[]).reads_no_more_than(&told(&[], &["b"])), "a package the other left out is read when it is not left out here");
     }
 }
