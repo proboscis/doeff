@@ -126,6 +126,17 @@ repos:
         files: '^(docs/release-publish-runbook\.md|(.*/)?pyproject\.toml)$'
         pass_filenames: false
 
+      # Every Python test marked realtime has its row in tests/realtime_tests.toml. The script judges the staged snapshot: the marks of the
+      # staged .py files, and the Python rows of the registry when it is staged (it reads files only). Marks in Hy tests are NOT read here --
+      # that needs the doeff_hy environment. tests/semgrep/test_realtime_tests_registry.py checks the whole repo, Hy included, with the same
+      # reader. The plain commit hook (scripts/git-hooks/pre-commit) runs the same entry when this id is in the config.
+      - id: realtime-registry
+        name: Python tests marked realtime are listed in tests/realtime_tests.toml (Hy tests are not checked here)
+        entry: uv run --no-project --python 3.12 python scripts/check_realtime_registry.py
+        language: system
+        files: '^(tests/realtime_tests\.toml|.*\.py)$'
+        pass_filenames: false
+
       # ADR-DOE-ENFORCE-001 R5/R7/R9: enforcement assets and the ledger move in the same commit.
       # Home of the count = scripts/check_enforcement_ledger.py (stdlib only). The ledger is generated —
       # if this fails, rebuild it with `make enforcement-ledger`, check the removed items, and stage it.

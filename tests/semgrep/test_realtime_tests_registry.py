@@ -16,15 +16,18 @@ read pytest marks (``record_module_binding`` and ``_extract-test-meta``). The sc
 it checks that the dir lines of that exclude are limited to "the rule's fixture dirs and the registry's [suites]". The file lines of the exclude (independent scripts that a test launches as a separate
 process; they do not import pytest, so they cannot declare the marker) stand in for the declaration and match the registry's [tests] rows one to one. That the rule and this reader read the same forms as declarations is checked by both reading the same fixtures
 in packages/doeff-linter/tests/fixtures/test_sleep/ (the rule side is packages/doeff-linter/tests/test_sleep.rs).
+
+The Python marks and their scope are read by scripts/check_realtime_registry.py, which the commit hook (the realtime-registry entry of
+.pre-commit-config.yaml) runs on the staged files. This file checks the whole repo with the same functions, and is the only check of the Hy marks.
 """
 
 from __future__ import annotations
 
-import ast
 import fnmatch
 import functools
 import os
 import re
+import sys
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -36,13 +39,23 @@ from doeff_hy._pytest_items import ModuleMarks, decode_records, record_module_bi
 from doeff_hy.macros import _extract_test_meta
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+# The Python marks and their scope are read by the script the commit hook runs (one definition for both)
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+from check_realtime_registry import (  # noqa: E402
+    FIXTURES,
+    MARK,
+    REACH_DIR,
+    REACH_NAMES,
+    declared_marks,
+    in_reach,
+    is_under,
+    is_watched,
+    realtime_marks,
+)
+
 REGISTRY = REPO_ROOT / "tests" / "realtime_tests.toml"
 SEMGREP_CONFIG = REPO_ROOT / ".semgrep.yaml"
 RULE = "doeff-no-sleep-in-tests"
-FIXTURES = "tests/semgrep/fixtures"
-# Same scope as the rule's paths.include (test_the_rule_reaches_what_this_scan_reads compares the two)
-REACH_DIR = "tests"
-REACH_NAMES = ("test_*.py", "*_test.py", "conftest.py")
 # Dirs not walked = hidden dirs (.git, .venv) and build output
 NOT_WALKED = (".*", "node_modules", "target", "__pycache__", "build", "dist")
 # The two spellings of a line annotation. Built by joining words, because this file is also in the rule's scope and the sample lines below must not match its own scan
@@ -51,58 +64,11 @@ _SWITCH_OFF = re.compile(rf"#.*\b(?:{'|'.join(SWITCH_OFF_SPELLINGS)})\b(?P<names
 # Declaration of the scope of the Hy test rule (DOEFF211 of doeff-linter): reads the same single place as the rule
 PYPROJECT = REPO_ROOT / "pyproject.toml"
 HY_SUFFIXES = (".hy", ".hyk", ".hyp")
-MARK = "realtime"
 # Of the dir lines in DOEFF211's exclude, those that are not the registry's [suites] = the rule's fixture dirs (their job is to hold hits; they are not run)
 HY_RULE_SAMPLES = ("packages/doeff-linter/tests/fixtures", FIXTURES)
 # Shared fixtures that confirm the rule (Rust) and this reader (Python) read the same forms as declarations
 HY_SAMPLES = REPO_ROOT / "packages" / "doeff-linter" / "tests" / "fixtures" / "test_sleep"
 HY_DECLARES = "; declares"
-
-
-def _is_realtime(node: ast.expr) -> bool:
-    return (
-        isinstance(node, ast.Attribute)
-        and node.attr == "realtime"
-        and isinstance(node.value, ast.Attribute)
-        and node.value.attr == "mark"
-    )
-
-
-def _declares_pytestmark(statement: ast.stmt) -> bool:
-    return isinstance(statement, ast.Assign) and any(
-        isinstance(target, ast.Name) and target.id == "pytestmark" for target in statement.targets
-    )
-
-
-def _module_marks(tree: ast.Module, key: str) -> Iterator[str]:
-    values = (
-        value
-        for statement in tree.body
-        if isinstance(statement, ast.Assign) and _declares_pytestmark(statement)
-        for value in (
-            statement.value.elts
-            if isinstance(statement.value, (ast.List, ast.Tuple))
-            else (statement.value,)
-        )
-    )
-    if any(_is_realtime(value) for value in values):
-        yield key
-
-
-def _function_marks(body: list[ast.stmt], prefix: str) -> Iterator[str]:
-    for node in body:
-        if isinstance(node, ast.ClassDef):
-            yield from _function_marks(node.body, f"{prefix}::{node.name}")
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
-            _is_realtime(decorator) for decorator in node.decorator_list
-        ):
-            yield f"{prefix}::{node.name}"
-
-
-def realtime_marks(source: str, key: str) -> set[str]:
-    """The registry keys that ``source`` (the file named ``key``) declares realtime."""
-    tree = ast.parse(source)
-    return {*_module_marks(tree, key), *_function_marks(tree.body, key)}
 
 
 def switched_off_lines(source: str) -> list[int]:
@@ -214,21 +180,8 @@ def hy_in_reach(relative: str) -> bool:
             any(part in reach["parts"] for part in path.parts[:-1])
             or any(fnmatch.fnmatchcase(path.name, name) for name in reach["names"])
         )
-        and not any(relative == place or _is_under(relative, place) for place in reach["exclude"])
+        and not any(relative == place or is_under(relative, place) for place in reach["exclude"])
     )
-
-
-def in_reach(relative: str) -> bool:
-    """Whether the rule's paths.include reaches the file at ``relative`` (a path from the repo root)."""
-    path = PurePosixPath(relative)
-    return path.suffix == ".py" and (
-        REACH_DIR in path.parts[:-1]
-        or any(fnmatch.fnmatchcase(path.name, name) for name in REACH_NAMES)
-    )
-
-
-def _is_under(relative: str, directory: str) -> bool:
-    return relative.startswith(f"{directory}/")
 
 
 @functools.cache
@@ -260,11 +213,10 @@ def _walked() -> tuple[str, ...]:
 @functools.cache
 def _watched_sources() -> dict[str, str]:
     """The .py files the rule watches (the scope minus the fixtures and the [suites] dirs): path relative to the repo root -> contents."""
-    outside = (FIXTURES, *_registry()["suites"])
     return {
         relative: (REPO_ROOT / relative).read_text(encoding="utf-8")
         for relative in _walked()
-        if in_reach(relative) and not any(_is_under(relative, directory) for directory in outside)
+        if is_watched(relative, _registry()["suites"])
     }
 
 
@@ -280,12 +232,7 @@ def _watched_hy_sources() -> dict[str, str]:
 
 def test_registry_lists_exactly_the_realtime_marks() -> None:
     declared = (
-        {
-            mark
-            for relative, source in _watched_sources().items()
-            if MARK in source
-            for mark in realtime_marks(source, relative)
-        }
+        declared_marks(_watched_sources())
         | {
             mark
             for relative, source in _watched_hy_sources().items()
@@ -349,7 +296,7 @@ def test_the_linter_reach_holds_hy_tests() -> None:
     # 101 Hy files on 2026-12-05, after doeff-cluster and doeff-records (732 .hy) moved to doeff-agent-tools.
     assert len(watched) > 80, "the reach of DOEFF211 lost most of the Hy tests"
     assert [
-        sample for sample in HY_RULE_SAMPLES if any(_is_under(path, sample) for path in watched)
+        sample for sample in HY_RULE_SAMPLES if any(is_under(path, sample) for path in watched)
     ] == []
 
 

@@ -133,6 +133,18 @@ if [ -f "$RULES" ] && grep -q 'id: package-registration' "$TOP/.pre-commit-confi
   }
 fi
 
+# (3f) A Python test marked realtime without its row in tests/realtime_tests.toml. The entry is the single id realtime-registry of
+# .pre-commit-config.yaml, and here we only fire that id with the same pre-commit (its command and its file filter live in the
+# config alone). Marks in Hy tests are not checked here (tests/semgrep/test_realtime_tests_registry.py checks them). Old snapshots
+# without the entry are not blocked.
+if [ -f "$RULES" ] && grep -q 'id: realtime-registry' "$TOP/.pre-commit-config.yaml" 2>/dev/null; then
+  (cd "$TOP" && uv run --no-project --python 3.12 python "$RULES" run realtime-registry) || {
+    echo "doeff commit hook: the realtime marks of the Python tests and tests/realtime_tests.toml differ (see the output above)." \
+      "Fix the named rows and stage again." >&2
+    exit 1
+  }
+fi
+
 # (3) Authoring-time reconciliation of the enforcement ledger.
 CHECK="$TOP/scripts/check_enforcement_ledger.py"
 # Old snapshots lack the mechanism -- not blocked.
