@@ -19,7 +19,7 @@ use rayon::prelude::*;
 
 use super::architecture::BusinessFakes;
 use super::business_fakes::production_code;
-use super::hy_files;
+use super::named_walk;
 use super::paths::relative_path;
 use crate::position::{LineIndex, Range};
 
@@ -221,11 +221,10 @@ pub fn find(root: &Path, decl: &BusinessFakes) -> (Vec<WaitFinding>, Vec<String>
 /// `find`, reading only the files under the named paths (`focus`; None = all). Each file is judged from its own contents alone, and a finding outside the named paths is dropped before
 /// reporting (main's project_results), so a named run (the commit hook) does not read every production Hy file of the repo.
 pub fn find_in(root: &Path, decl: &BusinessFakes, focus: Option<&[std::path::PathBuf]>) -> (Vec<WaitFinding>, Vec<String>) {
-    let files: Vec<(String, std::path::PathBuf)> = hy_files::collect(root)
+    let files: Vec<(String, std::path::PathBuf)> = named_walk::hy(root, focus)
         .into_iter()
         .filter_map(|path| relative_path(root, &path).map(|rel| (rel, path)))
         .filter(|(rel, _)| in_population(rel, decl))
-        .filter(|(_, path)| focus.is_none_or(|only| only.iter().any(|p| path.starts_with(p))))
         .collect();
     let judged: Vec<Result<Vec<WaitFinding>, String>> = files
         .into_par_iter()

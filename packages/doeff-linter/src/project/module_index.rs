@@ -45,9 +45,10 @@ impl<'a, S: Clone> ModuleIndex<'a, S> {
         ModuleIndex::Whole(entries.into_iter().collect())
     }
 
-    /// An index that looks up only the modules that were looked up, starting from the written file (`own` = its module and the location judged from its pre-save contents). `bases` = the base dirs of the place declarations,
+    /// An index that looks up only the modules that were looked up. `own` = the written file of a one-file run (its module and the location judged from its pre-save contents);
+    /// None = every file is as it is on disk (a named run), and the answers are those of the whole table. `bases` = the base dirs of the place declarations,
     /// `infer_root` = the root from which the layer of modules outside the declarations is inferred from the tag's role.
-    pub(super) fn named(root: &Path, bases: Vec<String>, infer_root: Option<String>, own: (String, S), resolver: Resolver<'a, S>) -> ModuleIndex<'a, S> {
+    pub(super) fn named(root: &Path, bases: Vec<String>, infer_root: Option<String>, own: Option<(String, S)>, resolver: Resolver<'a, S>) -> ModuleIndex<'a, S> {
         ModuleIndex::Named(NamedIndex {
             own,
             probe: ModuleProbe::new(root, &["py", "hy", "hyk", "hyp"], &[]),
@@ -68,7 +69,7 @@ impl<'a, S: Clone> ModuleIndex<'a, S> {
 }
 
 pub(super) struct NamedIndex<'a, S> {
-    own: (String, S),
+    own: Option<(String, S)>,
     /// Finds the files matching a module's spelling (Hy and Python files that can be in the layer population; the tree is not walked).
     probe: ModuleProbe,
     bases: Vec<String>,
@@ -85,8 +86,8 @@ fn under(rel: &str, dir: &str) -> bool {
 
 impl<S: Clone> NamedIndex<'_, S> {
     fn get(&self, module: &str) -> Option<S> {
-        if module == self.own.0 {
-            return Some(self.own.1.clone());
+        if let Some((_, site)) = self.own.as_ref().filter(|(own, _)| own == module) {
+            return Some(site.clone());
         }
         if let Some(known) = self.memo.lock().expect("module index memo").get(module) {
             return known.clone();
@@ -144,7 +145,7 @@ mod tests {
     #[test]
     fn a_module_is_judged_only_when_asked_and_by_the_road_its_file_came_by() {
         let dir = tree(&["app/core/a.hy", "app/other/b.hy", "elsewhere/c.hy"]);
-        let index = ModuleIndex::named(dir.path(), vec!["app/core".to_string()], Some("app".to_string()), ("app.core.me".to_string(), "me".to_string()), resolver());
+        let index = ModuleIndex::named(dir.path(), vec!["app/core".to_string()], Some("app".to_string()), Some(("app.core.me".to_string(), "me".to_string())), resolver());
         assert_eq!(index.get("app.core.a").as_deref(), Some("by-path:app/core/a.hy"));
         assert_eq!(index.get("app.other.b").as_deref(), Some("inferred:app/other/b.hy"));
         // A file outside the routes, and a missing module, are outside the population. The written file's module has its own location.
@@ -156,7 +157,7 @@ mod tests {
     #[test]
     fn when_one_module_has_several_files_the_last_in_layer_then_path_order_wins() {
         let dir = tree(&["app/core/m.hy", "app/core/m.py"]);
-        let index = ModuleIndex::named(dir.path(), vec!["app".to_string()], None, ("x".to_string(), "x".to_string()), resolver());
+        let index = ModuleIndex::named(dir.path(), vec!["app".to_string()], None, None, resolver());
         // Within the same layer the last in path order (m.py) wins: the same as the order of insertion into the HashMap after the whole table's `sort_by (layer, path)`.
         assert_eq!(index.get("app.core.m").as_deref(), Some("by-path:app/core/m.py"));
     }

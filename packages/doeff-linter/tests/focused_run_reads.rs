@@ -173,3 +173,24 @@ fn a_named_run_that_asks_for_whole_repo_rules_says_it_reads_the_whole_repo() {
     assert!(stderr.contains("named run reads the whole repo: --whole-repo-rules asks for 1 rule(s) that need it (DOEFF101)"), "{}", stderr);
     assert_eq!(indexed_files(cache.path()), FILES.to_vec());
 }
+
+/// A named run classifies only the named files and looks up their import targets one by one. A target outside the declared places (its layer is inferred from its contents) must
+/// give the same hits as the whole run, which lists every layer file first.
+#[test]
+fn a_named_run_answers_like_the_whole_run_when_an_import_target_is_outside_the_declared_places() {
+    let dir = repo();
+    let outside = dir.path().join("app/helpers/core/limits.hy");
+    std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    std::fs::write(outside, tags("billing", "judgment") + "(val LIMIT 1)\n").unwrap();
+    let main = "app/billing/entry/fake_charge.hy";
+    std::fs::write(
+        dir.path().join(main),
+        tags("billing", "entry") + "(import app.helpers.core.limits [LIMIT])\n(defhandler fake-charge [] (Charge [e k] (k LIMIT)))\n",
+    )
+    .unwrap();
+    let whole_cache = tempfile::TempDir::new().unwrap();
+    let expected: Vec<String> = hit_keys(dir.path(), whole_cache.path(), &[]).into_iter().filter(|key| key.contains(main)).collect();
+    assert!(!expected.is_empty(), "the fixture file has no hit to compare");
+    let cache = tempfile::TempDir::new().unwrap();
+    assert_eq!(hit_keys(dir.path(), cache.path(), &[main]), expected);
+}

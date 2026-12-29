@@ -25,6 +25,7 @@ pub mod deferred;
 pub mod hy_files;
 pub mod macro_reach;
 mod module_index;
+mod named_walk;
 pub mod module_probe;
 pub mod named_modules;
 pub mod named_population;
@@ -575,7 +576,7 @@ fn run_pairing(
                 }
             }
             crate::timing::mark("before-collect");
-            let layer_files = crate::timing::timed("collect-layer-files", || settings.layers.as_ref().map(|layers| collect_layer_files(root, layers)).unwrap_or_default());
+            let layer_files = crate::timing::timed("collect-layer-files", || settings.layers.as_ref().map(|layers| collect_layer_files(root, layers, file_local_scope(focus, enabled))).unwrap_or_default());
             let world_place_files: Vec<(String, SourceFile)> = match (&settings.architecture, &settings.layers) {
                 (Some(architecture), Some(layers))
                     if enabled.contains(&ProjectRule::WorldHandlerMisplaced) && !architecture.world_handler_places.is_empty() =>
@@ -590,9 +591,8 @@ fn run_pairing(
             semantic_files = layer_files.iter().filter(|f| in_scope(&f.file.path, focus)).map(|f| (f.clone(), None)).collect();
             let wants_plain = settings.semantic.as_ref().is_some_and(|s| s.plain_callable.is_some() || s.class_role.is_some() || s.mixed_concerns.is_some());
             plain_files = crate::timing::timed("collect-plain-files", || match (&settings.definitions, wants_plain) {
-                (Some(definitions), true) => hy_files::collect(root)
+                (Some(definitions), true) => named_walk::hy(root, focus)
                     .into_iter()
-                    .filter(|path| in_scope(path, focus))
                     .filter_map(|path| {
                         let rel = relative_path(root, &path)?;
                         is_definition_file(&rel, definitions).then_some((SourceFile { rel, path, language: Language::Hy }, None))
@@ -605,18 +605,19 @@ fn run_pairing(
             let env_files: Vec<SourceFile> = crate::timing::timed("collect-env-files", || settings
                 .environment
                 .as_ref()
-                .map(|env| collect_environment_files(root, env))
-                .unwrap_or_default())
-                .into_iter()
-                .filter(|file| in_scope(&file.path, scope))
-                .collect();
+                .map(|env| collect_environment_files(root, env, scope))
+                .unwrap_or_default());
             crate::timing::mark("before-hy-index");
             indexes = crate::timing::timed("hy-index", || whole_hy_index(root, settings, enabled, &raw, &layer_files, &world_place_files, &env_files, wants_raw, scope));
             let hy = &indexes;
             let effect_world = crate::timing::timed("effect-world", || effect_world_for(root, settings, enabled, None));
             crate::timing::mark("before-layers");
             if let Some(layers) = &settings.layers {
-                let index = SiteIndex::whole(layer_files.iter().map(|f| (f.module.clone(), f.site.clone())));
+                // A run that read only the named layer files looks up their import targets one by one (the same answers as the table of every layer file).
+                let index = match scope {
+                    Some(_) => named_site_index(root, layers, None),
+                    None => SiteIndex::whole(layer_files.iter().map(|f| (f.module.clone(), f.site.clone()))),
+                };
                 let judged: Vec<LayerJudgement> = crate::timing::timed("layer-judge", || layer_files
                     .par_iter()
                     .filter(|file| in_scope(&file.file.path, scope))
@@ -793,15 +794,14 @@ fn run_pairing(
                     let program_fields = crate::timing::timed("program-fields", || program_fields_for(root, enabled));
                     let finder = defk_finder(root, repo_defks, settings, hy, named, batch_memo::Reads::Alone);
                     // The range walked (under the root plus the settings' include — also test dirs outside the root).
-                    let files: Vec<SourceFile> = crate::timing::timed("walk-definition-files", || hy_files::walked(root, &settings.include)
+                    // If something is named, walk and judge only the files under it — the judgment is decided by one file (and the whole-repo tables), and the output is narrowed by the named path
+                    // (the same predicate as main's project_results). Judging everything used 2.4 seconds of CPU in a one-file commit hook.
+                    let files: Vec<SourceFile> = crate::timing::timed("walk-definition-files", || hy_files::walked(root, &settings.include, focus)
                         .into_iter()
                         .filter_map(|(rel, path)| {
                             is_bare_call_file(&rel, definitions)
                                 .then_some(SourceFile { rel, path, language: Language::Hy })
                         })
-                        // If something is named, judge only the files under it — the judgment is decided by one file (and the whole-repo tables), and the output is narrowed by the named path
-                        // (the same predicate as main's project_results). Judging everything used 2.4 seconds of CPU in a one-file commit hook.
-                        .filter(|file| focus.is_none_or(|only| only.iter().any(|p| file.path.starts_with(p))))
                         .collect());
                     let judged: Vec<Result<Vec<Draft>, String>> = crate::timing::timed("definitions-judge", || files
                         .par_iter()
@@ -842,10 +842,7 @@ fn run_pairing(
                 if enabled.contains(&ProjectRule::JsonValueOutsideWire) {
                     // Each file is judged from its own contents and the settings alone, and a finding outside the named paths is dropped before reporting (main's project_results),
                     // so a named run (the commit hook) reads only the named files instead of every Python and Hy file of the repo (about 3 CPU seconds in agora-controllers).
-                    let json_files: Vec<SourceFile> = crate::timing::timed("json-value-files", || collect_json_value_files(root))
-                        .into_iter()
-                        .filter(|file| in_scope(&file.path, focus))
-                        .collect();
+                    let json_files: Vec<SourceFile> = crate::timing::timed("json-value-files", || collect_json_value_files(root, focus));
                     crate::timing::count("json-value-files", "judged", json_files.len());
                     let judged: Vec<Result<Option<Draft>, String>> = crate::timing::timed("json-value-judge", || json_files
                         .par_iter()
@@ -948,7 +945,7 @@ fn run_pairing(
                 if let Some((site, language)) = classify_layer_file(rel, layers).or_else(|| infer_layer_site(rel, source, layers)) {
                     let file = LayerFile { file: SourceFile { rel: rel.clone(), path: path.clone(), language }, module: module_of(rel), site };
             // For import targets, judge only the modules the written file looks up (do not build a table that lines up all layer modules and infers the layer of files outside the locations from their contents).
-                    let index = named_site_index(root, layers, &file);
+                    let index = named_site_index(root, layers, Some(&file));
                     let judged = crate::timing::timed("single.layer-judge", || judge_layer_file(&file, source, layers, settings, enabled, &index, hy_file.as_ref()));
                     drafts.extend(judged.drafts);
                     if let (Some(translation), Some(world)) = (&settings.translation, &effect_world) {
@@ -1488,7 +1485,7 @@ fn whole_hy_index(
     // The same construction as hy_index::index_root / index_paths (read each file in the collected order and annotate raw side effects) — except that the per-file read is
     // drawn from the cache (cached_hy_files). The walk through calls is built every time because its answer changes with the contents of other files and the catalog.
     let (paths, via) = if (enabled.contains(&ProjectRule::RawSideEffectVia) && settings.raw.is_some()) || wants_classes || wants_tests {
-        (crate::timing::timed("hy-index.collect", || hy_files::collect(root)), true)
+        (crate::timing::timed("hy-index.collect", || named_walk::hy(root, scope)), true)
     } else {
         let paths: BTreeSet<PathBuf> = layer_files
             .iter()
@@ -1729,12 +1726,14 @@ fn infer_layer_site(rel: &str, source: &str, layers: &LayerSettings) -> Option<(
     Some((ModuleSite { layer, dir, service: None, by_tags }, language))
 }
 
-/// Collects all modules under the layer locations (in layer order, and in path order within a layer).
-fn collect_layer_files(root: &Path, layers: &LayerSettings) -> Vec<LayerFile> {
+/// Collects all modules under the layer locations (in layer order, and in path order within a layer). With a read range (`scope`, file_local_scope), only the ones under it,
+/// opening nothing else.
+fn collect_layer_files(root: &Path, layers: &LayerSettings, scope: Option<&[PathBuf]>) -> Vec<LayerFile> {
+    let under = |dir: PathBuf| named_walk::starts(&dir, scope).into_iter().flat_map(|start| walk_files(&start));
     let mut found: BTreeMap<String, LayerFile> = BTreeMap::new();
     let bases: BTreeSet<String> = layers.layers.iter().flat_map(|layer| layer.places.iter().map(|place| place.base())).collect();
     for base in bases {
-        for path in walk_files(&root.join(&base)) {
+        for path in under(root.join(&base)) {
             let Some(rel) = relative_path(root, &path) else { continue };
             if found.contains_key(&rel) {
                 continue;
@@ -1746,7 +1745,7 @@ fn collect_layer_files(root: &Path, layers: &LayerSettings) -> Vec<LayerFile> {
     }
     // Modules outside the declared locations are put into the population with their layer inferred from the tag's role (location violations are emitted separately by DOEFF114, 115).
     if let Some(infer_root) = &layers.infer_root {
-        for path in walk_files(&root.join(infer_root)) {
+        for path in under(root.join(infer_root)) {
             let Some(rel) = relative_path(root, &path) else { continue };
             if found.contains_key(&rel) || language_of(&path).is_none() {
                 continue;
@@ -1795,14 +1794,14 @@ fn collect_world_handler_place_files(
 }
 
 /// The module location index of a single-file run — applies the same procedure as `collect_layer_files` (under the declared locations it is decided by path; outside the declaration and under infer_root it is inferred from contents)
-/// only to the files of the modules looked up. The written file (`own`) has the location judged from its pre-save contents, and overrides other files for its own module.
-fn named_site_index<'a>(root: &'a Path, layers: &'a LayerSettings, own: &LayerFile) -> SiteIndex<'a> {
+/// only to the files of the modules looked up. The written file (`own`, if there is one) has the location judged from its pre-save contents, and overrides other files for its own module.
+fn named_site_index<'a>(root: &'a Path, layers: &'a LayerSettings, own: Option<&LayerFile>) -> SiteIndex<'a> {
     let bases: BTreeSet<String> = layers.layers.iter().flat_map(|layer| layer.places.iter().map(|place| place.base())).collect();
     SiteIndex::named(
         root,
         bases.into_iter().collect(),
         layers.infer_root.clone(),
-        (own.module.clone(), own.site.clone()),
+        own.map(|own| (own.module.clone(), own.site.clone())),
         Box::new(move |rel: &str, path: &Path, roads: Roads| {
             let by_path = roads.in_bases.then(|| classify_layer_file(rel, layers)).flatten().map(|(site, _)| site);
             let site = match by_path {
@@ -5654,7 +5653,7 @@ fn unreadable_findings(root: &Path, settings: &ProjectSettings, target: &Target)
         // Files in the walked range (under the root, and the settings' include) — the same list as the population of the definition rules. Each file is judged from its own contents alone, and a
         // finding outside the named paths is dropped before reporting (main's project_results), so a named run (the commit hook) reads and parses only the named files instead of every Hy file of the repo.
         Target::Whole { focus } => {
-            let walked: Vec<(String, PathBuf)> = hy_files::walked(root, &settings.include).into_iter().filter(|(_, path)| in_scope(path, *focus)).collect();
+            let walked: Vec<(String, PathBuf)> = hy_files::walked(root, &settings.include, *focus);
             crate::timing::count("unreadable-findings", "files", walked.len());
             walked
                 .par_iter()
@@ -6375,11 +6374,13 @@ fn is_json_value_file(rel: &str) -> bool {
     language_of(Path::new(rel)).is_some() && !dirs.iter().any(|dir| dir.starts_with('.') || JSON_VALUE_SKIPPED_DIRS.contains(dir))
 }
 
-/// The DOEFF120 population (all the repo's Hy and Python files — in path order).
-fn collect_json_value_files(root: &Path) -> Vec<SourceFile> {
-    let walker = WalkDir::new(root).follow_links(false).into_iter().filter_entry(|entry| {
-        let name = entry.file_name().to_string_lossy();
-        entry.depth() == 0 || !entry.file_type().is_dir() || !(name.starts_with('.') || JSON_VALUE_SKIPPED_DIRS.contains(&name.as_ref()))
+/// The DOEFF120 population (all the repo's Hy and Python files — in path order). If paths are named (`focus`), only the ones under them, walking nothing else.
+fn collect_json_value_files(root: &Path, focus: Option<&[PathBuf]>) -> Vec<SourceFile> {
+    let walker = named_walk::starts(root, focus).into_iter().flat_map(|start| {
+        WalkDir::new(start).follow_links(false).into_iter().filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            entry.depth() == 0 || !entry.file_type().is_dir() || !(name.starts_with('.') || JSON_VALUE_SKIPPED_DIRS.contains(&name.as_ref()))
+        })
     });
     let mut files: Vec<SourceFile> = walker
         .filter_map(Result::ok)
@@ -6456,11 +6457,10 @@ struct SleepWalk<'a> {
 impl SleepWalk<'_> {
     /// Drafts per file of the population (the reason for an unreadable file).
     fn judge(&self, in_population: impl Fn(&str) -> bool, judge: impl Fn(&SourceFile, &str) -> Vec<Draft> + Sync) -> Vec<Result<Vec<Draft>, String>> {
-        let files: Vec<SourceFile> = hy_files::walked(self.root, self.include)
+        let files: Vec<SourceFile> = hy_files::walked(self.root, self.include, self.focus)
             .into_iter()
             .filter(|(rel, _)| in_population(rel))
             .map(|(rel, path)| SourceFile { rel, path, language: Language::Hy })
-            .filter(|file| self.focus.is_none_or(|only| only.iter().any(|p| file.path.starts_with(p))))
             .collect();
         crate::timing::timed(self.label, || {
             files
@@ -6553,14 +6553,14 @@ fn is_environment_file(rel: &str, env: &EnvironmentSettings) -> bool {
 }
 
 /// Collects all business files (in path order).
-fn collect_environment_files(root: &Path, env: &EnvironmentSettings) -> Vec<SourceFile> {
+fn collect_environment_files(root: &Path, env: &EnvironmentSettings, scope: Option<&[PathBuf]>) -> Vec<SourceFile> {
     let mut found = BTreeMap::new();
     for place in &env.paths {
         let base = match place.strip_suffix('*') {
             Some(prefix) => prefix.rsplit_once('/').map(|(dir, _)| dir.to_string()).unwrap_or_default(),
             None => place.clone(),
         };
-        for path in walk_files(&root.join(&base)) {
+        for path in named_walk::starts(&root.join(&base), scope).into_iter().flat_map(|start| walk_files(&start)) {
             let Some(rel) = relative_path(root, &path) else { continue };
             if !is_environment_file(&rel, env) {
                 continue;

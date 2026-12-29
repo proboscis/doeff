@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use doeff_indexer::hy_index;
 
+use super::named_walk;
+
 static WALKED: OnceLock<Mutex<HashMap<PathBuf, Arc<Vec<PathBuf>>>>> = OnceLock::new();
 /// While walking, other threads do not walk the same list again (the read that started collecting first and those that look up the list later do not walk the same tree twice).
 static WALKING: Mutex<()> = Mutex::new(());
@@ -159,13 +161,14 @@ pub fn by_module(root: &Path) -> Arc<ModuleFiles> {
 /// The Hy files in the walked range and their claimed names (relative to the root) -- under the root (`collect(root)`, names relative to the root), and under the dirs of the config's `include`
 /// (names relative to the root, including `..` = `paths::declared_rel` -- the same form as the key of a declaration file). A single definition of the walked range, which the population of the rules on how definitions are written
 /// and the judgment of "outside the target" read. If the same file is in both, only the root side.
-pub fn walked(root: &Path, include: &[PathBuf]) -> Vec<(String, PathBuf)> {
+/// With named paths (`focus`), only the files under them, walking nothing else (`named_walk`).
+pub fn walked(root: &Path, include: &[PathBuf], focus: Option<&[PathBuf]>) -> Vec<(String, PathBuf)> {
     let under_root: Vec<(String, PathBuf)> =
-        collect(root).into_iter().filter_map(|path| super::paths::relative_path(root, &path).map(|rel| (rel, path))).collect();
+        named_walk::hy(root, focus).into_iter().filter_map(|path| super::paths::relative_path(root, &path).map(|rel| (rel, path))).collect();
     let seen: BTreeSet<String> = under_root.iter().map(|(rel, _)| rel.clone()).collect();
     let extra: Vec<(String, PathBuf)> = include
         .iter()
-        .flat_map(|dir| collect(dir))
+        .flat_map(|dir| named_walk::hy(dir, focus))
         .map(|path| (super::paths::declared_rel(root, &path), path))
         .filter(|(rel, _)| !seen.contains(rel))
         .collect();
@@ -186,7 +189,9 @@ pub fn walked_rel(root: &Path, include: &[PathBuf], path: &Path) -> Option<Strin
 /// declaration files that were read -- e.g. an architecture.hy outside the package root) are judged by the declaration rules, so they are not returned. The returned path is the form under the named path (the caller passes a
 /// normalized absolute path -- the same form as the violation's path).
 pub fn outside_walk(root: &Path, include: &[PathBuf], named: &[PathBuf], declaration: &[PathBuf]) -> Vec<PathBuf> {
-    let walked: BTreeSet<PathBuf> = walked(root, include)
+    let mut focus = named.to_vec();
+    focus.extend(named.iter().filter_map(|path| path.canonicalize().ok()));
+    let walked: BTreeSet<PathBuf> = walked(root, include, Some(&focus))
         .into_iter()
         .map(|(_, path)| path)
         .chain(declaration.iter().cloned())
