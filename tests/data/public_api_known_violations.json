@@ -181,5 +181,12 @@
    "names": {}
   }
  },
- "added_names": []
+ "added_names": [
+  {
+   "package": "doeff-time",
+   "module": "doeff_time",
+   "name": "Doorbell",
+   "reason": "It is threading.Condition for doeff tasks: ring is called by threads that run no program, so no effect or handler can carry it, and packages of other repos keep one in their own state."
+  }
+ ]
 }

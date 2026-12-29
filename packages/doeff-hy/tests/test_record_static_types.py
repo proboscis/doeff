@@ -15,7 +15,7 @@ import contextlib
 import io
 import json
 import shutil
-import sysconfig
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -133,7 +133,8 @@ def test_a_bookkeeping_import_with_no_reader_is_dropped() -> None:
 def test_the_stub_matches_record_hy() -> None:
     # The names record.pyi declares live in record.hy (declarations alone do not go ahead), and it declares no functions - record.hy shows nothing but macros
     # as functions (require_check is in the inner doeff_hy._record_check).
-    stub_path = Path(sysconfig.get_path("purelib")) / "doeff_hy-stubs" / "record.pyi"
+    # Looked up as an import would: under `uv run --with` (make test-hy-floor) the stubs are in the venv below the overlay, not in sysconfig's site-packages.
+    stub_path = next(p for d in sys.path if (p := Path(d) / "doeff_hy-stubs" / "record.pyi").is_file())
     stub = ast.parse(stub_path.read_text(encoding="utf-8"))
     declared = [
         alias.asname or alias.name
