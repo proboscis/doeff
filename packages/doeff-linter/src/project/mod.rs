@@ -6953,10 +6953,10 @@ mod judged_rules_tests {
             std::fs::write(&path, text).unwrap();
             path
         };
-        let core_source = "(val MODULE-TAGS {:context \"billing\" :role \"judgment\"})\n(import app.helpers.outer.entry_mod [RUN])\n";
+        let core_source = "(val MODULE-TAGS {:context \"billing\" :role \"judgment\"})\n(import app.helpers.core.entry_mod [RUN])\n";
         let core_path = write("app/billing/core/service.hy", core_source);
-        let inferred_path = write("app/helpers/outer/entry_mod.hy", "(val MODULE-TAGS {:context \"billing\" :role \"entry\"})\n(val RUN 1)\n");
-        let _unrelated_path = write("app/helpers/outer/unrelated.hy", "(val MODULE-TAGS {:context \"billing\" :role \"entry\"})\n(val OTHER 2)\n");
+        let inferred_path = write("app/helpers/core/entry_mod.hy", "(val MODULE-TAGS {:context \"billing\" :role \"entry\"})\n(val RUN 1)\n");
+        let _unrelated_path = write("app/helpers/core/unrelated.hy", "(val MODULE-TAGS {:context \"billing\" :role \"entry\"})\n(val OTHER 2)\n");
 
         let arch = architecture::Architecture::load(&arch_path, root).unwrap();
         let settings = crate::config::Config::default().project_settings_with(Some(arch)).unwrap();
@@ -6967,7 +6967,7 @@ mod judged_rules_tests {
         let scoped_core = collect_layer_files(root, layers, Some(&[core_path.clone()]));
         assert_eq!(scoped_core.iter().map(|f| f.file.rel.as_str()).collect::<Vec<_>>(), vec!["app/billing/core/service.hy"]);
         let scoped_inferred = collect_layer_files(root, layers, Some(&[inferred_path.clone()]));
-        assert_eq!(scoped_inferred.iter().map(|f| f.file.rel.as_str()).collect::<Vec<_>>(), vec!["app/helpers/outer/entry_mod.hy"]);
+        assert_eq!(scoped_inferred.iter().map(|f| f.file.rel.as_str()).collect::<Vec<_>>(), vec!["app/helpers/core/entry_mod.hy"]);
         assert!(scoped_inferred[0].site.by_tags);
         assert_eq!(layers.layers[scoped_inferred[0].site.layer.0].name, "entry");
 

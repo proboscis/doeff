@@ -183,8 +183,8 @@ fn a_named_run_that_asks_for_whole_repo_rules_says_it_reads_the_whole_repo() {
 #[test]
 fn a_named_run_infers_layer_for_named_file_outside_declared_places_without_reading_others() {
     let dir = repo();
-    let target = "app/helpers/outside/inferred_entry.hy";
-    let unmentioned = "app/helpers/outside/unmentioned.hy";
+    let target = "app/helpers/core/inferred_entry.hy";
+    let unmentioned = "app/helpers/core/unmentioned.hy";
     let source = tags("billing", "entry") + "(import httpx)\n(defn fetch [] (httpx.get \"http://x\"))\n";
     for rel in [target, unmentioned] {
         let path = dir.path().join(rel);
