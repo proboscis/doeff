@@ -9,10 +9,11 @@ Key = a sha256 over a tree set of build inputs only: the git object ids of packa
 namely `src`, `data` (JSON pulled in with include_str!), `Cargo.toml`, `Cargo.lock`, and `build.rs`. It does not move for changes to tests or
 READMEs only, and does move for changes to the src of a path dependency (doeff-indexer).
 
-Search order (nothing is built inside the hook -- a cold build keeps the commit waiting 3-5 minutes and overlaps land-arm's rustc):
+Search order (nothing is built on the machine inside the hook -- a cold build keeps the commit waiting 3-5 minutes and overlaps land-arm's rustc):
   1. The land-arm dev build (~/.local/share/doeff-linter-dev) -- compute the key from the commit in the record installed.json.
   2. The snapshot store (~/.cache/doeff-linter-snapshots -- the default of packages/doeff-linter/scripts/linter_snapshot.py) -- from the sha in the dir name.
-  3. If neither has it, None (the caller names it "unmeasurable").
+  3. If neither has it, None. The commit hook then calls fetch(), which gets the published linter of HEAD through the `--fetch` of the snapshot tool (12-13 seconds,
+     measured 2026-12-31); when that is refused too, the caller names it "unmeasurable" with the reason.
 Stores where the key was written at build time (the record field input_key, the file input_key in a snapshot dir -- land-arm asks through the `key <commit>` entry and writes it) are
 checked against that key without consulting git -- because doeff's daily lint stage runs on a tree without .git (a copy made by remote_check) (4th change of #2906).
 The stores are at fixed places under HOME and are not replaced by environment variables (DOEFF004 -- tests point HOME at a temporary dir). On a machine where the snapshot tool was placed elsewhere with
@@ -40,6 +41,9 @@ KEY_PREFIX: str = "doeff-linter build inputs "
 KEY_DIGEST = re.compile(r"(?:^|\s)([0-9a-f]{40})$")
 BIN_NAME: str = "doeff-linter"
 DEV_RECORD: str = "installed.json"
+#: The tool that places a linter in the snapshot store, and how long a commit waits for its fetch.
+SNAPSHOT_TOOL: str = "packages/doeff-linter/scripts/linter_snapshot.py"
+FETCH_SECONDS: int = 120
 #: Keys written at build time -- the field name in land-arm's record (installed.json) and the file name inside a snapshot dir. If written, the check needs no git
 #: (the tree of the daily stage is a copy without .git -- #2906). For stores that did not write one, the key is computed with git from the recorded commit as before.
 RECORDED_KEY: str = "input_key"
@@ -56,6 +60,13 @@ class Located:
 
     binary: Path
     source: str
+
+
+@dataclass(frozen=True)
+class FetchRefused:
+    """Why the linter could not be fetched (one line, for the naming sentence)."""
+
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -192,6 +203,25 @@ def locate(top: Path, key: str) -> Located | None:
         if same_key(candidate_key(top, candidate), key):
             return Located(candidate.binary, candidate.source)
     return None
+
+
+def fetch(top: Path, key: str) -> Located | FetchRefused:
+    """Get the binary of a key that no store holds, from the published linter of HEAD (placed in the snapshot store, never compiled on this machine). FetchRefused with the
+    reason when the key is not HEAD's (the commit that changes the linter measures with its own build), or the snapshot tool is absent, fails, or exceeds FETCH_SECONDS."""
+    tool: Path = top / SNAPSHOT_TOOL
+    if not same_key(input_key(top, "HEAD"), key):
+        return FetchRefused("the key is not that of HEAD's linter inputs")
+    if not tool.is_file():
+        return FetchRefused(f"{SNAPSHOT_TOOL} is not in the tree")
+    try:
+        done: subprocess.CompletedProcess[str] = subprocess.run(
+            [sys.executable, str(tool), "--fetch", str(top), "HEAD"], capture_output=True, text=True, check=False, timeout=FETCH_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return FetchRefused(f"the fetch took more than {FETCH_SECONDS} seconds")
+    if done.returncode != 0:
+        return FetchRefused((done.stderr.strip().splitlines() or [f"exit {done.returncode}"])[-1])
+    return Located(Path(done.stdout.strip()), "published linter")
 
 
 def searched() -> str:

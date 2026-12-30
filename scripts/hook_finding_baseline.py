@@ -12,8 +12,9 @@ not an "allow list" but the reference for comparison. Keys do not depend on line
                          the next new finding in silently). Without path, all files of
                          the repo. doeff-linter looks for a binary with the same build-input key as the one the baseline names, in the land-arm
                          dev build -> the snapshot store, and calls it (scripts/doeff_linter_locked.py, #2906 -- the linter on the search path is not used).
-                         If it is not in the store (between commits of a change that modifies the linter, a few minutes until land-arm rebuilds), it is neither red nor green:
-                         it names "cannot be measured" and passes -- the hook does not build. --strict (daily) is red if the tree's linter build-input
+                         If it is not in the store, the published linter of HEAD is fetched into it. If that is refused too (a commit that modifies the linter, a machine
+                         that names no builder, a failed fetch), it is neither red nor green:
+                         it names "cannot be measured" with the reason and passes -- the hook does not build. --strict (daily) is red if the tree's linter build-input
                          key differs from the baseline key (the change that modified the linter did not lower). The semgrep version is determined only by uv.lock in the tree
                          (scripts/semgrep_locked.py, #2906), so if it differs from the baseline, the tree is red as "bumped the lock but did not recount".
   lower <tool>           Measure all files of the repo, lower the baseline to the current counts, and set the version to the tool's version (never raises, never adds new pairs).
@@ -47,7 +48,7 @@ from pathlib import Path
 # an implicit default; under PYTHONSAFEPATH=1 (present in the worker's shell) it does not, and the commit hook failed on import.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from doeff_linter_locked import binary_key, dev_key, input_key, input_paths, locate, same_key, searched
+from doeff_linter_locked import FetchRefused, binary_key, dev_key, fetch, input_key, input_paths, locate, same_key, searched
 from semgrep_locked import locked_command, locked_version
 
 BASELINE_DIR: str = "scripts/hook_finding_baseline"
@@ -304,11 +305,11 @@ def staged_key(top: Path) -> int:
     return 1
 
 
-def linter_for_checking(top: Path, baseline: Baseline) -> Instrument | None:
-    """The linter to compare with the baseline: the binary with the same build input as the one the baseline names (scripts/doeff_linter_locked.py, #2906). Inside the hook it does not
-    build -- None if not in the store (the caller names it as "cannot be measured")."""
-    located = locate(top, baseline.version)
-    return Instrument((str(located.binary),), baseline.version) if located is not None else None
+def linter_for_checking(top: Path, baseline: Baseline) -> Instrument | FetchRefused:
+    """The linter to compare with the baseline: the binary with the same build input as the one the baseline names (scripts/doeff_linter_locked.py, #2906), from the stores or
+    fetched into them. The hook does not build -- FetchRefused with the reason if there is none (the caller names it as "cannot be measured")."""
+    located = locate(top, baseline.version) or fetch(top, baseline.version)
+    return located if isinstance(located, FetchRefused) else Instrument((str(located.binary),), baseline.version)
 
 
 def parse_baseline(text: str, source: str) -> Baseline:
@@ -455,13 +456,13 @@ def main(argv: list[str]) -> int:
 
 def _check(top: Path, tool: str, baseline: Baseline, paths: list[str], unmeasured_rc: int) -> int:
     """Entry for check: compare measured file counts with the baseline using the tool at the baseline's version (red = 1, pass = 0, cannot measure = unmeasured_rc)."""
-    instrument: Instrument | None = semgrep_instrument(top) if tool == "semgrep" else linter_for_checking(top, baseline)
-    if instrument is None:
-        # doeff-linter: the binary for the baseline key is not in the store (a worktree cut from a slightly older main, between commits of a change that modifies the linter,
-        # a few minutes until land-arm rebuilds). The hook passes without stopping -- the daily stage (--strict) measures the passed commit against the same baseline shape,
+    instrument: Instrument | FetchRefused = semgrep_instrument(top) if tool == "semgrep" else linter_for_checking(top, baseline)
+    if isinstance(instrument, FetchRefused):
+        # doeff-linter: the binary for the baseline key is not in the store and could not be fetched (between commits of a change that modifies the linter, a machine that
+        # names no builder, a failed fetch). The hook passes without stopping -- the daily stage (--strict) measures the passed commit against the same baseline shape,
         # and makes the inability to measure itself red in daily (#2906).
         print(f"doeff-linter: not measurable (no binary for the baseline version {baseline.version} in either of {searched()} -- the hook "
-              f"does not build). {_unmeasured_hint(top, baseline)}. A change that modifies the linter passes its own build with "
+              f"does not build; not fetched: {instrument.reason}). {_unmeasured_hint(top, baseline)}. A change that modifies the linter passes its own build with "
               "`uv run --no-project python scripts/hook_finding_baseline.py --linter <binary> lower doeff-linter` to recount the baseline"
               + (" (--strict: unmeasured is red)" if unmeasured_rc else ""), file=sys.stderr)
         return unmeasured_rc

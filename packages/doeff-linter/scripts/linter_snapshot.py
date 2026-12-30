@@ -47,6 +47,9 @@ Lookup only (`--lookup`): a commit hook runs inside a caller's time limit (a con
   the store's linter of the sha, or a copy of a linter with the same input key (a copy, not a build), and otherwise the reason and exit 1 without building. It does not wait for
   the sha's lock — if another process holds it (building that sha now), it answers "being built" at once. The build is done ahead of time by one place outside the hook
   (a shared-checkout owner job, after doeff's main or a pin moves), with the plain (building) form.
+Fetch (`--fetch`): what a commit hook asks after its lookup of the store found nothing. It is the plain form without the build on this machine: the store, a copy by
+  input key, then the off-machine entry below; a machine that names no builder is answered with the reason and exit 1. Before it, doeff's own hook only searched
+  the store, and a conversation's Pod, where no job places the linter, passed every commit unmeasured.
 Off-machine builder (env DOEFF_WHEEL_BUILDER — the JSON argv tools/doeff_cargo_backend.py reads):
   a machine that must not compile asks the one entry for Rust wheels (doeff-linter's build backend, tools/doeff_cargo_backend.py, through `uv build --wheel`) for a sha
   whose input is new. The entry looks in the machine's wheel store, then in the published store CI fills (a download of seconds), and only when neither has the
@@ -58,8 +61,8 @@ Off-machine builder (env DOEFF_WHEEL_BUILDER — the JSON argv tools/doeff_cargo
   where `git worktree add` fails on .git/worktrees. The wheel is maturin's `bindings = "bin"`; its executable is placed like a built one. Its `--version` names the last
   commit that changed the linter's inputs, so it is accepted when that commit is the sha or an ancestor of it, without +dirty. When the entry fails, or the value of the
   env is malformed, the reason is answered and nothing is built on this machine — there is no fallback to cargo.
-Usage: uv run --script packages/doeff-linter/scripts/linter_snapshot.py [--lookup] <doeff checkout> <commit>
-  If it can build (or, with --lookup, find), prints the binary's path on one line and exits 0; if not, prints the reason on one line to stderr and exits 1 (the caller falls back
+Usage: uv run --script packages/doeff-linter/scripts/linter_snapshot.py [--lookup | --fetch] <doeff checkout> <commit>
+  If it can build (or find with --lookup, or find or fetch with --fetch), prints the binary's path on one line and exits 0; if not, prints the reason on one line to stderr and exits 1 (the caller falls back
   to its own environment's linter, or names the lint "not measurable"), and exits 2 on a bad argument.
 Tests = tests/test_linter_snapshot.py (3 concurrent processes build only once, working-tree changes are not read, a linter that does not name its sha is not placed,
 a sha with unchanged input is copied without building, a sha with changed input is built, cargo's target follows the cache root rather than the store, cargo's build dir is the shared target even when the environment points it elsewhere,
@@ -81,6 +84,7 @@ import tempfile
 import tomllib
 import zipfile
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 # Root crate of the linter (transitive local path dependencies are read from its Cargo.toml at sha).
@@ -431,9 +435,17 @@ def place(store: Path, sha: str, partial: Path, key: str | None) -> Path:
     return binary
 
 
-def snapshot_linter(checkout: Path, rev: str, environ: dict[str, str], build: bool = True) -> SnapshotReady | SnapshotUnavailable:
+class Supply(Enum):
+    """How far a call goes when the store does not hold the linter (see the header comment). The value is the command line's option."""
+
+    LOOKUP = "--lookup"  # the store and a copy by input key only
+    FETCH = "--fetch"  # also the off-machine entry, never a build on this machine
+    BUILD = ""  # also a build on this machine
+
+
+def snapshot_linter(checkout: Path, rev: str, environ: dict[str, str], supply: Supply = Supply.BUILD) -> SnapshotReady | SnapshotUnavailable:
     """Return from the store the linter built from the cross-section of doeff's rev — if absent, take the sha's lock; if a linter with the same input exists, copy it; if not, build it only once
-    (see the header comment). build=False is the lookup (`--lookup`): the same store and the same copy by input key, but it does not wait for the lock and does not build."""
+    (see the header comment). supply limits what is done for an absent one; the lookup also does not wait for the lock."""
     env = git_environ(environ)
     sha = resolve_commit(checkout, rev, env)
     if not sha:
@@ -445,11 +457,11 @@ def snapshot_linter(checkout: Path, rev: str, environ: dict[str, str], build: bo
     except OSError as error:
         return SnapshotUnavailable("cannot create store " + str(store) + ": " + str(error))
     # A placed binary is only ever put by rename, so it is read without the lock (a lookup does not queue behind a build of the same sha).
-    if not build and binary.exists():
+    if supply is Supply.LOOKUP and binary.exists():
         return SnapshotReady(binary, built=False)
     with open(store / (sha + ".lock"), "w") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX if build else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB if supply is Supply.LOOKUP else fcntl.LOCK_EX)
         except BlockingIOError:
             return SnapshotUnavailable("the linter of " + sha + " is being built by another process (lookup only — not waited for)")
         if binary.exists():
@@ -460,7 +472,7 @@ def snapshot_linter(checkout: Path, rev: str, environ: dict[str, str], build: bo
         if same is not None:
             shutil.copy2(same, partial)
             return SnapshotReady(place(store, sha, partial, key), built=False)
-        if not build:
+        if supply is Supply.LOOKUP:
             return SnapshotUnavailable("the store " + str(store) + " has no linter of " + sha + " (lookup only — not built)")
         match wheel_builder(environ):
             case str() as refused:
@@ -470,6 +482,8 @@ def snapshot_linter(checkout: Path, rev: str, environ: dict[str, str], build: bo
                 if failure:
                     return SnapshotUnavailable(failure)
                 return SnapshotReady(place(store, sha, partial, key), built=True)
+            case None if supply is Supply.FETCH:
+                return SnapshotUnavailable(WHEEL_BUILDER_ENV + " is not set, and a fetch does not build on this machine")
             case None:
                 pass
         work =Path(tempfile.mkdtemp(prefix="doeff-linter-snapshot-" + sha[:12] + "-"))
@@ -485,13 +499,13 @@ def snapshot_linter(checkout: Path, rev: str, environ: dict[str, str], build: bo
 
 
 def main(argv: list[str]) -> int:
-    """If it can build (with --lookup, find), print the path and return 0; if not, print the reason on one line and return 1; a bad argument returns 2."""
-    build = argv[:1] != ["--lookup"]
-    args = argv if build else argv[1:]
+    """If it can build (with --lookup, find; with --fetch, find or fetch), print the path and return 0; if not, print the reason on one line and return 1; a bad argument returns 2."""
+    supply = next((s for s in (Supply.LOOKUP, Supply.FETCH) if argv[:1] == [s.value]), Supply.BUILD)
+    args = argv if supply is Supply.BUILD else argv[1:]
     if len(args) != 2:
-        print("Usage: uv run --script linter_snapshot.py [--lookup] <doeff checkout> <commit>", file=sys.stderr)
+        print("Usage: uv run --script linter_snapshot.py [--lookup | --fetch] <doeff checkout> <commit>", file=sys.stderr)
         return 2
-    got = snapshot_linter(Path(args[0]), args[1], dict(os.environ), build)
+    got = snapshot_linter(Path(args[0]), args[1], dict(os.environ), supply)
     if isinstance(got, SnapshotReady):
         print(got.path)
         return 0

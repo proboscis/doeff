@@ -443,6 +443,32 @@ def test_a_machine_with_a_builder_places_the_builders_linter_without_compiling(t
     assert len((tmp_path / "builder.log").read_text(encoding="utf-8").splitlines()) == 1
 
 
+def fetch(repo: Path, env: list[str]) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [*env, "uv", "run", "--script", str(SCRIPT), "--fetch", str(repo), "HEAD"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+
+
+def test_a_fetch_places_the_linter_of_a_machine_with_a_builder(tmp_path: Path) -> None:
+    # The commit hook of a machine whose store has no linter asks with --fetch and gets the published one, without compiling here.
+    repo = stage(tmp_path)
+    sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    out, err = fetch(repo, away_environ(tmp_path, f"FAKE_PUBLISHED={sha}")).communicate(timeout=50)
+    assert out.strip() == str(tmp_path / "store" / sha / "doeff-linter"), err
+    assert not (tmp_path / "count").exists()
+
+
+def test_a_fetch_never_compiles_on_a_machine_without_a_builder(tmp_path: Path) -> None:
+    # Counterexample: the plain form compiles here for minutes, inside the time limit of the commit's caller.
+    repo = stage(tmp_path)
+    proc = fetch(repo, environ(tmp_path, ""))
+    out, err = proc.communicate(timeout=50)
+    assert proc.returncode == 1, (out, err)
+    assert "DOEFF_WHEEL_BUILDER is not set" in err
+    assert not (tmp_path / "count").exists()
+
+
 def test_a_published_wheel_is_placed_without_the_builder(tmp_path: Path) -> None:
     # CI has already published the wheel of this input: the entry downloads it, and the builder on the other machine is not asked.
     # Counterexample: the script called the builder itself, so a commit in a new environment waited 210 seconds for a wheel that was one download away.

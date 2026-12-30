@@ -271,6 +271,49 @@ def test_a_baseline_whose_linter_is_not_built_is_named_as_unmeasured_and_passes(
     assert "merging main in" in other.stderr
 
 
+# Fake store tool of the temp repo (packages/doeff-linter/scripts/linter_snapshot.py) -- answers `--fetch <checkout> HEAD` with the linter FETCHED names, or the reason
+# and exit 1 when there is none.
+FAKE_FETCH = """\
+import sys
+from pathlib import Path
+assert sys.argv[1] == "--fetch" and sys.argv[3] == "HEAD", sys.argv
+linter = Path(__file__).with_name("fetched") / "doeff-linter"
+if not linter.exists():
+    raise SystemExit("doeff-linter-snapshot: no published linter")
+print(linter)
+"""
+
+
+def _without_a_stored_linter(tmp_path: Path) -> Rig:
+    """Make a rig whose baseline names HEAD's linter but whose machine holds no linter, with one new finding in pkg/a.py."""
+    rig = _rig(tmp_path)
+    assert _run(rig, "init", "doeff-linter").returncode == 0
+    shutil.rmtree(rig.dev)
+    (rig.repo / "packages" / "doeff-linter" / "scripts").mkdir()
+    (rig.repo / "packages" / "doeff-linter" / "scripts" / "linter_snapshot.py").write_text(FAKE_FETCH)
+    (rig.repo / "pkg" / "a.py").write_text("x = 1  # BAD\ny = 2  # BAD\n")
+    return rig
+
+
+def test_a_machine_without_the_linter_fetches_it_and_stops_a_new_finding(tmp_path: Path) -> None:
+    # Counterexample: a conversation's Pod has no job that places the linter, so its commits passed unmeasured and 3 findings first showed in the daily lint stage.
+    rig = _without_a_stored_linter(tmp_path)
+    _place_linter(rig.repo / "packages" / "doeff-linter" / "scripts" / "fetched", "HEAD")
+    added = _run(rig, "check", "doeff-linter", "pkg/a.py")
+    assert added.returncode == 1, added.stderr
+    assert "DOEFF999 pkg/a.py: baseline 1 → now 2" in added.stderr
+
+
+def test_a_linter_that_cannot_be_fetched_is_named_with_the_reason_and_passes(tmp_path: Path) -> None:
+    # Without a linter and without a way to get one, the commit is not held; the line says why, and the daily --strict is red on the same state.
+    rig = _without_a_stored_linter(tmp_path)
+    passed = _run(rig, "check", "doeff-linter", "pkg/a.py")
+    assert passed.returncode == 0, passed.stderr
+    assert "not measurable" in passed.stderr
+    assert "no published linter" in passed.stderr
+    assert _run(rig, "--strict", "check", "doeff-linter", "pkg/a.py").returncode == TOOL.UNMEASURED_RC
+
+
 def test_the_snapshot_store_answers_when_the_dev_build_is_newer(tmp_path: Path) -> None:
     rig = _rig(tmp_path)
     first = subprocess.run(["git", "rev-parse", "HEAD"], cwd=rig.repo, env=rig.environment,
