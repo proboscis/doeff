@@ -35,6 +35,7 @@ REACH_NAMES = ("test_*.py", "*_test.py", "conftest.py")
 
 
 def _is_realtime(node: ast.expr) -> bool:
+    """Return whether the expression ends in .mark.realtime."""
     return (
         isinstance(node, ast.Attribute)
         and node.attr == "realtime"
@@ -65,6 +66,7 @@ def _module_marks(tree: ast.Module, key: str) -> Iterator[str]:
 
 
 def _function_marks(body: list[ast.stmt], prefix: str) -> Iterator[str]:
+    """Yield registry keys for realtime-decorated functions within nested class scopes or the module."""
     for node in body:
         if isinstance(node, ast.ClassDef):
             yield from _function_marks(node.body, f"{prefix}::{node.name}")
@@ -154,7 +156,7 @@ def _file_of(key: str) -> str:
 
 
 def staged_mismatch(repo: Path) -> RegistryMismatch:
-    """Compare the marks of the staged Python files with the staged registry, and its Python rows with the marks when it is staged."""
+    """Return mismatches between staged Python marks and registry rows. Check stale rows when the registry changes."""
     changed = {path for path in _git(repo, "diff", "--cached", "--name-only", "--diff-filter=d", "-z").split("\0") if path}
     sources = _staged_texts(repo, {path for path in changed if in_reach(path)})
     if REGISTRY not in changed and not declared_marks(sources):
