@@ -67,8 +67,8 @@ impl Guests {
 
     /// Brings the guests that wait up to date with those that have called by now and those the host will answer. Whether there is anything to look at again: a guest that waits, or a name to call.
     ///
-    /// The host answers a guest that reads nothing more than itself, as long as there is room for it. Any other is dropped at once, so that it judges beside the host and not after it: one that reads more
-    /// would cost more than a run of its own saves. The room only shrinks, so without it the name is let go too and no caller is read any more.
+    /// A late wider guest can reuse the host's reads even after the handover window closes. The per-file budget check still stops an expensive guest.
+    /// Release callers with incomparable dependencies immediately. Without CPU room, free the name and release all callers.
     pub(super) fn look(&mut self) -> bool {
         if !(self.budget)().may_take_a_guest() {
             self.listener = None;
@@ -76,7 +76,7 @@ impl Guests {
             return false;
         }
         let mut guests = self.taken();
-        guests.retain(|guest| guest.reads_within(&self.host));
+        guests.retain(|guest| guest.reads_within(&self.host) || self.host.reads_no_more_than(&guest.call.asked.named));
         self.waiting = guests;
         self.listener.is_some() || !self.waiting.is_empty()
     }

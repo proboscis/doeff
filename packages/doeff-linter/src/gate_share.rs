@@ -9,7 +9,7 @@
 //! - The host prints its own answer first and serves the guests that called meanwhile after that. It never waits for a guest.
 //! - The run that reads the most should host, since what it read answers the others cheaply. A host that finds a guest reading more than itself before it starts to judge changes places with it
 //!   (`Host::hand_over`).
-//! - A guest never waits for an answer it will not get: the host looks at its guests while it judges and declines at once one that reads more than itself, or any when there is no room left
+//! - The host keeps guests whose dependency sets nest with its own, and declines unrelated sets or releases all waiting guests when CPU room runs out
 //!   (`Host::watch_while`). Declined only at the end, the two runs of a large change ran one after the other (60 files: the land gate's wall ran past 5 seconds).
 //! - A guest that gets no whole answer (the host was gone, died, or declined) judges for itself, exactly as a run alone does. Sharing changes what a gate costs, never what it answers.
 //! - The host's CPU limit (`RLIMIT_CPU`, which the land gate sets on each linter) holds for the guests' work too, so a host that has used much of it declines (`CpuBudget`). A host that judged no file serves nobody.
@@ -199,19 +199,19 @@ mod tests {
         });
     }
 
-    /// A guest that reads more came too late to take the host's place. It judges beside the host, whatever room is left.
+    /// A wider guest arriving after handover still shares the common reads when the budget permits.
     #[test]
-    fn a_wider_guest_that_comes_while_the_host_judges_is_let_go_at_once() {
+    fn a_late_wider_guest_shares_the_hosts_reads() {
         let dir = tempfile::tempdir().unwrap();
         let paths = vec!["a.hy".to_string()];
         let (narrow, wide) = narrow_and_wide(dir.path());
         let Role::Host(mut host) = join(scope(dir.path(), &paths), &told(&narrow, "narrow")) else { panic!("the first run is not the host") };
         assert!(host.hand_over(&told(&narrow, "narrow")).is_none(), "no guest has called yet");
         std::thread::scope(|threads| {
-            let (let_go, gone) = std::sync::mpsc::channel();
-            let (dir, paths, wide) = (&dir, &paths, &wide);
-            threads.spawn(move || let_go.send(matches!(join(scope(dir.path(), paths), &told(wide, "wide")), Role::Alone)).unwrap());
-            assert_eq!(host.watch_while(|| gone.recv_timeout(Duration::from_secs(10))), Ok(true));
+            let guest = threads.spawn(|| join(scope(dir.path(), &paths), &told(&wide, "wide")));
+            host.watch_while(|| std::thread::sleep(Duration::from_millis(200)));
+            host.serve(|asked| Some(Said { code: 0, out: asked.counts.display().to_string(), err: String::new() }));
+            assert!(matches!(guest.join().unwrap(), Role::Answered(said) if said.out == "wide"));
         });
     }
 
@@ -238,9 +238,11 @@ mod tests {
     fn a_host_takes_in_a_fixed_number_of_callers_however_many_it_lets_go() {
         let dir = tempfile::tempdir().unwrap();
         let paths = vec!["a.hy".to_string()];
-        let (narrow, wide) = narrow_and_wide(dir.path());
-        let Role::Host(mut host) = join(scope(dir.path(), &paths), &told(&narrow, "narrow")) else { panic!("the first run is not the host") };
-        let let_go = host.watch_while(|| (0..20).take_while(|_| matches!(join(scope(dir.path(), &paths), &told(&wide, "wide")), Role::Alone)).count());
+        let (_, wide) = narrow_and_wide(dir.path());
+        let Role::Host(mut host) = join(scope(dir.path(), &paths), &told(&wide, "wide")) else { panic!("the first run is not the host") };
+        let other = tempfile::tempdir().unwrap();
+        let (_, different) = narrow_and_wide(other.path());
+        let let_go = host.watch_while(|| (0..20).take_while(|_| matches!(join(scope(dir.path(), &paths), &told(&different, "other")), Role::Alone)).count());
         assert_eq!(let_go, 8);
     }
 
