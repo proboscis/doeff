@@ -244,14 +244,15 @@ def _install_editable(tree: Path, venv: Path) -> subprocess.CompletedProcess[str
     _set_writable(tree, False)
     if os.access(tree / "packages" / "doeff-hy" / "src" / "doeff_hy", os.W_OK):
         pytest.fail("the source tree is still writable without write permission (running as root?): a write into it would not be seen")
-    dropped = {"PYTHONPATH", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", STUBS_ENV}
-    environment = {k: v for k, v in os.environ.items() if k not in dropped} | {"PYTHONDONTWRITEBYTECODE": "1"}
+    dropped = ("PYTHONPATH", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", STUBS_ENV)
+    # env(1) hands this process's environment on without the names that would point uv at the test's own venv or turn the hook off.
+    uv = ["env", *(f"--unset={name}" for name in dropped), "PYTHONDONTWRITEBYTECODE=1", "uv"]
     pins = venv.with_name("pins.txt")
-    export = ["uv", "export", "--frozen", "--no-hashes", "--no-emit-workspace", "--no-default-groups", "--package", "doeff-core-effects", "--extra", "hy"]
-    for prepare in ([*export, "--quiet", "--output-file", str(pins)], ["uv", "venv", "--quiet", "--python", sys.executable, str(venv)]):
-        subprocess.run(prepare, cwd=tree, env=environment, check=True, timeout=120)
-    command = ["uv", "pip", "install", "--python", str(venv / "bin" / "python"), "-c", str(pins), "-e", "./packages/doeff-core-effects[hy]"]
-    return subprocess.run(command, cwd=tree, env=environment, capture_output=True, text=True, timeout=800, check=False)
+    export = [*uv, "export", "--frozen", "--no-hashes", "--no-emit-workspace", "--no-default-groups", "--package", "doeff-core-effects", "--extra", "hy"]
+    for prepare in ([*export, "--quiet", "--output-file", str(pins)], [*uv, "venv", "--quiet", "--python", sys.executable, str(venv)]):
+        subprocess.run(prepare, cwd=tree, check=True, timeout=120)
+    command = [*uv, "pip", "install", "--python", str(venv / "bin" / "python"), "-c", str(pins), "-e", "./packages/doeff-core-effects[hy]"]
+    return subprocess.run(command, cwd=tree, capture_output=True, text=True, timeout=800, check=False)
 
 
 @pytest.mark.timeout(900)

@@ -16,6 +16,7 @@ import yaml
 from doeff_core_effects import EnvEntry, EnvMode, ProcessOutcome, RunProcess, subprocess_handler
 
 from doeff import run, with_handlers
+from tests._commit_hook_model import copy_hooks
 
 ROOT: Path = Path(__file__).resolve().parents[1]
 
@@ -164,15 +165,10 @@ def _repository(directory: Path, changed: str, source: str) -> Path:
     repository: Path = directory / "repository"
     repository.mkdir()
     subprocess.run(["/usr/bin/git", "init", "-q", str(repository)], check=True)
-    shutil.copyfile(ROOT / ".pre-commit-config.yaml", repository / ".pre-commit-config.yaml")
+    # The config names scripts, and a script imports others: all tracked scripts are placed, so an entry added to the config needs no edit here.
+    copy_hooks(repository)
     # Copy the tree's Python declaration (3.14t) too -- the hook's Python is decided by the config declaration, not the tree default.
     shutil.copyfile(ROOT / ".python-version", repository / ".python-version")
-    # The Python semgrep and doeff-linter entries go through the baseline-comparison script (#2848) -- place the script and an empty baseline matching the fake tools' versions.
-    (repository / "scripts" / "hook_finding_baseline").mkdir(parents=True)
-    # The entries for quotations of the owner's chat words (no-chat-quotes), leftovers (internal-leftovers) and Japanese letters (no-japanese) apply to any text file -- place those scripts too.
-    for script in ("hook_finding_baseline.py", "semgrep_locked.py", "doeff_linter_locked.py", "check_no_operator_quotes.py",
-                   "find_internal_leftovers.py", "count_japanese.py"):
-        shutil.copyfile(ROOT / "scripts" / script, repository / "scripts" / script)
     # The semgrep version is decided by uv.lock (#2906) -- match the fake tools' version (the line is a version installed from an index; the reader stops at lines outside an index).
     (repository / "uv.lock").write_text(
         f'version = 1\n\n[[package]]\nname = "semgrep"\nversion = "{FAKE_VERSIONS["semgrep"]}"\n{FAKE_SOURCE}', encoding="utf-8",
@@ -330,12 +326,8 @@ def _plain_hook_repository(
     repository: Path = directory / "repository"
     repository.mkdir()
     subprocess.run(["/usr/bin/git", "init", "-q", str(repository)], check=True)
-    tracked: list[str] = subprocess.run(
-        ["/usr/bin/git", "ls-files", "scripts"], cwd=ROOT, capture_output=True, text=True, check=True,
-    ).stdout.split()
-    for name in (*tracked, ".pre-commit-config.yaml", ".python-version"):
-        (repository / name).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT / name, repository / name)
+    copy_hooks(repository)
+    shutil.copy2(ROOT / ".python-version", repository / ".python-version")
     vocabulary = [json.loads(json.dumps(VOCABULARY_RULE_BODY))]
     vocabulary[0]["paths"]["include"].extend(f"/packages/{package}/**" for package in rule_packages)
     (repository / ".semgrep.yaml").write_text(yaml.safe_dump({"rules": vocabulary}), encoding="utf-8")

@@ -62,10 +62,10 @@ class EditableBuild:
         """Return the action of the stub tool that writes into the temporary dir."""
         return ("--build-into", self.made.name)
 
-    def include(self, build_data: dict[str, object], configured: Mapping[str, str]) -> None:
-        """Set build_data's force_include_editable to the configured force-include plus the stub packages, writing their py.typed."""
+    def build_data(self, configured: Mapping[str, str]) -> dict[str, object]:
+        """Return the build data that installs the configured force-include plus the stub packages, writing their py.typed."""
         # force_include_editable replaces the configured force-include of an editable wheel, so the configured entries are repeated here.
-        build_data["force_include_editable"] = {**configured, **_stub_packages(Path(self.made.name))}
+        return {"force_include_editable": {**configured, **_stub_packages(Path(self.made.name))}}
 
     def discard(self) -> None:
         """Remove the temporary dir."""
@@ -80,8 +80,9 @@ class WheelBuild:
         """Return the action of the stub tool that writes next to the .hy."""
         return ("--build",)
 
-    def include(self, build_data: dict[str, object], configured: Mapping[str, str]) -> None:
-        """Leave build_data as it is, since the .pyi are collected with the sources."""
+    def build_data(self, configured: Mapping[str, str]) -> dict[str, object]:
+        """Return no build data, since the .pyi are collected with the sources."""
+        return {}
 
     def discard(self) -> None:
         """Return without removing anything (a wheel build made no temporary dir)."""
@@ -90,7 +91,7 @@ class WheelBuild:
 class HyStubHook(BuildHookInterface):
     PLUGIN_NAME = "custom"
     #: The kind of the running build (an editable one keeps its temporary dir until hatchling has put the .pyi into the wheel).
-    _build: EditableBuild | WheelBuild = WheelBuild()
+    _mut_build: EditableBuild | WheelBuild = WheelBuild()
 
     def initialize(self, version: str, build_data: dict[str, object]) -> None:
         """Make the package's .pyi before hatchling collects the files, adding an editable install's stub packages to build_data (RuntimeError on a failed build).
@@ -113,12 +114,12 @@ class HyStubHook(BuildHookInterface):
             # The sources are the shared checkout's: compiling them must not leave __pycache__ there.
             "PYTHONDONTWRITEBYTECODE": "1",
         }
-        self._build = EditableBuild(tempfile.TemporaryDirectory(prefix="doeff-hy-stubs-")) if version == "editable" else WheelBuild()
+        self._mut_build = EditableBuild(tempfile.TemporaryDirectory(prefix="doeff-hy-stubs-")) if version == "editable" else WheelBuild()
         command = [
             sys.executable,
             "-m",
             "doeff_hy._static_stub",
-            *self._build.tool_arguments(),
+            *self._mut_build.tool_arguments(),
             "--root",
             str(root),
             *dirs,
@@ -128,8 +129,8 @@ class HyStubHook(BuildHookInterface):
             raise RuntimeError(
                 f"doeff_hy._static_stub could not build for {package.name} (exit {done.returncode}), so no .pyi were made; the reason is above"
             )
-        self._build.include(build_data, self.build_config.get_force_include())
+        build_data.update(self._mut_build.build_data(self.build_config.get_force_include()))  # noqa: DOEFF007 - hatchling reads the hook's answer from this dict
 
     def finalize(self, version: str, build_data: dict[str, object], artifact_path: str) -> None:
         """Remove an editable build's temporary dir once hatchling has written the wheel."""
-        self._build.discard()
+        self._mut_build.discard()

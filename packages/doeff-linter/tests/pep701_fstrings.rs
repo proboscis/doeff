@@ -75,13 +75,14 @@ fn every_output_format_names_the_file_it_could_not_read() {
     for format in ["text", "json"] {
         let output = Command::new(env!("CARGO_BIN_EXE_doeff-linter"))
             .args(["--no-config", "--no-log", "--output-format", format, "--root"])
-            .args([dir.path(), &dir.path().join("broken.py"), &dir.path().join("latin.py")])
+            .args([dir.path(), &dir.path().join("broken.py"), &dir.path().join("latin.py"), &dir.path().join("gone.py")])
             .current_dir(dir.path())
             .output()
             .unwrap();
         let told = String::from_utf8_lossy(&output.stderr);
         assert!(told.contains("broken.py") && told.contains("Parse error"), "{}: {}", format, told);
         assert!(told.contains("latin.py") && told.contains("Failed to read file"), "{}: {}", format, told);
+        assert!(told.contains("gone.py: does not exist"), "{}: {}", format, told);
     }
 }
 
