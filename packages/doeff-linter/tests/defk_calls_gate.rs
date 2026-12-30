@@ -686,3 +686,18 @@ fn a_gate_near_its_cpu_limit_leaves_the_one_beside_it_to_judge_for_itself_with_t
         }
     }
 }
+
+/// A Python file on the way to a called name that is not Python: the gate still judges (the file may belong to someone else), and tells the file with the reason once, in the lines the land gate keeps.
+#[test]
+fn an_unread_python_module_is_told_and_does_not_stop_the_gate() {
+    let through = USER_OK.replace("controllers.lib", "controllers.entry");
+    let repo = repo(&[("controllers/lib.hy", LIB), ("controllers/entry.py", "def broken(:\n"), ("controllers/user.hy", USER_OK), ("controllers/second.hy", USER_OK)]);
+    assert_eq!(code(&repo.count()), 0);
+    write(repo.root(), "controllers/user.hy", &through);
+    write(repo.root(), "controllers/second.hy", &through);
+    let judged = repo.gate(&["controllers/user.hy", "controllers/second.hy"]);
+    assert_eq!(code(&judged), 0, "{}", describe(&judged));
+    let told: Vec<String> = stderr(&judged).lines().filter(|line| line.contains("controllers/entry.py")).map(str::to_string).collect();
+    assert_eq!(told.len(), 1, "{}", describe(&judged));
+    assert!(told[0].starts_with("charter-gate-note: defk-calls controllers/entry.py: cannot read the Python syntax tree: "), "{}", told[0]);
+}

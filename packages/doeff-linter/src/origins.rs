@@ -22,12 +22,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use doeff_indexer::hy_index::{self, HyFileIndex};
-use crate::python_syntax::parse_module;
+use crate::python_syntax::{module_in, Unreadable};
 
 use crate::path_dep_flag::PathDependencyDirs;
 use crate::project::batch_memo::Reads;
 use crate::project::file_stamp;
 use crate::search_roots::{DirList, SearchLookup, SearchRoots};
+use crate::unread::Unread;
 
 use module_files::SOURCE_FILES;
 use python_module::{absolute, PythonModule};
@@ -44,7 +45,8 @@ pub(crate) const MAX_REEXPORT_DEPTH: usize = 8;
 enum Facts {
     Python(PythonModule),
     Hy(Arc<HyFileIndex>),
-    Unreadable,
+    /// Why the file could not be read.
+    Unreadable(Unreadable),
 }
 
 /// The file that defines a name, with the module it is and the name it has there.
@@ -252,7 +254,7 @@ impl<'a> Origins<'a> {
                     self.walk(&target, &hop.name, Some(&file), steps)
                 });
             }
-            Facts::Unreadable => return None,
+            Facts::Unreadable(_) => return None,
         };
         let target = absolute(module, &file, &next)?;
         self.walk(&target, &next.name, Some(&file), steps)
@@ -268,14 +270,15 @@ impl<'a> Origins<'a> {
             self.project_facts(file)
                 .unwrap_or_else(|| self.kept_by_contents(file, || Facts::Hy(Arc::new(hy_index::index_file(file.parent().unwrap_or(file), file)))))
         } else {
-            self.kept_by_contents(file, || {
-                std::fs::read_to_string(file)
-                    .ok()
-                    .and_then(|source| parse_module(&source).ok())
-                    .map_or(Facts::Unreadable, |ast| Facts::Python(PythonModule::from(&ast)))
-            })
+            self.kept_by_contents(file, || module_in(file).map_or_else(Facts::Unreadable, |ast| Facts::Python(PythonModule::from(&ast))))
         };
         Arc::clone(locked(&self.files).entry(file.to_path_buf()).or_insert(facts))
+    }
+
+    /// The files this resolver could not read so far. With shared reads a name another resolver of the gate followed first is not followed again, so the files met on the way are in that resolver's.
+    pub(crate) fn unread(&self) -> Unread {
+        let files = locked(&self.files);
+        files.iter().filter_map(|(file, facts)| if let Facts::Unreadable(reason) = facts.as_ref() { Some((file.clone(), reason.clone())) } else { None }).collect()
     }
 
     /// The reading of `file` made by `read`, kept in the gate's memo by the file's identity when there is one, so a module every file's names lead to is parsed once.

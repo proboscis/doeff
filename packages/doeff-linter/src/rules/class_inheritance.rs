@@ -28,7 +28,8 @@ use ruff_text_size::Ranged;
 use serde::Deserialize;
 
 use crate::origins::{dotted_parts, lazy_exports, lookup, python_bindings, reexport_hop, Binding, RootBound, StartingDirs, MAX_REEXPORT_DEPTH, PYTHON_FILES};
-use crate::python_syntax::parse_module;
+use crate::python_syntax::{module_in, Unreadable};
+use crate::unread::Unread;
 use crate::utils::nested_bodies;
 
 /// Initialization methods — names written to `self` here are names the class places, and DOEFF002 does not fire. `__set_name__` is descriptor initialization
@@ -359,27 +360,32 @@ fn catalog() -> &'static Catalog {
     })
 }
 
-type FileCache = Mutex<HashMap<PathBuf, Option<Arc<ModuleFacts>>>>;
+/// The facts read from one module file, or why it could not be read.
+type FileFacts = Result<Arc<ModuleFacts>, Unreadable>;
 
-/// File -> module facts read (None for a file that could not be read). The same file is read only once per run.
+type FileCache = Mutex<HashMap<PathBuf, FileFacts>>;
+
+/// File -> module facts read (Err for a file that could not be read). The same file is read only once per run.
 fn file_cache() -> &'static FileCache {
     static CACHE: OnceLock<FileCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn locked(cache: &FileCache) -> MutexGuard<'_, HashMap<PathBuf, Option<Arc<ModuleFacts>>>> {
+fn locked(cache: &FileCache) -> MutexGuard<'_, HashMap<PathBuf, FileFacts>> {
     cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn facts_of_file(path: &Path) -> Option<Arc<ModuleFacts>> {
+/// The files this process could not read when a class's base led to them (DOEFF002).
+pub fn unread() -> Unread {
+    locked(file_cache()).iter().filter_map(|(path, facts)| facts.as_ref().err().map(|reason| (path.clone(), reason.clone()))).collect()
+}
+
+fn facts_of_file(path: &Path) -> FileFacts {
     if let Some(hit) = locked(file_cache()).get(path) {
         return hit.clone();
     }
     // Reading and parsing happen outside the lock (so as not to block runs that read other files). When read concurrently, the one stored first is used.
-    let facts = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|source| parse_module(&source).ok())
-        .map(|ast| Arc::new(ModuleFacts::of(&ast, path.to_path_buf())));
+    let facts = module_in(path).map(|ast| Arc::new(ModuleFacts::of(&ast, path.to_path_buf())));
     locked(file_cache()).entry(path.to_path_buf()).or_insert(facts).clone()
 }
 
@@ -460,7 +466,7 @@ fn find_class(from: &Path, level: u32, module_parts: &[String], class_name: &str
     let Some(file) = module_file(from, level, module_parts) else {
         return Found::NotInRepo;
     };
-    let Some(target) = facts_of_file(&file) else {
+    let Ok(target) = facts_of_file(&file) else {
         return Found::Unreadable;
     };
     match class_in(&target, class_name, depth) {
@@ -599,6 +605,7 @@ impl FileClasses {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::python_syntax::parse_module;
 
     #[test]
     fn bundled_catalog_is_well_formed() {

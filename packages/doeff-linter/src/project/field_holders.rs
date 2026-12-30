@@ -9,7 +9,7 @@
 //!   * If `:classes` is written, only the named classes are counted. If a named class does not exist, one finding at the position in architecture.hy
 //!     (`<name>:<class>:missing`).
 //!   * If no Python file matches `:files`, one finding at the position in architecture.hy (`<name>:missing` -- an empty population is not made green).
-//! Files that do not parse into a syntax tree are pushed into errors as unreadable (not silently made green).
+//! Files that do not parse into a syntax tree are returned beside the findings (not silently made green).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -18,7 +18,8 @@ use doeff_indexer::hy_index::{Position, Range};
 use ruff_python_ast::{Expr, Stmt};
 use ruff_text_size::Ranged;
 
-use crate::python_syntax::parse_module;
+use crate::python_syntax::{module_of, text_in, Unreadable};
+use crate::unread::Unread;
 
 use super::architecture::FieldHolders;
 use super::spelling_scope::{line_of, selected_files};
@@ -57,8 +58,8 @@ fn at_line(line: u32) -> Range {
 }
 
 /// For each module-level class in a Python source, (name, line, spellings of the annotations of the annotated fields directly in the body).
-fn classes_of(source: &str) -> Result<Vec<(String, u32, Vec<String>)>, String> {
-    let module = parse_module(source).map_err(|error| format!("does not parse into a syntax tree: {}", error))?;
+fn classes_of(source: &str) -> Result<Vec<(String, u32, Vec<String>)>, Unreadable> {
+    let module = module_of(source)?;
     Ok(module
         .body
         .iter()
@@ -82,8 +83,8 @@ fn classes_of(source: &str) -> Result<Vec<(String, u32, Vec<String>)>, String> {
         .collect())
 }
 
-/// Judges one declaration. Unreadable files are pushed into errors.
-fn judge_one(root: &Path, declared: &FieldHolders, architecture_rel: &str, errors: &mut Vec<String>) -> Vec<HolderFinding> {
+/// Judges one declaration. The files that cannot be read are added to `unread`.
+fn judge_one(root: &Path, declared: &FieldHolders, architecture_rel: &str, unread: &mut Unread) -> Vec<HolderFinding> {
     let finding = |rel: String, range: Range, problem: HolderProblem, detail: String| HolderFinding {
         rel,
         group: declared.name.clone(),
@@ -102,17 +103,18 @@ fn judge_one(root: &Path, declared: &FieldHolders, architecture_rel: &str, error
     // Class name -> (file, line, whether it has a field of that type). If two classes share a name, take the one that has it (do not miss a holder).
     let mut seen: BTreeMap<String, (String, u32, bool)> = BTreeMap::new();
     for rel in population {
-        let source = match std::fs::read_to_string(root.join(&rel)) {
+        let path = root.join(&rel);
+        let source = match text_in(&path) {
             Ok(source) => source,
-            Err(error) => {
-                errors.push(format!("{}: unreadable: {}", rel, error));
+            Err(reason) => {
+                unread.insert(path, reason);
                 continue;
             }
         };
         let classes = match classes_of(&source) {
             Ok(classes) => classes,
             Err(reason) => {
-                errors.push(format!("{}: {}", rel, reason));
+                unread.insert(path, reason);
                 continue;
             }
         };
@@ -159,10 +161,10 @@ fn judge_one(root: &Path, declared: &FieldHolders, architecture_rel: &str, error
 }
 
 /// Judges all declarations. architecture_rel is the path of architecture.hy from the root (the position for a missing class in the list).
-pub fn find(root: &Path, declarations: &[FieldHolders], architecture_rel: &str) -> (Vec<HolderFinding>, Vec<String>) {
-    let mut errors = Vec::new();
-    let found = declarations.iter().flat_map(|declared| judge_one(root, declared, architecture_rel, &mut errors)).collect();
-    (found, errors)
+pub fn find(root: &Path, declarations: &[FieldHolders], architecture_rel: &str) -> (Vec<HolderFinding>, Unread) {
+    let mut unread = Unread::new();
+    let found = declarations.iter().flat_map(|declared| judge_one(root, declared, architecture_rel, &mut unread)).collect();
+    (found, unread)
 }
 
 #[cfg(test)]
@@ -246,6 +248,6 @@ mod tests {
         assert_eq!(hits[0].problem, HolderProblem::NoFiles);
         let broken = repo(&[("m/types.py", "class Broken(:\n")]);
         let (_, errors) = find(broken.path(), &[holders("X", &["m/types.py"], &[], &[])], "architecture.hy");
-        assert!(errors.iter().any(|e| e.contains("does not parse into a syntax tree")), "{:?}", errors);
+        assert!(matches!(errors.get(&broken.path().join("m/types.py")), Some(Unreadable::NotPython(_))), "{:?}", errors);
     }
 }

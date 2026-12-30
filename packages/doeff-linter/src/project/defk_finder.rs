@@ -18,6 +18,7 @@ use super::names::hy_mangle;
 use super::repo_defks::RepoDefks;
 use super::smells::Scope;
 use crate::origins::{FirstStep, Origins};
+use crate::unread::Unread;
 
 /// Finds the defks that the call heads of the project's Hy files reach. Each defining file is read once per run.
 pub struct DefkFinder<'a> {
@@ -52,6 +53,11 @@ struct Judged<'s> {
 }
 
 impl<'a> DefkFinder<'a> {
+    /// The Python files that could not be read while names were followed so far (`Origins::unread`).
+    pub fn unread(&self) -> Unread {
+        self.origins.unread()
+    }
+
     /// A finder that follows names with `origins` and asks `repo` for the defks of the project's files. With shared `reads` each file is looked up and read once for all the files a
     /// gate judges.
     pub fn new(repo: RepoDefks<'a>, origins: Origins<'a>, reads: Reads<'a>) -> Self {

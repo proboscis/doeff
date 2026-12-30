@@ -6,11 +6,14 @@
 //! The tree differs from CPython's `ast` in one position: Ruff starts a decorated `def` or `class` at its first decorator, while CPython (since 3.8) starts it at the `def` / `class` keyword.
 //! Findings and suppressions (`# noqa` on the `def` line) are placed by the keyword, so `parse_module` moves the start there.
 
+use std::path::Path;
+
 use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_ast::visitor::transformer::{walk_stmt, Transformer};
 use ruff_python_ast::{Decorator, Expr, ModModule, PySourceType, Stmt};
 use ruff_python_parser::Parsed;
 use ruff_text_size::{Ranged, TextRange, TextSize};
+use serde::{Deserialize, Serialize};
 
 pub mod annotations;
 pub mod branches;
@@ -22,6 +25,40 @@ pub use ruff_python_parser::ParseError;
 /// Parses the source of one Python file.
 pub fn parse_module(source: &str) -> Result<ModModule, ParseError> {
     ruff_python_parser::parse_module(source).map(from_keywords)
+}
+
+/// Why there is no syntax tree of a Python file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Unreadable {
+    /// The file could not be opened as text (the reason of the operating system or of the decoding).
+    NotOpened(String),
+    /// The text is not Python (the first syntax error).
+    NotPython(String),
+}
+
+impl std::fmt::Display for Unreadable {
+    /// The words that follow the name of the file in what a run says.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unreadable::NotOpened(error) => write!(f, "cannot read: {error}"),
+            Unreadable::NotPython(error) => write!(f, "cannot read the Python syntax tree: {error}"),
+        }
+    }
+}
+
+/// The text of the file `path`, or why it cannot be opened.
+pub fn text_in(path: &Path) -> Result<String, Unreadable> {
+    std::fs::read_to_string(path).map_err(|error| Unreadable::NotOpened(error.to_string()))
+}
+
+/// The tree of the Python source `source`, or why there is none.
+pub fn module_of(source: &str) -> Result<ModModule, Unreadable> {
+    parse_module(source).map_err(|error| Unreadable::NotPython(error.to_string()))
+}
+
+/// The tree of the Python file `path`, or why there is none.
+pub fn module_in(path: &Path) -> Result<ModModule, Unreadable> {
+    module_of(&text_in(path)?)
 }
 
 /// The tokens of one Python file with its tree or the first syntax error.

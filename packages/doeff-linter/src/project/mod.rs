@@ -116,10 +116,12 @@ use rayon::prelude::*;
 use walkdir::WalkDir;
 
 use crate::path_dep_flag::PathDependencyDirs;
+use crate::python_syntax::{text_in, Unreadable};
+use crate::unread::Unread;
 use crate::models::Severity;
 use crate::position::{first_line_range, LineIndex, Position, Range};
 use explain::{Explain, NameSubject, Narrator, Placement};
-use facts::{read_facts, ByteSpan, Language, ModuleFacts};
+use facts::{read_facts, ByteSpan, Language, Misread, ModuleFacts};
 use names::{environment_words_of, hy_mangle, is_upper_name, module_of};
 use registry::Registry;
 use rule::ProjectRule;
@@ -203,16 +205,19 @@ struct ModuleSite {
 }
 
 /// Runs the layer rules. root is the normalized repo root, enabled is the enabled rules.
-pub fn run(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<ProjectRule>, target: Target) -> ProjectReport {
+pub fn run(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<ProjectRule>, target: Target) -> (ProjectReport, Unread) {
     run_with(root, settings, enabled, target, &semantic::SemanticMode::CacheOnly)
 }
 
-/// Runs the layer rules (how to treat the semantic rules can be chosen — the default `run` only reads the cache).
-pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<ProjectRule>, target: Target, semantic_mode: &semantic::SemanticMode) -> ProjectReport {
-    run_pairing(root, settings, enabled, target, semantic_mode, &PathDependencyDirs::default(), spelled_callers::CallerSource::Repo, batch_memo::Reads::Alone).0
+/// The report of a run of the layer rules with the files that could not be read beside it (how to treat the semantic rules can be chosen — the default `run` only reads the cache).
+pub fn run_with(root: &Path, settings: &ProjectSettings, enabled: &BTreeSet<ProjectRule>, target: Target, semantic_mode: &semantic::SemanticMode) -> (ProjectReport, Unread) {
+    let (report, _, unread) =
+        run_pairing(root, settings, enabled, target, semantic_mode, &PathDependencyDirs::default(), spelled_callers::CallerSource::Repo, batch_memo::Reads::Alone);
+    (report, unread)
 }
 
-/// The report of a one-file run of DOEFF126 alone on `source` as the file `path`, with each of its hits paired with what it calls bare.
+/// The report of a one-file run of DOEFF126 alone on `source` as the file `path`, with each of its hits paired with what it calls bare. The Python files it could not read on the way
+/// come beside them (apart from the report's errors: a gate refuses to judge on those, and does not on these).
 pub(crate) fn bare_call_hits(
     root: &Path,
     settings: &ProjectSettings,
@@ -221,7 +226,7 @@ pub(crate) fn bare_call_hits(
     reads: batch_memo::Reads<'_>,
     path: PathBuf,
     source: &str,
-) -> (ProjectReport, Vec<BareCallHit>) {
+) -> (ProjectReport, Vec<BareCallHit>, Unread) {
     let enabled = BTreeSet::from([ProjectRule::DefkCalledBare]);
     run_pairing(root, settings, &enabled, Target::Single { path, source }, &semantic::SemanticMode::CacheOnly, named, spelled_callers::CallerSource::Base(callers), reads)
 }
@@ -258,7 +263,8 @@ impl TryFrom<&Explain> for BareCallee {
     }
 }
 
-/// The report of a run of the layer rules with its DOEFF126 hits paired with what each calls bare (the one body behind `run_with` and `bare_call_hits`).
+/// The report of a run of the layer rules with its DOEFF126 hits paired with what each calls bare (the one body behind `run_with` and `bare_call_hits`). The Python files that
+/// names led to but that could not be read come beside it.
 fn run_pairing(
     root: &Path,
     settings: &ProjectSettings,
@@ -268,13 +274,14 @@ fn run_pairing(
     named: &PathDependencyDirs,
     callers: spelled_callers::CallerSource<'_>,
     reads: batch_memo::Reads<'_>,
-) -> (ProjectReport, Vec<BareCallHit>) {
+) -> (ProjectReport, Vec<BareCallHit>, Unread) {
     crate::timing::mark("run-with-start");
     let semantic_files: Vec<(LayerFile, Option<String>)>;
     let plain_files: Vec<(SourceFile, Option<String>)>;
     // hy-index files (with evidence of raw side effects) — DOEFF119, and DOEFF204, which asks only about classes DOEFF119 emits nothing for, read the same thing.
     let mut indexes: HashMap<String, HyFileIndex> = HashMap::new();
     let mut report = ProjectReport::default();
+    let mut unread = Unread::new();
     // In a single-file run, if the written file has a definition that calls its own argument bare, start in another thread, from the beginning, the repo read that collects the callers' facts
     // (overlapped with the wait on disk for the registry, the effect world, and the table of the named module on a cold worktree).
     let program_params = match &target {
@@ -485,7 +492,7 @@ fn run_pairing(
                 // DOEFF149 also reads only the files of the declaration's :files (it does not read the whole repo).
                 if enabled.contains(&ProjectRule::FieldHoldersDiffer) && !architecture.field_holders.is_empty() {
                     let architecture_rel = declared_rel(root, &architecture.path);
-                    let (found, errors) =
+                    let (found, unread_files) =
                         crate::timing::timed("field-holders", || field_holders::find(root, &architecture.field_holders, &architecture_rel));
                     drafts.extend(found.into_iter().map(|found| {
                         let what = match &found.problem {
@@ -510,7 +517,7 @@ fn run_pairing(
                             rel: found.rel,
                         }
                     }));
-                    report.errors.extend(errors);
+                    unread.extend(unread_files);
                 }
                 // DOEFF159 walks only the head dirs of the :files globs taken literally (small regardless of what is named — it does not walk the whole repo).
                 if enabled.contains(&ProjectRule::CallOutsideDeclaredSites) && !architecture.call_sites.is_empty() {
@@ -531,7 +538,7 @@ fn run_pairing(
                 // DOEFF160 also walks only the head dirs of the :files globs (it does not walk the whole repo).
                 if enabled.contains(&ProjectRule::BroadCatchOutsideCarrier) && !architecture.broad_catches.is_empty() {
                     let architecture_rel = declared_rel(root, &architecture.path);
-                    let (found, errors) =
+                    let (found, unread_files) =
                         crate::timing::timed("broad-catches", || broad_catches::find(root, &architecture.broad_catches, &architecture_rel));
                     drafts.extend(found.into_iter().map(|found| Draft {
                         rule: ProjectRule::BroadCatchOutsideCarrier,
@@ -544,7 +551,7 @@ fn run_pairing(
                         range: found.range,
                         rel: found.rel,
                     }));
-                    report.errors.extend(errors);
+                    unread.extend(unread_files);
                 }
                 // DOEFF144 and 145 are also judged from one file each (if something is named, only files under it are read — the index of the whole repo is not built).
                 if let Some(selection) = architecture.typed_values.as_ref().filter(|_| enabled.contains(&ProjectRule::UntypedStructuredValue)) {
@@ -615,19 +622,23 @@ fn run_pairing(
                     Some(_) => named_site_index(root, layers, None),
                     None => SiteIndex::whole(layer_files.iter().map(|f| (f.module.clone(), f.site.clone()))),
                 };
-                let judged: Vec<LayerJudgement> = crate::timing::timed("layer-judge", || layer_files
+                let judged: Vec<(&LayerFile, LayerJudgement)> = crate::timing::timed("layer-judge", || layer_files
                     .par_iter()
                     .filter(|file| in_scope(&file.file.path, scope))
-                    .map(|file| match std::fs::read_to_string(&file.file.path) {
-                        Ok(source) => judge_layer_file(file, &source, layers, settings, enabled, &index, hy.get(&file.file.rel)),
-                        Err(error) => LayerJudgement { errors: vec![format!("{}: cannot read: {}", file.file.rel, error)], ..LayerJudgement::default() },
+                    .map(|file| {
+                        let judged = match text_in(&file.file.path) {
+                            Ok(source) => judge_layer_file(file, &source, layers, settings, enabled, &index, hy.get(&file.file.rel)),
+                            Err(reason) => LayerJudgement { unread: Some(reason), ..LayerJudgement::default() },
+                        };
+                        (file, judged)
                     })
                     .collect());
                 let mut crossings: BTreeSet<(String, String)> = BTreeSet::new();
-                for judged in judged {
+                for (file, judged) in judged {
                     drafts.extend(judged.drafts);
                     report.modules.extend(judged.summary);
                     report.errors.extend(judged.errors);
+                    unread.extend(judged.unread.map(|reason| (file.file.path.clone(), reason)));
                     crossings.extend(judged.crossings);
                 }
                 if let (Some(translation), Some(world)) = (&settings.translation, &effect_world) {
@@ -703,6 +714,7 @@ fn run_pairing(
                         drafts.extend(judged.drafts);
                         report.errors.extend(judged.problems);
                         report.notes.extend(judged.notes);
+                        unread.extend(judged.unread);
                     }
                     if let (Some(decl), Some(shape)) = (architecture.business_fakes.as_ref(), architecture.assembly_shape.as_ref()) {
                         if enabled.contains(&ProjectRule::AssemblyShapeBroken) || enabled.contains(&ProjectRule::AssemblyAnswerMisplaced) {
@@ -788,7 +800,8 @@ fn run_pairing(
                         report.notes.extend(path_dependencies::missing_notes(root, named));
                     }
                     let program_params = crate::timing::timed("program-params", || program_params_for(root, enabled, &defks));
-                    let program_fields = crate::timing::timed("program-fields", || program_fields_for(root, enabled));
+                    let (program_fields, unread_fields) = crate::timing::timed("program-fields", || program_fields_for(root, enabled));
+                    unread.extend(unread_fields);
                     let finder = defk_finder(root, repo_defks, settings, hy, named, batch_memo::Reads::Alone);
                     // The range walked (under the root plus the settings' include — also test dirs outside the root).
                     // If something is named, walk and judge only the files under it — the judgment is decided by one file (and the whole-repo tables), and the output is narrowed by the named path
@@ -826,6 +839,7 @@ fn run_pairing(
                                 .map_err(|error| format!("{}: cannot read: {}", file.rel, error))
                         })
                         .collect());
+                    unread.extend(finder.unread());
                     for result in judged {
                         match result {
                             Ok(found) => drafts.extend(found),
@@ -858,7 +872,8 @@ fn run_pairing(
                 }
             }
             if let Some(decl) = settings.architecture.as_ref().and_then(|a| a.handler_arguments.as_ref()).filter(|_| enabled.contains(&ProjectRule::HandlerArgumentHoldsState)) {
-                let classes = crate::timing::timed("handler-argument-classes", || handler_arguments::class_index(root, None));
+                let (classes, unread_classes) = crate::timing::timed("handler-argument-classes", || handler_arguments::class_index(root, None));
+                unread.extend(unread_classes);
                 let judged: Vec<Result<Vec<Draft>, String>> = handler_arguments::population(root, decl)
                     .par_iter()
                     .map(|(rel, path)| {
@@ -955,6 +970,7 @@ fn run_pairing(
                     }
                     report.modules.extend(judged.summary);
                     report.errors.extend(judged.errors);
+                    unread.extend(judged.unread.map(|reason| (file.file.path.clone(), reason)));
                 }
             }
             // Also apply the allowlist rules (DOEFF106, 131) to Hy files outside the layer locations — the same judgment as the whole run's judge_unplaced_world,
@@ -1006,12 +1022,14 @@ fn run_pairing(
                         let missing = || batch_memo::MemoKey::MissingDependencies { root: root.to_path_buf(), named: named.clone() };
                         report.notes.extend(reads.once(missing, || path_dependencies::missing_notes(root, named)));
                     }
-                    let program_fields = crate::timing::timed("program-fields", || {
+                    let (program_fields, unread_fields) = crate::timing::timed("program-fields", || {
                         let files: Vec<(String, PathBuf)> = named_files.iter().chain(&named_py_files).cloned().collect();
                         program_fields_over(root, enabled, facts_cache::Reach::Named, &files, reads)
                     });
+                    unread.extend(unread_fields);
                     let finder = crate::timing::timed("defk-finder-new", || defk_finder(root, repo_defks::RepoDefks::asked_for(root, reads), settings, &indexes, named, reads));
                     found.extend(crate::timing::timed("single.bare-calls", || judge_bare_calls(root, &file, source, definitions, enabled, &finder, &program_params, &program_fields)));
+                    unread.extend(finder.unread());
                     if enabled.contains(&ProjectRule::EffectsDisagreeWithInference) && !only_bare_calls {
                         found.extend(crate::timing::timed("single.effect-mismatches", || judge_effect_mismatches(&file, source, definitions, effect_world.as_ref())));
                     }
@@ -1120,6 +1138,7 @@ fn run_pairing(
                     // blob id and their contents are not read (`class_index_by_blobs`).
                     let classes = deferred::Deferred::new(|| crate::timing::timed("handler-argument-classes", || handler_arguments::class_index_by_blobs(root, Some((rel.as_str(), source)))));
                     drafts.extend(crate::timing::timed("single.handler-arguments", || judge_handler_arguments(root, rel, source, decl, &classes)));
+                    unread.extend(classes.built().map(|(_, unread)| unread.clone()).unwrap_or_default());
                 }
             }
             // Return the table built with the same root and the same overlay — the editor's headings and bindings (version 2) use it without rebuilding (it used to be built twice in one run, #1033).
@@ -1186,7 +1205,7 @@ fn run_pairing(
     report.findings.extend(crate::timing::timed("unreadable-findings", || unreadable_findings(root, settings, &target)));
     report.judged = judged_rules;
     report.judged.insert(ProjectRule::UnreadableFile);
-    (report, bare_call_hits)
+    (report, bare_call_hits, unread)
 }
 
 /// The groups for the enabled rules (if DOEFF150 is disabled, the word groups are empty; if DOEFF151 is disabled, the call groups are empty).
@@ -1824,6 +1843,8 @@ struct LayerJudgement {
     drafts: Vec<Draft>,
     summary: Option<ModuleSummary>,
     errors: Vec<String>,
+    /// Why the file could not be read, if it could not.
+    unread: Option<Unreadable>,
     /// (this file's service, the service of the import target) — to find declared but unused dependencies (DOEFF117).
     crossings: Vec<(String, String)>,
 }
@@ -1839,7 +1860,14 @@ fn judge_layer_file(
     hy_file: Option<&HyFileIndex>,
 ) -> LayerJudgement {
     let facts = read_facts(file.file.language, source, &file.module, &layers.tags);
-    let errors = facts.errors.iter().map(|e| format!("{}: {}", file.file.rel, e)).collect();
+    let mut errors = Vec::new();
+    let mut unread = None;
+    for misread in facts.errors.iter() {
+        match misread {
+            Misread::Unclosed(places) => errors.push(format!("{}: there are {} places where a parenthesis or string is not closed", file.file.rel, places)),
+            Misread::NoTree(reason) => unread = Some(reason.clone()),
+        }
+    }
     let lines = LineIndex::new(source);
     let spec = &layers.layers[file.site.layer.0];
     let mut roles: Vec<String> = Vec::new();
@@ -1973,7 +2001,7 @@ fn judge_layer_file(
         service: file.site.service.clone(),
         layer_reason: Some(layer_reason),
     };
-    LayerJudgement { drafts, summary: Some(summary), errors, crossings }
+    LayerJudgement { drafts, summary: Some(summary), errors, unread, crossings }
 }
 
 /// A tool bundling what is needed for judging one layer module.
@@ -3910,6 +3938,8 @@ struct FakesJudgement {
     drafts: Vec<Draft>,
     problems: Vec<String>,
     notes: Vec<String>,
+    /// The Python files that could not be read.
+    unread: Unread,
 }
 
 /// The production entries (one place read by DOEFF143, 164, 165 and DOEFF207): the definitions named by the clauses of the production assembly functions, defsystem and __main__ in the production code's assembly files, and
@@ -4010,6 +4040,7 @@ fn judge_business_fakes(
     use business_fakes::{FileRole, Verdict};
     let mut problems = Vec::new();
     let mut notes = Vec::new();
+    let mut unread = Unread::new();
     let mut table = |dir: &Option<String>, absent: registry::Absent| -> BTreeMap<String, String> {
         let Some(dir) = dir else { return BTreeMap::new() };
         let judged = registry::JudgedKeys::load(root, std::slice::from_ref(dir), absent);
@@ -4080,8 +4111,17 @@ fn judge_business_fakes(
         .filter(|e| e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "py"))
         .filter_map(|e| relative_path(root, e.path()).map(|rel| (rel, e.path().to_path_buf())))
         .filter(|(rel, _)| decl.entry_string_modules.iter().any(|m| rel.starts_with(&format!("{}/", m.replace('.', "/")))) && production_code(rel))
-        .filter_map(|(rel, path)| std::fs::read_to_string(path).ok().map(|source| (module_of(&rel), source)))
-        .flat_map(|(module, source)| business_fakes::python_isinstance_effects(&source, &module).into_iter().map(move |effect| (effect, module.clone())))
+        .filter_map(|(rel, path)| {
+            let module = module_of(&rel);
+            match text_in(&path).and_then(|source| business_fakes::python_isinstance_effects(&source, &module)) {
+                Ok(effects) => Some(effects.into_iter().map(move |effect| (effect, module.clone()))),
+                Err(reason) => {
+                    unread.insert(path, reason);
+                    None
+                }
+            }
+        })
+        .flatten()
         .collect::<Vec<_>>()
         .into_iter()
         .map(|(effect, module)| names.name(&effect, None, || format!("isinstance in module {}", module)))
@@ -4368,7 +4408,8 @@ fn judge_business_fakes(
         problems.extend(claim_problems);
     }
     problems.extend(names.problems());
-    FakesJudgement { drafts, problems, notes }
+    unread.extend(names.origins.unread());
+    FakesJudgement { drafts, problems, notes, unread }
 }
 
 /// DOEFF136: for each service, walks callers backward from the entry-layer definitions, and if no deftest under the simulation environment (:verification-environment)
@@ -5689,9 +5730,9 @@ fn hy_rel_files(root: &Path) -> Vec<(String, PathBuf)> {
 /// Collects, from the repo's Hy files, the record fields that DOEFF126 does not count as answers (fields whose declared type names Program or EffectBase) (only when the rule
 /// is enabled — otherwise empty). Reads only files that contain the spelling `(defrecord`. Like the defk names, remembered per file, and only changed files are re-read.
 /// The classes of the repo's Python files are also read, as types that cannot accept a Program (`bare_calls::py_value_classes_in`).
-fn program_fields_for(root: &Path, enabled: &BTreeSet<ProjectRule>) -> bare_calls::ProgramFields {
+fn program_fields_for(root: &Path, enabled: &BTreeSet<ProjectRule>) -> (bare_calls::ProgramFields, Unread) {
     if !enabled.contains(&ProjectRule::DefkCalledBare) {
-        return bare_calls::ProgramFields::default();
+        return Default::default();
     }
     let mut files = hy_rel_files(root);
     files.extend(handler_arguments::walk(root, &["py"]));
@@ -5728,29 +5769,39 @@ fn named_files_by_source_root(
 }
 
 /// The body of `program_fields_for` — receives the files to collect and how to look up (the same as `repo_defks::defk_names_over`. A record's type is looked up by a name including the module).
-fn program_fields_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: facts_cache::Reach, files: &[(String, PathBuf)], reads: batch_memo::Reads<'_>) -> bare_calls::ProgramFields {
+/// The Python files that could not be read are returned beside it.
+fn program_fields_over(root: &Path, enabled: &BTreeSet<ProjectRule>, reach: facts_cache::Reach, files: &[(String, PathBuf)], reads: batch_memo::Reads<'_>) -> (bare_calls::ProgramFields, Unread) {
     let mut all = bare_calls::ProgramFields::default();
+    let mut unread = Unread::new();
     if !enabled.contains(&ProjectRule::DefkCalledBare) {
-        return all;
+        return (all, unread);
     }
-    let found: Vec<Arc<bare_calls::ProgramFields>> = facts_cache::per_file_in_with(reads, reach, root, "program-fields", "", files, |rel, path| {
-        let source = std::fs::read_to_string(path).ok()?;
+    // A file that cannot be read is kept as (path from the root, reason), so a run that takes the answer from the cache tells it too.
+    let found: Vec<Arc<Result<bare_calls::ProgramFields, (String, Unreadable)>>> = facts_cache::per_file_in_with(reads, reach, root, "program-fields", "", files, |rel, path| {
         if rel.ends_with(".py") {
-            return Some(bare_calls::py_value_classes_in(&source, &affected_tests::module_name(root, rel))).filter(|f| !f.is_empty());
+            let classes = text_in(path).and_then(|source| bare_calls::py_value_classes_in(&source, &affected_tests::module_name(root, rel)));
+            return Some(classes.map_err(|reason| (rel.to_string(), reason))).filter(|classes| !classes.as_ref().is_ok_and(|fields| fields.is_empty()));
         }
+        let source = std::fs::read_to_string(path).ok()?;
         ["(defrecord", "(defwire", "(defenum"]
             .iter()
             .any(|head| source.contains(head))
             .then(|| bare_calls::program_fields_in(&source, &affected_tests::module_name(root, rel)))
             .filter(|f| !f.is_empty())
+            .map(Ok)
     });
     for (rel, _) in files {
         all.insert_module(affected_tests::module_name(root, rel));
     }
     for fields in &found {
-        all.extend(fields);
+        match fields.as_ref() {
+            Ok(fields) => all.extend(fields),
+            Err((rel, reason)) => {
+                unread.insert(root.join(rel), reason.clone());
+            }
+        }
     }
-    all
+    (all, unread)
 }
 
 /// The table for DOEFF127, 130 and 174 (types, effects, defks and inference over all the repo's Hy files) — built once, only when any of the rules is enabled. A single-file run reads that file from
@@ -6927,10 +6978,10 @@ mod judged_rules_tests {
         let settings = ProjectSettings::default();
         let enabled: BTreeSet<ProjectRule> = [ProjectRule::RegistryEntryStale, ProjectRule::DefnForbidden].into_iter().collect();
         let path = root.path().join("x.hy");
-        let single = run(root.path(), &settings, &enabled, Target::Single { path, source: "(defn f [] 1)\n" });
+        let (single, _) = run(root.path(), &settings, &enabled, Target::Single { path, source: "(defn f [] 1)\n" });
         assert_eq!(single.judged, [ProjectRule::UnreadableFile, ProjectRule::DefnForbidden].into_iter().collect::<BTreeSet<_>>());
         assert!(single.findings.iter().all(|f| single.judged.contains(&f.rule)), "{:?}", single.findings);
-        let whole = run(root.path(), &settings, &enabled, Target::Whole { focus: None });
+        let (whole, _) = run(root.path(), &settings, &enabled, Target::Whole { focus: None });
         assert_eq!(
             whole.judged,
             [ProjectRule::UnreadableFile, ProjectRule::DefnForbidden, ProjectRule::RegistryEntryStale].into_iter().collect::<BTreeSet<_>>()

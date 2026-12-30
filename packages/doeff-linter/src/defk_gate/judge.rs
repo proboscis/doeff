@@ -6,8 +6,8 @@ use std::path::Path;
 use rayon::prelude::*;
 
 use super::change::{ChangedFile, Touched};
+use super::gate_reads::GateReads;
 use crate::path_dep_flag::PathDependencyDirs;
-use crate::project::batch_memo::Reads;
 use crate::project::settings::ProjectSettings;
 use crate::project::spelled_callers::BaseCallers;
 use crate::project::{self, BareCallHit, BareCallee, Finding, ProjectReport};
@@ -81,13 +81,16 @@ pub(super) struct OneFileRun<'a> {
     pub(super) settings: &'a ProjectSettings,
     pub(super) named: &'a PathDependencyDirs,
     pub(super) callers: BaseCallers<'a>,
-    pub(super) reads: Reads<'a>,
+    pub(super) reads: &'a GateReads,
 }
 
 impl OneFileRun<'_> {
     /// The DOEFF126 hits of the run on `source` as the file `rel` (the defks it needs are read from the working tree), or the reason the run cannot be trusted.
     fn hits_in(&self, rel: &str, source: &str) -> Result<Vec<BareCallHit>, String> {
-        let (report, hits) = project::bare_call_hits(self.root, self.settings, self.named, self.callers, self.reads, self.root.join(rel), source);
+        let (report, hits) = self.reads.run(|reads| {
+            let (report, hits, unread) = project::bare_call_hits(self.root, self.settings, self.named, self.callers, reads, self.root.join(rel), source);
+            ((report, hits), unread)
+        });
         trusted(&report, self.root).map(|()| hits)
     }
 }

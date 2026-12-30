@@ -391,8 +391,8 @@ pub fn program_fields_in(source: &str, module: &str) -> ProgramFields {
 const PROGRAM_BASES: &[&str] = &["Program", "EffectBase", "DoExpr", "Protocol"];
 
 /// Type names (`<module>.<class name>`) of the top-level classes of a Python source that cannot accept a Program (including those inside a top-level `if` — `if TYPE_CHECKING:`).
-/// A class is counted unless one of its bases names a type in PROGRAM_BASES (`Generic[T]`, `Protocol[T]` are read by the subscripted name). Empty if the source does not parse.
-pub fn py_value_classes_in(source: &str, module: &str) -> ProgramFields {
+/// A class is counted unless one of its bases names a type in PROGRAM_BASES (`Generic[T]`, `Protocol[T]` are read by the subscripted name). Err, with the reason, if the source does not parse.
+pub fn py_value_classes_in(source: &str, module: &str) -> Result<ProgramFields, crate::python_syntax::Unreadable> {
     use ruff_python_ast::{Expr, Stmt};
     fn base_name(base: &Expr) -> Option<&str> {
         match base {
@@ -420,10 +420,8 @@ pub fn py_value_classes_in(source: &str, module: &str) -> ProgramFields {
     }
     let mut found = ProgramFields::default();
     found.insert_module(module.to_string());
-    if let Ok(parsed) = crate::python_syntax::parse_module(source) {
-        visit(&parsed.body, module, &mut found);
-    }
-    found
+    visit(&crate::python_syntax::module_of(source)?.body, module, &mut found);
+    Ok(found)
 }
 
 /// One bare call.
@@ -1179,7 +1177,7 @@ class Lazy(Program):
 
 Either: TypeAlias = Step | Plain
 "#;
-        let fields = py_value_classes_in(types, "app.types");
+        let fields = py_value_classes_in(types, "app.types").unwrap();
         assert!(["app.types.Step", "app.types.Plain"].iter().all(|name| fields.is_record(name)));
         assert!(["app.types.Shaped", "app.types.Lazy", "app.types.Either"].iter().all(|name| !fields.is_record(name)));
         let source = r#"(import app.types [Step Plain Shaped Lazy Either])
@@ -1392,7 +1390,7 @@ class Shaped(Protocol):
 
 Either: TypeAlias = int | Program
 "#;
-        let mut fields = py_value_classes_in(types, "app.types");
+        let mut fields = py_value_classes_in(types, "app.types").unwrap();
         let source = r#"(import doeff [Program])
 (import typing [Any])
 (import app.types [Shaped Either])

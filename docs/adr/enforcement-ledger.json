@@ -66,6 +66,7 @@
     "doeff-job-path-imports-no-pydantic",
     "doeff-job-path-imports-no-pydantic-hy",
     "doeff-linter-python-is-parsed-through-one-entry",
+    "doeff-linter-unread-python-is-told",
     "doeff-ml-nexus-runner-no-process-env",
     "doeff-no-async-in-do-function",
     "doeff-no-bare-return-in-generator",

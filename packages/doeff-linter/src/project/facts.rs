@@ -11,7 +11,7 @@ use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{ExceptHandler, Expr, Number, Parameters, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 
-use crate::python_syntax::{parse_module, parse_with_tokens};
+use crate::python_syntax::{module_of, parse_module, parse_with_tokens, Unreadable};
 
 use super::names::{absolute_module, hy_mangle};
 use super::layers::TagReading;
@@ -62,6 +62,15 @@ pub struct TaggedDefinition {
     pub tags: TagSet,
 }
 
+/// Why the facts of a module are not all of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Misread {
+    /// The number of places of a Hy source where a parenthesis or string is not closed (the facts read around them are kept).
+    Unclosed(usize),
+    /// There is no syntax tree of a Python source (no facts).
+    NoTree(Unreadable),
+}
+
 /// The facts of one module that the layer rules read.
 #[derive(Debug, Clone)]
 pub struct ModuleFacts {
@@ -76,7 +85,7 @@ pub struct ModuleFacts {
     /// Top-level function and handler definitions (for the type-only layer rules).
     pub functions: Vec<NamedSpan>,
     /// The reason it could not be read (the facts that could be read are kept).
-    pub errors: Vec<String>,
+    pub errors: Vec<Misread>,
     /// Definitions read by the definition rules (prohibition of defn, reasons for deff, required tags) (Hy only; also inside `do` and compile sections).
     pub definitions: Vec<DefinitionFact>,
     /// Shapes of defclass (for DOEFF119; Hy only; also inside `do` and compile sections).
@@ -249,7 +258,7 @@ fn hy_facts(source: &str, module: &str, reading: &TagReading) -> ModuleFacts {
         definitions: Vec::new(),
         classes: Vec::new(),
         bindings: std::collections::BTreeMap::new(),
-        errors: if issues == 0 { Vec::new() } else { vec![format!("there are {} places where a parenthesis or string is not closed", issues)] },
+        errors: if issues == 0 { Vec::new() } else { vec![Misread::Unclosed(issues)] },
     };
     hy.definitions(&forms, reading, &mut facts);
     hy.definition_facts(&forms, false, reading, &mut facts.definitions);
@@ -804,10 +813,10 @@ fn python_facts(source: &str, module: &str, reading: &TagReading) -> ModuleFacts
         classes: Vec::new(),
         bindings: std::collections::BTreeMap::new(),
     };
-    let body = match parse_module(source) {
+    let body = match module_of(source) {
         Ok(module) => module.body,
-        Err(error) => {
-            facts.errors.push(format!("cannot be read as Python syntax: {}", error));
+        Err(reason) => {
+            facts.errors.push(Misread::NoTree(reason));
             return facts;
         }
     };
@@ -1166,9 +1175,9 @@ mod tests {
         // The name f points to the name's position, not a character inside `def`.
         assert_eq!(facts.functions[0].span.start, src.find("def f").unwrap() + 4);
         let broken = read_facts(Language::Python, "def (:\n", "m", &reading());
-        assert_eq!(broken.errors.len(), 1);
+        assert!(matches!(broken.errors[..], [Misread::NoTree(Unreadable::NotPython(_))]), "{:?}", broken.errors);
         let unclosed = read_facts(Language::Hy, "(defn f [x]\n", "m", &reading());
-        assert_eq!(unclosed.errors.len(), 1);
+        assert_eq!(unclosed.errors, vec![Misread::Unclosed(1)]);
         assert_eq!(unclosed.untagged.len(), 1);
     }
 

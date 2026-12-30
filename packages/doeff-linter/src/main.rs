@@ -1282,7 +1282,7 @@ fn run_editor(args: &Args) -> ExitCode {
                 project::run_with(&setup.root, &setup.settings, &project_rules, Target::Single { path: path.clone(), source: &source }, &mode)
             })
         } else {
-            ProjectReport::default()
+            Default::default()
         };
         (python_results, project_report, Some((path, source)), None)
     } else {
@@ -1303,12 +1303,13 @@ fn run_editor(args: &Args) -> ExitCode {
                 project::run_with(&setup.root, &setup.settings, &rules, Target::Whole { focus: only.as_deref() }, &semantic_mode(args, &setup.root, None))
             })
         } else {
-            ProjectReport::default()
+            Default::default()
         };
         (python_results, project_report, None, only)
     };
 
-    let mut project_report = project_report;
+    let (mut project_report, unread) = project_report;
+    project_report.errors.extend(unread_lines(&setup.root, unread, &python_results));
     project_report.findings.extend(setup.notice_findings());
     // Unknown config keys (DOEFF100) come from the same config in both whole runs and single-file runs -- both runs declare it as a judged rule (#2163).
     project_report.judged.insert(ProjectRule::UnknownConfigKey);
@@ -1432,7 +1433,8 @@ fn run_as_hook(args: &Args) -> ExitCode {
     if setup.has_project_rules() {
         // The hook (the watcher for the worker's stop) is a whole run -- if a proxy exists, it asks "only when remembered".
         let only = only_paths(&paths);
-        let mut report =
+        // The hook tells the worker what to fix: like the report's errors, the files that could not be read are not part of it.
+        let (mut report, _) =
             project::run_with(&setup.root, &setup.settings, &setup.project_rules(), Target::Whole { focus: only.as_deref() }, &project::semantic::SemanticMode::Peek);
         report.findings.extend(setup.notice_findings());
         results.extend(project_results(&report, only.as_deref()));
@@ -1664,8 +1666,9 @@ fn run_normal(args: &Args) -> ExitCode {
             }
         }
         let rules = rules_for_run(args, setup.project_rules(), only.as_deref());
-        let mut report = project::run_with(&setup.root, &setup.settings, &rules, Target::Whole { focus: only.as_deref() }, &semantic_mode(args, &setup.root, None));
+        let (mut report, unread) = project::run_with(&setup.root, &setup.settings, &rules, Target::Whole { focus: only.as_deref() }, &semantic_mode(args, &setup.root, None));
         report.findings.extend(setup.notice_findings());
+        report.errors.extend(unread_lines(&setup.root, unread, &results));
         for error in &report.errors {
             eprintln!("doeff-linter: {}", error);
         }
@@ -1699,10 +1702,15 @@ fn run_normal(args: &Args) -> ExitCode {
             );
         }
         results.extend(project_results(&report, only.as_deref()));
-    } else if !setup.notices.is_empty() {
-        // Even with a config that has no layer-rule section, unknown keys are reported (not silently skipped).
-        let report = ProjectReport { findings: setup.notice_findings(), ..ProjectReport::default() };
-        results.extend(project_results(&report, only_paths(&args.paths).as_deref()));
+    } else {
+        for error in unread_lines(&setup.root, Default::default(), &results) {
+            eprintln!("doeff-linter: {}", error);
+        }
+        if !setup.notices.is_empty() {
+            // Even with a config that has no layer-rule section, unknown keys are reported (not silently skipped).
+            let report = ProjectReport { findings: setup.notice_findings(), ..ProjectReport::default() };
+            results.extend(project_results(&report, only_paths(&args.paths).as_deref()));
+        }
     }
 
     // Count violations
@@ -1811,6 +1819,17 @@ fn read_source_line(file_path: &str, line_num: usize) -> String {
     } else {
         String::new()
     }
+}
+
+/// The line of each file a run could not read: `unread`, what the project rules met, with what the Python rules met when a class's base led to a file. A file of `results` with an error of its own
+/// is told by that error alone.
+fn unread_lines(root: &Path, unread: doeff_linter::unread::Unread, results: &[doeff_linter::models::LintResult]) -> Vec<String> {
+    let mut all: doeff_linter::unread::Unread =
+        unread.into_iter().chain(doeff_linter::rules::class_inheritance::unread()).map(|(path, reason)| (editor::normalize_path(&path), reason)).collect();
+    for result in results.iter().filter(|result| result.error.is_some()) {
+        all.remove(&editor::normalize_path(Path::new(&result.file_path)));
+    }
+    doeff_linter::unread::lines(root, &all).collect()
 }
 
 /// Writes to stderr each file that could not be read or parsed, with the reason. Every output format calls it: the JSON of the findings has no place for such a file, and leaving it out

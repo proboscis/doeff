@@ -3,9 +3,12 @@
 //! The land gate drops the output of a linter that passes, except the lines that start with `charter-gate-note: `. The line tells how many files were read,
 //! how often they were parsed and what was taken from what was kept: without it nobody can tell from a land's log that a source was parsed twice.
 
-use doeff_indexer::hy_index::read_tally::{ReadCounts, ReadTally};
+use doeff_indexer::hy_index::read_tally::ReadCounts;
 
 use crate::project::facts_cache::{self, Answers};
+
+/// What a line starts with that the land gate keeps of a linter that passes, with the name of this one.
+const KEPT: &str = "charter-gate-note: defk-calls ";
 
 /// The run that made a judgment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,12 +17,6 @@ pub(super) enum JudgedBy {
     Itself,
     /// The gate run of this process id, started beside the one that prints it.
     GateBeside(u32),
-}
-
-/// What was read up to the start of one judgment.
-pub(super) struct ReadsSince<'a> {
-    reads: &'a ReadTally,
-    answers: Answers,
 }
 
 /// `part` of `whole` in percent, rounded down (`-` of nothing).
@@ -35,20 +32,14 @@ fn line(counts: ReadCounts, answers: Option<Answers>, by: JudgedBy) -> String {
         JudgedBy::Itself => "itself".to_string(),
         JudgedBy::GateBeside(pid) => format!("the-gate-beside-{pid}"),
     };
-    format!("charter-gate-note: defk-calls reads files={files} parsed={parsed} asked={asked} from_kept={} fact_cache={cache} judged_by={by}", percent(asked.saturating_sub(parsed), asked))
+    format!("{KEPT}reads files={files} parsed={parsed} asked={asked} from_kept={} fact_cache={cache} judged_by={by}", percent(asked.saturating_sub(parsed), asked))
 }
 
-impl<'a> ReadsSince<'a> {
-    /// The start of a judgment, made by setting the counts of `reads` back to zero.
-    pub(super) fn now(reads: &'a ReadTally) -> Self {
-        reads.restart();
-        Self { reads, answers: Answers::so_far() }
-    }
-
-    /// The line that tells what was read since, in a judgment made by `by`.
-    pub(super) fn note(&self, by: JudgedBy) -> String {
-        line(self.reads.counts(), facts_cache::cache_base().map(|_| Answers::so_far().since(self.answers)), by)
-    }
+/// The line that tells what was read since `start` (`counts`, with what the fact cache answered) in a judgment made by `by`, followed by one for each of `unread`, which tell a file that could not be
+/// read: a defk reached through it is not known, so a bare call of it is not found.
+pub(super) fn note(counts: ReadCounts, start: Answers, by: JudgedBy, unread: &[String]) -> String {
+    let reads = line(counts, facts_cache::cache_base().map(|_| Answers::so_far().since(start)), by);
+    std::iter::once(reads).chain(unread.iter().map(|told| format!("{KEPT}{told}"))).collect::<Vec<_>>().join("\n")
 }
 
 #[cfg(test)]

@@ -21,7 +21,8 @@ use doeff_indexer::hy_index::reader::{Delim, Form, Node, Prefix, Reader};
 use ruff_python_ast::{Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 
-use crate::python_syntax::parse_module;
+use crate::python_syntax::{module_of, text_in, Unreadable};
+use crate::unread::Unread;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
@@ -91,9 +92,9 @@ impl ClassLookup for ClassIndex {
     }
 }
 
-impl ClassLookup for super::deferred::Deferred<'_, ClassIndex> {
+impl ClassLookup for super::deferred::Deferred<'_, (ClassIndex, Unread)> {
     fn is_value(&self, name: &str) -> bool {
-        self.get().is_value(name)
+        self.get().0.is_value(name)
     }
 }
 
@@ -321,8 +322,8 @@ pub fn hy_classes(source: &str) -> Vec<ClassFrozen> {
     out
 }
 
-/// Python source: class → frozen? (frozen=True decorator, Enum / NamedTuple base, frozen setting in the body). Empty if unreadable.
-pub fn py_classes(source: &str) -> Vec<ClassFrozen> {
+/// Python source: class → frozen? (frozen=True decorator, Enum / NamedTuple base, frozen setting in the body), or why the source cannot be read.
+pub fn py_classes(source: &str) -> Result<Vec<ClassFrozen>, Unreadable> {
     fn slice<'s>(source: &'s str, range: TextRange) -> &'s str {
         source.get(usize::from(range.start())..usize::from(range.end())).unwrap_or("")
     }
@@ -353,26 +354,36 @@ pub fn py_classes(source: &str) -> Vec<ClassFrozen> {
         }
     }
     let mut out = Vec::new();
-    if let Ok(module) = parse_module(source) {
-        visit(source, &module.body, &mut out);
-    }
-    out
+    visit(source, &module_of(source)?.body, &mut out);
+    Ok(out)
 }
 
-/// Index of the repo's Hy and Python classes (per-file cache — only changed files are re-read). overlay = the pre-save content for a single-file run.
-pub fn class_index(root: &Path, overlay: Option<(&str, &str)>) -> ClassIndex {
+/// Index of the repo's Hy and Python classes (per-file cache — only changed files are re-read). overlay = the pre-save content for a single-file run. The Python files whose
+/// classes could not be read come with it.
+pub fn class_index(root: &Path, overlay: Option<(&str, &str)>) -> (ClassIndex, Unread) {
     let files = walk(root, &["hy", "py"]);
-    let found: Vec<(String, Vec<ClassFrozen>)> = super::facts_cache::per_file(root, "handler-argument-classes", &files, |rel, path| {
-        let source = std::fs::read_to_string(path).ok()?;
+    let found: Vec<(String, FileClasses)> = super::facts_cache::per_file(root, "handler-argument-classes", &files, |rel, path| {
+        let source = match text_in(path) {
+            Ok(source) => source,
+            Err(reason) => return unread_classes(rel, reason),
+        };
         Some((rel.to_string(), classes_in(rel, &source)))
     });
-    index_of(&found, overlay)
+    index_of(root, &found, overlay)
+}
+
+/// The classes of one file, or why its Python cannot be read. The reason is kept in the caches like the classes, so a run that takes the answer from a cache tells it too.
+type FileClasses = Result<Vec<ClassFrozen>, Unreadable>;
+
+/// What is known of the file `rel` that could not be opened as text (a Hy file has its own finding for that, DOEFF128, and is left out).
+fn unread_classes(rel: &str, reason: Unreadable) -> Option<(String, FileClasses)> {
+    rel.ends_with(".py").then(|| (rel.to_string(), Err(reason)))
 }
 
 /// Classes of one file (Hy or Python is decided by the path from the root).
-fn classes_in(rel: &str, source: &str) -> Vec<ClassFrozen> {
+fn classes_in(rel: &str, source: &str) -> FileClasses {
     if rel.ends_with(".hy") {
-        hy_classes(source)
+        Ok(hy_classes(source))
     } else {
         py_classes(source)
     }
@@ -392,11 +403,11 @@ fn class_takes(extension: &str) -> bool {
 /// Class index for a single-file run (the answer is the same as `class_index`). Walks the repo's Hy and Python files with directory-open waits overlapped (`walk` goes one at a time, so on a cold
 /// worktree it would wait for about 2000 directories one by one), and looks up the classes of unchanged files by git blob id without reading the content (`ChunkedFacts`).
 /// The same content is read differently as Hy and as Python, so the cache kinds are kept separate.
-pub fn class_index_by_blobs(root: &Path, overlay: Option<(&str, &str)>) -> ClassIndex {
-    let hy = ChunkedFacts::<Vec<ClassFrozen>>::open(root, "class-frozen-hy", |rel| rel.ends_with(".hy") && hy_files::walks_to(&CLASS_WALK, rel));
-    let py = ChunkedFacts::<Vec<ClassFrozen>>::open(root, "class-frozen-py", |rel| rel.ends_with(".py") && hy_files::walks_to(&CLASS_WALK, rel));
+pub fn class_index_by_blobs(root: &Path, overlay: Option<(&str, &str)>) -> (ClassIndex, Unread) {
+    let hy = ChunkedFacts::<FileClasses>::open(root, "class-frozen-hy", |rel| rel.ends_with(".hy") && hy_files::walks_to(&CLASS_WALK, rel));
+    let py = ChunkedFacts::<FileClasses>::open(root, "class-frozen-py", |rel| rel.ends_with(".py") && hy_files::walks_to(&CLASS_WALK, rel));
     let read = AtomicUsize::new(0);
-    let classes_of = |path: &Path| -> Option<(String, Vec<ClassFrozen>)> {
+    let classes_of = |path: &Path| -> Option<(String, FileClasses)> {
         let rel = super::paths::relative_path(root, path)?;
         let memory = if rel.ends_with(".hy") { hy.as_ref() } else { py.as_ref() };
         let looked = memory.and_then(|memory| {
@@ -409,14 +420,17 @@ pub fn class_index_by_blobs(root: &Path, overlay: Option<(&str, &str)>) -> Class
             Some((_, Lookup::Untrusted, _)) | None => None,
         };
         read.fetch_add(1, Ordering::Relaxed);
-        let source = std::fs::read_to_string(path).ok()?;
+        let source = match text_in(path) {
+            Ok(source) => source,
+            Err(reason) => return unread_classes(&rel, reason),
+        };
         let classes = classes_in(&rel, &source);
         if let Some((memory, oid, meta)) = unknown {
             memory.learn_read(&rel, oid, path, meta.as_ref(), source.as_bytes(), classes.clone());
         }
         Some((rel, classes))
     };
-    let found: Vec<(String, Vec<ClassFrozen>)> = crate::timing::timed("handler-argument-classes.scan", || match hy_files::walk_reading_with(root, &CLASS_WALK, &classes_of) {
+    let found: Vec<(String, FileClasses)> = crate::timing::timed("handler-argument-classes.scan", || match hy_files::walk_reading_with(root, &CLASS_WALK, &classes_of) {
         Some(walked) => walked.into_iter().filter_map(|(_, found)| found).collect(),
         // If the root cannot be opened as a directory, leave it to the walker (`walk`).
         None => walk(root, &["hy", "py"]).iter().filter_map(|(_, path)| classes_of(path)).collect(),
@@ -425,12 +439,14 @@ pub fn class_index_by_blobs(root: &Path, overlay: Option<(&str, &str)>) -> Class
         memory.finish();
     }
     crate::timing::count("handler-argument-classes.scan", "read", read.load(Ordering::Relaxed));
-    index_of(&found, overlay)
+    index_of(root, &found, overlay)
 }
 
 /// Build the index from per-file classes (a name is not frozen if even one class with that name is not frozen). Overlay files are counted with their pre-save content.
-fn index_of(found: &[(String, Vec<ClassFrozen>)], overlay: Option<(&str, &str)>) -> ClassIndex {
+/// The files that could not be read are returned beside it.
+fn index_of(root: &Path, found: &[(String, FileClasses)], overlay: Option<(&str, &str)>) -> (ClassIndex, Unread) {
     let mut index = ClassIndex::new();
+    let mut unread = Unread::new();
     let mut add = |classes: &[ClassFrozen]| {
         for class in classes {
             let entry = index.entry(class.name.clone()).or_insert(true);
@@ -441,14 +457,19 @@ fn index_of(found: &[(String, Vec<ClassFrozen>)], overlay: Option<(&str, &str)>)
         if overlay.is_some_and(|(o, _)| o == rel) {
             continue;
         }
-        add(classes);
+        match classes {
+            Ok(classes) => add(classes),
+            Err(reason) => {
+                unread.insert(root.join(rel), reason.clone());
+            }
+        }
     }
     if let Some((rel, source)) = overlay {
         if rel.ends_with(".hy") {
             add(&hy_classes(source));
         }
     }
-    index
+    (index, unread)
 }
 
 #[cfg(test)]
@@ -517,7 +538,7 @@ mod tests {
     #[test]
     fn python_classes_read_frozen() {
         let source = "import dataclasses\n@dataclasses.dataclass(frozen=True)\nclass A:\n    x: int\n\nclass B:\n    pass\n\nclass C(Enum):\n    X = 1\n";
-        let found = py_classes(source);
+        let found = py_classes(source).unwrap();
         assert_eq!(
             found,
             vec![
@@ -558,9 +579,9 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(dir.path().join("app"), dir.path().join("linked")).unwrap();
         for overlay in [None, Some(("app/w.hy", "(defclass [(dataclass :frozen True)] Written [])\n"))] {
-            let plain = class_index(dir.path(), overlay);
+            let (plain, unread) = class_index(dir.path(), overlay);
             assert!(plain.len() >= 6 && plain.get("Cfg") == Some(&false) && plain.get("Settings") == Some(&true), "not enough check material: {plain:?}");
-            assert_eq!(class_index_by_blobs(dir.path(), overlay), plain);
+            assert_eq!(class_index_by_blobs(dir.path(), overlay), (plain, unread));
         }
     }
 }

@@ -25,9 +25,9 @@ impl<'a, T> Deferred<'a, T> {
         self.cell.get_or_init(|| (self.build)())
     }
 
-    /// Whether it has been built already (for tests).
-    pub fn is_built(&self) -> bool {
-        self.cell.get().is_some()
+    /// The value if it has been built already (it is not built for this).
+    pub fn built(&self) -> Option<&T> {
+        self.cell.get()
     }
 }
 
@@ -43,7 +43,7 @@ mod tests {
             calls.fetch_add(1, Ordering::SeqCst);
             41 + 1
         });
-        assert!(!deferred.is_built());
+        assert_eq!(deferred.built(), None);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!((*deferred.get(), *deferred.get()), (42, 42));
         assert_eq!(calls.load(Ordering::SeqCst), 1);

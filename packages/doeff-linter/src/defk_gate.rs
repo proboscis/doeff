@@ -19,25 +19,23 @@
 
 mod change;
 mod counts;
+mod gate_reads;
 mod judge;
 mod outcome;
 mod reads_note;
 mod tree;
 
 use std::path::Path;
-use std::sync::Arc;
 
 use change::Change;
 use counts::BaseCounts;
+use gate_reads::GateReads;
 use judge::{FileJudge, OneFileRun, Stopped};
 use outcome::PREFIX;
-use reads_note::{JudgedBy, ReadsSince};
-
-use doeff_indexer::hy_index::source_forms::KeptForms;
+use reads_note::JudgedBy;
 
 use crate::gate_share::{self, Asked, CpuBudget, Role, Said, Scope, GUEST_THREADS};
 use crate::path_dep_flag::PathDependencyDirs;
-use crate::project::batch_memo::{BatchMemo, Reads};
 use crate::project::settings::ProjectSettings;
 use crate::project::spelled_callers::BaseCallers;
 
@@ -49,10 +47,8 @@ struct GateWork<'a> {
     settings: &'a ProjectSettings,
     change: Change<'a>,
     counts: BaseCounts,
-    /// The changed files share what they read (the registry, the lists, the modules they import): each is read once for the whole gate, and let go when the gate is done.
-    memo: BatchMemo,
-    /// The questions asked of one source share its parse, in this run and in those of the guests.
-    forms: Arc<KeptForms>,
+    /// What the gate read, kept for its changed files and its guests.
+    reads: GateReads,
 }
 
 impl<'a> GateWork<'a> {
@@ -60,7 +56,7 @@ impl<'a> GateWork<'a> {
     fn new(root: &'a Path, settings: &'a ProjectSettings, base: &str, paths: &[String]) -> Result<Self, String> {
         let change = Change::since(root, base, paths)?;
         let counts = BaseCounts::of(change.base.clone());
-        Ok(Self { settings, change, counts, memo: BatchMemo::default(), forms: KeptForms::open() })
+        Ok(Self { settings, change, counts, reads: GateReads::open() })
     }
 
     /// The outcome of judging the changed files against the base's hits as it was asked (what it read and the new hits, or why it cannot judge), or None when it was judged for a guest and this process's
@@ -75,7 +71,7 @@ impl<'a> GateWork<'a> {
 
     /// The outcome of a judgment that could be made with the path dependencies `named` and the counts file at `counts_path`, or why it was not.
     fn judged(&self, named: &PathDependencyDirs, counts_path: &Path, by: JudgedBy) -> Result<Outcome, Stopped> {
-        let since = ReadsSince::now(self.forms.reads());
+        let start = self.reads.start();
         let counts = self.counts.at(counts_path)?;
         if self.change.files.is_empty() {
             return Ok(Outcome::Passed(vec![format!("{PREFIX}nothing to judge — none of the {} given path(s) is a changed .hy file that still exists", self.change.given)]));
@@ -86,11 +82,11 @@ impl<'a> GateWork<'a> {
             JudgedBy::Itself => || true,
             JudgedBy::GateBeside(_) => || CpuBudget::of_this_process().may_go_on(),
         };
-        let run = OneFileRun { root: self.change.root, settings: self.settings, named, callers, reads: Reads::Shared(&self.memo) };
+        let run = OneFileRun { root: self.change.root, settings: self.settings, named, callers, reads: &self.reads };
         let judge = FileJudge { run, may_go_on };
         let judged = judge.judge_all(touched)?;
         let reads = format!(
-            "gate reads — paths={} judged={} base_blobs={} base_judged={} base_hit_files={} fresh_defks={} base_defks={} renamed={} whole_walk=no shared_reads_made={} shared_reads_kept={}",
+            "gate reads — paths={} judged={} base_blobs={} base_judged={} base_hit_files={} fresh_defks={} base_defks={} renamed={} whole_walk=no {}",
             self.change.given,
             touched.files.len(),
             touched.files.iter().filter(|file| file.at_base.is_some()).count(),
@@ -99,10 +95,9 @@ impl<'a> GateWork<'a> {
             touched.fresh.len(),
             counts.defks,
             touched.renamed,
-            self.memo.made(),
-            self.memo.kept()
+            self.reads.shared_counts()
         );
-        Ok(Outcome::Judged { reads, note: since.note(by), new: judged.into_iter().flat_map(|one| one.new).collect() })
+        Ok(Outcome::Judged { reads, note: self.reads.note(start, by, self.change.root), new: judged.into_iter().flat_map(|one| one.new).collect() })
     }
 
     /// What a gate started beside this one says: its judgment made from the reads kept here, with a line on stderr that tells so (None when it was not judged to the end: the guest judges for itself).

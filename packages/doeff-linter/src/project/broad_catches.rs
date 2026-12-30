@@ -20,7 +20,8 @@ use doeff_indexer::hy_index::reader::{Delim, Form, Node, Reader};
 use doeff_indexer::hy_index::Range;
 use ruff_python_ast::{ExceptHandler, Expr, Stmt};
 
-use crate::python_syntax::parse_module;
+use crate::python_syntax::{module_of, text_in};
+use crate::unread::Unread;
 
 use super::architecture::{BroadCatch, BroadCatchCarrier};
 use super::spelling_scope::selected_files;
@@ -225,8 +226,8 @@ fn locate<'c>(root: &Path, carrier: &'c BroadCatchCarrier) -> Result<Located<'c>
     Ok(Located { carrier, rel, start: form.span.start, end: form.span.end })
 }
 
-/// Judges one group. Files that could not be read are pushed to errors.
-fn judge_one(root: &Path, declared: &BroadCatch, architecture_rel: &str, errors: &mut Vec<String>) -> Vec<BroadCatchFinding> {
+/// Judges one group. Files that could not be read (their broad catches are not counted) are added to `unread`.
+fn judge_one(root: &Path, declared: &BroadCatch, architecture_rel: &str, unread: &mut Unread) -> Vec<BroadCatchFinding> {
     let finding = |rel: String, range: Range, problem: BroadCatchProblem, detail: String| BroadCatchFinding {
         group: declared.name.clone(),
         why: declared.why.clone(),
@@ -254,10 +255,11 @@ fn judge_one(root: &Path, declared: &BroadCatch, architecture_rel: &str, errors:
         return out;
     }
     for rel in &rels {
-        let source = match std::fs::read_to_string(root.join(rel)) {
+        let path = root.join(rel);
+        let source = match text_in(&path) {
             Ok(source) => source,
-            Err(error) => {
-                errors.push(format!("{}: cannot read: {}", rel, error));
+            Err(reason) => {
+                unread.insert(path, reason);
                 continue;
             }
         };
@@ -267,10 +269,10 @@ fn judge_one(root: &Path, declared: &BroadCatch, architecture_rel: &str, errors:
                 collect_hy(&source, rel, &form, &mut catches);
             }
         } else {
-            match parse_module(&source) {
+            match module_of(&source) {
                 Ok(module) => collect_python(rel, &module.body, &mut catches),
-                Err(error) => {
-                    errors.push(format!("{}: cannot read the Python syntax tree (broad catches cannot be counted): {}", rel, error));
+                Err(reason) => {
+                    unread.insert(path, reason);
                     continue;
                 }
             }
@@ -310,10 +312,10 @@ pub fn describe(group: &str, problem: &BroadCatchProblem) -> String {
 }
 
 /// Judges all groups. architecture_rel is the path of architecture.hy from the root (the position of missing boundaries and an empty population).
-pub fn find(root: &Path, declarations: &[BroadCatch], architecture_rel: &str) -> (Vec<BroadCatchFinding>, Vec<String>) {
-    let mut errors = Vec::new();
-    let found = declarations.iter().flat_map(|declared| judge_one(root, declared, architecture_rel, &mut errors)).collect();
-    (found, errors)
+pub fn find(root: &Path, declarations: &[BroadCatch], architecture_rel: &str) -> (Vec<BroadCatchFinding>, Unread) {
+    let mut unread = Unread::new();
+    let found = declarations.iter().flat_map(|declared| judge_one(root, declared, architecture_rel, &mut unread)).collect();
+    (found, unread)
 }
 
 #[cfg(test)]
@@ -330,7 +332,7 @@ mod tests {
 
     fn py_catches(text: &str) -> Vec<Catch> {
         let mut out = Vec::new();
-        if let Ok(module) = parse_module(text) {
+        if let Ok(module) = module_of(text) {
             collect_python("x.py", &module.body, &mut out);
         }
         out

@@ -765,6 +765,35 @@ rules:
         - "**/packages/doeff-linter/src/python_syntax.rs"
         - "**/packages/doeff-linter/src/python_syntax/annotations.rs"
 
+  - id: doeff-linter-unread-python-is-told
+    languages: [rust]
+    severity: ERROR
+    message: |
+      Do not drop the reason a Python file cannot be read. Pass it on (`module_of(source)?`, or a
+      `match` that uses the error) so the run tells the file by name: the project rules through
+      `unread::Unread` into `ProjectReport.errors`, the Python rules through
+      `class_inheritance::unread`.
+
+      A file that cannot be read and an empty file are not the same answer. With the reason
+      dropped, a rule that follows a name into the file finds nothing there and the run looks
+      like one without findings.
+
+      Regression (2026-12): five readers of doeff-linter answered with an empty list for a file
+      whose f-string the parser did not know, and no run said so.
+    patterns:
+      - pattern-either:
+          - pattern-regex: \b(?:\w+::)*(?:parse_module|module_of|module_in)\((?:[^()]|\([^()]*\))*\)\s*\.ok\(\)
+          - pattern-regex: \b(?:if|while)\s+let\s+Ok\([^)]*\)\s*=\s*(?:\w+::)*(?:parse_module|module_of|module_in)\((?:[^()]|\([^()]*\))*\)
+          - pattern-regex: \blet\s+Ok\([^)]*\)\s*=\s*(?:\w+::)*(?:parse_module|module_of|module_in)\((?:[^()]|\([^()]*\))*\)\s*else\b
+      - pattern-not-inside: |
+          #[cfg(test)]
+          mod tests {
+            ...
+          }
+    paths:
+      include:
+        - "**/packages/doeff-linter/src/**/*.rs"
+
   - id: doeff-watch-threads-and-poll-have-one-entry
     languages: [rust]
     severity: ERROR

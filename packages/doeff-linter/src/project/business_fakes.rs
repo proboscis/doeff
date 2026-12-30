@@ -438,11 +438,11 @@ pub fn entry_names(source: &str, decl: &BusinessFakes) -> Vec<String> {
     pattern.captures_iter(source).map(|c| format!("{}.{}", &c[1], hy_mangle(&c[2]))).collect()
 }
 
-/// The X of `isinstance(<something>, X)` in Python source (resolved to a full name through imports -- `from m import X` and `m.X` of `import m`).
-pub fn python_isinstance_effects(source: &str, importer: &str) -> Vec<String> {
+/// The X of `isinstance(<something>, X)` in Python source (resolved to a full name through imports -- `from m import X` and `m.X` of `import m`), or why the source cannot be read.
+pub fn python_isinstance_effects(source: &str, importer: &str) -> Result<Vec<String>, crate::python_syntax::Unreadable> {
     use crate::python_syntax::branches::Branch;
     use ruff_python_ast::{Expr, Stmt};
-    let Ok(module) = crate::python_syntax::parse_module(source) else { return Vec::new() };
+    let module = crate::python_syntax::module_of(source)?;
     let mut names: HashMap<String, String> = HashMap::new();
     for stmt in &module.body {
         match stmt {
@@ -532,7 +532,7 @@ pub fn python_isinstance_effects(source: &str, importer: &str) -> Vec<String> {
     }
     out.sort();
     out.dedup();
-    out
+    Ok(out)
 }
 
 /// One clause that answers an effect (the index's effect clause, and its shape).
@@ -839,9 +839,9 @@ mod tests {
         assert_eq!(main_guard_lines(source), vec![(9, 10)]);
         assert_eq!(entry_names("env = \"app.orders.envs:make-env\"", &decl()), vec!["app.orders.envs.make_env".to_string()]);
         let py = "from app.screen.effects import Log\nimport app.clock as c\ndef dispatch(effect, k):\n    if isinstance(effect, Log):\n        return 1\n    if isinstance(effect, (c.Now, str)):\n        return 2\n";
-        assert_eq!(python_isinstance_effects(py, "app.screen.entry.values"), vec!["app.clock.Now".to_string(), "app.screen.effects.Log".to_string()]);
+        assert_eq!(python_isinstance_effects(py, "app.screen.entry.values").unwrap(), vec!["app.clock.Now".to_string(), "app.screen.effects.Log".to_string()]);
         let relative = "from ..effects import Log\ndef d(effect):\n    return isinstance(effect, Log)\n";
-        assert_eq!(python_isinstance_effects(relative, "app.screen.entry.values"), vec!["app.screen.effects.Log".to_string()]);
+        assert_eq!(python_isinstance_effects(relative, "app.screen.entry.values").unwrap(), vec!["app.screen.effects.Log".to_string()]);
     }
 
     /// Clause shape judgment: for each ending, separates "forwards the received effect as is" from "its own value", giving the clause's two fields.
