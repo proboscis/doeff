@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::socket::SocketName;
+use super::socket::{SocketName, Unanswered};
 use crate::path_dep_flag::PathDependencyDirs;
 
 /// What a run says when it ends: the exit code with the text of stdout and of stderr.
@@ -49,8 +49,8 @@ impl Reply {
     }
 }
 
-/// The reply the holder of `name` sends to `call` (None when it sends none).
-pub(super) fn reply_of(name: &SocketName, call: &Call) -> Option<Reply> {
-    let answer = name.call(&serde_json::to_vec(call).ok()?)?;
-    serde_json::from_slice(&answer).ok()
+/// The reply the holder of `name` sends to `call` (`Unanswered::Failed` also when the call cannot be spelled or the reply cannot be read).
+pub(super) fn reply_of(name: &SocketName, call: &Call) -> Result<Reply, Unanswered> {
+    let answer = name.call(&serde_json::to_vec(call).map_err(|_| Unanswered::Failed)?)?;
+    serde_json::from_slice(&answer).map_err(|_| Unanswered::Failed)
 }

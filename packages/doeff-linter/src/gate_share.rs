@@ -24,12 +24,12 @@ mod socket;
 mod wire;
 
 use std::sync::mpsc::{channel, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) use cpu_budget::{CpuBudget, GUEST_THREADS};
 use guests::Guests;
 pub(crate) use scope::Scope;
-use socket::SocketName;
+use socket::{SocketName, Unanswered};
 use wire::{reply_of, Call, Reply};
 pub(crate) use wire::{Asked, Said};
 
@@ -46,6 +46,10 @@ pub(crate) enum Role {
 /// How often a host that judges looks at its guests.
 const WATCH_EVERY: Duration = Duration::from_millis(10);
 
+/// How long a run waits for a name its holder let go: a child process being started holds a copy of the listener's descriptor from its fork to its exec, which takes milliseconds.
+const FREE_WAIT: Duration = Duration::from_millis(500);
+const FREE_POLL: Duration = Duration::from_millis(1);
+
 /// The run whose reads the guests share.
 pub(crate) struct Host {
     guests: Guests,
@@ -57,7 +61,7 @@ impl Host {
     /// To be called before the run judges, so that nothing is judged twice.
     pub(crate) fn hand_over(&mut self, asked: &Asked) -> Option<Said> {
         let host = self.guests.give_place()?;
-        reply_of(&host, &Call { asked: asked.clone(), hosts_at: None })?.said()
+        reply_of(&host, &Call { asked: asked.clone(), hosts_at: None }).ok()?.said()
     }
 
     /// What `judge` returns, with the guests looked at every `WATCH_EVERY` meanwhile so that each is let go as soon as it is known to get no answer (up to when there is none to look at any more).
@@ -87,14 +91,18 @@ pub(crate) fn join(scope: Option<Scope<'_>>, asked: &Asked) -> Role {
     let Some(names) = scope.and_then(|scope| scope.names()) else { return Role::Alone };
     let Some(first) = SocketName::of(&names.first) else { return Role::Alone };
     let host_at = |listener| Role::Host(Host { guests: Guests::of(listener, asked.named.clone()) });
-    if let Some(listener) = first.hold() {
-        return host_at(listener);
-    }
-    let second = SocketName::of(&names.second).and_then(|second| second.hold());
-    match (reply_of(&first, &Call { asked: asked.clone(), hosts_at: second.is_some().then_some(names.second) }), second) {
-        (Some(Reply::Said(said)), _) => Role::Answered(said),
-        (Some(Reply::HostInstead), Some(listener)) => host_at(listener),
-        _ => Role::Alone,
+    let end = Instant::now() + FREE_WAIT;
+    loop {
+        if let Some(listener) = first.hold() {
+            return host_at(listener);
+        }
+        let second = SocketName::of(&names.second).and_then(|second| second.hold());
+        match (reply_of(&first, &Call { asked: asked.clone(), hosts_at: second.is_some().then(|| names.second.clone()) }), second) {
+            (Ok(Reply::Said(said)), _) => return Role::Answered(said),
+            (Ok(Reply::HostInstead), Some(listener)) => return host_at(listener),
+            (Err(Unanswered::Released), _) if Instant::now() < end => std::thread::sleep(FREE_POLL),
+            _ => return Role::Alone,
+        }
     }
 }
 
@@ -125,17 +133,7 @@ mod tests {
             let Role::Answered(said) = guest.join().unwrap() else { panic!("the guest was not answered") };
             assert_eq!((said.code, said.out.as_str()), (1, "second"));
         });
-        // A child process another test thread is starting holds a SOCK_CLOEXEC copy of the listener
-        // descriptor between its fork and its exec, keeping the abstract socket name alive until exec.
-        let third_name = scope(dir.path(), &paths).and_then(|s| s.names()).and_then(|n| SocketName::of(&n.first)).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let _third = loop {
-            if let Some(listener) = third_name.hold() {
-                break listener;
-            }
-            assert!(std::time::Instant::now() < deadline, "the name goes away with the host");
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        assert!(matches!(join(scope(dir.path(), &paths), &asked("third")), Role::Host(_)), "the name goes away with the host");
     }
 
     #[test]
@@ -244,6 +242,24 @@ mod tests {
         let (_, different) = narrow_and_wide(other.path());
         let let_go = host.watch_while(|| (0..20).take_while(|_| matches!(join(scope(dir.path(), &paths), &told(&different, "other")), Role::Alone)).count());
         assert_eq!(let_go, 8);
+    }
+
+    /// A child process that is being started holds a copy of the listener until its exec: the next run waits for the name instead of calling a host that has left.
+    #[test]
+    fn a_name_let_go_is_taken_by_the_next_run_though_a_copy_of_its_descriptor_was_still_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vec!["a.hy".to_string()];
+        let first = scope(dir.path(), &paths).and_then(|s| s.names()).and_then(|names| SocketName::of(&names.first)).unwrap();
+        let held = first.hold().unwrap();
+        let inherited = held.copy();
+        drop(held);
+        std::thread::scope(|threads| {
+            threads.spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                drop(inherited);
+            });
+            assert!(matches!(join(scope(dir.path(), &paths), &asked("next")), Role::Host(_)));
+        });
     }
 
     /// The last guest the host has a place for is answered like the first, though no more are taken in after it.

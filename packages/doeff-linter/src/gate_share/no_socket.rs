@@ -15,9 +15,18 @@ impl SocketName {
     }
 
     /// The answer of the holder of a name that cannot be.
-    pub(super) fn call(&self, _asked: &[u8]) -> Option<Vec<u8>> {
+    pub(super) fn call(&self, _asked: &[u8]) -> Result<Vec<u8>, Unanswered> {
         match *self {}
     }
+}
+
+/// Why a call has no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unanswered {
+    /// Nobody listens at the name any more.
+    Released,
+    /// The call failed otherwise.
+    Failed,
 }
 
 /// The holder of a name, of which there is none here.

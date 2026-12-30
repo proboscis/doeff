@@ -1,6 +1,6 @@
 //! One question and one answer between two processes of one user that know the same name, over Linux's abstract socket namespace.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::linux::net::SocketAddrExt;
@@ -31,23 +31,54 @@ impl SocketName {
         Some(Listener(listener))
     }
 
-    /// The answer of the name's holder to `asked`, waited for up to `ANSWER_WAIT` (None when nobody of this user holds it, the connection failed, or the answer is over `MAX_ANSWER_BYTES`; empty when the holder declined).
-    pub(super) fn call(&self, asked: &[u8]) -> Option<Vec<u8>> {
-        let mut stream = UnixStream::connect_addr(&self.0).ok()?;
-        if !same_user(&stream) {
-            return None;
-        }
-        stream.set_read_timeout(Some(ANSWER_WAIT)).ok()?;
-        stream.write_all(asked).ok()?;
-        stream.shutdown(Shutdown::Write).ok()?;
-        read_whole(stream, MAX_ANSWER_BYTES)
+    /// The answer of the name's holder to `asked`, waited for up to `ANSWER_WAIT` (empty when the holder declined).
+    pub(super) fn call(&self, asked: &[u8]) -> Result<Vec<u8>, Unanswered> {
+        let stream = UnixStream::connect_addr(&self.0).map_err(|error| if error.kind() == ErrorKind::ConnectionRefused { Unanswered::Released } else { Unanswered::Failed })?;
+        answer_over(stream, asked).ok_or(Unanswered::Failed)
     }
 }
 
+/// Why a call has no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unanswered {
+    /// Nobody listens at the name any more: it is free, or free as soon as the last copy of the listener's descriptor is closed.
+    Released,
+    /// The holder is another user, the connection failed, or the answer is over `MAX_ANSWER_BYTES`.
+    Failed,
+}
+
+/// The answer to `asked` from the other end of `stream` (None when that is another user, the connection failed, or the answer is over `MAX_ANSWER_BYTES`).
+fn answer_over(mut stream: UnixStream, asked: &[u8]) -> Option<Vec<u8>> {
+    if !same_user(&stream) {
+        return None;
+    }
+    stream.set_read_timeout(Some(ANSWER_WAIT)).ok()?;
+    stream.write_all(asked).ok()?;
+    stream.shutdown(Shutdown::Write).ok()?;
+    read_whole(stream, MAX_ANSWER_BYTES)
+}
+
 /// The holder of a name (the name goes away with it).
+///
+/// Letting go is an explicit shutdown, not only the close: a child process another thread is starting holds a copy of the descriptor from its fork to its exec. The name stays bound until that copy
+/// is gone, and without the shutdown a caller would still be let in to wait for a host that has left.
 pub(super) struct Listener(UnixListener);
 
+impl Drop for Listener {
+    /// Refuses every later caller, whoever else holds a copy of the descriptor.
+    fn drop(&mut self) {
+        // SAFETY: the descriptor is open until this value is gone. If the call fails, the close that follows still lets the name go once no copy is left.
+        unsafe { libc::shutdown(self.0.as_raw_fd(), libc::SHUT_RDWR) };
+    }
+}
+
 impl Listener {
+    /// A copy of the descriptor, as a child process inherits it between its fork and its exec.
+    #[cfg(test)]
+    pub(super) fn copy(&self) -> UnixListener {
+        self.0.try_clone().unwrap()
+    }
+
     /// The next caller that waits for an answer (None when none does now).
     pub(super) fn next_caller(&self) -> Option<Caller> {
         self.0.accept().ok().map(|(stream, _)| Caller(stream))
