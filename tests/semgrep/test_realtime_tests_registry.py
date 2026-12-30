@@ -46,6 +46,7 @@ from check_realtime_registry import (  # noqa: E402
     MARK,
     REACH_DIR,
     REACH_NAMES,
+    REGISTRY,
     declared_marks,
     in_reach,
     is_under,
@@ -53,7 +54,6 @@ from check_realtime_registry import (  # noqa: E402
     realtime_marks,
 )
 
-REGISTRY = REPO_ROOT / "tests" / "realtime_tests.toml"
 SEMGREP_CONFIG = REPO_ROOT / ".semgrep.yaml"
 RULE = "doeff-no-sleep-in-tests"
 # Dirs not walked = hidden dirs (.git, .venv) and build output
@@ -186,7 +186,7 @@ def hy_in_reach(relative: str) -> bool:
 
 @functools.cache
 def _registry() -> dict[str, dict[str, str]]:
-    return tomllib.loads(REGISTRY.read_text(encoding="utf-8"))
+    return tomllib.loads((REPO_ROOT / REGISTRY).read_text(encoding="utf-8"))
 
 
 @functools.cache

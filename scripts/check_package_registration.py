@@ -36,6 +36,7 @@ from run_changed_tests import (  # noqa: E402
     table_gaps,
     workspace_packages,
 )
+from staged_index import UnreadableIndex, git, repo_root  # noqa: E402
 
 ROOT_PYPROJECT = "pyproject.toml"
 RUNBOOK = "docs/release-publish-runbook.md"
@@ -103,16 +104,6 @@ def registration_gaps(repo: Path, table: ContractTable) -> RegistrationGaps:
     return RegistrationGaps(contract=contract, release=release)
 
 
-def _git(repo: Path, *args: str) -> str:
-    """Return the stdout of `git -C repo args`, raising CalledProcessError when git fails."""
-    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
-
-
-def _repo_root() -> Path:
-    """Return the top-level directory of the git repository containing the current directory."""
-    return Path(_git(Path.cwd(), "rev-parse", "--show-toplevel").strip())
-
-
 def _relevant(path: str) -> bool:
     """Return True for the files the judgment reads: the runbook and every pyproject.toml (the root's and the workspace members')."""
     return path == RUNBOOK or Path(path).name == PYPROJECT_NAME
@@ -120,10 +111,10 @@ def _relevant(path: str) -> bool:
 
 def staged_gaps(repo: Path) -> RegistrationGaps:
     """Return the gaps of the staged inputs laid out in a temporary dir, empty when the commit stages none of them."""
-    staged = _git(repo, "diff", "--cached", "--name-only", "-z").split("\0")
+    staged = git(repo, "diff", "--cached", "--name-only", "-z").split("\0")
     if not any(_relevant(path) for path in staged if path):
         return RegistrationGaps(contract=(), release=())
-    listed = _git(repo, "ls-files", "-z", "--", ROOT_PYPROJECT, RUNBOOK, f":(glob)**/{PYPROJECT_NAME}").split("\0")
+    listed = git(repo, "ls-files", "-z", "--", ROOT_PYPROJECT, RUNBOOK, f":(glob)**/{PYPROJECT_NAME}").split("\0")
     indexed = [path for path in listed if path and _relevant(path)]
     with tempfile.TemporaryDirectory(prefix="doeff-package-registration-") as tmp:
         subprocess.run(
@@ -133,20 +124,13 @@ def staged_gaps(repo: Path) -> RegistrationGaps:
         return registration_gaps(Path(tmp), parse_contract_table(Path(tmp)))
 
 
-@dataclass(frozen=True)
-class UnreadableIndex:
-    """The staged tables could not be read, with the reason."""
-
-    reason: str
-
-
 Outcome = RegistrationGaps | UnreadableIndex
 
 
 def read_outcome() -> Outcome:
     """Return the gaps of the staged snapshot of the current repo, empty when nothing relevant is staged, or UnreadableIndex."""
     try:
-        return staged_gaps(_repo_root())
+        return staged_gaps(repo_root())
     except (StopError, AssertionError, subprocess.CalledProcessError, OSError, tomllib.TOMLDecodeError, KeyError) as exc:
         return UnreadableIndex(reason=str(exc))
 

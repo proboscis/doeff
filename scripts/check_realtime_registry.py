@@ -25,6 +25,8 @@ from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from staged_index import UnreadableIndex, git, repo_root
+
 REGISTRY = "tests/realtime_tests.toml"
 MARK = "realtime"
 # Samples of the semgrep rules: they hold hits on purpose and are not run
@@ -119,34 +121,17 @@ class RegistryMismatch:
         return not self.unlisted and not self.unmarked
 
 
-@dataclass(frozen=True)
-class UnreadableIndex:
-    """The staged files could not be read, with the reason."""
-
-    reason: str
-
-
 Outcome = RegistryMismatch | UnreadableIndex
-
-
-def _git(repo: Path, *args: str) -> str:
-    """Return the stdout of `git -C repo args`, raising CalledProcessError when git fails."""
-    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
-
-
-def _repo_root() -> Path:
-    """Return the top-level directory of the git repository containing the current directory."""
-    return Path(_git(Path.cwd(), "rev-parse", "--show-toplevel").strip())
 
 
 def _staged_texts(repo: Path, paths: Collection[str]) -> dict[str, str]:
     """Return the staged contents of those of ``paths`` that are in the index."""
     if not paths:
         return {}
-    listed = _git(repo, "--literal-pathspecs", "ls-files", "-z", "--", *sorted(paths)).split("\0")
+    listed = git(repo, "--literal-pathspecs", "ls-files", "-z", "--", *sorted(paths)).split("\0")
     indexed = [path for path in listed if path in paths]
     with tempfile.TemporaryDirectory(prefix="doeff-realtime-registry-") as tmp:
-        _git(repo, "checkout-index", f"--prefix={tmp}/", "--", *indexed)
+        git(repo, "checkout-index", f"--prefix={tmp}/", "--", *indexed)
         return {path: (Path(tmp) / path).read_text(encoding="utf-8") for path in indexed}
 
 
@@ -157,7 +142,7 @@ def _file_of(key: str) -> str:
 
 def staged_mismatch(repo: Path) -> RegistryMismatch:
     """Return mismatches between staged Python marks and registry rows. Check stale rows when the registry changes."""
-    changed = {path for path in _git(repo, "diff", "--cached", "--name-only", "--diff-filter=d", "-z").split("\0") if path}
+    changed = {path for path in git(repo, "diff", "--cached", "--name-only", "--diff-filter=d", "-z").split("\0") if path}
     sources = _staged_texts(repo, {path for path in changed if in_reach(path)})
     if REGISTRY not in changed and not declared_marks(sources):
         return RegistryMismatch(unlisted=(), unmarked=())
@@ -175,7 +160,7 @@ def staged_mismatch(repo: Path) -> RegistryMismatch:
 def read_outcome() -> Outcome:
     """Return the mismatch of the staged snapshot of the current repo, or UnreadableIndex."""
     try:
-        return staged_mismatch(_repo_root())
+        return staged_mismatch(repo_root())
     except subprocess.CalledProcessError as exc:
         return UnreadableIndex(reason=f"{exc}: {exc.stderr}")
     except (OSError, SyntaxError, ValueError, KeyError) as exc:  # ValueError covers undecodable text and broken TOML
