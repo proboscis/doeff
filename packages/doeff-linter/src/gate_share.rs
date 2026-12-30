@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 pub(crate) use cpu_budget::{CpuBudget, GUEST_THREADS};
 use guests::Guests;
 pub(crate) use scope::Scope;
-use socket::{SocketName, Unanswered};
+use socket::SocketName;
 use wire::{reply_of, Call, Reply};
 pub(crate) use wire::{Asked, Said};
 
@@ -41,6 +41,15 @@ pub(crate) enum Role {
     Host(Host),
     /// A host answered: print it.
     Answered(Said),
+}
+
+/// Why a call has no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unanswered {
+    /// Nobody listens at the name any more: it is free, or free as soon as the last copy of the listener's descriptor is closed.
+    Released,
+    /// The holder is another user, the connection failed, or the answer is too long or cannot be read.
+    Failed,
 }
 
 /// How often a host that judges looks at its guests.

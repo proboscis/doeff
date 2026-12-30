@@ -7,6 +7,8 @@ use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::time::Duration;
 
+use super::Unanswered;
+
 /// How long one side waits for the other on the socket. A host answers after its own judgment, which the land gate stops within seconds; a guest sends at once.
 const ANSWER_WAIT: Duration = Duration::from_secs(20);
 const ASK_WAIT: Duration = Duration::from_millis(500);
@@ -36,15 +38,6 @@ impl SocketName {
         let stream = UnixStream::connect_addr(&self.0).map_err(|error| if error.kind() == ErrorKind::ConnectionRefused { Unanswered::Released } else { Unanswered::Failed })?;
         answer_over(stream, asked).ok_or(Unanswered::Failed)
     }
-}
-
-/// Why a call has no answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Unanswered {
-    /// Nobody listens at the name any more: it is free, or free as soon as the last copy of the listener's descriptor is closed.
-    Released,
-    /// The holder is another user, the connection failed, or the answer is over `MAX_ANSWER_BYTES`.
-    Failed,
 }
 
 /// The answer to `asked` from the other end of `stream` (None when that is another user, the connection failed, or the answer is over `MAX_ANSWER_BYTES`).

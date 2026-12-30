@@ -1,5 +1,7 @@
 //! The stand-in for `abstract_socket` where there is no abstract socket namespace: no process can meet another, so every run is alone.
 
+use super::Unanswered;
+
 /// A name two processes may meet at, of which there is none here.
 pub(super) enum SocketName {}
 
@@ -18,15 +20,6 @@ impl SocketName {
     pub(super) fn call(&self, _asked: &[u8]) -> Result<Vec<u8>, Unanswered> {
         match *self {}
     }
-}
-
-/// Why a call has no answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Unanswered {
-    /// Nobody listens at the name any more.
-    Released,
-    /// The call failed otherwise.
-    Failed,
 }
 
 /// The holder of a name, of which there is none here.

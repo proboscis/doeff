@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::socket::{SocketName, Unanswered};
+use super::socket::SocketName;
+use super::Unanswered;
 use crate::path_dep_flag::PathDependencyDirs;
 
 /// What a run says when it ends: the exit code with the text of stdout and of stderr.
