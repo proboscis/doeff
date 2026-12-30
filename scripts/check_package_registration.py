@@ -36,7 +36,8 @@ from run_changed_tests import (  # noqa: E402
     table_gaps,
     workspace_packages,
 )
-from staged_index import UnreadableIndex, git, repo_root  # noqa: E402
+from staged_index import git, repo_root  # noqa: E402
+from unreadable_index import UnreadableIndex  # noqa: E402
 
 ROOT_PYPROJECT = "pyproject.toml"
 RUNBOOK = "docs/release-publish-runbook.md"

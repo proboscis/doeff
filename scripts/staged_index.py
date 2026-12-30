@@ -1,15 +1,7 @@
 """Git access shared by the registration hooks."""
 
 import subprocess
-from dataclasses import dataclass
 from pathlib import Path
-
-
-@dataclass(frozen=True)
-class UnreadableIndex:
-    """The staged files could not be read, with the reason."""
-
-    reason: str
 
 
 def git(repo: Path, *args: str) -> str:

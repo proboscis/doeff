@@ -25,7 +25,8 @@ from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from staged_index import UnreadableIndex, git, repo_root
+from staged_index import git, repo_root
+from unreadable_index import UnreadableIndex
 
 REGISTRY = "tests/realtime_tests.toml"
 MARK = "realtime"
