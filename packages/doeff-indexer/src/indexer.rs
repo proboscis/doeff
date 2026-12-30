@@ -1,16 +1,17 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::{DateTime, Utc};
-use rustpython_ast::text_size::TextSize;
-use rustpython_ast::{
-    self as ast, Arg, Arguments, Constant, Expr, Mod, Stmt, StmtAsyncFunctionDef, StmtClassDef,
+use ruff_python_ast::{
+    self as ast, Expr, ModModule, Number, Parameter, Parameters, Stmt, StmtClassDef,
     StmtFunctionDef,
 };
-use rustpython_parser::{parse, Mode};
+use ruff_text_size::TextSize;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 use walkdir::{DirEntry, WalkDir};
+
+use crate::python_syntax::{source_and_module, UnreadFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -95,7 +96,7 @@ pub enum ParameterKind {
 }
 
 struct ParameterInfo<'a> {
-    arg: &'a Arg,
+    arg: &'a Parameter,
     annotation: Option<&'a Expr>,
     is_required: bool,
     kind: ParameterKind,
@@ -117,22 +118,31 @@ pub struct Index {
     pub stats: IndexStats,
 }
 
-pub fn build_index(root: impl AsRef<Path>) -> Result<Index> {
+/// An index with the files that are missing from it. Whoever builds an index has both in hand, so that a file that could not be read is not taken for one without definitions.
+#[derive(Debug, Clone)]
+pub struct Indexed {
+    pub index: Index,
+    pub unread: Vec<UnreadFile>,
+}
+
+/// The index of the Python files under `root` with the files that could not be read. Err when the directories cannot be walked.
+pub fn build_index(root: impl AsRef<Path>) -> Result<Indexed> {
     let root = root.as_ref();
     let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
 
-    let mut entries = scan_root(&canonical_root)?;
+    let (mut entries, unread) = scan_root(&canonical_root)?;
     entries.sort_by(|a, b| a.qualified_name.cmp(&b.qualified_name));
 
     let stats = compute_stats(&entries);
 
-    Ok(Index {
+    let index = Index {
         version: "0.1.3".to_string(),
         root: canonical_root.to_string_lossy().to_string(),
         generated_at: Utc::now(),
         entries,
         stats,
-    })
+    };
+    Ok(Indexed { index, unread })
 }
 
 fn compute_stats(entries: &[IndexEntry]) -> IndexStats {
@@ -148,8 +158,10 @@ fn compute_stats(entries: &[IndexEntry]) -> IndexStats {
     }
 }
 
-fn scan_root(root: &Path) -> Result<Vec<IndexEntry>> {
+/// The entries of every Python file under `root` with the files that could not be read.
+fn scan_root(root: &Path) -> Result<(Vec<IndexEntry>, Vec<UnreadFile>)> {
     let mut entries = Vec::new();
+    let mut unread = Vec::new();
     for entry in WalkDir::new(root)
         .into_iter()
         .filter_entry(|e| should_descend(e))
@@ -157,16 +169,12 @@ fn scan_root(root: &Path) -> Result<Vec<IndexEntry>> {
         let entry = entry?;
         if entry.file_type().is_file() && is_python_file(entry.path()) {
             match parse_python_file(entry.path(), root) {
-                Ok(mut file_entries) => {
-                    entries.append(&mut file_entries);
-                }
-                Err(e) => {
-                    log::warn!("Skipping file {}: {}", entry.path().display(), e);
-                }
+                Ok(mut file_entries) => entries.append(&mut file_entries),
+                Err(file) => unread.push(file),
             }
         }
     }
-    Ok(entries)
+    Ok((entries, unread))
 }
 
 pub(crate) fn should_descend(entry: &DirEntry) -> bool {
@@ -209,9 +217,9 @@ fn may_contain_marker(source: &str) -> bool {
         .any(|window| window.eq_ignore_ascii_case(b"doeff:"))
 }
 
-fn parse_python_file(path: &Path, root: &Path) -> Result<Vec<IndexEntry>> {
-    let source =
-        fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
+/// The entries of one Python file, or the file with the reason it cannot be read.
+fn parse_python_file(path: &Path, root: &Path) -> Result<Vec<IndexEntry>, UnreadFile> {
+    let (source, module) = source_and_module(path)?;
 
     if !source.contains("Program")
         && !source.contains("@do")
@@ -222,9 +230,6 @@ fn parse_python_file(path: &Path, root: &Path) -> Result<Vec<IndexEntry>> {
         return Ok(Vec::new());
     }
 
-    let source_path = path.to_string_lossy().to_string();
-    let module = parse(&source, Mode::Module, &source_path)
-        .with_context(|| format!("Failed to parse {}", path.display()))?;
 
     let module_path = compute_module_path(root, path);
     let line_index = LineIndex::new(&source);
@@ -243,17 +248,13 @@ fn parse_python_file(path: &Path, root: &Path) -> Result<Vec<IndexEntry>> {
 }
 
 fn extract_entries(
-    module: &Mod,
+    module: &ModModule,
     module_path: &str,
     file_path: &Path,
     line_index: &LineIndex,
     source: &str,
     entries: &mut Vec<IndexEntry>,
 ) {
-    let Mod::Module(module) = module else {
-        return;
-    };
-
     for stmt in &module.body {
         match stmt {
             Stmt::FunctionDef(func) => {
@@ -263,19 +264,6 @@ fn extract_entries(
                     file_path,
                     line_index,
                     source,
-                    ItemKind::Function,
-                ) {
-                    entries.push(entry);
-                }
-            }
-            Stmt::AsyncFunctionDef(func) => {
-                if let Some(entry) = analyze_async_function(
-                    func,
-                    module_path,
-                    file_path,
-                    line_index,
-                    source,
-                    ItemKind::AsyncFunction,
                 ) {
                     entries.push(entry);
                 }
@@ -321,36 +309,17 @@ fn extract_class_entries(
             Stmt::FunctionDef(func) => {
                 let line = line_index.line_number(func.range.start());
                 let method_name = format!("{}.{}", prefix, func.name);
-                let markers = extract_markers_from_source(source, line, &func.name, &func.args);
+                let markers = extract_markers_from_source(source, line);
                 if let Some(entry) = analyze_callable(
                     &method_name,
                     &func.decorator_list,
-                    &func.args,
+                    &func.parameters,
                     func.returns.as_deref(),
                     &func.body,
                     line,
                     module_path,
                     file_path,
-                    ItemKind::Function,
-                    markers,
-                ) {
-                    entries.push(entry);
-                }
-            }
-            Stmt::AsyncFunctionDef(func) => {
-                let line = line_index.line_number(func.range.start());
-                let method_name = format!("{}.{}", prefix, func.name);
-                let markers = extract_markers_from_source(source, line, &func.name, &func.args);
-                if let Some(entry) = analyze_callable(
-                    &method_name,
-                    &func.decorator_list,
-                    &func.args,
-                    func.returns.as_deref(),
-                    &func.body,
-                    line,
-                    module_path,
-                    file_path,
-                    ItemKind::AsyncFunction,
+                    function_kind(func),
                     markers,
                 ) {
                     entries.push(entry);
@@ -376,8 +345,6 @@ fn extract_class_entries(
 pub(crate) fn extract_markers_from_source(
     source: &str,
     func_line: usize,
-    _func_name: &str,
-    _args: &Arguments,
 ) -> Vec<String> {
     let mut markers = Vec::new();
     let lines: Vec<&str> = source.lines().collect();
@@ -572,10 +539,9 @@ fn analyze_function(
     file_path: &Path,
     line_index: &LineIndex,
     source: &str,
-    item_kind: ItemKind,
 ) -> Option<IndexEntry> {
     let line = line_index.line_number(func.range.start());
-    let mut markers = extract_markers_from_source(source, line, &func.name, &func.args);
+    let mut markers = extract_markers_from_source(source, line);
 
     // Also check docstring for markers
     if let Some(docstring) = extract_docstring(&func.body) {
@@ -585,51 +551,30 @@ fn analyze_function(
     analyze_callable(
         &func.name,
         &func.decorator_list,
-        &func.args,
+        &func.parameters,
         func.returns.as_deref(),
         &func.body,
         line,
         module_path,
         file_path,
-        item_kind,
+        function_kind(func),
         markers,
     )
 }
 
-fn analyze_async_function(
-    func: &StmtAsyncFunctionDef,
-    module_path: &str,
-    file_path: &Path,
-    line_index: &LineIndex,
-    source: &str,
-    item_kind: ItemKind,
-) -> Option<IndexEntry> {
-    let line = line_index.line_number(func.range.start());
-    let mut markers = extract_markers_from_source(source, line, &func.name, &func.args);
-
-    // Also check docstring for markers
-    if let Some(docstring) = extract_docstring(&func.body) {
-        markers.append(&mut extract_markers_from_docstring(&docstring));
+/// Whether the function is written `def` or `async def`.
+fn function_kind(func: &StmtFunctionDef) -> ItemKind {
+    if func.is_async {
+        ItemKind::AsyncFunction
+    } else {
+        ItemKind::Function
     }
-
-    analyze_callable(
-        &func.name,
-        &func.decorator_list,
-        &func.args,
-        func.returns.as_deref(),
-        &func.body,
-        line,
-        module_path,
-        file_path,
-        item_kind,
-        markers,
-    )
 }
 
 fn analyze_callable(
     name: &str,
-    decorators: &[Expr],
-    args: &Arguments,
+    decorators: &[ast::Decorator],
+    args: &Parameters,
     returns: Option<&Expr>,
     body: &[Stmt],
     line: usize,
@@ -640,7 +585,7 @@ fn analyze_callable(
 ) -> Option<IndexEntry> {
     let mut categories: HashSet<EntryCategory> = HashSet::new();
 
-    let is_do_function = decorators.iter().any(|d| is_do_decorator(d));
+    let is_do_function = decorators.iter().any(|d| is_do_decorator(&d.expression));
     if is_do_function {
         categories.insert(EntryCategory::DoFunction);
         // Don't set KleisliProgram yet - will be determined based on first parameter
@@ -658,7 +603,7 @@ fn analyze_callable(
 
             if expr_mentions(annotation, &["ProgramInterpreter"]) {
                 interpreter_params.push(ParameterRef {
-                    name: param.arg.arg.to_string(),
+                    name: param.arg.name.to_string(),
                     annotation: Some(expr_to_string(annotation)),
                     is_required: param.is_required,
                     position: param.position,
@@ -673,7 +618,7 @@ fn analyze_callable(
             ) {
                 categories.insert(EntryCategory::AcceptsProgramParam);
                 program_params.push(ParameterRef {
-                    name: param.arg.arg.to_string(),
+                    name: param.arg.name.to_string(),
                     annotation: Some(expr_to_string(annotation)),
                     is_required: param.is_required,
                     position: param.position,
@@ -788,7 +733,10 @@ fn analyze_callable(
     sort_type_usages(&mut type_usages);
 
     let docstring = extract_docstring(body);
-    let decorators = decorators.iter().map(expr_to_string).collect();
+    let decorators = decorators
+        .iter()
+        .map(|d| expr_to_string(&d.expression))
+        .collect();
 
     let mut categories_vec: Vec<EntryCategory> = categories.into_iter().collect();
     categories_vec.sort();
@@ -803,7 +751,7 @@ fn analyze_callable(
     let all_params: Vec<ParameterRef> = parameters
         .iter()
         .map(|param| ParameterRef {
-            name: param.arg.arg.to_string(),
+            name: param.arg.name.to_string(),
             annotation: param.annotation.map(expr_to_string),
             is_required: param.is_required,
             position: param.position,
@@ -917,14 +865,14 @@ fn analyze_ann_assignment(
     })
 }
 
-fn collect_parameter_info(args: &Arguments) -> Vec<ParameterInfo<'_>> {
+fn collect_parameter_info(args: &Parameters) -> Vec<ParameterInfo<'_>> {
     let mut result = Vec::new();
     let mut position: usize = 0;
 
     for arg in &args.posonlyargs {
         result.push(ParameterInfo {
-            arg: &arg.def,
-            annotation: arg.def.annotation.as_deref(),
+            arg: &arg.parameter,
+            annotation: arg.parameter.annotation.as_deref(),
             is_required: arg.default.is_none(),
             kind: ParameterKind::PositionalOnly,
             position,
@@ -934,8 +882,8 @@ fn collect_parameter_info(args: &Arguments) -> Vec<ParameterInfo<'_>> {
 
     for arg in &args.args {
         result.push(ParameterInfo {
-            arg: &arg.def,
-            annotation: arg.def.annotation.as_deref(),
+            arg: &arg.parameter,
+            annotation: arg.parameter.annotation.as_deref(),
             is_required: arg.default.is_none(),
             kind: ParameterKind::Positional,
             position,
@@ -956,8 +904,8 @@ fn collect_parameter_info(args: &Arguments) -> Vec<ParameterInfo<'_>> {
 
     for arg in &args.kwonlyargs {
         result.push(ParameterInfo {
-            arg: &arg.def,
-            annotation: arg.def.annotation.as_deref(),
+            arg: &arg.parameter,
+            annotation: arg.parameter.annotation.as_deref(),
             is_required: arg.default.is_none(),
             kind: ParameterKind::KeywordOnly,
             position,
@@ -1002,27 +950,21 @@ fn expr_mentions(expr: &Expr, needles: &[&str]) -> bool {
         }
         Expr::Call(call) => {
             expr_mentions(&call.func, needles)
-                || call.args.iter().any(|arg| expr_mentions(arg, needles))
+                || call.arguments.args.iter().any(|arg| expr_mentions(arg, needles))
                 || call
+                    .arguments
                     .keywords
                     .iter()
                     .any(|kw| expr_mentions(&kw.value, needles))
         }
         Expr::Tuple(tuple) => tuple.elts.iter().any(|elt| expr_mentions(elt, needles)),
         Expr::List(list) => list.elts.iter().any(|elt| expr_mentions(elt, needles)),
-        Expr::Constant(constant) => match &constant.value {
-            Constant::Str(value) => needles.iter().any(|needle| value.contains(*needle)),
-            Constant::Bytes(value) => needles.iter().any(|needle| {
-                std::str::from_utf8(value)
-                    .map(|s| s.contains(*needle))
-                    .unwrap_or(false)
-            }),
-            Constant::Tuple(values) => values.iter().any(|value| match value {
-                Constant::Str(inner) => needles.iter().any(|needle| inner.contains(*needle)),
-                _ => false,
-            }),
-            _ => false,
-        },
+        Expr::StringLiteral(text) => needles.iter().any(|needle| text.value.to_str().contains(*needle)),
+        Expr::BytesLiteral(bytes) => {
+            let bytes = bytes_of(bytes);
+            std::str::from_utf8(&bytes)
+                .is_ok_and(|text| needles.iter().any(|needle| text.contains(*needle)))
+        }
         Expr::BinOp(binop) => {
             expr_mentions(&binop.left, needles) || expr_mentions(&binop.right, needles)
         }
@@ -1031,14 +973,11 @@ fn expr_mentions(expr: &Expr, needles: &[&str]) -> bool {
             .iter()
             .any(|value| expr_mentions(value, needles)),
         Expr::UnaryOp(unary) => expr_mentions(&unary.operand, needles),
-        Expr::Compare(compare) => {
-            expr_mentions(&compare.left, needles)
-                || compare
-                    .comparators
-                    .iter()
-                    .any(|cmp| expr_mentions(cmp, needles))
-        }
-        Expr::IfExp(ifexp) => {
+        Expr::Compare(compare) => compare
+            .operands
+            .iter()
+            .any(|cmp| expr_mentions(cmp, needles)),
+        Expr::If(ifexp) => {
             expr_mentions(&ifexp.body, needles)
                 || expr_mentions(&ifexp.orelse, needles)
                 || expr_mentions(&ifexp.test, needles)
@@ -1067,23 +1006,18 @@ pub(crate) fn expr_to_string(expr: &Expr) -> String {
                 format!("{}[{}]", value, slice)
             }
         }
-        Expr::Constant(constant) => match &constant.value {
-            Constant::Str(value) => value.clone(),
-            Constant::Bytes(value) => match std::str::from_utf8(value) {
-                Ok(text) => text.to_string(),
-                Err(_) => "<bytes>".to_string(),
-            },
-            Constant::Int(value) => value.to_string(),
-            Constant::Float(value) => value.to_string(),
-            Constant::Complex { real, imag } => format!("{}+{}j", real, imag),
-            Constant::Bool(value) => value.to_string(),
-            Constant::None => "None".to_string(),
-            Constant::Ellipsis => "...".to_string(),
-            Constant::Tuple(values) => {
-                let parts: Vec<String> = values.iter().map(|v| format!("{:?}", v)).collect();
-                format!("({})", parts.join(", "))
-            }
+        Expr::StringLiteral(text) => text.value.to_str().to_string(),
+        Expr::BytesLiteral(bytes) => {
+            String::from_utf8(bytes_of(bytes)).unwrap_or_else(|_| "<bytes>".to_string())
+        }
+        Expr::NumberLiteral(number) => match &number.value {
+            Number::Int(value) => value.to_string(),
+            Number::Float(value) => value.to_string(),
+            Number::Complex { real, imag } => format!("{}+{}j", real, imag),
         },
+        Expr::BooleanLiteral(boolean) => boolean.value.to_string(),
+        Expr::NoneLiteral(_) => "None".to_string(),
+        Expr::EllipsisLiteral(_) => "...".to_string(),
         Expr::Tuple(tuple) => {
             let parts: Vec<String> = tuple.elts.iter().map(expr_to_string).collect();
             parts.join(", ")
@@ -1098,7 +1032,7 @@ pub(crate) fn expr_to_string(expr: &Expr) -> String {
             let right = expr_to_string(&binop.right);
             format!("{} <op> {}", left, right)
         }
-        Expr::IfExp(ifexp) => {
+        Expr::If(ifexp) => {
             let body = expr_to_string(&ifexp.body);
             let test = expr_to_string(&ifexp.test);
             let orelse = expr_to_string(&ifexp.orelse);
@@ -1106,10 +1040,10 @@ pub(crate) fn expr_to_string(expr: &Expr) -> String {
         }
         Expr::Lambda(lambda) => {
             let args = lambda
-                .args
-                .args
+                .parameters
                 .iter()
-                .map(|a| a.def.arg.to_string())
+                .flat_map(|parameters| &parameters.args)
+                .map(|a| a.parameter.name.to_string())
                 .collect::<Vec<_>>();
             format!("lambda {}: ...", args.join(", "))
         }
@@ -1117,12 +1051,15 @@ pub(crate) fn expr_to_string(expr: &Expr) -> String {
     }
 }
 
+/// The bytes of a literal, whose parts may be written one after the other.
+fn bytes_of(literal: &ast::ExprBytesLiteral) -> Vec<u8> {
+    literal.value.bytes().collect()
+}
+
 fn extract_docstring(body: &[Stmt]) -> Option<String> {
     if let Some(Stmt::Expr(expr_stmt)) = body.first() {
-        if let Expr::Constant(constant) = &*expr_stmt.value {
-            if let Constant::Str(value) = &constant.value {
-                return Some(value.to_string());
-            }
+        if let Expr::StringLiteral(text) = &*expr_stmt.value {
+            return Some(text.value.to_str().to_string());
         }
     }
     None
@@ -1466,10 +1403,10 @@ fn collect_program_type_usages(expr: &Expr, usages: &mut Vec<ProgramTypeUsage>) 
         }
         Expr::Call(call) => {
             collect_program_type_usages(&call.func, usages);
-            for arg in &call.args {
+            for arg in &call.arguments.args {
                 collect_program_type_usages(arg, usages);
             }
-            for keyword in &call.keywords {
+            for keyword in &call.arguments.keywords {
                 collect_program_type_usages(&keyword.value, usages);
             }
         }
@@ -1484,12 +1421,11 @@ fn collect_program_type_usages(expr: &Expr, usages: &mut Vec<ProgramTypeUsage>) 
         }
         Expr::UnaryOp(unary) => collect_program_type_usages(&unary.operand, usages),
         Expr::Compare(compare) => {
-            collect_program_type_usages(&compare.left, usages);
-            for cmp in &compare.comparators {
+            for cmp in &compare.operands {
                 collect_program_type_usages(cmp, usages);
             }
         }
-        Expr::IfExp(ifexp) => {
+        Expr::If(ifexp) => {
             collect_program_type_usages(&ifexp.body, usages);
             collect_program_type_usages(&ifexp.orelse, usages);
             collect_program_type_usages(&ifexp.test, usages);
@@ -1540,19 +1476,6 @@ fn extract_type_arguments(slice: &Expr) -> Vec<String> {
     match slice {
         Expr::Tuple(tuple) => tuple.elts.iter().map(extract_and_strip).collect(),
         Expr::List(list) => list.elts.iter().map(extract_and_strip).collect(),
-        Expr::Constant(expr_const) => match &expr_const.value {
-            Constant::Tuple(values) => values
-                .iter()
-                .map(|value| {
-                    // For string constants, extract the inner value without quotes
-                    match value {
-                        Constant::Str(s) => s.clone(),
-                        _ => format!("{:?}", value),
-                    }
-                })
-                .collect(),
-            _ => vec![extract_and_strip(slice)],
-        },
         _ => vec![extract_and_strip(slice)],
     }
 }

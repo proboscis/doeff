@@ -747,8 +747,9 @@ rules:
     languages: [rust]
     severity: ERROR
     message: |
-      Parse Python through `crate::python_syntax` (parse_module, parse_with_tokens, annotations::parse_annotation),
-      never with a parser crate directly, and never with rustpython-parser.
+      Parse Python through `doeff_indexer::python_syntax` (parse_module, source_and_module, parse_with_tokens)
+      or the linter's `python_syntax::annotations::parse_annotation`, never with a parser crate directly,
+      and never with rustpython-parser.
 
       rustpython-parser cannot read the f-strings of Python 3.12 and later (PEP 701), and
       `python_syntax` puts a decorated definition at its `def` / `class` keyword, where findings
@@ -761,8 +762,10 @@ rules:
       include:
         - "**/packages/doeff-linter/src/**/*.rs"
         - "**/packages/doeff-design-gate/src/**/*.rs"
+        - "**/packages/doeff-indexer/src/**/*.rs"
+        - "**/packages/doeff-effect-analyzer/src/**/*.rs"
       exclude:
-        - "**/packages/doeff-linter/src/python_syntax.rs"
+        - "**/packages/doeff-indexer/src/python_syntax.rs"
         - "**/packages/doeff-linter/src/python_syntax/annotations.rs"
 
   - id: doeff-linter-unread-python-is-told
@@ -772,19 +775,23 @@ rules:
       Do not drop the reason a Python file cannot be read. Pass it on (`module_of(source)?`, or a
       `match` that uses the error) so the run tells the file by name: the project rules through
       `unread::Unread` into `ProjectReport.errors`, the Python rules through
-      `class_inheritance::unread`.
+      `class_inheritance::unread`, the index through `Indexed.unread`, and the effect analyzer
+      through the report's warnings.
 
       A file that cannot be read and an empty file are not the same answer. With the reason
       dropped, a rule that follows a name into the file finds nothing there and the run looks
       like one without findings.
 
       Regression (2026-12): five readers of doeff-linter answered with an empty list for a file
-      whose f-string the parser did not know, and no run said so.
+      whose f-string the parser did not know, and no run said so. The index left such a file out
+      with a log line nobody saw, and the effect analyzer took it for a file without imports.
     patterns:
       - pattern-either:
-          - pattern-regex: \b(?:\w+::)*(?:parse_module|module_of|module_in)\((?:[^()]|\([^()]*\))*\)\s*\.ok\(\)
-          - pattern-regex: \b(?:if|while)\s+let\s+Ok\([^)]*\)\s*=\s*(?:\w+::)*(?:parse_module|module_of|module_in)\((?:[^()]|\([^()]*\))*\)
-          - pattern-regex: \blet\s+Ok\([^)]*\)\s*=\s*(?:\w+::)*(?:parse_module|module_of|module_in)\((?:[^()]|\([^()]*\))*\)\s*else\b
+          - pattern-regex: \b(?:\w+::)*(?:parse_module|module_of|module_in|text_in|source_and_module|parse_python_file|build_import_map)\((?:[^()]|\([^()]*\))*\)\s*\.ok\(\)
+          - pattern-regex: \b(?:if|while)\s+let\s+Ok\([^)]*\)\s*=\s*(?:\w+::)*(?:parse_module|module_of|module_in|text_in|source_and_module|parse_python_file|build_import_map)\((?:[^()]|\([^()]*\))*\)
+          - pattern-regex: \blet\s+Ok\([^)]*\)\s*=\s*(?:\w+::)*(?:parse_module|module_of|module_in|text_in|source_and_module|parse_python_file|build_import_map)\((?:[^()]|\([^()]*\))*\)\s*else\b
+          - pattern-regex: \blet\s+_\s*=\s*(?:\w+::)*(?:parse_module|module_of|module_in|text_in|source_and_module|parse_python_file|build_import_map)\(
+          - pattern-regex: \bmatch\s+(?:\w+::)*(?:parse_module|module_of|module_in|text_in|source_and_module|parse_python_file|build_import_map)\((?:[^()]|\([^()]*\))*\)\s*\{(?:[^{}]|\{[^{}]*\})*\bErr\(_\w*\)
       - pattern-not-inside: |
           #[cfg(test)]
           mod tests {
@@ -793,6 +800,8 @@ rules:
     paths:
       include:
         - "**/packages/doeff-linter/src/**/*.rs"
+        - "**/packages/doeff-indexer/src/**/*.rs"
+        - "**/packages/doeff-effect-analyzer/src/**/*.rs"
 
   - id: doeff-watch-threads-and-poll-have-one-entry
     languages: [rust]

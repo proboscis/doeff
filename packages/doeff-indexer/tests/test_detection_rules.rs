@@ -8,7 +8,7 @@ use std::path::Path;
 fn test_interpreter_detection() {
     // Build index from test fixture
     let test_dir = Path::new("tests/fixtures");
-    let index = build_index(test_dir).expect("Failed to build index");
+    let index = build_index(test_dir).expect("Failed to build index").index;
 
     // Find interpreters (marker-only)
     let interpreters = find_interpreters(&index.entries);
@@ -53,7 +53,7 @@ fn test_interpreter_detection() {
 #[test]
 fn test_transform_detection() {
     let test_dir = Path::new("tests/fixtures");
-    let index = build_index(test_dir).expect("Failed to build index");
+    let index = build_index(test_dir).expect("Failed to build index").index;
 
     // Find transforms (marker-only)
     let transforms = find_transforms(&index.entries);
@@ -100,7 +100,7 @@ fn test_transform_detection() {
 #[test]
 fn test_kleisli_detection() {
     let test_dir = Path::new("tests/fixtures");
-    let index = build_index(test_dir).expect("Failed to build index");
+    let index = build_index(test_dir).expect("Failed to build index").index;
 
     // Find Kleisli functions (marker OR @do)
     let kleisli = find_kleisli(&index.entries);
@@ -121,7 +121,7 @@ fn test_kleisli_detection() {
 #[test]
 fn test_kleisli_type_filtering() {
     let test_dir = Path::new("tests/fixtures");
-    let index = build_index(test_dir).expect("Failed to build index");
+    let index = build_index(test_dir).expect("Failed to build index").index;
 
     // Test filtering by Program[str] type argument
     let str_kleisli = find_kleisli_with_type(&index.entries, "Program[str]");
@@ -201,7 +201,7 @@ fn test_kleisli_type_filtering() {
 #[test]
 fn test_cli_marker_requirements() {
     let test_dir = Path::new("tests/fixtures");
-    let index = build_index(test_dir).expect("Failed to build index");
+    let index = build_index(test_dir).expect("Failed to build index").index;
 
     let interpreter_names: Vec<_> = find_interpreters(&index.entries)
         .into_iter()
@@ -241,7 +241,7 @@ fn test_cli_marker_requirements() {
 #[test]
 fn test_do_decorator_categorization() {
     let test_dir = Path::new("tests/fixtures");
-    let index = build_index(test_dir).expect("Failed to build index");
+    let index = build_index(test_dir).expect("Failed to build index").index;
 
     for entry in &index.entries {
         if entry.categories.contains(&EntryCategory::DoFunction) {
@@ -282,7 +282,7 @@ fn test_do_decorator_categorization() {
 #[test]
 fn test_interceptor_detection() {
     let test_dir = Path::new("tests/fixtures");
-    let index = build_index(test_dir).expect("Failed to build index");
+    let index = build_index(test_dir).expect("Failed to build index").index;
 
     // Find interceptors (marker-only)
     let interceptors = find_interceptors(&index.entries);
@@ -320,7 +320,7 @@ fn test_interceptor_detection() {
 #[test]
 fn test_marker_only_detection() {
     let test_dir = Path::new("tests/fixtures");
-    let index = build_index(test_dir).expect("Failed to build index");
+    let index = build_index(test_dir).expect("Failed to build index").index;
 
     // Verify that find-* commands ONLY return marked functions
     let interpreters = find_interpreters(&index.entries);

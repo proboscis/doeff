@@ -7,7 +7,7 @@ use doeff_indexer::hy_index;
 use doeff_indexer::{
     build_index, entry_matches_with_markers, find_all_envs_for_program, find_interceptors,
     find_interpreters, find_kleisli, find_kleisli_with_type, find_transforms,
-    find_transforms_with_type, IndexEntry, ProgramTypeKind,
+    find_transforms_with_type, IndexEntry, Indexed, ProgramTypeKind,
 };
 
 #[derive(Parser, Debug)]
@@ -267,7 +267,10 @@ fn main() -> Result<()> {
             cli.pretty,
         );
     }
-    let mut index = build_index(&cli.root)?;
+    let Indexed { mut index, unread } = build_index(&cli.root)?;
+    for file in &unread {
+        eprintln!("doeff-indexer: not in the index: {file}");
+    }
 
     // Process based on command
     match cli.command {

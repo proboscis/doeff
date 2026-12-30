@@ -23,3 +23,16 @@ features = ["python"]
 # the Rust core is the extension doeff_effect_analyzer._native.
 python-source = "python"
 module-name = "doeff_effect_analyzer._native"
+
+# The extension is built from these files: its own sources and the Python entry of doeff-indexer (a path dependency).
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "Cargo.lock" },
+    { file = "src/**/*.rs" },
+    { file = "../doeff-indexer/Cargo.toml" },
+    { file = "../doeff-indexer/Cargo.lock" },
+    { file = "../doeff-indexer/src/**/*.rs" },
+    { file = "../doeff-indexer/data/**/*.json" },
+]

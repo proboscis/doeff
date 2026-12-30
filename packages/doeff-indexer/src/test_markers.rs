@@ -1,8 +1,6 @@
 #[cfg(test)]
 mod tests {
     use crate::indexer::extract_markers_from_source;
-    use rustpython_ast::text_size::TextRange;
-    use rustpython_parser::ast;
 
     #[test]
     fn test_extract_marker_same_line() {
@@ -10,7 +8,7 @@ mod tests {
 def interpreter(program: Program):  # doeff: interpreter
     pass
 "#;
-        let markers = extract_markers_from_source(source, 2, "interpreter", &default_args());
+        let markers = extract_markers_from_source(source, 2);
         assert_eq!(markers, vec!["interpreter".to_string()]);
     }
 
@@ -23,7 +21,7 @@ def interpreter(  # doeff: interpreter
 ):
     pass
 "#;
-        let markers = extract_markers_from_source(source, 2, "interpreter", &default_args());
+        let markers = extract_markers_from_source(source, 2);
         assert_eq!(markers, vec!["interpreter".to_string()]);
     }
 
@@ -36,7 +34,7 @@ def hybrid(  # doeff: kleisli, transform
 ):
     pass
 "#;
-        let markers = extract_markers_from_source(source, 3, "hybrid", &default_args());
+        let markers = extract_markers_from_source(source, 3);
         assert!(markers.contains(&"kleisli".to_string()));
         assert!(markers.contains(&"transform".to_string()));
         assert_eq!(markers.len(), 2);
@@ -49,7 +47,7 @@ def hybrid(  # doeff: kleisli, transform
 def kleisli_func():  # doeff: kleisli
     yield Effect("test")
 "#;
-        let markers = extract_markers_from_source(source, 3, "kleisli_func", &default_args());
+        let markers = extract_markers_from_source(source, 3);
         assert_eq!(markers, vec!["kleisli".to_string()]);
     }
 
@@ -62,7 +60,7 @@ def interpreter(
 ):
     pass
 "#;
-        let markers = extract_markers_from_source(source, 2, "interpreter", &default_args());
+        let markers = extract_markers_from_source(source, 2);
         assert_eq!(markers, vec!["interpreter".to_string()]);
     }
 
@@ -73,7 +71,7 @@ def regular_function(x: int, y: int):
     # This is just a regular comment
     return x + y
 "#;
-        let markers = extract_markers_from_source(source, 2, "regular_function", &default_args());
+        let markers = extract_markers_from_source(source, 2);
         assert!(markers.is_empty());
     }
 
@@ -83,7 +81,7 @@ def regular_function(x: int, y: int):
 def interpreter(program: Program):  # DOEFF: INTERPRETER
     pass
 "#;
-        let markers = extract_markers_from_source(source, 2, "interpreter", &default_args());
+        let markers = extract_markers_from_source(source, 2);
         assert_eq!(markers, vec!["INTERPRETER".to_string()]);
     }
 
@@ -93,7 +91,7 @@ def interpreter(program: Program):  # DOEFF: INTERPRETER
 def interpreter(program: Program):  # doeff:   interpreter  ,  transform  
     pass
 "#;
-        let markers = extract_markers_from_source(source, 2, "interpreter", &default_args());
+        let markers = extract_markers_from_source(source, 2);
         assert!(markers.contains(&"interpreter".to_string()));
         assert!(markers.contains(&"transform".to_string()));
     }
@@ -105,7 +103,7 @@ def interpreter(program: Program):  # doeff:   interpreter  ,  transform
 def interpreter(program: Program):  #   doeff:   interpreter  
     pass
 "#;
-        let markers = extract_markers_from_source(source, 2, "interpreter", &default_args());
+        let markers = extract_markers_from_source(source, 2);
         assert_eq!(markers, vec!["interpreter".to_string()]);
     }
 
@@ -116,7 +114,7 @@ def interpreter(program: Program):  #   doeff:   interpreter
 def interpreter(program: Program):  #doeff: interpreter
     pass
 "#;
-        let markers = extract_markers_from_source(source, 2, "interpreter", &default_args());
+        let markers = extract_markers_from_source(source, 2);
         assert_eq!(markers, vec!["interpreter".to_string()]);
     }
 
@@ -128,7 +126,7 @@ async def async_interpreter(  # doeff: interpreter
 ):
     return await program.async_run()
 "#;
-        let markers = extract_markers_from_source(source, 2, "async_interpreter", &default_args());
+        let markers = extract_markers_from_source(source, 2);
         assert_eq!(markers, vec!["interpreter".to_string()]);
     }
 
@@ -139,7 +137,7 @@ class Executor:
     def execute(self, program: Program):  # doeff: interpreter
         return program.run()
 "#;
-        let markers = extract_markers_from_source(source, 3, "execute", &default_args());
+        let markers = extract_markers_from_source(source, 3);
         assert_eq!(markers, vec!["interpreter".to_string()]);
     }
 
@@ -151,7 +149,7 @@ class Manager:
     def interpreter(self) -> Callable:  # doeff: interpreter
         return lambda p: p.run()
 "#;
-        let markers = extract_markers_from_source(source, 4, "interpreter", &default_args());
+        let markers = extract_markers_from_source(source, 4);
         assert_eq!(markers, vec!["interpreter".to_string()]);
     }
 
@@ -164,7 +162,7 @@ class Manager:
 def regular_function(x: int):
     return x * 2
 "#;
-        let markers = extract_markers_from_source(source, 4, "regular_function", &default_args());
+        let markers = extract_markers_from_source(source, 4);
         assert_eq!(markers, vec!["interpreter".to_string()]);
     }
 
@@ -176,7 +174,7 @@ def regular_function(x: int):
 def kleisli_func(x: int):
     yield Effect("test")
 "#;
-        let markers = extract_markers_from_source(source, 3, "kleisli_func", &default_args());
+        let markers = extract_markers_from_source(source, 3);
         assert_eq!(markers, vec!["kleisli".to_string()]);
     }
 
@@ -188,7 +186,7 @@ def some_function(x: int):
     # doeff: kleisli
     return x * 2
 "#;
-        let markers = extract_markers_from_source(source, 2, "some_function", &default_args());
+        let markers = extract_markers_from_source(source, 2);
         assert_eq!(markers, vec!["kleisli".to_string()]);
     }
 
@@ -201,7 +199,7 @@ x = 42
 def regular_function(x: int):
     return x * 2
 "#;
-        let markers = extract_markers_from_source(source, 4, "regular_function", &default_args());
+        let markers = extract_markers_from_source(source, 4);
         assert!(markers.is_empty());
     }
 
@@ -216,7 +214,7 @@ def visualize_optimization_steps(  # noqa: DOEFF017 # doeff: transform
     pass
 "#;
         let markers =
-            extract_markers_from_source(source, 2, "visualize_optimization_steps", &default_args());
+            extract_markers_from_source(source, 2);
         assert_eq!(markers, vec!["transform".to_string()]);
     }
 
@@ -227,7 +225,7 @@ def visualize_optimization_steps(  # noqa: DOEFF017 # doeff: transform
 def process_data(x: int):  # noqa: E501 # doeff: kleisli
     return x * 2
 "#;
-        let markers = extract_markers_from_source(source, 2, "process_data", &default_args());
+        let markers = extract_markers_from_source(source, 2);
         assert_eq!(markers, vec!["kleisli".to_string()]);
     }
 
@@ -238,11 +236,7 @@ def process_data(x: int):  # noqa: E501 # doeff: kleisli
 def complex_func(x: int):  # type: ignore # noqa # doeff: interpreter
     return x * 2
 "#;
-        let markers = extract_markers_from_source(source, 2, "complex_func", &default_args());
+        let markers = extract_markers_from_source(source, 2);
         assert_eq!(markers, vec!["interpreter".to_string()]);
-    }
-
-    fn default_args() -> ast::Arguments {
-        ast::Arguments::empty(TextRange::default().into())
     }
 }

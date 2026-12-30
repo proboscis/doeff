@@ -9,7 +9,8 @@
 use pyo3::prelude::*;
 use std::path::PathBuf;
 
-use crate::indexer::{build_index, Index, IndexEntry, ItemKind};
+use crate::indexer::{build_index, Index, IndexEntry, Indexed, ItemKind};
+use crate::python_syntax::UnreadFile;
 
 /// Information about a discovered symbol (function or variable)
 #[pyclass(module = "doeff_indexer._native", frozen)]
@@ -78,6 +79,7 @@ impl SymbolInfo {
 #[pyclass(module = "doeff_indexer._native")]
 pub struct Indexer {
     index: Index,
+    unread: Vec<UnreadFile>,
 }
 
 #[pymethods]
@@ -98,10 +100,19 @@ impl Indexer {
         let root_path = resolve_module_to_path(module_path)?;
 
         // Build index from root path
-        let index = build_index(&root_path)
+        let Indexed { index, unread } = build_index(&root_path)
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
 
-        Ok(Indexer { index })
+        Ok(Indexer { index, unread })
+    }
+
+    /// The files whose symbols are missing because they could not be read
+    ///
+    /// Returns:
+    ///     One line per file with the reason ("path: reason")
+    #[getter]
+    fn unread_files(&self) -> Vec<String> {
+        self.unread.iter().map(UnreadFile::to_string).collect()
     }
 
     /// Find symbols matching the given tags/markers

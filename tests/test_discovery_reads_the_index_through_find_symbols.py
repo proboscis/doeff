@@ -90,6 +90,21 @@ def test_the_rust_indexer_finds_the_closest_interpreter_and_the_envs_root_first(
     assert run(rust_indexer(discover(PROGRAM))) == FOUND
 
 
+def test_a_file_that_is_not_python_is_warned_about_and_the_rest_is_found(
+    project: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    (project / "broken.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="doeff_indexer"):
+        found = run(rust_indexer(FindSymbols("myapp", tags=("interpreter", "default"))))
+    assert {symbol.full_path for symbol in found} == {
+        "myapp.base_interpreter",
+        "myapp.features.auth.auth_interpreter",
+        "other.other_interpreter",
+    }
+    (warning,) = [record.getMessage() for record in caplog.records]
+    assert "broken.py: cannot read the Python syntax tree: " in warning
+
+
 def test_doeff_run_resolves_the_default_interpreter_and_envs_through_the_effect(
     project: Path,
 ) -> None:

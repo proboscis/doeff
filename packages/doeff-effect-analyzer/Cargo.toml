@@ -28,8 +28,10 @@ serde_json = "1.0"
 thiserror = "1.0"
 tree-sitter = "0.20"
 tree-sitter-python = "0.20"
-rustpython-ast = "0.3"
-rustpython-parser = "0.3"
+# The entry to Python syntax (`doeff_indexer::python_syntax`); the tree's types are of the same version as there.
+doeff-indexer = { path = "../doeff-indexer", default-features = false }
+ruff_python_ast = "=0.0.15"
+ruff_text_size = "=0.0.15"
 
 [features]
 default = []
