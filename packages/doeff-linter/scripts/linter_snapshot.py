@@ -446,13 +446,13 @@ class Supply(Enum):
 
 @dataclass(frozen=True)
 class Wanted:
-    """The linter a call asks for: doeff's checkout and the sha, the store it goes to, the caller's env, and the env for git (without its GIT_ names)."""
+    """The request of one call for the linter of one sha."""
 
-    checkout: Path
+    checkout: Path  # doeff's checkout
     sha: str
     store: Path
-    environ: dict[str, str]
-    env: dict[str, str]
+    environ: dict[str, str]  # the caller's env
+    env: dict[str, str]  # the env for git, without the caller's GIT_ names
 
     @property
     def binary(self) -> Path:
@@ -519,8 +519,7 @@ def looked_up(wanted: Wanted) -> SnapshotReady | SnapshotUnavailable:
 
 
 def fetched(wanted: Wanted) -> SnapshotReady | SnapshotUnavailable:
-    """Answer from the store, then from the off-machine entry, waiting for the sha's lock; the reason if the entry fails or the machine names no builder. Never builds on this
-    machine."""
+    """Answer with the linter from the store or the off-machine entry, or with the reason neither gave one. It waits for the sha's lock. It never builds on this machine."""
     with open(wanted.lock, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         key = inputs_key(wanted.checkout, wanted.sha, wanted.env)
@@ -530,7 +529,8 @@ def fetched(wanted: Wanted) -> SnapshotReady | SnapshotUnavailable:
 
 
 def built(wanted: Wanted) -> SnapshotReady | SnapshotUnavailable:
-    """Answer from the store, then from the off-machine entry, then, on a machine that names no builder, by building here; waits for the sha's lock. The reason if that fails."""
+    """Answer with the linter from the store, the off-machine entry or a build on this machine, or with the reason the last one tried failed. It waits for the sha's lock. It
+    builds here only on a machine that names no builder."""
     with open(wanted.lock, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         key = inputs_key(wanted.checkout, wanted.sha, wanted.env)
