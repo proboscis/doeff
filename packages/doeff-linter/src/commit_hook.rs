@@ -47,12 +47,14 @@
 
 mod answer_key;
 mod commit_files;
+mod commit_listing;
 mod kept_answer;
 
 pub use answer_key::answer_key;
 
 use answer_key::{file_digest, linter_identity, outside_of, quick_keys};
 use commit_files::files_of_commit;
+use commit_listing::listing_of;
 use kept_answer::{Answered, KeptAnswer};
 
 use crate::commit_baseline::{baseline_of, removed_paths, staged_paths, CommitBaseline};
@@ -764,7 +766,7 @@ const TREE_DIR: &str = "tree";
 const TREE_RECORD: &str = "tree.sha";
 /// The lock file inside the repo's dir.
 pub const TREE_LOCK: &str = crate::project::facts_cache::UNIT_LOCK;
-/// The listing, inside the repo's dir, of the files of the tree's sha (line 1 the sha, then `git ls-tree -r -z <sha>` fired from the root).
+/// The listing, inside the repo's dir, of the files of the tree's sha (line 1 the sha, then what `git ls-tree -r -z <sha>` fired from the root prints -- commit_listing::listing_of).
 const TREE_LIST: &str = "tree.list";
 /// The record, inside the repo's dir, of the repo's identity (repo_identity).
 const REPO_RECORD: &str = "repo.id";
@@ -1224,11 +1226,6 @@ fn advance_tree(root: &Path, record: &TreeRecord, listing: &HeadListing, overlay
         0 => TreeUpdate::Unchanged,
         n => TreeUpdate::Advanced { rewritten: present.len(), removed: n - present.len() },
     })
-}
-
-/// Git's listing of the files of commit sha below the root (`git ls-tree -r -z <sha>` fired from the root -- relative to the root, like git archive).
-fn listing_of(root: &Path, sha: &str) -> Result<Vec<u8>, String> {
-    git(root, &["ls-tree", "-r", "-z", sha])
 }
 
 /// Places the listing file of the tree's sha by rename (so a half-written listing is not read).
