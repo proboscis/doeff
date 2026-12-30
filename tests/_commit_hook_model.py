@@ -10,11 +10,6 @@ from enum import Enum
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-# uv.lock of the model repo: the plain hook calls pre-commit (and the semgrep entries call semgrep) at the uv.lock version.
-FAKE_LOCK = "".join(
-    f'\n[[package]]\nname = "{name}"\nversion = "0.0.0-fake"\nsource = {{ registry = "https://pypi.org/simple" }}\n'
-    for name in ("pre-commit", "semgrep")
-)
 # A fake uv. `uv tool run --python V --from <tool>==<version> <tool> ...` (scripts/precommit_locked.py, scripts/semgrep_locked.py) runs this
 # environment's pre-commit, and answers for semgrep with no findings (the semgrep entries are not under test here). The hook entries
 # `uv run --no-project --python 3.12 python <script> ...` run the script with this interpreter.
@@ -38,12 +33,11 @@ def git(repo: Path, *args: str) -> None:
 
 
 def copy_hooks(repo: Path) -> None:
-    """Put the tracked scripts/ (the checks and the plain hook), the hook config and a sample uv.lock into the model repo."""
+    """Put the tracked scripts/ (the checks and the plain hook), the hook config and the matching uv.lock into the model repo."""
     tracked = subprocess.run(["git", "ls-files", "scripts"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()
-    for rel in (*tracked, ".pre-commit-config.yaml"):
+    for rel in (*tracked, ".pre-commit-config.yaml", "uv.lock"):
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / rel, repo / rel)
-    (repo / "uv.lock").write_text("version = 1\n" + FAKE_LOCK, encoding="utf-8")
 
 
 def hook_env(tmp_path: Path) -> dict[str, str]:
