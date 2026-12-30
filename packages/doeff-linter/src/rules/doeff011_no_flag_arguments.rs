@@ -5,7 +5,7 @@
 //! accept a callback or protocol object that implements the varying behavior.
 
 use crate::models::{RuleContext, Severity, Violation};
-use crate::python_syntax::string_value;
+use crate::python_syntax::strings::string_value;
 use crate::rules::base::LintRule;
 use crate::utils::has_dataclass_decorator;
 use ruff_python_ast::{Expr, Parameters, Stmt, StmtClassDef, StmtFunctionDef};

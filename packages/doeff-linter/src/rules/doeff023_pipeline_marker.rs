@@ -5,7 +5,7 @@
 //! awareness of pipeline-oriented programming.
 
 use crate::models::{RuleContext, Severity, Violation};
-use crate::python_syntax::string_value;
+use crate::python_syntax::strings::string_value;
 use crate::rules::base::LintRule;
 use ruff_python_ast::{Decorator, Expr, ModModule, Stmt, StmtFunctionDef};
 use std::collections::HashMap;

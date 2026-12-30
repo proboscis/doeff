@@ -5,7 +5,7 @@ use std::path::Path;
 
 use ruff_python_ast::{Expr, ModModule, Stmt};
 
-use crate::python_syntax::string_value;
+use crate::python_syntax::strings::string_value;
 use crate::utils::each_statement;
 
 /// Name bindings in a file.

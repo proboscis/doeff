@@ -8,7 +8,9 @@ use std::collections::BTreeSet;
 use ruff_python_ast::{Decorator, ExceptHandler, Expr, Parameters, Stmt, StmtClassDef, WithItem};
 use ruff_text_size::Ranged;
 
-use crate::python_syntax::{parse_module, string_value, Branch, Otherwise};
+use crate::python_syntax::strings::string_value;
+use crate::python_syntax::branches::{Branch, Otherwise};
+use crate::python_syntax::parse_module;
 
 use super::ir::{Access, Content, Declaration, Def, DefaultValue, FunctionBody, Language, MesoFacts, Method, ModuleIr, Param, TypeShape, Unit, UnitKind, Visibility};
 use super::lines::Lines;
@@ -433,7 +435,7 @@ impl BodyReader<'_> {
         None
     }
 
-    /// Reads one `if` or `elif`; an `elif` is a branch of its own, inside the condition of the one before it.
+    /// Reads one `if` or `elif` (an `elif` is a branch inside the condition of the one before it).
     fn two_way(&mut self, branch: Branch<'_>, conds: &[Access]) -> Option<Vec<Access>> {
         let test = self.branch(self.lines.line(branch.range.start().to_usize()), branch.test);
         let inner: Vec<Access> = conds.iter().cloned().chain(test.iter().cloned()).collect();

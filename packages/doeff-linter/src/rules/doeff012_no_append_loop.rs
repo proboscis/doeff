@@ -34,7 +34,8 @@
 //! ```
 
 use crate::models::{RuleContext, Severity, Violation};
-use crate::python_syntax::{Branch, fields};
+use crate::python_syntax::branches::Branch;
+use crate::python_syntax::fields::fields;
 use crate::rules::base::{LintRule, RuleReach};
 use ruff_python_ast::{Expr, Stmt};
 use std::collections::HashSet;

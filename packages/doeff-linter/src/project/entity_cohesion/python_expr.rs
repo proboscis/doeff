@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 
 use ruff_python_ast::{Comprehension, Decorator, ExceptHandler, Expr, ExprCall, Parameters, Stmt};
 
-use crate::python_syntax::{else_statements, fields, string_value, Branch};
+use crate::python_syntax::strings::string_value;
+use crate::python_syntax::branches::Branch;
+use crate::python_syntax::fields::fields;
 
 use super::ir::{Access, CallSite};
 
@@ -301,7 +303,7 @@ impl Mentions {
             Stmt::If(s) => {
                 Branch::of(s).chain().for_each(|branch| self.expr(branch.test));
                 self.stmts(&s.body);
-                else_statements(s).for_each(|stmt| self.stmt(stmt));
+                s.elif_else_clauses.iter().for_each(|clause| self.stmts(&clause.body));
             }
             Stmt::With(s) => {
                 s.items.iter().for_each(|i| self.expr(&i.context_expr));

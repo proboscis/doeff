@@ -5,7 +5,6 @@
 //! caught at runtime - fix the DI configuration instead.
 
 use crate::models::{RuleContext, Severity, Violation};
-use crate::python_syntax::else_statements;
 use crate::rules::base::{LintRule, RuleReach};
 use ruff_python_ast::{Expr, Stmt};
 
@@ -73,7 +72,7 @@ impl NoAskInTryRule {
                 for s in &if_stmt.body {
                     Self::check_stmt_for_ask(s, positions);
                 }
-                for s in else_statements(if_stmt) {
+                for s in if_stmt.elif_else_clauses.iter().flat_map(|clause| &clause.body) {
                     Self::check_stmt_for_ask(s, positions);
                 }
             }
@@ -165,7 +164,7 @@ impl NoAskInTryRule {
                 for s in &if_stmt.body {
                     Self::check_stmt(s, violations, file_path);
                 }
-                for s in else_statements(if_stmt) {
+                for s in if_stmt.elif_else_clauses.iter().flat_map(|clause| &clause.body) {
                     Self::check_stmt(s, violations, file_path);
                 }
             }

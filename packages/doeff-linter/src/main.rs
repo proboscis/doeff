@@ -1713,6 +1713,7 @@ fn run_normal(args: &Args) -> ExitCode {
     }
 
     // Output results
+    print_unread(&results);
     match OutputFormat::parse(&args.output_format) {
         OutputFormat::Json => {
             print_json(&results);
@@ -1804,16 +1805,21 @@ fn read_source_line(file_path: &str, line_num: usize) -> String {
     }
 }
 
+/// Writes to stderr each file that could not be read or parsed, with the reason. Every output format calls it: the JSON of the findings has no place for such a file, and leaving it out
+/// without a word reads as a file without findings.
+fn print_unread(results: &[doeff_linter::models::LintResult]) {
+    for result in results {
+        if let Some(error) = &result.error {
+            eprintln!("{}: {}", result.file_path.red(), error);
+        }
+    }
+}
+
 fn print_text_grouped(results: &[doeff_linter::models::LintResult]) {
     // Group violations by rule ID
     let mut grouped: BTreeMap<String, Vec<ViolationInfo>> = BTreeMap::new();
 
     for result in results {
-        if let Some(error) = &result.error {
-            eprintln!("{}: {}", result.file_path.red(), error);
-            continue;
-        }
-
         for v in &result.violations {
             let line = get_line_from_offset(&result.file_path, v.offset);
             let source_line = read_source_line(&v.file_path, line);

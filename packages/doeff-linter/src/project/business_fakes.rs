@@ -440,7 +440,7 @@ pub fn entry_names(source: &str, decl: &BusinessFakes) -> Vec<String> {
 
 /// The X of `isinstance(<something>, X)` in Python source (resolved to a full name through imports -- `from m import X` and `m.X` of `import m`).
 pub fn python_isinstance_effects(source: &str, importer: &str) -> Vec<String> {
-    use crate::python_syntax::Branch;
+    use crate::python_syntax::branches::Branch;
     use ruff_python_ast::{Expr, Stmt};
     let Ok(module) = crate::python_syntax::parse_module(source) else { return Vec::new() };
     let mut names: HashMap<String, String> = HashMap::new();

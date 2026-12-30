@@ -3,7 +3,6 @@
 //! Classes should not have setter methods. Prefer immutable patterns.
 
 use crate::models::{RuleContext, Severity, Violation};
-use crate::python_syntax::plain_def;
 use crate::rules::base::LintRule;
 use ruff_python_ast::{Stmt, StmtFunctionDef};
 
@@ -45,7 +44,7 @@ impl LintRule for NoSetterMethodsRule {
 
         if let Stmt::ClassDef(class_def) = context.stmt {
             for stmt in &class_def.body {
-                if let Some(func) = plain_def(stmt) {
+                if let Some(func) = stmt.as_function_def_stmt().filter(|func| !func.is_async) {
                     if Self::is_setter_method(func) || Self::is_property_setter(func) {
                         violations.push(Violation::new(
                             self.rule_id().to_string(),

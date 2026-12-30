@@ -378,6 +378,7 @@ fn chain_of(expr: &Expr) -> Option<Vec<String>> {
 }
 
 impl<'a> Visitor<'a> for Collector<'_> {
+    /// Collects what one statement reaches.
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
         record_import(stmt, self.anchor, &mut self.local_imports);
         match stmt {
@@ -397,6 +398,7 @@ impl<'a> Visitor<'a> for Collector<'_> {
         }
     }
 
+    /// Collects what one expression reaches.
     fn visit_expr(&mut self, expr: &'a Expr) {
         if let Some(chain) = chain_of(expr) {
             self.chains.push((chain, false));
@@ -413,7 +415,7 @@ impl<'a> Visitor<'a> for Collector<'_> {
     /// Argument annotations are not read.
     fn visit_parameter(&mut self, _parameter: &'a Parameter) {}
 
-    /// An except type is not an execution of a value, so it is not read; only the body is read.
+    /// Reads only the body of an `except` (its type is not an execution of a value).
     fn visit_except_handler(&mut self, handler: &'a ExceptHandler) {
         let ExceptHandler::ExceptHandler(handler) = handler;
         self.visit_body(&handler.body);

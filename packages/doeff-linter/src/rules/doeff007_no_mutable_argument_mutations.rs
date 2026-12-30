@@ -3,7 +3,6 @@
 //! Functions should not mutate dict, list, or set arguments.
 
 use crate::models::{RuleContext, Severity, Violation};
-use crate::python_syntax::else_statements;
 use crate::rules::base::LintRule;
 use ruff_python_ast::{Expr, Parameters, Stmt};
 use std::collections::HashSet;
@@ -168,7 +167,7 @@ impl NoMutableArgumentMutationsRule {
                 for s in &if_stmt.body {
                     violations.extend(Self::check_stmt(s, param_names, func_name, file_path));
                 }
-                for s in else_statements(if_stmt) {
+                for s in if_stmt.elif_else_clauses.iter().flat_map(|clause| &clause.body) {
                     violations.extend(Self::check_stmt(s, param_names, func_name, file_path));
                 }
             }

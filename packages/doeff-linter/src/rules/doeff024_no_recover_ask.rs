@@ -4,7 +4,8 @@
 //! The `ask` effect should fail fast to help users identify missing dependencies.
 
 use crate::models::{RuleContext, Severity, Violation};
-use crate::python_syntax::{Branch, else_statements, fields};
+use crate::python_syntax::branches::Branch;
+use crate::python_syntax::fields::fields;
 use crate::rules::base::{LintRule, RuleReach};
 use ruff_text_size::Ranged;
 use ruff_python_ast::{Expr, Stmt};
@@ -342,7 +343,7 @@ If you truly need a fallback, provide the default in the environment instead:
                 for s in &if_stmt.body {
                     Self::check_stmt(s, violations, file_path);
                 }
-                for s in else_statements(if_stmt) {
+                for s in if_stmt.elif_else_clauses.iter().flat_map(|clause| &clause.body) {
                     Self::check_stmt(s, violations, file_path);
                 }
             }

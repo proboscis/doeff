@@ -5,7 +5,8 @@
 //! The `ask` effect should be the ONLY way to obtain the value to reduce complexity.
 
 use crate::models::{RuleContext, Severity, Violation};
-use crate::python_syntax::{Branch, else_statements, fields};
+use crate::python_syntax::branches::Branch;
+use crate::python_syntax::fields::fields;
 use crate::rules::base::{LintRule, RuleReach};
 use ruff_text_size::Ranged;
 use ruff_python_ast::{BoolOp, Expr, Stmt};
@@ -316,7 +317,7 @@ If you need the value to be optional, ensure it's provided in the environment.",
                 for s in &if_stmt.body {
                     Self::check_stmt(s, violations, file_path);
                 }
-                for s in else_statements(if_stmt) {
+                for s in if_stmt.elif_else_clauses.iter().flat_map(|clause| &clause.body) {
                     Self::check_stmt(s, violations, file_path);
                 }
             }

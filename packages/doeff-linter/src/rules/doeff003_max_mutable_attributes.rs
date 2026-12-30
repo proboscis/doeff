@@ -3,7 +3,6 @@
 //! Limit the number of mutable attributes in a class.
 
 use crate::models::{RuleContext, Severity, Violation};
-use crate::python_syntax::{else_statements, plain_def};
 use crate::rules::base::LintRule;
 use ruff_python_ast::{Expr, ExprAttribute, ExprName, Stmt, StmtClassDef, StmtFunctionDef};
 use std::collections::HashSet;
@@ -50,7 +49,7 @@ impl MaxMutableAttributesRule {
         let mut mutable_attrs = HashSet::new();
 
         for stmt in &class_def.body {
-            if let Some(func) = plain_def(stmt) {
+            if let Some(func) = stmt.as_function_def_stmt().filter(|func| !func.is_async) {
                 Self::collect_from_function(func, &mut mutable_attrs);
             }
         }
@@ -93,7 +92,7 @@ impl MaxMutableAttributesRule {
                 for s in &if_stmt.body {
                     Self::collect_from_stmt(s, attrs);
                 }
-                for s in else_statements(if_stmt) {
+                for s in if_stmt.elif_else_clauses.iter().flat_map(|clause| &clause.body) {
                     Self::collect_from_stmt(s, attrs);
                 }
             }

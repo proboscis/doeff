@@ -20,7 +20,8 @@
 //! `del environ`) does not touch os, so it does not match (the name table is one per whole file — a read of a plain name after rebinding still matches as before).
 
 use crate::models::{RuleContext, Severity, Violation};
-use crate::python_syntax::{Branch, fields, fields_of};
+use crate::python_syntax::branches::Branch;
+use crate::python_syntax::fields::{fields, fields_of};
 use crate::rules::base::{LintRule, RuleReach};
 use crate::utils::{each_statement, OsEnvNames};
 use ruff_text_size::Ranged;
@@ -314,7 +315,7 @@ impl<'a> EnvironReads<'a> {
         }
     }
 
-    /// A replacement field of an f-string: its expression, then the fields nested in its format spec (`{value:{width}}`).
+    /// Reads a replacement field of an f-string together with the fields nested in its format spec (`{value:{width}}`).
     fn field(&mut self, field: &InterpolatedElement) {
         self.expr(&field.expression);
         if let Some(spec) = &field.format_spec {
@@ -322,6 +323,7 @@ impl<'a> EnvironReads<'a> {
         }
     }
 
+    /// Reads the expression of each decorator.
     fn decorators(&mut self, decorators: &[Decorator]) {
         for decorator in decorators {
             self.expr(&decorator.expression);

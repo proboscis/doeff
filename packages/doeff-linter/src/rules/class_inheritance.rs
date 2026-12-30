@@ -251,6 +251,7 @@ struct SelfCalls {
 }
 
 impl<'a> Visitor<'a> for SelfCalls {
+    /// Notes the name of a `self.<name>(…)` call anywhere in the expression.
     fn visit_expr(&mut self, expr: &'a Expr) {
         if let Expr::Call(call) = expr {
             if let Some(name) = self_attribute(&call.func) {

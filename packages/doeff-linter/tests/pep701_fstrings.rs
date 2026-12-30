@@ -2,6 +2,7 @@
 //! line breaks and comments can be written. Source that is not Python, or not UTF-8, is an error that is told, never an empty answer.
 
 use std::path::Path;
+use std::process::Command;
 use std::time::Instant;
 
 use doeff_linter::project::entity_cohesion;
@@ -63,6 +64,24 @@ fn a_file_that_cannot_be_read_is_an_error() {
     std::fs::write(&not_utf8, b"x = '\xe9'\n").unwrap();
     for path in [not_utf8.as_path(), Path::new("/no/such/file.py")] {
         assert!(lint_file(path, &get_all_rules()).error.is_some_and(|reason| reason.starts_with("Failed to read file")), "{:?}", path);
+    }
+}
+
+#[test]
+fn every_output_format_names_the_file_it_could_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("broken.py"), "x = (\n").unwrap();
+    std::fs::write(dir.path().join("latin.py"), b"x = '\xe9'\n").unwrap();
+    for format in ["text", "json"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_doeff-linter"))
+            .args(["--no-config", "--no-log", "--output-format", format, "--root"])
+            .args([dir.path(), &dir.path().join("broken.py"), &dir.path().join("latin.py")])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let told = String::from_utf8_lossy(&output.stderr);
+        assert!(told.contains("broken.py") && told.contains("Parse error"), "{}: {}", format, told);
+        assert!(told.contains("latin.py") && told.contains("Failed to read file"), "{}: {}", format, told);
     }
 }
 

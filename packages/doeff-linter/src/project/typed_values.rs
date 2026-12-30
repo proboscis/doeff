@@ -31,10 +31,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use doeff_indexer::hy_index::reader::{Delim, Form, Node, Prefix, Reader, StrKind};
-use ruff_python_ast::{Expr, Operator, Stmt};
+use ruff_python_ast::{Expr, Operator, Stmt, StmtClassDef, StmtFunctionDef};
 use ruff_text_size::{Ranged, TextRange};
 
-use crate::python_syntax::{parse_expression, parse_module};
+use crate::python_syntax::annotations::parse_annotation;
+use crate::python_syntax::parse_module;
 
 use super::architecture::FileSelection;
 use super::retired::{judge_files, selected};
@@ -452,7 +453,7 @@ fn py_ellipsis(node: &Expr) -> bool {
 fn py_type_problem(node: &Expr) -> Option<String> {
     match node {
         Expr::Name(_) | Expr::Attribute(_) => name_problem(&py_dotted(node)),
-        Expr::StringLiteral(literal) => match parse_expression(literal.value.to_str()) {
+        Expr::StringLiteral(literal) => match parse_annotation(literal.value.to_str()) {
             Ok(expression) => py_type_problem(&expression),
             Err(_) => string_type_problem(literal.value.to_str()),
         },
@@ -638,50 +639,63 @@ fn public(name: &str) -> bool {
     !name.rsplit('.').next().unwrap_or(name).starts_with('_')
 }
 
+/// One annotation on the public surface of a Python file.
+struct PySite<'a> {
+    name: String,
+    what: What,
+    annotation: &'a Expr,
+    statement: TextRange,
+}
+
+/// The return annotation of a function under the name `name` (None when it has no annotation).
+fn py_return_site(name: String, function: &StmtFunctionDef) -> Option<PySite<'_>> {
+    function.returns.as_deref().map(|annotation| PySite { name, what: What::Return, annotation, statement: function.range })
+}
+
+/// The annotation of one statement of a class body (a field or a method, named `Class.name`).
+fn py_member_site<'a>(class: &StmtClassDef, item: &'a Stmt) -> Option<PySite<'a>> {
+    match item {
+        Stmt::AnnAssign(assign) => assign.target.as_name_expr().map(|target| PySite {
+            name: format!("{}.{}", class.name, target.id),
+            what: What::Field,
+            annotation: &assign.annotation,
+            statement: assign.range,
+        }),
+        Stmt::FunctionDef(function) => py_return_site(format!("{}.{}", class.name, function.name), function),
+        _ => None,
+    }
+}
+
+/// The annotations of one top-level statement of a Python file.
+fn py_sites(statement: &Stmt) -> Vec<PySite<'_>> {
+    match statement {
+        Stmt::ClassDef(class) => class.body.iter().filter_map(|item| py_member_site(class, item)).collect(),
+        Stmt::FunctionDef(function) => py_return_site(function.name.to_string(), function).into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The hit of one Python annotation (None when its name is private or its type is not a problem).
+fn py_hit(site: PySite<'_>) -> Option<TypedHit> {
+    let problem = py_type_problem(site.annotation).filter(|_| public(&site.name)).and_then(|problem| unless_plain(&site.name, problem))?;
+    let range = Some(site.annotation.range()).filter(|range| !range.is_empty()).unwrap_or(site.statement);
+    Some(TypedHit { start: range.start().to_usize(), end: range.end().to_usize(), name: site.name, what: site.what, problem })
+}
+
 /// The hits of a Python file.
 fn py_hits(source: &str) -> Result<Vec<TypedHit>, String> {
     let module = parse_module(source).map_err(|error| format!("does not parse into a syntax tree: {}", error))?;
-    let mut out = Vec::new();
-    let mut judge = |name: String, what: What, annotation: Option<&Expr>, fallback: (usize, usize)| {
-        let Some(node) = annotation else { return };
-        if let Some(problem) = py_type_problem(node).filter(|_| public(&name)).and_then(|problem| unless_plain(&name, problem)) {
-            let range = node.range();
-            let span = if range.is_empty() { fallback } else { (range.start().to_usize(), range.end().to_usize()) };
-            out.push(TypedHit { start: span.0, end: span.1, name, what, problem });
-        }
-    };
-    let whole = |range: TextRange| (range.start().to_usize(), range.end().to_usize());
-    for statement in &module.body {
-        match statement {
-            Stmt::ClassDef(class) => {
-                for item in &class.body {
-                    match item {
-                        Stmt::AnnAssign(assign) => {
-                            if let Expr::Name(target) = assign.target.as_ref() {
-                                judge(format!("{}.{}", class.name, target.id), What::Field, Some(&assign.annotation), whole(assign.range));
-                            }
-                        }
-                        Stmt::FunctionDef(function) => judge(format!("{}.{}", class.name, function.name), What::Return, function.returns.as_deref(), whole(function.range)),
-                        _ => {}
-                    }
-                }
-            }
-            Stmt::FunctionDef(function) => judge(function.name.to_string(), What::Return, function.returns.as_deref(), whole(function.range)),
-            _ => {}
-        }
-    }
-    Ok(out)
+    Ok(module.body.iter().flat_map(py_sites).filter_map(py_hit).collect())
 }
 
 /// Judges one file (path rel from the root, and contents) — only Hy and Python files (others are empty). The reason if it cannot be read.
 pub fn judge(rel: &str, source: &str) -> Result<Vec<TypedHit>, String> {
-    let mut hits = if rel.ends_with(".hy") {
-        hy_hits(source)?
-    } else if rel.ends_with(".py") {
-        py_hits(source)?
-    } else {
-        Vec::new()
+    let hits_of = match rel.rsplit_once('.') {
+        Some((_, "hy")) => hy_hits,
+        Some((_, "py")) => py_hits,
+        _ => return Ok(Vec::new()),
     };
+    let mut hits = hits_of(source)?;
     hits.sort_by(|a, b| (a.start, a.detail()).cmp(&(b.start, b.detail())));
     Ok(hits)
 }
@@ -816,7 +830,7 @@ fn wire_free_generic<T>(base: &str, args: &[&T], problem: &dyn Fn(&T) -> Option<
 fn py_wire_free_type_problem(node: &Expr) -> Option<String> {
     match node {
         Expr::Name(_) | Expr::Attribute(_) => wire_free_name_problem(&py_dotted(node)),
-        Expr::StringLiteral(literal) => match parse_expression(literal.value.to_str()) {
+        Expr::StringLiteral(literal) => match parse_annotation(literal.value.to_str()) {
             Ok(expression) => py_wire_free_type_problem(&expression),
             Err(_) => literal.value.to_str().split('|').find_map(|part| wire_free_name_problem(part.trim())),
         },
@@ -1145,7 +1159,7 @@ fn py_relays_opaque_json(node: &Expr) -> bool {
             let dotted = py_dotted(node);
             dotted == "OpaqueJson" || dotted.ends_with(".OpaqueJson")
         }
-        Expr::StringLiteral(literal) => parse_expression(literal.value.to_str()).is_ok_and(|expression| py_relays_opaque_json(&expression)),
+        Expr::StringLiteral(literal) => parse_annotation(literal.value.to_str()).is_ok_and(|expression| py_relays_opaque_json(&expression)),
         Expr::Subscript(subscript) => {
             let base = py_dotted(&subscript.value);
             if matches!(base.as_str(), "Optional" | "typing.Optional") {

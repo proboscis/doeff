@@ -747,7 +747,7 @@ rules:
     languages: [rust]
     severity: ERROR
     message: |
-      Parse Python through `crate::python_syntax` (parse_module, parse_with_tokens, parse_expression),
+      Parse Python through `crate::python_syntax` (parse_module, parse_with_tokens, annotations::parse_annotation),
       never with a parser crate directly, and never with rustpython-parser.
 
       rustpython-parser cannot read the f-strings of Python 3.12 and later (PEP 701), and
@@ -763,6 +763,7 @@ rules:
         - "**/packages/doeff-design-gate/src/**/*.rs"
       exclude:
         - "**/packages/doeff-linter/src/python_syntax.rs"
+        - "**/packages/doeff-linter/src/python_syntax/annotations.rs"
 
   - id: doeff-watch-threads-and-poll-have-one-entry
     languages: [rust]
