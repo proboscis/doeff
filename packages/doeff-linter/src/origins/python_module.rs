@@ -3,8 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use rustpython_ast::{Constant, Expr, Mod, Stmt};
+use ruff_python_ast::{Expr, ModModule, Stmt};
 
+use crate::python_syntax::string_value;
 use crate::utils::each_statement;
 
 /// Name bindings in a file.
@@ -43,7 +44,7 @@ pub(crate) fn python_bindings(body: &[Stmt]) -> HashMap<String, Binding> {
             }
         }
         Stmt::ImportFrom(from) => {
-            let level = from.level.as_ref().map_or(0, |level| level.to_u32());
+            let level = from.level;
             let module = from.module.as_ref().map(|module| module.to_string()).unwrap_or_default();
             for alias in &from.names {
                 if alias.name.as_str() == "*" {
@@ -74,7 +75,7 @@ fn bind(bindings: &mut HashMap<String, Binding>, name: String, binding: Binding)
 /// The table of names loaded lazily by `__getattr__` (name -> module) — only when `def __getattr__` exists directly under the module, among the dict literals directly under it,
 /// reads those whose keys and values are all strings (`_LAZY_EXPORTS = {"LeaseOp": "pkg._shared.model", …}`).
 pub(crate) fn lazy_exports(body: &[Stmt]) -> HashMap<String, String> {
-    let has_getattr = body.iter().any(|stmt| matches!(stmt, Stmt::FunctionDef(def) if def.name.as_str() == "__getattr__"));
+    let has_getattr = body.iter().any(|stmt| matches!(stmt, Stmt::FunctionDef(def) if !def.is_async && def.name.as_str() == "__getattr__"));
     let mut out = HashMap::new();
     if !has_getattr {
         return out;
@@ -90,7 +91,7 @@ pub(crate) fn lazy_exports(body: &[Stmt]) -> HashMap<String, String> {
         };
         let Expr::Dict(dict) = value else { continue };
         let pairs: Option<Vec<(String, String)>> =
-            dict.keys.iter().zip(&dict.values).map(|(key, value)| Some((string(key.as_ref()?)?, string(value)?))).collect();
+            dict.items.iter().map(|item| Some((string(item.key.as_ref()?)?, string(&item.value)?))).collect();
         out.extend(pairs.into_iter().flatten());
     }
     out
@@ -98,13 +99,7 @@ pub(crate) fn lazy_exports(body: &[Stmt]) -> HashMap<String, String> {
 
 /// The text of `expr` when it is a string literal, else None.
 fn string(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Constant(constant) => match &constant.value {
-            Constant::Str(text) => Some(text.clone()),
-            _ => None,
-        },
-        _ => None,
-    }
+    string_value(expr).map(str::to_string)
 }
 
 /// One step beyond the re-export of the name `name` — `from x import name` (including an aliased binding) or a row of the lazily loaded name table. Does not trace a binding of the module itself or
@@ -132,12 +127,9 @@ pub(super) struct PythonModule {
     pub(super) stars: Vec<Hop>,
 }
 
-impl From<&Mod> for PythonModule {
-    /// The facts of the parsed module `ast` (empty facts when it is not a module).
-    fn from(ast: &Mod) -> Self {
-        let Mod::Module(module) = ast else {
-            return Self { defined: HashSet::new(), bindings: HashMap::new(), lazy: HashMap::new(), stars: Vec::new() };
-        };
+impl From<&ModModule> for PythonModule {
+    /// The facts of the parsed module `module`.
+    fn from(module: &ModModule) -> Self {
         let mut defined = HashSet::new();
         for stmt in &module.body {
             match stmt {
@@ -145,9 +137,6 @@ impl From<&Mod> for PythonModule {
                     defined.insert(def.name.to_string());
                 }
                 Stmt::FunctionDef(def) => {
-                    defined.insert(def.name.to_string());
-                }
-                Stmt::AsyncFunctionDef(def) => {
                     defined.insert(def.name.to_string());
                 }
                 Stmt::Assign(assign) => defined.extend(assign.targets.iter().filter_map(name_of)),
@@ -159,7 +148,7 @@ impl From<&Mod> for PythonModule {
         each_statement(&module.body, &mut |stmt| {
             if let Stmt::ImportFrom(from) = stmt {
                 if from.names.iter().any(|alias| alias.name.as_str() == "*") {
-                    let level = from.level.as_ref().map_or(0, |level| level.to_u32());
+                    let level = from.level;
                     let module = from.module.as_ref().map(|module| module.to_string()).unwrap_or_default();
                     stars.push(Hop { module, level, name: "*".to_string() });
                 }

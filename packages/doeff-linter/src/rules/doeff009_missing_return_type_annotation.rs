@@ -4,7 +4,7 @@
 
 use crate::models::{RuleContext, Severity, Violation};
 use crate::rules::base::LintRule;
-use rustpython_ast::{Stmt, StmtAsyncFunctionDef, StmtFunctionDef};
+use ruff_python_ast::{Stmt, StmtFunctionDef};
 
 pub struct MissingReturnTypeAnnotationRule {
     skip_private: bool,
@@ -61,24 +61,12 @@ impl MissingReturnTypeAnnotationRule {
     }
 
     fn is_method(func: &StmtFunctionDef) -> bool {
-        if let Some(first_arg) = func.args.args.first() {
-            let arg_name = first_arg.def.arg.as_str();
+        if let Some(first_arg) = func.parameters.args.first() {
+            let arg_name = first_arg.parameter.name.as_str();
             return arg_name == "self" || arg_name == "cls";
         }
-        if let Some(first_arg) = func.args.posonlyargs.first() {
-            let arg_name = first_arg.def.arg.as_str();
-            return arg_name == "self" || arg_name == "cls";
-        }
-        false
-    }
-
-    fn is_async_method(func: &StmtAsyncFunctionDef) -> bool {
-        if let Some(first_arg) = func.args.args.first() {
-            let arg_name = first_arg.def.arg.as_str();
-            return arg_name == "self" || arg_name == "cls";
-        }
-        if let Some(first_arg) = func.args.posonlyargs.first() {
-            let arg_name = first_arg.def.arg.as_str();
+        if let Some(first_arg) = func.parameters.posonlyargs.first() {
+            let arg_name = first_arg.parameter.name.as_str();
             return arg_name == "self" || arg_name == "cls";
         }
         false
@@ -98,7 +86,7 @@ impl LintRule for MissingReturnTypeAnnotationRule {
         let mut violations = Vec::new();
 
         match context.stmt {
-            Stmt::FunctionDef(func) => {
+            Stmt::FunctionDef(func) if !func.is_async => {
                 let is_method = Self::is_method(func);
                 if Self::should_skip(
                     func.name.as_str(),
@@ -124,8 +112,8 @@ impl LintRule for MissingReturnTypeAnnotationRule {
                     ));
                 }
             }
-            Stmt::AsyncFunctionDef(func) => {
-                let is_method = Self::is_async_method(func);
+            Stmt::FunctionDef(func) => {
+                let is_method = Self::is_method(func);
                 if Self::should_skip(
                     func.name.as_str(),
                     is_method,
@@ -163,11 +151,11 @@ impl LintRule for MissingReturnTypeAnnotationRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_ast::Mod;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
+    use ruff_python_ast::ModModule;
 
     fn check_code(code: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, "test.py").unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = MissingReturnTypeAnnotationRule::new();
         let mut violations = Vec::new();
 
@@ -176,7 +164,7 @@ mod tests {
             rule: &MissingReturnTypeAnnotationRule,
             violations: &mut Vec<Violation>,
             code: &str,
-            ast: &Mod,
+            ast: &ModModule,
         ) {
             for stmt in stmts {
                 let context = RuleContext {
@@ -191,7 +179,7 @@ mod tests {
                     Stmt::ClassDef(class) => {
                         check_stmts(&class.body, rule, violations, code, ast);
                     }
-                    Stmt::FunctionDef(func) => {
+                    Stmt::FunctionDef(func) if !func.is_async => {
                         check_stmts(&func.body, rule, violations, code, ast);
                     }
                     _ => {}
@@ -199,9 +187,7 @@ mod tests {
             }
         }
 
-        if let Mod::Module(module) = &ast {
-            check_stmts(&module.body, &rule, &mut violations, code, &ast);
-        }
+        check_stmts(&ast.body, &rule, &mut violations, code, &ast);
 
         violations
     }

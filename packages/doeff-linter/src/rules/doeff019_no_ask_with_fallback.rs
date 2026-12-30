@@ -5,8 +5,10 @@
 //! The `ask` effect should be the ONLY way to obtain the value to reduce complexity.
 
 use crate::models::{RuleContext, Severity, Violation};
+use crate::python_syntax::{Branch, else_statements, fields};
 use crate::rules::base::{LintRule, RuleReach};
-use rustpython_ast::{BoolOp, Expr, Stmt};
+use ruff_text_size::Ranged;
+use ruff_python_ast::{BoolOp, Expr, Stmt};
 
 pub struct NoAskWithFallbackRule;
 
@@ -41,9 +43,9 @@ impl NoAskWithFallbackRule {
         if let Expr::Call(call) = expr {
             if let Expr::Name(name) = &*call.func {
                 if name.id.as_str() == "ask" {
-                    let total_args = call.args.len() + call.keywords.len();
+                    let total_args = call.arguments.args.len() + call.arguments.keywords.len();
                     if total_args > 1 {
-                        return Some((call.range.start().to_usize(), total_args));
+                        return Some((call.start().to_usize(), total_args));
                     }
                 }
             }
@@ -65,7 +67,7 @@ impl NoAskWithFallbackRule {
                 None
             }
             // Pattern: arg if arg else (yield ask(...))
-            Expr::IfExp(ifexp) => {
+            Expr::If(ifexp) => {
                 if Self::is_yield_ask(&ifexp.orelse) {
                     return Some(ifexp.range.start().to_usize());
                 }
@@ -148,7 +150,7 @@ If you need the value to be optional, ensure it's provided in the environment.",
                     Self::check_expr(value, violations, file_path);
                 }
             }
-            Expr::NamedExpr(named) => {
+            Expr::Named(named) => {
                 Self::check_expr(&named.value, violations, file_path);
             }
             Expr::BinOp(binop) => {
@@ -161,16 +163,16 @@ If you need the value to be optional, ensure it's provided in the environment.",
             Expr::Lambda(lambda) => {
                 Self::check_expr(&lambda.body, violations, file_path);
             }
-            Expr::IfExp(ifexp) => {
+            Expr::If(ifexp) => {
                 Self::check_expr(&ifexp.test, violations, file_path);
                 Self::check_expr(&ifexp.body, violations, file_path);
                 Self::check_expr(&ifexp.orelse, violations, file_path);
             }
             Expr::Dict(dict) => {
-                for key in dict.keys.iter().flatten() {
+                for key in dict.iter_keys().flatten() {
                     Self::check_expr(key, violations, file_path);
                 }
-                for value in &dict.values {
+                for value in dict.iter_values() {
                     Self::check_expr(value, violations, file_path);
                 }
             }
@@ -186,10 +188,12 @@ If you need the value to be optional, ensure it's provided in the environment.",
                 Self::check_expr(&setcomp.elt, violations, file_path);
             }
             Expr::DictComp(dictcomp) => {
-                Self::check_expr(&dictcomp.key, violations, file_path);
+                if let Some(key) = &dictcomp.key {
+                    Self::check_expr(key, violations, file_path);
+                }
                 Self::check_expr(&dictcomp.value, violations, file_path);
             }
-            Expr::GeneratorExp(genexp) => {
+            Expr::Generator(genexp) => {
                 Self::check_expr(&genexp.elt, violations, file_path);
             }
             Expr::Await(await_expr) => {
@@ -204,26 +208,22 @@ If you need the value to be optional, ensure it's provided in the environment.",
                 Self::check_expr(&yieldfrom.value, violations, file_path);
             }
             Expr::Compare(compare) => {
-                Self::check_expr(&compare.left, violations, file_path);
-                for comp in &compare.comparators {
+                for comp in &compare.operands {
                     Self::check_expr(comp, violations, file_path);
                 }
             }
             Expr::Call(call) => {
                 Self::check_expr(&call.func, violations, file_path);
-                for arg in &call.args {
+                for arg in &call.arguments.args {
                     Self::check_expr(arg, violations, file_path);
                 }
-                for keyword in &call.keywords {
+                for keyword in &call.arguments.keywords {
                     Self::check_expr(&keyword.value, violations, file_path);
                 }
             }
-            Expr::FormattedValue(fv) => {
-                Self::check_expr(&fv.value, violations, file_path);
-            }
-            Expr::JoinedStr(js) => {
-                for value in &js.values {
-                    Self::check_expr(value, violations, file_path);
+            Expr::FString(_) | Expr::TString(_) => {
+                for field in fields(expr) {
+                    Self::check_expr(&field.expression, violations, file_path);
                 }
             }
             Expr::Attribute(attr) => {
@@ -270,11 +270,6 @@ If you need the value to be optional, ensure it's provided in the environment.",
                     Self::check_stmt(s, violations, file_path);
                 }
             }
-            Stmt::AsyncFunctionDef(func) => {
-                for s in &func.body {
-                    Self::check_stmt(s, violations, file_path);
-                }
-            }
             Stmt::ClassDef(class_def) => {
                 for s in &class_def.body {
                     Self::check_stmt(s, violations, file_path);
@@ -305,15 +300,6 @@ If you need the value to be optional, ensure it's provided in the environment.",
                     Self::check_stmt(s, violations, file_path);
                 }
             }
-            Stmt::AsyncFor(for_stmt) => {
-                Self::check_expr(&for_stmt.iter, violations, file_path);
-                for s in &for_stmt.body {
-                    Self::check_stmt(s, violations, file_path);
-                }
-                for s in &for_stmt.orelse {
-                    Self::check_stmt(s, violations, file_path);
-                }
-            }
             Stmt::While(while_stmt) => {
                 Self::check_expr(&while_stmt.test, violations, file_path);
                 for s in &while_stmt.body {
@@ -324,23 +310,17 @@ If you need the value to be optional, ensure it's provided in the environment.",
                 }
             }
             Stmt::If(if_stmt) => {
-                Self::check_expr(&if_stmt.test, violations, file_path);
+                for branch in Branch::of(if_stmt).chain() {
+                    Self::check_expr(branch.test, violations, file_path);
+                }
                 for s in &if_stmt.body {
                     Self::check_stmt(s, violations, file_path);
                 }
-                for s in &if_stmt.orelse {
+                for s in else_statements(if_stmt) {
                     Self::check_stmt(s, violations, file_path);
                 }
             }
             Stmt::With(with_stmt) => {
-                for item in &with_stmt.items {
-                    Self::check_expr(&item.context_expr, violations, file_path);
-                }
-                for s in &with_stmt.body {
-                    Self::check_stmt(s, violations, file_path);
-                }
-            }
-            Stmt::AsyncWith(with_stmt) => {
                 for item in &with_stmt.items {
                     Self::check_expr(&item.context_expr, violations, file_path);
                 }
@@ -367,15 +347,13 @@ If you need the value to be optional, ensure it's provided in the environment.",
                     Self::check_expr(cause, violations, file_path);
                 }
             }
-            Stmt::Try(try_stmt) => {
+            Stmt::Try(try_stmt) if !try_stmt.is_star => {
                 for s in &try_stmt.body {
                     Self::check_stmt(s, violations, file_path);
                 }
-                for handler in &try_stmt.handlers {
-                    if let rustpython_ast::ExceptHandler::ExceptHandler(h) = handler {
-                        for s in &h.body {
-                            Self::check_stmt(s, violations, file_path);
-                        }
+                for ruff_python_ast::ExceptHandler::ExceptHandler(h) in &try_stmt.handlers {
+                    for s in &h.body {
+                        Self::check_stmt(s, violations, file_path);
                     }
                 }
                 for s in &try_stmt.orelse {
@@ -424,24 +402,21 @@ impl LintRule for NoAskWithFallbackRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_ast::Mod;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
 
     fn check_code(code: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, "test.py").unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = NoAskWithFallbackRule::new();
         let mut violations = Vec::new();
 
-        if let Mod::Module(module) = &ast {
-            for stmt in &module.body {
-                let context = RuleContext {
-                    stmt,
-                    file_path: "test.py",
-                    source: code,
-                    ast: &ast,
-                };
-                violations.extend(rule.check(&context));
-            }
+        for stmt in &ast.body {
+            let context = RuleContext {
+                stmt,
+                file_path: "test.py",
+                source: code,
+                ast: &ast,
+            };
+            violations.extend(rule.check(&context));
         }
 
         violations

@@ -5,8 +5,9 @@
 //! or Recover for better composability.
 
 use crate::models::{RuleContext, Severity, Violation};
+use crate::python_syntax::else_statements;
 use crate::rules::base::{LintRule, RuleReach};
-use rustpython_ast::Stmt;
+use ruff_python_ast::Stmt;
 
 pub struct NoTryExceptRule;
 
@@ -17,7 +18,7 @@ impl NoTryExceptRule {
 
     fn check_stmt(stmt: &Stmt, violations: &mut Vec<Violation>, file_path: &str) {
         match stmt {
-            Stmt::Try(try_stmt) => {
+            Stmt::Try(try_stmt) if !try_stmt.is_star => {
                 // Report info on the try block - try-except now works but effects are recommended for complex cases
                 violations.push(Violation::new(
                     "DOEFF014".to_string(),
@@ -35,11 +36,9 @@ impl NoTryExceptRule {
                 for s in &try_stmt.body {
                     Self::check_stmt(s, violations, file_path);
                 }
-                for handler in &try_stmt.handlers {
-                    if let rustpython_ast::ExceptHandler::ExceptHandler(h) = handler {
-                        for s in &h.body {
-                            Self::check_stmt(s, violations, file_path);
-                        }
+                for ruff_python_ast::ExceptHandler::ExceptHandler(h) in &try_stmt.handlers {
+                    for s in &h.body {
+                        Self::check_stmt(s, violations, file_path);
                     }
                 }
                 for s in &try_stmt.orelse {
@@ -54,11 +53,6 @@ impl NoTryExceptRule {
                     Self::check_stmt(s, violations, file_path);
                 }
             }
-            Stmt::AsyncFunctionDef(func) => {
-                for s in &func.body {
-                    Self::check_stmt(s, violations, file_path);
-                }
-            }
             Stmt::ClassDef(class_def) => {
                 for s in &class_def.body {
                     Self::check_stmt(s, violations, file_path);
@@ -68,7 +62,7 @@ impl NoTryExceptRule {
                 for s in &if_stmt.body {
                     Self::check_stmt(s, violations, file_path);
                 }
-                for s in &if_stmt.orelse {
+                for s in else_statements(if_stmt) {
                     Self::check_stmt(s, violations, file_path);
                 }
             }
@@ -88,20 +82,7 @@ impl NoTryExceptRule {
                     Self::check_stmt(s, violations, file_path);
                 }
             }
-            Stmt::AsyncFor(for_stmt) => {
-                for s in &for_stmt.body {
-                    Self::check_stmt(s, violations, file_path);
-                }
-                for s in &for_stmt.orelse {
-                    Self::check_stmt(s, violations, file_path);
-                }
-            }
             Stmt::With(with_stmt) => {
-                for s in &with_stmt.body {
-                    Self::check_stmt(s, violations, file_path);
-                }
-            }
-            Stmt::AsyncWith(with_stmt) => {
                 for s in &with_stmt.body {
                     Self::check_stmt(s, violations, file_path);
                 }
@@ -143,24 +124,21 @@ impl LintRule for NoTryExceptRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_ast::Mod;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
 
     fn check_code(code: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, "test.py").unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = NoTryExceptRule::new();
         let mut violations = Vec::new();
 
-        if let Mod::Module(module) = &ast {
-            for stmt in &module.body {
-                let context = RuleContext {
-                    stmt,
-                    file_path: "test.py",
-                    source: code,
-                    ast: &ast,
-                };
-                violations.extend(rule.check(&context));
-            }
+        for stmt in &ast.body {
+            let context = RuleContext {
+                stmt,
+                file_path: "test.py",
+                source: code,
+                ast: &ast,
+            };
+            violations.extend(rule.check(&context));
         }
 
         violations

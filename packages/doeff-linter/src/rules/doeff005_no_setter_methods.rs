@@ -3,8 +3,9 @@
 //! Classes should not have setter methods. Prefer immutable patterns.
 
 use crate::models::{RuleContext, Severity, Violation};
+use crate::python_syntax::plain_def;
 use crate::rules::base::LintRule;
-use rustpython_ast::{Stmt, StmtClassDef, StmtFunctionDef};
+use ruff_python_ast::{Stmt, StmtFunctionDef};
 
 pub struct NoSetterMethodsRule;
 
@@ -20,7 +21,7 @@ impl NoSetterMethodsRule {
 
     fn is_property_setter(func: &StmtFunctionDef) -> bool {
         for decorator in &func.decorator_list {
-            if let rustpython_ast::Expr::Attribute(attr) = decorator {
+            if let ruff_python_ast::Expr::Attribute(attr) = &decorator.expression {
                 if attr.attr.as_str() == "setter" {
                     return true;
                 }
@@ -44,7 +45,7 @@ impl LintRule for NoSetterMethodsRule {
 
         if let Stmt::ClassDef(class_def) = context.stmt {
             for stmt in &class_def.body {
-                if let Stmt::FunctionDef(func) = stmt {
+                if let Some(func) = plain_def(stmt) {
                     if Self::is_setter_method(func) || Self::is_property_setter(func) {
                         violations.push(Violation::new(
                             self.rule_id().to_string(),
@@ -70,24 +71,21 @@ impl LintRule for NoSetterMethodsRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_ast::Mod;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
 
     fn check_code(code: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, "test.py").unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = NoSetterMethodsRule::new();
         let mut violations = Vec::new();
 
-        if let Mod::Module(module) = &ast {
-            for stmt in &module.body {
-                let context = RuleContext {
-                    stmt,
-                    file_path: "test.py",
-                    source: code,
-                    ast: &ast,
-                };
-                violations.extend(rule.check(&context));
-            }
+        for stmt in &ast.body {
+            let context = RuleContext {
+                stmt,
+                file_path: "test.py",
+                source: code,
+                ast: &ast,
+            };
+            violations.extend(rule.check(&context));
         }
 
         violations

@@ -20,12 +20,11 @@
 //! `del environ`) does not touch os, so it does not match (the name table is one per whole file — a read of a plain name after rebinding still matches as before).
 
 use crate::models::{RuleContext, Severity, Violation};
+use crate::python_syntax::{Branch, fields, fields_of};
 use crate::rules::base::{LintRule, RuleReach};
 use crate::utils::{each_statement, OsEnvNames};
-use rustpython_ast::{
-    Arguments, CmpOp, Comprehension, ExceptHandler, Expr, ExprContext, Keyword, MatchCase, Mod,
-    Pattern, Ranged, Stmt, TypeParam, WithItem,
-};
+use ruff_text_size::Ranged;
+use ruff_python_ast::{CmpOp, Comprehension, Decorator, ExceptHandler, Expr, ExprContext, InterpolatedElement, Keyword, MatchCase, Parameters, Pattern, Stmt, TypeParam, TypeParams, WithItem};
 
 /// The second half of the message for the newly matched forms (used as a value, checking presence, referenced without being called) — adds where to read to the earlier message's recommendation (dependency injection).
 const READ_IN_FOUNDATION: &str = "Read environment variables only in a foundation handler; \
@@ -70,22 +69,16 @@ impl<'a> EnvironReads<'a> {
     fn stmt(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::FunctionDef(func) => {
-                self.exprs(&func.decorator_list);
-                self.arguments(&func.args);
+                self.decorators(&func.decorator_list);
+                self.arguments(&func.parameters);
                 self.optional(func.returns.as_deref());
-                self.type_params(&func.type_params);
-            }
-            Stmt::AsyncFunctionDef(func) => {
-                self.exprs(&func.decorator_list);
-                self.arguments(&func.args);
-                self.optional(func.returns.as_deref());
-                self.type_params(&func.type_params);
+                self.type_params(func.type_params.as_deref());
             }
             Stmt::ClassDef(class_def) => {
-                self.exprs(&class_def.decorator_list);
-                self.exprs(&class_def.bases);
-                self.keywords(&class_def.keywords);
-                self.type_params(&class_def.type_params);
+                self.decorators(&class_def.decorator_list);
+                self.exprs(class_def.bases());
+                self.keywords(class_def.keywords());
+                self.type_params(class_def.type_params.as_deref());
             }
             Stmt::Return(ret) => self.optional(ret.value.as_deref()),
             Stmt::Delete(delete) => self.exprs(&delete.targets),
@@ -95,7 +88,7 @@ impl<'a> EnvironReads<'a> {
             }
             Stmt::TypeAlias(alias) => {
                 self.expr(&alias.name);
-                self.type_params(&alias.type_params);
+                self.type_params(alias.type_params.as_deref());
                 self.expr(&alias.value);
             }
             Stmt::AugAssign(aug) => {
@@ -111,14 +104,9 @@ impl<'a> EnvironReads<'a> {
                 self.expr(&for_stmt.target);
                 self.expr(&for_stmt.iter);
             }
-            Stmt::AsyncFor(for_stmt) => {
-                self.expr(&for_stmt.target);
-                self.expr(&for_stmt.iter);
-            }
             Stmt::While(while_stmt) => self.expr(&while_stmt.test),
-            Stmt::If(if_stmt) => self.expr(&if_stmt.test),
+            Stmt::If(if_stmt) => Branch::of(if_stmt).chain().for_each(|branch| self.expr(branch.test)),
             Stmt::With(with_stmt) => self.with_items(&with_stmt.items),
-            Stmt::AsyncWith(with_stmt) => self.with_items(&with_stmt.items),
             Stmt::Match(match_stmt) => {
                 self.expr(&match_stmt.subject);
                 self.cases(&match_stmt.cases);
@@ -128,7 +116,6 @@ impl<'a> EnvironReads<'a> {
                 self.optional(raise.cause.as_deref());
             }
             Stmt::Try(try_stmt) => self.handlers(&try_stmt.handlers),
-            Stmt::TryStar(try_stmt) => self.handlers(&try_stmt.handlers),
             Stmt::Assert(assert) => {
                 self.expr(&assert.test);
                 self.optional(assert.msg.as_deref());
@@ -140,7 +127,8 @@ impl<'a> EnvironReads<'a> {
             | Stmt::Nonlocal(_)
             | Stmt::Pass(_)
             | Stmt::Break(_)
-            | Stmt::Continue(_) => {}
+            | Stmt::Continue(_)
+            | Stmt::IpyEscapeCommand(_) => {}
         }
     }
 
@@ -212,21 +200,21 @@ impl<'a> EnvironReads<'a> {
                              Use dependency injection to receive configuration values.",
                             attr.attr
                         ),
-                        call.range.start().to_usize(),
+                        call.start().to_usize(),
                     ),
                     func if self.names.is_getenv(func) => self.hit(
                         "os.getenv() is forbidden. \
                          Use dependency injection to receive configuration values."
                             .to_string(),
-                        call.range.start().to_usize(),
+                        call.start().to_usize(),
                     ),
                     func => self.expr(func),
                 }
-                self.exprs(&call.args);
-                self.keywords(&call.keywords);
+                self.exprs(&call.arguments.args);
+                self.keywords(&call.arguments.keywords);
             }
             Expr::BoolOp(bool_op) => self.exprs(&bool_op.values),
-            Expr::NamedExpr(named) => {
+            Expr::Named(named) => {
                 self.expr(&named.target);
                 self.expr(&named.value);
             }
@@ -236,19 +224,23 @@ impl<'a> EnvironReads<'a> {
             }
             Expr::UnaryOp(unary) => self.expr(&unary.operand),
             Expr::Lambda(lambda) => {
-                self.arguments(&lambda.args);
+                if let Some(parameters) = &lambda.parameters {
+                    self.arguments(parameters);
+                }
                 self.expr(&lambda.body);
             }
-            Expr::IfExp(if_exp) => {
+            Expr::If(if_exp) => {
                 self.expr(&if_exp.test);
                 self.expr(&if_exp.body);
                 self.expr(&if_exp.orelse);
             }
             Expr::Dict(dict) => {
-                for key in dict.keys.iter().flatten() {
+                for key in dict.iter_keys().flatten() {
                     self.expr(key);
                 }
-                self.exprs(&dict.values);
+                for value in dict.iter_values() {
+                    self.expr(value);
+                }
             }
             Expr::Set(set) => self.exprs(&set.elts),
             Expr::ListComp(comp) => {
@@ -260,11 +252,11 @@ impl<'a> EnvironReads<'a> {
                 self.comprehensions(&comp.generators);
             }
             Expr::DictComp(comp) => {
-                self.expr(&comp.key);
+                self.optional(comp.key.as_deref());
                 self.expr(&comp.value);
                 self.comprehensions(&comp.generators);
             }
-            Expr::GeneratorExp(comp) => {
+            Expr::Generator(comp) => {
                 self.expr(&comp.elt);
                 self.comprehensions(&comp.generators);
             }
@@ -273,8 +265,8 @@ impl<'a> EnvironReads<'a> {
             Expr::YieldFrom(yield_from) => self.expr(&yield_from.value),
             // "KEY" in os.environ / "KEY" not in os.environ — a read that checks presence (the os.environ on the right is not counted separately)
             Expr::Compare(compare) => {
-                self.expr(&compare.left);
-                for (op, right) in compare.ops.iter().zip(&compare.comparators) {
+                self.expr(compare.first_operand());
+                for (op, right) in compare.ops.iter().zip(compare.comparators()) {
                     if matches!(op, CmpOp::In | CmpOp::NotIn) && self.names.is_environ(right) {
                         self.hit(
                             format!(
@@ -288,11 +280,7 @@ impl<'a> EnvironReads<'a> {
                     }
                 }
             }
-            Expr::FormattedValue(formatted) => {
-                self.expr(&formatted.value);
-                self.optional(formatted.format_spec.as_deref());
-            }
-            Expr::JoinedStr(joined) => self.exprs(&joined.values),
+            Expr::FString(_) | Expr::TString(_) => fields(expr).for_each(|field| self.field(field)),
             // os.environ.<name> referenced without being called (get = os.environ.get, os.environ.copy) — the base os.environ is not counted separately
             Expr::Attribute(attr) => {
                 if self.names.is_environ(&attr.value) {
@@ -315,7 +303,28 @@ impl<'a> EnvironReads<'a> {
                 self.optional(slice.upper.as_deref());
                 self.optional(slice.step.as_deref());
             }
-            Expr::Constant(_) | Expr::Name(_) => {}
+            Expr::StringLiteral(_)
+            | Expr::BytesLiteral(_)
+            | Expr::NumberLiteral(_)
+            | Expr::BooleanLiteral(_)
+            | Expr::NoneLiteral(_)
+            | Expr::EllipsisLiteral(_)
+            | Expr::IpyEscapeCommand(_)
+            | Expr::Name(_) => {}
+        }
+    }
+
+    /// A replacement field of an f-string: its expression, then the fields nested in its format spec (`{value:{width}}`).
+    fn field(&mut self, field: &InterpolatedElement) {
+        self.expr(&field.expression);
+        if let Some(spec) = &field.format_spec {
+            fields_of(&spec.elements).for_each(|nested| self.field(nested));
+        }
+    }
+
+    fn decorators(&mut self, decorators: &[Decorator]) {
+        for decorator in decorators {
+            self.expr(&decorator.expression);
         }
     }
 
@@ -337,9 +346,9 @@ impl<'a> EnvironReads<'a> {
         }
     }
 
-    fn arguments(&mut self, args: &Arguments) {
+    fn arguments(&mut self, args: &Parameters) {
         for arg in args.posonlyargs.iter().chain(&args.args).chain(&args.kwonlyargs) {
-            self.optional(arg.def.annotation.as_deref());
+            self.optional(arg.parameter.annotation.as_deref());
             self.optional(arg.default.as_deref());
         }
         for arg in args.vararg.iter().chain(&args.kwarg) {
@@ -385,8 +394,8 @@ impl<'a> EnvironReads<'a> {
             }
             Pattern::MatchClass(class) => {
                 self.expr(&class.cls);
-                self.patterns(&class.patterns);
-                self.patterns(&class.kwd_patterns);
+                self.patterns(&class.arguments.patterns);
+                class.arguments.keywords.iter().for_each(|keyword| self.pattern(&keyword.pattern));
             }
             Pattern::MatchAs(as_pattern) => {
                 if let Some(inner) = &as_pattern.pattern {
@@ -404,11 +413,15 @@ impl<'a> EnvironReads<'a> {
         }
     }
 
-    fn type_params(&mut self, params: &[TypeParam]) {
-        for param in params {
+    fn type_params(&mut self, params: Option<&TypeParams>) {
+        for param in params.into_iter().flatten() {
             match param {
-                TypeParam::TypeVar(type_var) => self.optional(type_var.bound.as_deref()),
-                TypeParam::ParamSpec(_) | TypeParam::TypeVarTuple(_) => {}
+                TypeParam::TypeVar(type_var) => {
+                    self.optional(type_var.bound.as_deref());
+                    self.optional(type_var.default.as_deref());
+                }
+                TypeParam::ParamSpec(param_spec) => self.optional(param_spec.default.as_deref()),
+                TypeParam::TypeVarTuple(tuple) => self.optional(tuple.default.as_deref()),
             }
         }
     }
@@ -430,9 +443,7 @@ impl LintRule for NoOsEnvironRule {
     }
 
     fn check(&self, context: &RuleContext) -> Vec<Violation> {
-        let Mod::Module(module) = context.ast else {
-            return Vec::new();
-        };
+        let module = context.ast;
         let names = OsEnvNames::of_module(context.ast);
         let mut reads = EnvironReads {
             file_path: context.file_path,
@@ -449,17 +460,15 @@ mod tests {
     use super::*;
     use crate::rules::base::RuleReach;
     use crate::utils::each_statement;
-    use rustpython_ast::{Mod, Stmt};
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
+    use ruff_python_ast::Stmt;
 
     /// Applies the rule in the same unit as the linter proper (lib's lint_source) — passes statements according to the rule's viewing unit (reach)
     /// (for a module, once per file; for a statement, one at a time down to nested statements; for a subtree, only the statements of the upper level).
     fn check_code(code: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, "test.py").unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = NoOsEnvironRule::new();
-        let Mod::Module(module) = &ast else {
-            return Vec::new();
-        };
+        let module = &ast;
         let check = |stmt: &Stmt| {
             rule.check(&RuleContext {
                 stmt,

@@ -31,8 +31,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use doeff_indexer::hy_index::reader::{Delim, Form, Node, Prefix, Reader, StrKind};
-use rustpython_ast::{Constant, Expr, Mod, Operator, Ranged, Stmt};
-use rustpython_parser::{parse, Mode};
+use ruff_python_ast::{Expr, Operator, Stmt};
+use ruff_text_size::{Ranged, TextRange};
+
+use crate::python_syntax::{parse_expression, parse_module};
 
 use super::architecture::FileSelection;
 use super::retired::{judge_files, selected};
@@ -443,19 +445,16 @@ fn py_open(node: &Expr) -> bool {
 }
 
 fn py_ellipsis(node: &Expr) -> bool {
-    matches!(node, Expr::Constant(c) if matches!(c.value, Constant::Ellipsis))
+    matches!(node, Expr::EllipsisLiteral(_))
 }
 
 /// One Python type annotation -> red reason.
 fn py_type_problem(node: &Expr) -> Option<String> {
     match node {
         Expr::Name(_) | Expr::Attribute(_) => name_problem(&py_dotted(node)),
-        Expr::Constant(constant) => match &constant.value {
-            Constant::Str(text) => match parse(text, Mode::Expression, "<annotation>") {
-                Ok(Mod::Expression(expression)) => py_type_problem(&expression.body),
-                _ => string_type_problem(text),
-            },
-            _ => None,
+        Expr::StringLiteral(literal) => match parse_expression(literal.value.to_str()) {
+            Ok(expression) => py_type_problem(&expression),
+            Err(_) => string_type_problem(literal.value.to_str()),
         },
         Expr::Subscript(subscript) => {
             let args: Vec<&Expr> = match subscript.slice.as_ref() {
@@ -640,9 +639,8 @@ fn public(name: &str) -> bool {
 }
 
 /// The hits of a Python file.
-fn py_hits(source: &str, rel: &str) -> Result<Vec<TypedHit>, String> {
-    let module = parse(source, Mode::Module, rel).map_err(|error| format!("does not parse into a syntax tree: {}", error))?;
-    let Mod::Module(module) = module else { return Ok(Vec::new()) };
+fn py_hits(source: &str) -> Result<Vec<TypedHit>, String> {
+    let module = parse_module(source).map_err(|error| format!("does not parse into a syntax tree: {}", error))?;
     let mut out = Vec::new();
     let mut judge = |name: String, what: What, annotation: Option<&Expr>, fallback: (usize, usize)| {
         let Some(node) = annotation else { return };
@@ -652,7 +650,7 @@ fn py_hits(source: &str, rel: &str) -> Result<Vec<TypedHit>, String> {
             out.push(TypedHit { start: span.0, end: span.1, name, what, problem });
         }
     };
-    let whole = |range: rustpython_ast::text_size::TextRange| (range.start().to_usize(), range.end().to_usize());
+    let whole = |range: TextRange| (range.start().to_usize(), range.end().to_usize());
     for statement in &module.body {
         match statement {
             Stmt::ClassDef(class) => {
@@ -664,15 +662,11 @@ fn py_hits(source: &str, rel: &str) -> Result<Vec<TypedHit>, String> {
                             }
                         }
                         Stmt::FunctionDef(function) => judge(format!("{}.{}", class.name, function.name), What::Return, function.returns.as_deref(), whole(function.range)),
-                        Stmt::AsyncFunctionDef(function) => {
-                            judge(format!("{}.{}", class.name, function.name), What::Return, function.returns.as_deref(), whole(function.range))
-                        }
                         _ => {}
                     }
                 }
             }
             Stmt::FunctionDef(function) => judge(function.name.to_string(), What::Return, function.returns.as_deref(), whole(function.range)),
-            Stmt::AsyncFunctionDef(function) => judge(function.name.to_string(), What::Return, function.returns.as_deref(), whole(function.range)),
             _ => {}
         }
     }
@@ -684,7 +678,7 @@ pub fn judge(rel: &str, source: &str) -> Result<Vec<TypedHit>, String> {
     let mut hits = if rel.ends_with(".hy") {
         hy_hits(source)?
     } else if rel.ends_with(".py") {
-        py_hits(source, rel)?
+        py_hits(source)?
     } else {
         Vec::new()
     };
@@ -822,12 +816,9 @@ fn wire_free_generic<T>(base: &str, args: &[&T], problem: &dyn Fn(&T) -> Option<
 fn py_wire_free_type_problem(node: &Expr) -> Option<String> {
     match node {
         Expr::Name(_) | Expr::Attribute(_) => wire_free_name_problem(&py_dotted(node)),
-        Expr::Constant(constant) => match &constant.value {
-            Constant::Str(text) => match parse(text, Mode::Expression, "<annotation>") {
-                Ok(Mod::Expression(expression)) => py_wire_free_type_problem(&expression.body),
-                _ => text.split('|').find_map(|part| wire_free_name_problem(part.trim())),
-            },
-            _ => None,
+        Expr::StringLiteral(literal) => match parse_expression(literal.value.to_str()) {
+            Ok(expression) => py_wire_free_type_problem(&expression),
+            Err(_) => literal.value.to_str().split('|').find_map(|part| wire_free_name_problem(part.trim())),
         },
         Expr::Subscript(subscript) => {
             let args: Vec<&Expr> = match subscript.slice.as_ref() {
@@ -862,9 +853,8 @@ fn py_field_sites(module: &[Stmt]) -> Vec<(String, &Expr)> {
 
 /// Judges one Python file in the layer that passes values only by type (the field types of DOEFF171 — annotations of dataclass, TypedDict, and class fields).
 /// Python has neither defwire nor :pre / :post, so only fields are looked at. The reason if it cannot be read.
-pub fn py_wire_free_hits(source: &str, rel: &str) -> Result<Vec<WireFreeHit>, String> {
-    let module = parse(source, Mode::Module, rel).map_err(|error| format!("does not parse into a syntax tree: {}", error))?;
-    let Mod::Module(module) = module else { return Ok(Vec::new()) };
+pub fn py_wire_free_hits(source: &str) -> Result<Vec<WireFreeHit>, String> {
+    let module = parse_module(source).map_err(|error| format!("does not parse into a syntax tree: {}", error))?;
     let mut out: Vec<WireFreeHit> = py_field_sites(&module.body)
         .into_iter()
         .filter_map(|(name, node)| {
@@ -878,9 +868,8 @@ pub fn py_wire_free_hits(source: &str, rel: &str) -> Result<Vec<WireFreeHit>, St
 }
 
 /// The mapping fields of one Python file outside the layer that passes values only by type (the field smell of DOEFF172). The reason if it cannot be read.
-pub fn py_dict_smell_hits(source: &str, rel: &str) -> Result<Vec<DictSmellHit>, String> {
-    let module = parse(source, Mode::Module, rel).map_err(|error| format!("does not parse into a syntax tree: {}", error))?;
-    let Mod::Module(module) = module else { return Ok(Vec::new()) };
+pub fn py_dict_smell_hits(source: &str) -> Result<Vec<DictSmellHit>, String> {
+    let module = parse_module(source).map_err(|error| format!("does not parse into a syntax tree: {}", error))?;
     let mut out: Vec<DictSmellHit> = py_field_sites(&module.body)
         .into_iter()
         .filter(|(_, node)| !py_relays_opaque_json(node))
@@ -1150,16 +1139,13 @@ fn relays_opaque_json(node: &Hy) -> bool {
 
 /// Whether a Python annotation is exactly OpaqueJson (including `OpaqueJson | None`, `Optional[OpaqueJson]`, and string annotations).
 fn py_relays_opaque_json(node: &Expr) -> bool {
-    let is_none = |expr: &Expr| matches!(expr, Expr::Constant(constant) if matches!(constant.value, Constant::None)) || py_dotted(expr) == "None";
+    let is_none = |expr: &Expr| matches!(expr, Expr::NoneLiteral(_)) || py_dotted(expr) == "None";
     match node {
         Expr::Name(_) | Expr::Attribute(_) => {
             let dotted = py_dotted(node);
             dotted == "OpaqueJson" || dotted.ends_with(".OpaqueJson")
         }
-        Expr::Constant(constant) => match &constant.value {
-            Constant::Str(text) => matches!(parse(text, Mode::Expression, "<annotation>"), Ok(Mod::Expression(expression)) if py_relays_opaque_json(&expression.body)),
-            _ => false,
-        },
+        Expr::StringLiteral(literal) => parse_expression(literal.value.to_str()).is_ok_and(|expression| py_relays_opaque_json(&expression)),
         Expr::Subscript(subscript) => {
             let base = py_dotted(&subscript.value);
             if matches!(base.as_str(), "Optional" | "typing.Optional") {
@@ -1598,7 +1584,7 @@ mod tests {
         let found: Vec<String> = dict_smell_hits(source, true).expect("readable").into_iter().map(|h| h.detail()).collect();
         assert_eq!(found, vec!["field:Relay.index", "field:Relay.mixed", "field:Relay.raw"]);
         let py = "class Relay:\n    body: OpaqueJson\n    extra: OpaqueJson | None\n    later: 'Optional[OpaqueJson]'\n    index: dict[str, int]\n    mixed: OpaqueJson | dict\n";
-        let py_found: Vec<String> = py_dict_smell_hits(py, "x.py").expect("readable").into_iter().map(|h| h.detail()).collect();
+        let py_found: Vec<String> = py_dict_smell_hits(py).expect("readable").into_iter().map(|h| h.detail()).collect();
         assert_eq!(py_found, vec!["field:Relay.index", "field:Relay.mixed"]);
     }
 
@@ -1613,7 +1599,7 @@ mod tests {
         let found: Vec<String> = dict_smell_hits(source, true).expect("readable").into_iter().map(|h| h.detail()).collect();
         assert_eq!(found, vec!["field:Docs.index", "field:Docs.mixed"]);
         let py = "class Docs:\n    documents: tuple[OpaqueJson, ...]\n    listed: list[OpaqueJson]\n    maybe: 'tuple[OpaqueJson, ...] | None'\n    index: dict[str, int]\n    mixed: tuple[OpaqueJson | dict, ...]\n";
-        let py_found: Vec<String> = py_dict_smell_hits(py, "x.py").expect("readable").into_iter().map(|h| h.detail()).collect();
+        let py_found: Vec<String> = py_dict_smell_hits(py).expect("readable").into_iter().map(|h| h.detail()).collect();
         assert_eq!(py_found, vec!["field:Docs.index", "field:Docs.mixed"]);
     }
 
@@ -1628,7 +1614,7 @@ mod tests {
         let found: Vec<String> = dict_smell_hits(source, true).expect("readable").into_iter().map(|h| h.detail()).collect();
         assert_eq!(found, vec!["field:Settled.mixed", "field:Settled.plain"]);
         let py = "class Settled:\n    result: OpaqueJson | IntakeRecord\n    maybe: 'OpaqueJson | IntakeRecord | None'\n    flipped: IntakeRecord | OpaqueJson\n    mixed: OpaqueJson | dict[str, int]\n    plain: IntakeRecord | dict[str, int]\n";
-        let py_found: Vec<String> = py_dict_smell_hits(py, "x.py").expect("readable").into_iter().map(|h| h.detail()).collect();
+        let py_found: Vec<String> = py_dict_smell_hits(py).expect("readable").into_iter().map(|h| h.detail()).collect();
         assert_eq!(py_found, vec!["field:Settled.mixed", "field:Settled.plain"]);
     }
 
@@ -1748,9 +1734,9 @@ mod tests {
         let source = "from typing import Mapping, Optional\n\nclass View:\n    rows: Mapping[str, 'Row']\n    meta: 'dict[str, int]'\n    \
                       maybe: Optional[dict]\n    pair: tuple\n    _cache: FrozenMap\n    ids: tuple[str, ...]\n    row: Row\n    \
                       def method(self) -> dict:\n        return {}\n";
-        let found: Vec<String> = py_wire_free_hits(source, "core/view.py").expect("readable").into_iter().map(|h| h.detail()).collect();
+        let found: Vec<String> = py_wire_free_hits(source).expect("readable").into_iter().map(|h| h.detail()).collect();
         assert_eq!(found, vec!["field:View.rows", "field:View.meta", "field:View.maybe", "field:View.pair", "field:View._cache"]);
-        let smells: Vec<String> = py_dict_smell_hits(source, "entry/view.py").expect("readable").into_iter().map(|h| h.detail()).collect();
+        let smells: Vec<String> = py_dict_smell_hits(source).expect("readable").into_iter().map(|h| h.detail()).collect();
         assert_eq!(smells, vec!["field:View.rows", "field:View.meta", "field:View.maybe", "field:View._cache"], "172 looks at mapping fields only (tuples are not counted)");
     }
 

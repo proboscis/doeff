@@ -5,8 +5,9 @@
 //! awareness of pipeline-oriented programming.
 
 use crate::models::{RuleContext, Severity, Violation};
+use crate::python_syntax::string_value;
 use crate::rules::base::LintRule;
-use rustpython_ast::{Expr, Mod, Stmt, StmtAsyncFunctionDef, StmtFunctionDef};
+use ruff_python_ast::{Decorator, Expr, ModModule, Stmt, StmtFunctionDef};
 use std::collections::HashMap;
 
 pub struct PipelineMarkerRule;
@@ -41,9 +42,9 @@ impl PipelineMarkerRule {
     }
 
     /// Check if a function has the @do decorator
-    fn has_do_decorator(decorators: &[Expr]) -> bool {
+    fn has_do_decorator(decorators: &[Decorator]) -> bool {
         for dec in decorators {
-            match dec {
+            match &dec.expression {
                 Expr::Name(name) if name.id.as_str() == "do" => return true,
                 Expr::Call(call) => {
                     if let Expr::Name(name) = &*call.func {
@@ -92,11 +93,9 @@ impl PipelineMarkerRule {
     fn check_marker_in_docstring(body: &[Stmt]) -> bool {
         if let Some(first_stmt) = body.first() {
             if let Stmt::Expr(expr_stmt) = first_stmt {
-                if let Expr::Constant(constant) = &*expr_stmt.value {
-                    if let Some(s) = constant.value.as_str() {
-                        if s.contains("doeff: pipeline") || s.contains("doeff:pipeline") {
-                            return true;
-                        }
+                if let Some(s) = string_value(&expr_stmt.value) {
+                    if s.contains("doeff: pipeline") || s.contains("doeff:pipeline") {
+                        return true;
                     }
                 }
             }
@@ -111,46 +110,25 @@ impl PipelineMarkerRule {
             || Self::check_marker_in_docstring(&func.body)
     }
 
-    /// Check if an async function has the pipeline marker in any of the allowed locations
-    fn has_pipeline_marker_async(func: &StmtAsyncFunctionDef, source: &str) -> bool {
-        let func_offset = func.range.start().to_usize();
-        Self::check_marker_in_lines(source, func_offset)
-            || Self::check_marker_in_docstring(&func.body)
-    }
-
     /// Collect all @do decorated functions in the module (both sync and async)
-    fn collect_do_functions(ast: &Mod, source: &str) -> HashMap<String, DoFunctionInfo> {
+    fn collect_do_functions(ast: &ModModule, source: &str) -> HashMap<String, DoFunctionInfo> {
         let mut do_functions = HashMap::new();
 
-        if let Mod::Module(module) = ast {
-            for stmt in &module.body {
-                match stmt {
-                    Stmt::FunctionDef(func) => {
-                        if Self::has_do_decorator(&func.decorator_list) {
-                            let has_marker = Self::has_pipeline_marker(func, source);
-                            do_functions.insert(
-                                func.name.to_string(),
-                                DoFunctionInfo {
-                                    has_pipeline_marker: has_marker,
-                                    offset: func.range.start().to_usize(),
-                                },
-                            );
-                        }
+        for stmt in &ast.body {
+            match stmt {
+                Stmt::FunctionDef(func) => {
+                    if Self::has_do_decorator(&func.decorator_list) {
+                        let has_marker = Self::has_pipeline_marker(func, source);
+                        do_functions.insert(
+                            func.name.to_string(),
+                            DoFunctionInfo {
+                                has_pipeline_marker: has_marker,
+                                offset: func.range.start().to_usize(),
+                            },
+                        );
                     }
-                    Stmt::AsyncFunctionDef(func) => {
-                        if Self::has_do_decorator(&func.decorator_list) {
-                            let has_marker = Self::has_pipeline_marker_async(func, source);
-                            do_functions.insert(
-                                func.name.to_string(),
-                                DoFunctionInfo {
-                                    has_pipeline_marker: has_marker,
-                                    offset: func.range.start().to_usize(),
-                                },
-                            );
-                        }
-                    }
-                    _ => {}
                 }
+                _ => {}
             }
         }
 
@@ -158,7 +136,7 @@ impl PipelineMarkerRule {
     }
 
     /// Extract the function name from a call expression
-    fn get_call_func_name(call: &rustpython_ast::ExprCall) -> Option<String> {
+    fn get_call_func_name(call: &ruff_python_ast::ExprCall) -> Option<String> {
         match &*call.func {
             Expr::Name(name) => Some(name.id.to_string()),
             _ => None,
@@ -263,27 +241,25 @@ impl LintRule for PipelineMarkerRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
 
     fn check_code(code: &str) -> Vec<Violation> {
         check_code_with_path(code, "module.py")
     }
 
     fn check_code_with_path(code: &str, file_path: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, file_path).unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = PipelineMarkerRule::new();
         let mut violations = Vec::new();
 
-        if let Mod::Module(module) = &ast {
-            for stmt in &module.body {
-                let context = RuleContext {
-                    stmt,
-                    file_path,
-                    source: code,
-                    ast: &ast,
-                };
-                violations.extend(rule.check(&context));
-            }
+        for stmt in &ast.body {
+            let context = RuleContext {
+                stmt,
+                file_path,
+                source: code,
+                ast: &ast,
+            };
+            violations.extend(rule.check(&context));
         }
 
         violations

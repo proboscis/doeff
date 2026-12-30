@@ -19,7 +19,7 @@ use crate::models::{RuleContext, Severity, Violation};
 use crate::rules::base::{LintRule, RuleReach};
 use super::class_inheritance::{self_writes, FileClasses, Phase};
 use crate::utils::{each_statement, has_dataclass_decorator};
-use rustpython_ast::{Expr, Mod, Stmt, StmtClassDef};
+use ruff_python_ast::{Expr, Stmt, StmtClassDef};
 use std::collections::HashSet;
 
 pub struct MutableAttributeNamingRule;
@@ -109,7 +109,7 @@ impl MutableAttributeNamingRule {
             return;
         }
         // A class without a base owns every attribute it assigns; the file's classes are read only when a base might own one.
-        let inheritance = (!class_def.bases.is_empty())
+        let inheritance = (!class_def.bases().is_empty())
             .then(|| file_classes.get_or_insert_with(|| FileClasses::of(context.ast, context.file_path)).inheritance(class_def));
 
         for (attr_name, offset) in flagged {
@@ -155,14 +155,12 @@ impl LintRule for MutableAttributeNamingRule {
     fn check(&self, context: &RuleContext) -> Vec<Violation> {
         let mut violations = Vec::new();
 
-        if let Mod::Module(module) = context.ast {
-            let mut file_classes: Option<FileClasses> = None;
-            each_statement(&module.body, &mut |stmt| {
-                if let Stmt::ClassDef(class_def) = stmt {
-                    self.check_class(class_def, context, &mut file_classes, &mut violations);
-                }
-            });
-        }
+        let mut file_classes: Option<FileClasses> = None;
+        each_statement(&context.ast.body, &mut |stmt| {
+            if let Stmt::ClassDef(class_def) = stmt {
+                self.check_class(class_def, context, &mut file_classes, &mut violations);
+            }
+        });
 
         violations
     }
@@ -171,7 +169,7 @@ impl LintRule for MutableAttributeNamingRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
 
     fn check_code(code: &str) -> Vec<Violation> {
         check_at("test.py", code)
@@ -179,15 +177,12 @@ mod tests {
 
     /// The rule runs once per file (`RuleReach::Module`): the body hands it the module's first statement.
     fn check_at(file_path: &str, code: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, file_path).unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = MutableAttributeNamingRule::new();
 
-        match &ast {
-            Mod::Module(module) => match module.body.first() {
-                Some(stmt) => rule.check(&RuleContext { stmt, file_path, source: code, ast: &ast }),
-                None => Vec::new(),
-            },
-            _ => Vec::new(),
+        match ast.body.first() {
+            Some(stmt) => rule.check(&RuleContext { stmt, file_path, source: code, ast: &ast }),
+            None => Vec::new(),
         }
     }
 

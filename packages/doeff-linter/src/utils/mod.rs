@@ -1,6 +1,6 @@
 //! Utility functions for AST analysis
 
-use rustpython_ast::{ExceptHandler, Expr, Mod, Stmt, StmtClassDef};
+use ruff_python_ast::{ExceptHandler, Expr, ModModule, Stmt, StmtClassDef};
 use std::collections::BTreeSet;
 
 /// Bodies nested in statements (the statement lists handed to each rule one by one). Covers every kind of statement (no `_ =>`) — if there is a body we do not descend into,
@@ -9,19 +9,13 @@ use std::collections::BTreeSet;
 pub fn nested_bodies(stmt: &Stmt) -> Vec<&[Stmt]> {
     match stmt {
         Stmt::FunctionDef(func) => vec![func.body.as_slice()],
-        Stmt::AsyncFunctionDef(func) => vec![func.body.as_slice()],
         Stmt::ClassDef(class_def) => vec![class_def.body.as_slice()],
         Stmt::For(for_stmt) => vec![for_stmt.body.as_slice(), for_stmt.orelse.as_slice()],
-        Stmt::AsyncFor(for_stmt) => vec![for_stmt.body.as_slice(), for_stmt.orelse.as_slice()],
         Stmt::While(while_stmt) => vec![while_stmt.body.as_slice(), while_stmt.orelse.as_slice()],
-        Stmt::If(if_stmt) => vec![if_stmt.body.as_slice(), if_stmt.orelse.as_slice()],
+        Stmt::If(if_stmt) => std::iter::once(&if_stmt.body).chain(if_stmt.elif_else_clauses.iter().map(|clause| &clause.body)).map(|body| body.as_slice()).collect(),
         Stmt::With(with_stmt) => vec![with_stmt.body.as_slice()],
-        Stmt::AsyncWith(with_stmt) => vec![with_stmt.body.as_slice()],
         Stmt::Match(match_stmt) => match_stmt.cases.iter().map(|case| case.body.as_slice()).collect(),
         Stmt::Try(try_stmt) => try_bodies(&try_stmt.body, &try_stmt.handlers, &try_stmt.orelse, &try_stmt.finalbody),
-        Stmt::TryStar(try_stmt) => {
-            try_bodies(&try_stmt.body, &try_stmt.handlers, &try_stmt.orelse, &try_stmt.finalbody)
-        }
         Stmt::Return(_)
         | Stmt::Delete(_)
         | Stmt::Assign(_)
@@ -37,7 +31,8 @@ pub fn nested_bodies(stmt: &Stmt) -> Vec<&[Stmt]> {
         | Stmt::Expr(_)
         | Stmt::Pass(_)
         | Stmt::Break(_)
-        | Stmt::Continue(_) => Vec::new(),
+        | Stmt::Continue(_)
+        | Stmt::IpyEscapeCommand(_) => Vec::new(),
     }
 }
 
@@ -92,11 +87,9 @@ impl OsEnvNames {
     }
 
     /// Built from all import statements of the module.
-    pub fn of_module(ast: &Mod) -> Self {
+    pub fn of_module(ast: &ModModule) -> Self {
         let mut names = Self::plain();
-        if let Mod::Module(module) = ast {
-            each_statement(&module.body, &mut |stmt| names.learn(stmt));
-        }
+        each_statement(&ast.body, &mut |stmt| names.learn(stmt));
         names
     }
 
@@ -112,7 +105,7 @@ impl OsEnvNames {
             }
         }
         if let Stmt::ImportFrom(from) = stmt {
-            let absolute = from.level.as_ref().map_or(0, |level| level.to_u32()) == 0;
+            let absolute = from.level == 0;
             if absolute && from.module.as_ref().map(|module| module.as_str()) == Some("os") {
                 for alias in &from.names {
                     let bound = alias.asname.as_ref().unwrap_or(&alias.name).to_string();
@@ -153,7 +146,7 @@ impl OsEnvNames {
 /// Check if a class has the @dataclass decorator
 pub fn has_dataclass_decorator(class_def: &StmtClassDef) -> bool {
     for decorator in &class_def.decorator_list {
-        match decorator {
+        match &decorator.expression {
             Expr::Name(name) if name.id.as_str() == "dataclass" => return true,
             Expr::Call(call) => {
                 if let Expr::Name(name) = &*call.func {

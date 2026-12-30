@@ -15,8 +15,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use doeff_indexer::hy_index::{Position, Range};
-use rustpython_ast::{Expr, Mod, Ranged, Stmt};
-use rustpython_parser::{parse, Mode};
+use ruff_python_ast::{Expr, Stmt};
+use ruff_text_size::Ranged;
+
+use crate::python_syntax::parse_module;
 
 use super::architecture::FieldHolders;
 use super::spelling_scope::{line_of, selected_files};
@@ -55,9 +57,8 @@ fn at_line(line: u32) -> Range {
 }
 
 /// For each module-level class in a Python source, (name, line, spellings of the annotations of the annotated fields directly in the body).
-fn classes_of(rel: &str, source: &str) -> Result<Vec<(String, u32, Vec<String>)>, String> {
-    let module = parse(source, Mode::Module, rel).map_err(|error| format!("does not parse into a syntax tree: {}", error))?;
-    let Mod::Module(module) = module else { return Ok(Vec::new()) };
+fn classes_of(source: &str) -> Result<Vec<(String, u32, Vec<String>)>, String> {
+    let module = parse_module(source).map_err(|error| format!("does not parse into a syntax tree: {}", error))?;
     Ok(module
         .body
         .iter()
@@ -108,7 +109,7 @@ fn judge_one(root: &Path, declared: &FieldHolders, architecture_rel: &str, error
                 continue;
             }
         };
-        let classes = match classes_of(&rel, &source) {
+        let classes = match classes_of(&source) {
             Ok(classes) => classes,
             Err(reason) => {
                 errors.push(format!("{}: {}", rel, reason));
@@ -198,7 +199,7 @@ mod tests {
 
     #[test]
     fn a_field_annotation_holds_the_type_and_docstrings_methods_and_strings_do_not() {
-        let found = classes_of("t.py", TYPES).unwrap();
+        let found = classes_of(TYPES).unwrap();
         let word = regex::Regex::new(r"\bRecordCache\b").unwrap();
         let held: Vec<&str> =
             found.iter().filter(|(_, _, annotations)| annotations.iter().any(|a| word.is_match(a))).map(|(name, _, _)| name.as_str()).collect();

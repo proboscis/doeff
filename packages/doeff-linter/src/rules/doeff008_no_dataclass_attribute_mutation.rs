@@ -5,7 +5,7 @@
 use crate::models::{RuleContext, Severity, Violation};
 use crate::rules::base::{LintRule, RuleReach};
 use crate::utils::{has_dataclass_decorator, looks_like_dataclass_name};
-use rustpython_ast::{Expr, Mod, Stmt, StmtClassDef};
+use ruff_python_ast::{Expr, Stmt};
 use std::collections::{HashMap, HashSet};
 
 pub struct NoDataclassAttributeMutationRule;
@@ -83,19 +83,17 @@ impl NoDataclassAttributeMutationRule {
                 Stmt::FunctionDef(func) => {
                     instances.extend(Self::track_dataclass_instances(&func.body, dataclass_names));
                 }
-                Stmt::AsyncFunctionDef(func) => {
-                    instances.extend(Self::track_dataclass_instances(&func.body, dataclass_names));
-                }
                 Stmt::ClassDef(class_def) => {
                     instances
                         .extend(Self::track_dataclass_instances(&class_def.body, dataclass_names));
                 }
                 Stmt::If(if_stmt) => {
                     instances.extend(Self::track_dataclass_instances(&if_stmt.body, dataclass_names));
-                    instances
-                        .extend(Self::track_dataclass_instances(&if_stmt.orelse, dataclass_names));
+                    for clause in &if_stmt.elif_else_clauses {
+                        instances.extend(Self::track_dataclass_instances(&clause.body, dataclass_names));
+                    }
                 }
-                Stmt::For(for_stmt) => {
+                Stmt::For(for_stmt) if !for_stmt.is_async => {
                     instances
                         .extend(Self::track_dataclass_instances(&for_stmt.body, dataclass_names));
                 }
@@ -103,7 +101,7 @@ impl NoDataclassAttributeMutationRule {
                     instances
                         .extend(Self::track_dataclass_instances(&while_stmt.body, dataclass_names));
                 }
-                Stmt::With(with_stmt) => {
+                Stmt::With(with_stmt) if !with_stmt.is_async => {
                     instances
                         .extend(Self::track_dataclass_instances(&with_stmt.body, dataclass_names));
                 }
@@ -186,29 +184,26 @@ impl NoDataclassAttributeMutationRule {
                 }
                 Stmt::If(if_stmt) => {
                     violations.extend(Self::check_for_mutations(&if_stmt.body, instances, file_path));
-                    violations.extend(Self::check_for_mutations(&if_stmt.orelse, instances, file_path));
+                    for clause in &if_stmt.elif_else_clauses {
+                        violations.extend(Self::check_for_mutations(&clause.body, instances, file_path));
+                    }
                 }
-                Stmt::For(for_stmt) => {
+                Stmt::For(for_stmt) if !for_stmt.is_async => {
                     violations.extend(Self::check_for_mutations(&for_stmt.body, instances, file_path));
                 }
                 Stmt::While(while_stmt) => {
                     violations.extend(Self::check_for_mutations(&while_stmt.body, instances, file_path));
                 }
-                Stmt::With(with_stmt) => {
+                Stmt::With(with_stmt) if !with_stmt.is_async => {
                     violations.extend(Self::check_for_mutations(&with_stmt.body, instances, file_path));
                 }
                 Stmt::FunctionDef(func) => {
                     violations.extend(Self::check_for_mutations(&func.body, instances, file_path));
                 }
-                Stmt::AsyncFunctionDef(func) => {
-                    violations.extend(Self::check_for_mutations(&func.body, instances, file_path));
-                }
-                Stmt::Try(try_stmt) => {
+                Stmt::Try(try_stmt) if !try_stmt.is_star => {
                     violations.extend(Self::check_for_mutations(&try_stmt.body, instances, file_path));
-                    for handler in &try_stmt.handlers {
-                        if let rustpython_ast::ExceptHandler::ExceptHandler(h) = handler {
-                            violations.extend(Self::check_for_mutations(&h.body, instances, file_path));
-                        }
+                    for ruff_python_ast::ExceptHandler::ExceptHandler(h) in &try_stmt.handlers {
+                        violations.extend(Self::check_for_mutations(&h.body, instances, file_path));
                     }
                 }
                 _ => {}
@@ -235,36 +230,30 @@ impl LintRule for NoDataclassAttributeMutationRule {
     }
 
     fn check(&self, context: &RuleContext) -> Vec<Violation> {
-        if let Mod::Module(module) = context.ast {
-            let dataclass_names = Self::collect_dataclass_names(&module.body);
-            let instances = Self::track_dataclass_instances(&module.body, &dataclass_names);
-            Self::check_for_mutations(&module.body, &instances, context.file_path)
-        } else {
-            vec![]
-        }
+        let dataclass_names = Self::collect_dataclass_names(&context.ast.body);
+        let instances = Self::track_dataclass_instances(&context.ast.body, &dataclass_names);
+        Self::check_for_mutations(&context.ast.body, &instances, context.file_path)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
 
     fn check_code(code: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, "test.py").unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = NoDataclassAttributeMutationRule::new();
         let mut violations = Vec::new();
 
-        if let Mod::Module(module) = &ast {
-            if let Some(stmt) = module.body.first() {
-                let context = RuleContext {
-                    stmt,
-                    file_path: "test.py",
-                    source: code,
-                    ast: &ast,
-                };
-                violations.extend(rule.check(&context));
-            }
+        if let Some(stmt) = ast.body.first() {
+            let context = RuleContext {
+                stmt,
+                file_path: "test.py",
+                source: code,
+                ast: &ast,
+            };
+            violations.extend(rule.check(&context));
         }
 
         violations

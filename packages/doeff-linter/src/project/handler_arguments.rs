@@ -18,8 +18,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use doeff_indexer::hy_index::reader::{Delim, Form, Node, Prefix, Reader};
-use rustpython_ast::{Expr, Mod, Stmt};
-use rustpython_parser::{parse, Mode};
+use ruff_python_ast::{Expr, Stmt};
+use ruff_text_size::{Ranged, TextRange};
+
+use crate::python_syntax::parse_module;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
@@ -321,7 +323,7 @@ pub fn hy_classes(source: &str) -> Vec<ClassFrozen> {
 
 /// Python source: class → frozen? (frozen=True decorator, Enum / NamedTuple base, frozen setting in the body). Empty if unreadable.
 pub fn py_classes(source: &str) -> Vec<ClassFrozen> {
-    fn slice<'s>(source: &'s str, range: rustpython_parser::text_size::TextRange) -> &'s str {
+    fn slice<'s>(source: &'s str, range: TextRange) -> &'s str {
         source.get(usize::from(range.start())..usize::from(range.end())).unwrap_or("")
     }
     fn visit(source: &str, body: &[Stmt], out: &mut Vec<ClassFrozen>) {
@@ -329,29 +331,29 @@ pub fn py_classes(source: &str) -> Vec<ClassFrozen> {
             match stmt {
                 Stmt::ClassDef(class) => {
                     let decorated = class.decorator_list.iter().any(|d| {
-                        let t: String = slice(source, rustpython_ast::Ranged::range(d)).chars().filter(|c| !c.is_whitespace()).collect();
+                        let t: String = slice(source, d.expression.range()).chars().filter(|c| !c.is_whitespace()).collect();
                         t.contains("frozen=True")
                     });
-                    let value_base = class.bases.iter().any(|b| match b {
+                    let value_base = class.bases().iter().any(|b| match b {
                         Expr::Name(n) => VALUE_BASES.contains(&n.id.as_str()),
                         Expr::Attribute(a) => VALUE_BASES.contains(&a.attr.as_str()),
                         _ => false,
                     });
-                    let setting = class.body.iter().any(|s| matches!(s, Stmt::Assign(_)) && slice(source, rustpython_ast::Ranged::range(s)).contains("frozen"));
+                    let setting = class.body.iter().any(|s| matches!(s, Stmt::Assign(_)) && slice(source, s.range()).contains("frozen"));
                     out.push(ClassFrozen { name: class.name.to_string(), frozen: decorated || value_base || setting });
                     visit(source, &class.body, out);
                 }
-                Stmt::FunctionDef(f) => visit(source, &f.body, out),
+                Stmt::FunctionDef(f) if !f.is_async => visit(source, &f.body, out),
                 Stmt::If(s) => {
                     visit(source, &s.body, out);
-                    visit(source, &s.orelse, out);
+                    s.elif_else_clauses.iter().for_each(|clause| visit(source, &clause.body, out));
                 }
                 _ => {}
             }
         }
     }
     let mut out = Vec::new();
-    if let Ok(Mod::Module(module)) = parse(source, Mode::Module, "<class-index>") {
+    if let Ok(module) = parse_module(source) {
         visit(source, &module.body, &mut out);
     }
     out

@@ -24,7 +24,7 @@
 
 use crate::models::{RuleContext, Severity, Violation};
 use crate::rules::base::LintRule;
-use rustpython_ast::{Expr, Mod, Stmt};
+use ruff_python_ast::{Decorator, Expr, ModModule, Stmt};
 use std::collections::HashSet;
 
 pub struct AskResultTypeAnnotationRule;
@@ -35,7 +35,7 @@ impl AskResultTypeAnnotationRule {
     }
 
     /// Return the underlying ask(...) call if expression is `yield ask(...)`.
-    fn get_yield_ask_call(expr: &Expr) -> Option<&rustpython_ast::ExprCall> {
+    fn get_yield_ask_call(expr: &Expr) -> Option<&ruff_python_ast::ExprCall> {
         if let Expr::Yield(yield_expr) = expr {
             if let Some(value) = &yield_expr.value {
                 if let Expr::Call(call) = &**value {
@@ -50,11 +50,11 @@ impl AskResultTypeAnnotationRule {
         None
     }
 
-    fn get_ask_key_expr(call: &rustpython_ast::ExprCall) -> Option<&Expr> {
-        if let Some(first) = call.args.first() {
+    fn get_ask_key_expr(call: &ruff_python_ast::ExprCall) -> Option<&Expr> {
+        if let Some(first) = call.arguments.args.first() {
             return Some(first);
         }
-        for kw in &call.keywords {
+        for kw in &call.arguments.keywords {
             if let Some(arg_name) = &kw.arg {
                 if arg_name.as_str() == "key" {
                     return Some(&kw.value);
@@ -98,7 +98,7 @@ impl AskResultTypeAnnotationRule {
             Expr::Tuple(t) => t.elts.iter().any(|e| Self::expr_contains_name(e, target)),
             Expr::List(l) => l.elts.iter().any(|e| Self::expr_contains_name(e, target)),
             Expr::BoolOp(b) => b.values.iter().any(|e| Self::expr_contains_name(e, target)),
-            Expr::IfExp(ifexp) => {
+            Expr::If(ifexp) => {
                 Self::expr_contains_name(&ifexp.body, target)
                     || Self::expr_contains_name(&ifexp.orelse, target)
                     || Self::expr_contains_name(&ifexp.test, target)
@@ -115,56 +115,47 @@ impl AskResultTypeAnnotationRule {
         }
     }
 
-    fn collect_local_classes(ast: &Mod) -> HashSet<String> {
+    fn collect_local_classes(ast: &ModModule) -> HashSet<String> {
         let mut classes = HashSet::new();
-        if let Mod::Module(module) = ast {
-            for stmt in &module.body {
-                if let Stmt::ClassDef(class_def) = stmt {
-                    classes.insert(class_def.name.to_string());
-                }
+        for stmt in &ast.body {
+            if let Stmt::ClassDef(class_def) = stmt {
+                classes.insert(class_def.name.to_string());
             }
         }
         classes
     }
 
-    fn collect_protocols(ast: &Mod) -> HashSet<String> {
+    fn collect_protocols(ast: &ModModule) -> HashSet<String> {
         let mut protocols = HashSet::new();
-        if let Mod::Module(module) = ast {
-            for stmt in &module.body {
-                if let Stmt::ClassDef(class_def) = stmt {
-                    if class_def.bases.iter().any(Self::is_protocol_base) {
-                        protocols.insert(class_def.name.to_string());
-                    }
+        for stmt in &ast.body {
+            if let Stmt::ClassDef(class_def) = stmt {
+                if class_def.bases().iter().any(Self::is_protocol_base) {
+                    protocols.insert(class_def.name.to_string());
                 }
             }
         }
         protocols
     }
 
-    fn collect_impl_protocols(ast: &Mod) -> HashSet<String> {
+    fn collect_impl_protocols(ast: &ModModule) -> HashSet<String> {
         let mut impl_protocols = HashSet::new();
-        if let Mod::Module(module) = ast {
-            for stmt in &module.body {
-                match stmt {
-                    Stmt::FunctionDef(func) => {
-                        Self::collect_impl_from_decorators(&func.decorator_list, &mut impl_protocols);
-                    }
-                    Stmt::AsyncFunctionDef(func) => {
-                        Self::collect_impl_from_decorators(&func.decorator_list, &mut impl_protocols);
-                    }
-                    _ => {}
+        for stmt in &ast.body {
+            match stmt {
+                Stmt::FunctionDef(func) => {
+                    Self::collect_impl_from_decorators(&func.decorator_list, &mut impl_protocols);
                 }
+                _ => {}
             }
         }
         impl_protocols
     }
 
-    fn collect_impl_from_decorators(decorators: &[Expr], out: &mut HashSet<String>) {
+    fn collect_impl_from_decorators(decorators: &[Decorator], out: &mut HashSet<String>) {
         for dec in decorators {
-            if let Expr::Call(call) = dec {
+            if let Expr::Call(call) = &dec.expression {
                 if let Expr::Name(name) = &*call.func {
                     if name.id.as_str() == "impl" {
-                        if let Some(first_arg) = call.args.first() {
+                        if let Some(first_arg) = call.arguments.args.first() {
                             if let Some(proto_name) = Self::last_name(first_arg) {
                                 out.insert(proto_name);
                             }
@@ -241,10 +232,8 @@ Fix: Add a type annotation to the assignment:\n\
                         };
 
                         // If the key is a string literal, this is a normal config ask.
-                        if let Expr::Constant(constant) = key_expr {
-                            if constant.value.is_str() {
-                                return violations;
-                            }
+                        if key_expr.is_string_literal_expr() {
+                            return violations;
                         }
 
                         let Some(key_name) = Self::last_name(key_expr) else {
@@ -325,24 +314,21 @@ Fix: Add a provider:\n\
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_ast::Mod;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
 
     fn check_code(code: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, "test.py").unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = AskResultTypeAnnotationRule::new();
         let mut violations = Vec::new();
 
-        if let Mod::Module(module) = &ast {
-            for stmt in &module.body {
-                let context = RuleContext {
-                    stmt,
-                    file_path: "test.py",
-                    source: code,
-                    ast: &ast,
-                };
-                violations.extend(rule.check(&context));
-            }
+        for stmt in &ast.body {
+            let context = RuleContext {
+                stmt,
+                file_path: "test.py",
+                source: code,
+                ast: &ast,
+            };
+            violations.extend(rule.check(&context));
         }
 
         violations

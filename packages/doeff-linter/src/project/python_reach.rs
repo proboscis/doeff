@@ -2,7 +2,7 @@
 //!
 //! The Hy index reads only Hy files, so a reach of the shape deftest -> Hy definition -> imported Python function -> `subprocess.run`
 //! was cut at the Python function on the graph, and the test was judged "local". Here, the facts of each Python function (strong evidence of raw side
-//! effects, and callees decided by name) are taken from the rustpython syntax tree, and the answer is given by following between Python functions.
+//! effects, and callees decided by name) are taken from the syntax tree, and the answer is given by following between Python functions.
 //!
 //! How to read (the same catalog and the same strength rules as the Hy raw side-effect evidence — raw.rs of doeff-indexer):
 //! - Evidence = a fully qualified name through imports that matches a catalog pattern (`subprocess.run`, `os.system`), and a built-in
@@ -18,14 +18,14 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::convert::Infallible;
 use std::path::Path;
 use std::rc::Rc;
 
 use doeff_indexer::hy_index::{matches_pattern, RawCatalog, RawCategory};
-use rustpython_ast::text_size::TextRange;
-use rustpython_ast::{Arg, ExceptHandler, Expr, Fold, Mod, Stmt};
-use rustpython_parser::{parse, Mode};
+use ruff_python_ast::visitor::{walk_expr, walk_stmt, Visitor};
+use ruff_python_ast::{ExceptHandler, Expr, Parameter, Stmt};
+
+use crate::python_syntax::parse_module;
 
 use super::names::absolute_module;
 
@@ -190,9 +190,8 @@ impl<'a> PythonReach<'a> {
                 return None;
             }
         };
-        match parse(&source, Mode::Module, &rel) {
-            Ok(Mod::Module(module)) => Some(Rc::new(read_module(dotted, package, &module.body, self.catalog))),
-            Ok(_) => None,
+        match parse_module(&source) {
+            Ok(module) => Some(Rc::new(read_module(dotted, package, &module.body, self.catalog))),
             Err(error) => {
                 self.errors.borrow_mut().push(format!("DOEFF133: cannot parse Python module {} ({}) — what its functions reach was not judged", rel, error));
                 None
@@ -213,9 +212,6 @@ fn read_module(dotted: &str, package: bool, body: &[Stmt], catalog: &RawCatalog)
             Stmt::FunctionDef(f) => {
                 defined.insert(f.name.to_string());
             }
-            Stmt::AsyncFunctionDef(f) => {
-                defined.insert(f.name.to_string());
-            }
             Stmt::ClassDef(c) => {
                 defined.insert(c.name.to_string());
             }
@@ -229,15 +225,11 @@ fn read_module(dotted: &str, package: bool, body: &[Stmt], catalog: &RawCatalog)
             Stmt::FunctionDef(f) => {
                 module.functions.insert(f.name.to_string(), scope.facts(&f.body, None));
             }
-            Stmt::AsyncFunctionDef(f) => {
-                module.functions.insert(f.name.to_string(), scope.facts(&f.body, None));
-            }
             Stmt::ClassDef(c) => {
                 module.classes.insert(c.name.to_string());
                 for inner in &c.body {
                     let (name, fn_body) = match inner {
                         Stmt::FunctionDef(f) => (f.name.to_string(), &f.body),
-                        Stmt::AsyncFunctionDef(f) => (f.name.to_string(), &f.body),
                         _ => continue,
                     };
                     module.functions.insert(format!("{}.{}", c.name, name), scope.facts(fn_body, Some(c.name.as_str())));
@@ -266,8 +258,7 @@ fn record_import(stmt: &Stmt, anchor: &str, imports: &mut HashMap<String, String
             }
         }
         Stmt::ImportFrom(from) => {
-            let dots = from.level.as_ref().map(|l| l.to_u32() as usize).unwrap_or(0);
-            let written = format!("{}{}", ".".repeat(dots), from.module.as_ref().map(|m| m.to_string()).unwrap_or_default());
+            let written = format!("{}{}", ".".repeat(from.level as usize), from.module.as_ref().map(|m| m.to_string()).unwrap_or_default());
             let module = absolute_module(anchor, &written);
             for alias in &from.names {
                 if alias.name.as_str() == "*" {
@@ -306,7 +297,7 @@ impl ModuleScope<'_> {
     fn facts(&self, body: &[Stmt], class: Option<&str>) -> FunctionFacts {
         let mut collector = Collector { anchor: self.anchor, local_imports: HashMap::new(), chains: Vec::new() };
         for stmt in body {
-            let _ = collector.fold_stmt(stmt.clone());
+            collector.visit_stmt(stmt);
         }
         let mut facts = FunctionFacts::default();
         let mut seen: HashSet<String> = HashSet::new();
@@ -386,80 +377,46 @@ fn chain_of(expr: &Expr) -> Option<Vec<String>> {
     }
 }
 
-impl Fold<TextRange> for Collector<'_> {
-    type TargetU = TextRange;
-    type Error = Infallible;
-    type UserContext = ();
-
-    fn will_map_user(&mut self, _user: &TextRange) -> Self::UserContext {}
-
-    fn map_user(&mut self, user: TextRange, _context: ()) -> Result<TextRange, Infallible> {
-        Ok(user)
-    }
-
-    fn fold_stmt(&mut self, node: Stmt) -> Result<Stmt, Infallible> {
-        record_import(&node, self.anchor, &mut self.local_imports);
-        match &node {
+impl<'a> Visitor<'a> for Collector<'_> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        record_import(stmt, self.anchor, &mut self.local_imports);
+        match stmt {
             // For an annotated assignment, read only the value (the annotation is not an execution of a value).
             Stmt::AnnAssign(assign) => {
                 if let Some(value) = &assign.value {
-                    self.fold_expr((**value).clone())?;
+                    self.visit_expr(value);
                 }
-                Ok(node)
             }
-            // A nested function reads its body, decorators and defaults, and does not read the answer's annotation (fold_arg skips the argument annotations).
+            // A nested function reads its body, decorators and defaults, and does not read the answer's annotation (visit_parameter skips the argument annotations).
             Stmt::FunctionDef(f) => {
-                self.fold_nested(&f.body, &f.decorator_list, &f.args)?;
-                Ok(node)
+                self.visit_body(&f.body);
+                f.decorator_list.iter().for_each(|decorator| self.visit_decorator(decorator));
+                self.visit_parameters(&f.parameters);
             }
-            Stmt::AsyncFunctionDef(f) => {
-                self.fold_nested(&f.body, &f.decorator_list, &f.args)?;
-                Ok(node)
-            }
-            _ => rustpython_ast::fold::fold_stmt(self, node),
+            _ => walk_stmt(self, stmt),
         }
     }
 
-    fn fold_expr(&mut self, node: Expr) -> Result<Expr, Infallible> {
-        if let Some(chain) = chain_of(&node) {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if let Some(chain) = chain_of(expr) {
             self.chains.push((chain, false));
-            return Ok(node);
+            return;
         }
-        if let Expr::Call(call) = &node {
+        if let Expr::Call(call) = expr {
             if let Some(chain) = chain_of(&call.func) {
                 self.chains.push((chain, true));
             }
         }
-        rustpython_ast::fold::fold_expr(self, node)
+        walk_expr(self, expr);
     }
 
     /// Argument annotations are not read.
-    fn fold_arg(&mut self, node: Arg) -> Result<Arg, Infallible> {
-        Ok(node)
-    }
+    fn visit_parameter(&mut self, _parameter: &'a Parameter) {}
 
     /// An except type is not an execution of a value, so it is not read; only the body is read.
-    fn fold_excepthandler(&mut self, node: ExceptHandler) -> Result<ExceptHandler, Infallible> {
-        let ExceptHandler::ExceptHandler(handler) = &node;
-        for stmt in &handler.body {
-            self.fold_stmt(stmt.clone())?;
-        }
-        Ok(node)
-    }
-}
-
-impl Collector<'_> {
-    fn fold_nested(&mut self, body: &[Stmt], decorators: &[Expr], args: &rustpython_ast::Arguments) -> Result<(), Infallible> {
-        for stmt in body {
-            self.fold_stmt(stmt.clone())?;
-        }
-        for decorator in decorators {
-            self.fold_expr(decorator.clone())?;
-        }
-        for default in args.posonlyargs.iter().chain(&args.args).chain(&args.kwonlyargs).filter_map(|a| a.default.as_ref()) {
-            self.fold_expr((**default).clone())?;
-        }
-        Ok(())
+    fn visit_except_handler(&mut self, handler: &'a ExceptHandler) {
+        let ExceptHandler::ExceptHandler(handler) = handler;
+        self.visit_body(&handler.body);
     }
 }
 

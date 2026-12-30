@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use rustpython_ast::{Mod, Stmt};
+use ruff_python_ast::{ExceptHandler, ModModule, Stmt};
 
 use crate::models::{Severity, Violation};
 use crate::project::architecture::Architecture;
@@ -169,21 +169,19 @@ fn forbidden_imports(
             }
             Stmt::ImportFrom(import) => {
                 // A relative import (level > 0) stays within the same package — it cannot be the spelling of a forbidden module.
-                let level: u32 = import.level.as_ref().map(|l| l.to_u32()).unwrap_or(0);
-                if let (Some(module), 0) = (&import.module, level) {
+                if let (Some(module), 0) = (&import.module, import.level) {
                     if let Some(hit) = forbidden(module.as_str(), forbid_modules) {
                         out.push((import.range.start().to_usize(), module.to_string(), hit));
                     }
                 }
             }
             Stmt::FunctionDef(def) => forbidden_imports(&def.body, forbid_modules, out),
-            Stmt::AsyncFunctionDef(def) => forbidden_imports(&def.body, forbid_modules, out),
             Stmt::ClassDef(def) => forbidden_imports(&def.body, forbid_modules, out),
             Stmt::If(s) => {
                 forbidden_imports(&s.body, forbid_modules, out);
-                forbidden_imports(&s.orelse, forbid_modules, out);
+                s.elif_else_clauses.iter().for_each(|clause| forbidden_imports(&clause.body, forbid_modules, out));
             }
-            Stmt::For(s) => {
+            Stmt::For(s) if !s.is_async => {
                 forbidden_imports(&s.body, forbid_modules, out);
                 forbidden_imports(&s.orelse, forbid_modules, out);
             }
@@ -191,13 +189,11 @@ fn forbidden_imports(
                 forbidden_imports(&s.body, forbid_modules, out);
                 forbidden_imports(&s.orelse, forbid_modules, out);
             }
-            Stmt::With(s) => forbidden_imports(&s.body, forbid_modules, out),
-            Stmt::Try(s) => {
+            Stmt::With(s) if !s.is_async => forbidden_imports(&s.body, forbid_modules, out),
+            Stmt::Try(s) if !s.is_star => {
                 forbidden_imports(&s.body, forbid_modules, out);
-                for handler in &s.handlers {
-                    if let rustpython_ast::ExceptHandler::ExceptHandler(h) = handler {
-                        forbidden_imports(&h.body, forbid_modules, out);
-                    }
+                for ExceptHandler::ExceptHandler(h) in &s.handlers {
+                    forbidden_imports(&h.body, forbid_modules, out);
                 }
                 forbidden_imports(&s.orelse, forbid_modules, out);
                 forbidden_imports(&s.finalbody, forbid_modules, out);
@@ -210,16 +206,13 @@ fn forbidden_imports(
 /// Findings (DOEFF032) for imports of forbidden modules from a module of an exempted layer.
 pub fn business_import_violations(
     file_path: &str,
-    ast: &Mod,
+    ast: &ModModule,
     layer: &str,
     forbid_modules: &[String],
     declaration: &Path,
 ) -> Vec<Violation> {
-    let Mod::Module(module) = ast else {
-        return Vec::new();
-    };
     let mut hits = Vec::new();
-    forbidden_imports(&module.body, forbid_modules, &mut hits);
+    forbidden_imports(&ast.body, forbid_modules, &mut hits);
     hits.into_iter()
         .map(|(offset, name, hit)| {
             Violation::new(

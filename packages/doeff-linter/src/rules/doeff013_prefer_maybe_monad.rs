@@ -4,7 +4,7 @@
 
 use crate::models::{RuleContext, Severity, Violation};
 use crate::rules::base::LintRule;
-use rustpython_ast::{Expr, Stmt};
+use ruff_python_ast::{Expr, Stmt};
 
 pub struct PreferMaybeMonadRule;
 
@@ -45,7 +45,7 @@ impl PreferMaybeMonadRule {
             }
             // Check for X | None or None | X (Python 3.10+ union syntax)
             Expr::BinOp(binop) => {
-                if matches!(binop.op, rustpython_ast::Operator::BitOr) {
+                if matches!(binop.op, ruff_python_ast::Operator::BitOr) {
                     // Check if either side is None
                     let left_is_none = Self::is_none_constant(&binop.left);
                     let right_is_none = Self::is_none_constant(&binop.right);
@@ -60,10 +60,8 @@ impl PreferMaybeMonadRule {
     /// Check if an expression is None constant
     fn is_none_constant(expr: &Expr) -> bool {
         match expr {
-            // Check for Constant::None variant
-            Expr::Constant(constant) => {
-                matches!(constant.value, rustpython_ast::Constant::None)
-            }
+            // The literal `None`
+            Expr::NoneLiteral(_) => true,
             // Check for Name("None") which is how None appears in type annotations
             Expr::Name(name) => name.id.as_str() == "None",
             _ => false,
@@ -186,7 +184,7 @@ impl PreferMaybeMonadRule {
 
     fn check_function_params_and_return(
         name: &str,
-        args: &rustpython_ast::Arguments,
+        args: &ruff_python_ast::Parameters,
         returns: &Option<Box<Expr>>,
         range_start: usize,
         file_path: &str,
@@ -210,12 +208,12 @@ impl PreferMaybeMonadRule {
 
         // Check parameter annotations
         for arg in args.args.iter().chain(args.posonlyargs.iter()) {
-            if let Some(annotation) = &arg.def.annotation {
+            if let Some(annotation) = &arg.parameter.annotation {
                 if Self::is_optional_type(annotation) {
                     let inner_type = Self::get_inner_type_display(annotation);
                     violations.push(Self::create_violation(
                         "DOEFF013",
-                        &format!("{} (param '{}')", name, arg.def.arg),
+                        &format!("{} (param '{}')", name, arg.parameter.name),
                         "Function parameter",
                         &inner_type,
                         range_start,
@@ -227,12 +225,12 @@ impl PreferMaybeMonadRule {
 
         // Check keyword-only arguments
         for arg in &args.kwonlyargs {
-            if let Some(annotation) = &arg.def.annotation {
+            if let Some(annotation) = &arg.parameter.annotation {
                 if Self::is_optional_type(annotation) {
                     let inner_type = Self::get_inner_type_display(annotation);
                     violations.push(Self::create_violation(
                         "DOEFF013",
-                        &format!("{} (param '{}')", name, arg.def.arg),
+                        &format!("{} (param '{}')", name, arg.parameter.name),
                         "Function parameter",
                         &inner_type,
                         range_start,
@@ -262,16 +260,7 @@ impl LintRule for PreferMaybeMonadRule {
             Stmt::FunctionDef(func) => {
                 violations.extend(Self::check_function_params_and_return(
                     func.name.as_str(),
-                    &func.args,
-                    &func.returns,
-                    func.range.start().to_usize(),
-                    context.file_path,
-                ));
-            }
-            Stmt::AsyncFunctionDef(func) => {
-                violations.extend(Self::check_function_params_and_return(
-                    func.name.as_str(),
-                    &func.args,
+                    &func.parameters,
                     &func.returns,
                     func.range.start().to_usize(),
                     context.file_path,
@@ -305,11 +294,11 @@ impl LintRule for PreferMaybeMonadRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_ast::Mod;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
+    use ruff_python_ast::ModModule;
 
     fn check_code(code: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, "test.py").unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = PreferMaybeMonadRule::new();
         let mut violations = Vec::new();
 
@@ -318,7 +307,7 @@ mod tests {
             rule: &PreferMaybeMonadRule,
             violations: &mut Vec<Violation>,
             code: &str,
-            ast: &Mod,
+            ast: &ModModule,
         ) {
             for stmt in stmts {
                 let context = RuleContext {
@@ -337,17 +326,12 @@ mod tests {
                     Stmt::FunctionDef(func) => {
                         check_stmts(&func.body, rule, violations, code, ast);
                     }
-                    Stmt::AsyncFunctionDef(func) => {
-                        check_stmts(&func.body, rule, violations, code, ast);
-                    }
                     _ => {}
                 }
             }
         }
 
-        if let Mod::Module(module) = &ast {
-            check_stmts(&module.body, &rule, &mut violations, code, &ast);
-        }
+        check_stmts(&ast.body, &rule, &mut violations, code, &ast);
 
         violations
     }

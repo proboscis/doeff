@@ -2,15 +2,15 @@
 
 use std::collections::BTreeMap;
 
-use rustpython_ast::{Arguments, Constant, Expr, Mod, Stmt};
-use rustpython_parser::{parse, Mode};
+use ruff_python_ast::{Expr, Parameters, Stmt};
+
+use crate::python_syntax::parse_module;
 
 use super::{Forward, ImportBinding, ImportBindings};
 
 /// The forwards of the top-level `def`s (not `async`, not decorated) and assignments of one name in the Python file `source`, by name (Err = it does not parse).
-pub(super) fn forwards(rel: &str, source: &str) -> Result<BTreeMap<String, Forward>, String> {
-    let parsed = parse(source, Mode::Module, rel).map_err(|error| format!("does not form a syntax tree: {}", error))?;
-    let Mod::Module(module) = parsed else { return Err("not a module".to_string()) };
+pub(super) fn forwards(source: &str) -> Result<BTreeMap<String, Forward>, String> {
+    let module = parse_module(source).map_err(|error| format!("does not form a syntax tree: {}", error))?;
     let imports = bindings(&module.body);
     let mut found = BTreeMap::new();
     for stmt in &module.body {
@@ -36,7 +36,7 @@ fn bindings(body: &[Stmt]) -> ImportBindings {
                 }
             }
             Stmt::ImportFrom(from) => {
-                let relative = from.level.as_ref().is_some_and(|level| level.to_u32() > 0);
+                let relative = from.level > 0;
                 let module = from.module.as_ref().map(|m| m.to_string()).unwrap_or_default();
                 for alias in from.names.iter().filter(|a| a.name.as_str() != "*") {
                     let bound = alias.asname.as_ref().unwrap_or(&alias.name).to_string();
@@ -54,7 +54,7 @@ fn bindings(body: &[Stmt]) -> ImportBindings {
 /// `alias.attr` as it is.
 fn definition_forward(stmt: &Stmt, imports: &ImportBindings) -> Option<(String, Forward)> {
     match stmt {
-        Stmt::FunctionDef(f) if f.decorator_list.is_empty() => Some((f.name.to_string(), function_forward(&f.args, &f.body, imports)?)),
+        Stmt::FunctionDef(f) if f.decorator_list.is_empty() && !f.is_async => Some((f.name.to_string(), function_forward(&f.parameters, &f.body, imports)?)),
         Stmt::Assign(assign) => match assign.targets.as_slice() {
             [Expr::Name(name)] => Some((name.id.to_string(), attribute(&assign.value, imports, &[])?)),
             _ => None,
@@ -68,9 +68,9 @@ fn definition_forward(stmt: &Stmt, imports: &ImportBindings) -> Option<(String, 
 }
 
 /// The names of the parameters of a Python function (the `*args` and `**kwargs` among them).
-fn param_names(args: &Arguments) -> Vec<String> {
-    let mut names: Vec<String> = args.posonlyargs.iter().chain(&args.args).chain(&args.kwonlyargs).map(|a| a.def.arg.to_string()).collect();
-    names.extend(args.vararg.iter().chain(args.kwarg.iter()).map(|a| a.arg.to_string()));
+fn param_names(args: &Parameters) -> Vec<String> {
+    let mut names: Vec<String> = args.posonlyargs.iter().chain(&args.args).chain(&args.kwonlyargs).map(|a| a.parameter.name.to_string()).collect();
+    names.extend(args.vararg.iter().chain(args.kwarg.iter()).map(|a| a.name.to_string()));
     names
 }
 
@@ -102,7 +102,7 @@ fn passed(expr: &Expr) -> Option<&str> {
 
 /// The statements of a function body past its docstring (a docstring that is the whole body is a statement).
 fn past_docstring(body: &[Stmt]) -> &[Stmt] {
-    let is_docstring = |stmt: &Stmt| matches!(stmt, Stmt::Expr(e) if matches!(e.value.as_ref(), Expr::Constant(c) if matches!(c.value, Constant::Str(_))));
+    let is_docstring = |stmt: &Stmt| matches!(stmt, Stmt::Expr(e) if matches!(e.value.as_ref(), Expr::StringLiteral(_)));
     match body {
         [first, rest @ ..] if is_docstring(first) && !rest.is_empty() => rest,
         _ => body,
@@ -110,11 +110,11 @@ fn past_docstring(body: &[Stmt]) -> &[Stmt] {
 }
 
 /// The attribute the Python function with these `args` and `body` forwards its parameters to, when its body is only `return alias.attr(…)` passing them as they are.
-fn function_forward(args: &Arguments, body: &[Stmt], imports: &ImportBindings) -> Option<Forward> {
+fn function_forward(args: &Parameters, body: &[Stmt], imports: &ImportBindings) -> Option<Forward> {
     let [Stmt::Return(returned)] = past_docstring(body) else { return None };
     let Some(Expr::Call(call)) = returned.value.as_deref() else { return None };
     let params = param_names(args);
     let forward = attribute(&call.func, imports, &params)?;
     let own = |expr: &Expr| passed(expr).is_some_and(|name| params.iter().any(|p| p == name));
-    (call.args.iter().all(own) && call.keywords.iter().all(|keyword| own(&keyword.value))).then_some(forward)
+    (call.arguments.args.iter().all(own) && call.arguments.keywords.iter().all(|keyword| own(&keyword.value))).then_some(forward)
 }

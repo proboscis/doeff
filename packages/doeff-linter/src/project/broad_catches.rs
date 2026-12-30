@@ -5,7 +5,7 @@
 //! For each group, collects the broad catches in Hy and Python files matching the :files globs (excluding :except). A broad catch is:
 //!   * Hy: `(except [] …)`, and `(except [TYPE] …)` / `(except [NAME TYPE] …)` where the type form contains a symbol from BROAD_NAMES (the last segment split on `.`).
 //!     Anything inside strings, comments, or `#_` is not a catch (walked on the reader's tree).
-//!   * Python: an `except:` with no type, and an `except …:` whose type is a name, attribute, or tuple of them from BROAD_NAMES (walked on the rustpython syntax tree).
+//!   * Python: an `except:` with no type, and an `except …:` whose type is a name, attribute, or tuple of them from BROAD_NAMES (walked on the syntax tree).
 //! What is allowed is only a Hy catch inside a :carriers definition (a top-level form of a Hy file) that binds the exception to a name (`(except [NAME TYPE] …)`) and
 //! whose catch form contains an `(EVENT …)` call passing that name directly as an argument (a boundary that carries it into the list instead of swallowing it). Then:
 //!   * A broad catch outside a carrier boundary -> 1 finding per file (`<name>:outside`, position = the first catch).
@@ -18,8 +18,9 @@ use std::path::Path;
 
 use doeff_indexer::hy_index::reader::{Delim, Form, Node, Reader};
 use doeff_indexer::hy_index::Range;
-use rustpython_ast::{ExceptHandler, Expr, Mod, Stmt};
-use rustpython_parser::{parse, Mode};
+use ruff_python_ast::{ExceptHandler, Expr, Stmt};
+
+use crate::python_syntax::parse_module;
 
 use super::architecture::{BroadCatch, BroadCatchCarrier};
 use super::spelling_scope::selected_files;
@@ -152,13 +153,8 @@ fn collect_python(rel: &str, body: &[Stmt], out: &mut Vec<Catch>) {
     for stmt in body {
         match stmt {
             Stmt::FunctionDef(node) => collect_python(rel, &node.body, out),
-            Stmt::AsyncFunctionDef(node) => collect_python(rel, &node.body, out),
             Stmt::ClassDef(node) => collect_python(rel, &node.body, out),
             Stmt::For(node) => {
-                collect_python(rel, &node.body, out);
-                collect_python(rel, &node.orelse, out);
-            }
-            Stmt::AsyncFor(node) => {
                 collect_python(rel, &node.body, out);
                 collect_python(rel, &node.orelse, out);
             }
@@ -168,18 +164,11 @@ fn collect_python(rel: &str, body: &[Stmt], out: &mut Vec<Catch>) {
             }
             Stmt::If(node) => {
                 collect_python(rel, &node.body, out);
-                collect_python(rel, &node.orelse, out);
+                node.elif_else_clauses.iter().for_each(|clause| collect_python(rel, &clause.body, out));
             }
             Stmt::With(node) => collect_python(rel, &node.body, out),
-            Stmt::AsyncWith(node) => collect_python(rel, &node.body, out),
             Stmt::Match(node) => node.cases.iter().for_each(|case| collect_python(rel, &case.body, out)),
             Stmt::Try(node) => {
-                collect_python(rel, &node.body, out);
-                python_handlers(rel, &node.handlers, out);
-                collect_python(rel, &node.orelse, out);
-                collect_python(rel, &node.finalbody, out);
-            }
-            Stmt::TryStar(node) => {
                 collect_python(rel, &node.body, out);
                 python_handlers(rel, &node.handlers, out);
                 collect_python(rel, &node.orelse, out);
@@ -200,7 +189,8 @@ fn collect_python(rel: &str, body: &[Stmt], out: &mut Vec<Catch>) {
             | Stmt::Expr(_)
             | Stmt::Pass(_)
             | Stmt::Break(_)
-            | Stmt::Continue(_) => {}
+            | Stmt::Continue(_)
+            | Stmt::IpyEscapeCommand(_) => {}
         }
     }
 }
@@ -277,9 +267,8 @@ fn judge_one(root: &Path, declared: &BroadCatch, architecture_rel: &str, errors:
                 collect_hy(&source, rel, &form, &mut catches);
             }
         } else {
-            match parse(&source, Mode::Module, rel) {
-                Ok(Mod::Module(module)) => collect_python(rel, &module.body, &mut catches),
-                Ok(Mod::Interactive(_) | Mod::Expression(_) | Mod::FunctionType(_)) => {}
+            match parse_module(&source) {
+                Ok(module) => collect_python(rel, &module.body, &mut catches),
                 Err(error) => {
                     errors.push(format!("{}: cannot read the Python syntax tree (broad catches cannot be counted): {}", rel, error));
                     continue;
@@ -341,7 +330,7 @@ mod tests {
 
     fn py_catches(text: &str) -> Vec<Catch> {
         let mut out = Vec::new();
-        if let Ok(Mod::Module(module)) = parse(text, Mode::Module, "x.py") {
+        if let Ok(module) = parse_module(text) {
             collect_python("x.py", &module.body, &mut out);
         }
         out

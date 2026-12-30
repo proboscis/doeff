@@ -6,7 +6,7 @@
 
 use crate::models::{RuleContext, Severity, Violation};
 use crate::rules::base::LintRule;
-use rustpython_ast::{Expr, Stmt};
+use ruff_python_ast::{Expr, Stmt};
 
 pub struct NoZeroArgProgramRule;
 
@@ -37,7 +37,7 @@ impl NoZeroArgProgramRule {
     }
 
     /// Extract the function name from a call expression
-    fn get_func_name(call: &rustpython_ast::ExprCall) -> String {
+    fn get_func_name(call: &ruff_python_ast::ExprCall) -> String {
         match &*call.func {
             Expr::Name(name) => name.id.to_string(),
             Expr::Attribute(attr) => {
@@ -70,12 +70,12 @@ impl NoZeroArgProgramRule {
     }
 
     /// Check if this is a zero-argument call (no positional or keyword args)
-    fn is_zero_arg_call(call: &rustpython_ast::ExprCall) -> bool {
-        call.args.is_empty() && call.keywords.is_empty()
+    fn is_zero_arg_call(call: &ruff_python_ast::ExprCall) -> bool {
+        call.arguments.args.is_empty() && call.arguments.keywords.is_empty()
     }
 
     /// Check if this call is an allowed pattern (e.g., Program.pure(value))
-    fn is_allowed_pattern(call: &rustpython_ast::ExprCall) -> bool {
+    fn is_allowed_pattern(call: &ruff_python_ast::ExprCall) -> bool {
         // Allow Program.pure(), Program.fail(), etc. - these are direct value constructors
         if let Expr::Attribute(attr) = &*call.func {
             if let Expr::Name(name) = &*attr.value {
@@ -151,24 +151,21 @@ impl LintRule for NoZeroArgProgramRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_ast::Mod;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
 
     fn check_code(code: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, "test.py").unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = NoZeroArgProgramRule::new();
         let mut violations = Vec::new();
 
-        if let Mod::Module(module) = &ast {
-            for stmt in &module.body {
-                let context = RuleContext {
-                    stmt,
-                    file_path: "test.py",
-                    source: code,
-                    ast: &ast,
-                };
-                violations.extend(rule.check(&context));
-            }
+        for stmt in &ast.body {
+            let context = RuleContext {
+                stmt,
+                file_path: "test.py",
+                source: code,
+                ast: &ast,
+            };
+            violations.extend(rule.check(&context));
         }
 
         violations

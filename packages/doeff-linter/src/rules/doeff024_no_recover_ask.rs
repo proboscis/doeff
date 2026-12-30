@@ -4,8 +4,10 @@
 //! The `ask` effect should fail fast to help users identify missing dependencies.
 
 use crate::models::{RuleContext, Severity, Violation};
+use crate::python_syntax::{Branch, else_statements, fields};
 use crate::rules::base::{LintRule, RuleReach};
-use rustpython_ast::{Expr, Stmt};
+use ruff_text_size::Ranged;
+use ruff_python_ast::{Expr, Stmt};
 
 pub struct NoRecoverAskRule;
 
@@ -28,12 +30,12 @@ impl NoRecoverAskRule {
                 if Self::contains_ask_call(&call.func) {
                     return true;
                 }
-                for arg in &call.args {
+                for arg in &call.arguments.args {
                     if Self::contains_ask_call(arg) {
                         return true;
                     }
                 }
-                for keyword in &call.keywords {
+                for keyword in &call.arguments.keywords {
                     if Self::contains_ask_call(&keyword.value) {
                         return true;
                     }
@@ -41,28 +43,28 @@ impl NoRecoverAskRule {
                 false
             }
             Expr::BoolOp(boolop) => boolop.values.iter().any(Self::contains_ask_call),
-            Expr::NamedExpr(named) => Self::contains_ask_call(&named.value),
+            Expr::Named(named) => Self::contains_ask_call(&named.value),
             Expr::BinOp(binop) => {
                 Self::contains_ask_call(&binop.left) || Self::contains_ask_call(&binop.right)
             }
             Expr::UnaryOp(unaryop) => Self::contains_ask_call(&unaryop.operand),
             Expr::Lambda(lambda) => Self::contains_ask_call(&lambda.body),
-            Expr::IfExp(ifexp) => {
+            Expr::If(ifexp) => {
                 Self::contains_ask_call(&ifexp.test)
                     || Self::contains_ask_call(&ifexp.body)
                     || Self::contains_ask_call(&ifexp.orelse)
             }
             Expr::Dict(dict) => {
-                dict.keys.iter().flatten().any(Self::contains_ask_call)
-                    || dict.values.iter().any(Self::contains_ask_call)
+                dict.iter_keys().flatten().any(Self::contains_ask_call)
+                    || dict.iter_values().any(Self::contains_ask_call)
             }
             Expr::Set(set) => set.elts.iter().any(Self::contains_ask_call),
             Expr::ListComp(listcomp) => Self::contains_ask_call(&listcomp.elt),
             Expr::SetComp(setcomp) => Self::contains_ask_call(&setcomp.elt),
             Expr::DictComp(dictcomp) => {
-                Self::contains_ask_call(&dictcomp.key) || Self::contains_ask_call(&dictcomp.value)
+                dictcomp.key.as_deref().is_some_and(Self::contains_ask_call) || Self::contains_ask_call(&dictcomp.value)
             }
-            Expr::GeneratorExp(genexp) => Self::contains_ask_call(&genexp.elt),
+            Expr::Generator(genexp) => Self::contains_ask_call(&genexp.elt),
             Expr::Await(await_expr) => Self::contains_ask_call(&await_expr.value),
             Expr::Yield(yield_expr) => yield_expr
                 .value
@@ -70,11 +72,9 @@ impl NoRecoverAskRule {
                 .map_or(false, |v| Self::contains_ask_call(v)),
             Expr::YieldFrom(yieldfrom) => Self::contains_ask_call(&yieldfrom.value),
             Expr::Compare(compare) => {
-                Self::contains_ask_call(&compare.left)
-                    || compare.comparators.iter().any(Self::contains_ask_call)
+                compare.operands.iter().any(Self::contains_ask_call)
             }
-            Expr::FormattedValue(fv) => Self::contains_ask_call(&fv.value),
-            Expr::JoinedStr(js) => js.values.iter().any(Self::contains_ask_call),
+            Expr::FString(_) | Expr::TString(_) => fields(expr).any(|field| Self::contains_ask_call(&field.expression)),
             Expr::Attribute(attr) => Self::contains_ask_call(&attr.value),
             Expr::Subscript(subscript) => {
                 Self::contains_ask_call(&subscript.value)
@@ -108,17 +108,17 @@ impl NoRecoverAskRule {
                 let func_name = name.id.as_str();
                 if func_name == "recover" || func_name == "Recover" {
                     // Check the first positional argument (sub_program)
-                    if let Some(first_arg) = call.args.first() {
+                    if let Some(first_arg) = call.arguments.args.first() {
                         if Self::contains_ask_call(first_arg) {
-                            return Some(call.range.start().to_usize());
+                            return Some(call.start().to_usize());
                         }
                     }
                     // Also check if sub_program is passed as a keyword argument
-                    for keyword in &call.keywords {
+                    for keyword in &call.arguments.keywords {
                         if let Some(arg_name) = &keyword.arg {
                             if arg_name.as_str() == "sub_program" {
                                 if Self::contains_ask_call(&keyword.value) {
-                                    return Some(call.range.start().to_usize());
+                                    return Some(call.start().to_usize());
                                 }
                             }
                         }
@@ -177,7 +177,7 @@ If you truly need a fallback, provide the default in the environment instead:
                     Self::check_expr(value, violations, file_path);
                 }
             }
-            Expr::NamedExpr(named) => {
+            Expr::Named(named) => {
                 Self::check_expr(&named.value, violations, file_path);
             }
             Expr::BinOp(binop) => {
@@ -190,16 +190,16 @@ If you truly need a fallback, provide the default in the environment instead:
             Expr::Lambda(lambda) => {
                 Self::check_expr(&lambda.body, violations, file_path);
             }
-            Expr::IfExp(ifexp) => {
+            Expr::If(ifexp) => {
                 Self::check_expr(&ifexp.test, violations, file_path);
                 Self::check_expr(&ifexp.body, violations, file_path);
                 Self::check_expr(&ifexp.orelse, violations, file_path);
             }
             Expr::Dict(dict) => {
-                for key in dict.keys.iter().flatten() {
+                for key in dict.iter_keys().flatten() {
                     Self::check_expr(key, violations, file_path);
                 }
-                for value in &dict.values {
+                for value in dict.iter_values() {
                     Self::check_expr(value, violations, file_path);
                 }
             }
@@ -215,10 +215,12 @@ If you truly need a fallback, provide the default in the environment instead:
                 Self::check_expr(&setcomp.elt, violations, file_path);
             }
             Expr::DictComp(dictcomp) => {
-                Self::check_expr(&dictcomp.key, violations, file_path);
+                if let Some(key) = &dictcomp.key {
+                    Self::check_expr(key, violations, file_path);
+                }
                 Self::check_expr(&dictcomp.value, violations, file_path);
             }
-            Expr::GeneratorExp(genexp) => {
+            Expr::Generator(genexp) => {
                 Self::check_expr(&genexp.elt, violations, file_path);
             }
             Expr::Await(await_expr) => {
@@ -233,26 +235,22 @@ If you truly need a fallback, provide the default in the environment instead:
                 Self::check_expr(&yieldfrom.value, violations, file_path);
             }
             Expr::Compare(compare) => {
-                Self::check_expr(&compare.left, violations, file_path);
-                for comp in &compare.comparators {
+                for comp in &compare.operands {
                     Self::check_expr(comp, violations, file_path);
                 }
             }
             Expr::Call(call) => {
                 Self::check_expr(&call.func, violations, file_path);
-                for arg in &call.args {
+                for arg in &call.arguments.args {
                     Self::check_expr(arg, violations, file_path);
                 }
-                for keyword in &call.keywords {
+                for keyword in &call.arguments.keywords {
                     Self::check_expr(&keyword.value, violations, file_path);
                 }
             }
-            Expr::FormattedValue(fv) => {
-                Self::check_expr(&fv.value, violations, file_path);
-            }
-            Expr::JoinedStr(js) => {
-                for value in &js.values {
-                    Self::check_expr(value, violations, file_path);
+            Expr::FString(_) | Expr::TString(_) => {
+                for field in fields(expr) {
+                    Self::check_expr(&field.expression, violations, file_path);
                 }
             }
             Expr::Attribute(attr) => {
@@ -298,11 +296,6 @@ If you truly need a fallback, provide the default in the environment instead:
                     Self::check_stmt(s, violations, file_path);
                 }
             }
-            Stmt::AsyncFunctionDef(func) => {
-                for s in &func.body {
-                    Self::check_stmt(s, violations, file_path);
-                }
-            }
             Stmt::ClassDef(class_def) => {
                 for s in &class_def.body {
                     Self::check_stmt(s, violations, file_path);
@@ -333,15 +326,6 @@ If you truly need a fallback, provide the default in the environment instead:
                     Self::check_stmt(s, violations, file_path);
                 }
             }
-            Stmt::AsyncFor(for_stmt) => {
-                Self::check_expr(&for_stmt.iter, violations, file_path);
-                for s in &for_stmt.body {
-                    Self::check_stmt(s, violations, file_path);
-                }
-                for s in &for_stmt.orelse {
-                    Self::check_stmt(s, violations, file_path);
-                }
-            }
             Stmt::While(while_stmt) => {
                 Self::check_expr(&while_stmt.test, violations, file_path);
                 for s in &while_stmt.body {
@@ -352,23 +336,17 @@ If you truly need a fallback, provide the default in the environment instead:
                 }
             }
             Stmt::If(if_stmt) => {
-                Self::check_expr(&if_stmt.test, violations, file_path);
+                for branch in Branch::of(if_stmt).chain() {
+                    Self::check_expr(branch.test, violations, file_path);
+                }
                 for s in &if_stmt.body {
                     Self::check_stmt(s, violations, file_path);
                 }
-                for s in &if_stmt.orelse {
+                for s in else_statements(if_stmt) {
                     Self::check_stmt(s, violations, file_path);
                 }
             }
             Stmt::With(with_stmt) => {
-                for item in &with_stmt.items {
-                    Self::check_expr(&item.context_expr, violations, file_path);
-                }
-                for s in &with_stmt.body {
-                    Self::check_stmt(s, violations, file_path);
-                }
-            }
-            Stmt::AsyncWith(with_stmt) => {
                 for item in &with_stmt.items {
                     Self::check_expr(&item.context_expr, violations, file_path);
                 }
@@ -395,15 +373,13 @@ If you truly need a fallback, provide the default in the environment instead:
                     Self::check_expr(cause, violations, file_path);
                 }
             }
-            Stmt::Try(try_stmt) => {
+            Stmt::Try(try_stmt) if !try_stmt.is_star => {
                 for s in &try_stmt.body {
                     Self::check_stmt(s, violations, file_path);
                 }
-                for handler in &try_stmt.handlers {
-                    if let rustpython_ast::ExceptHandler::ExceptHandler(h) = handler {
-                        for s in &h.body {
-                            Self::check_stmt(s, violations, file_path);
-                        }
+                for ruff_python_ast::ExceptHandler::ExceptHandler(h) in &try_stmt.handlers {
+                    for s in &h.body {
+                        Self::check_stmt(s, violations, file_path);
                     }
                 }
                 for s in &try_stmt.orelse {
@@ -452,24 +428,21 @@ impl LintRule for NoRecoverAskRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_ast::Mod;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
 
     fn check_code(code: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, "test.py").unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = NoRecoverAskRule::new();
         let mut violations = Vec::new();
 
-        if let Mod::Module(module) = &ast {
-            for stmt in &module.body {
-                let context = RuleContext {
-                    stmt,
-                    file_path: "test.py",
-                    source: code,
-                    ast: &ast,
-                };
-                violations.extend(rule.check(&context));
-            }
+        for stmt in &ast.body {
+            let context = RuleContext {
+                stmt,
+                file_path: "test.py",
+                source: code,
+                ast: &ast,
+            };
+            violations.extend(rule.check(&context));
         }
 
         violations

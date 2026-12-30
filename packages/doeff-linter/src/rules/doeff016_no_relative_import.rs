@@ -4,7 +4,7 @@
 
 use crate::models::{RuleContext, Severity, Violation};
 use crate::rules::base::LintRule;
-use rustpython_ast::Stmt;
+use ruff_python_ast::Stmt;
 
 pub struct NoRelativeImportRule;
 
@@ -32,11 +32,7 @@ impl LintRule for NoRelativeImportRule {
             // level = 2 means "from .. import ..." or "from ..module import ..."
             // etc.
             // Note: level is Option<Int>, where Int has to_u32() method
-            let level: u32 = import
-                .level
-                .as_ref()
-                .map(|l| l.to_u32())
-                .unwrap_or(0);
+            let level = import.level;
 
             if level > 0 {
                 let module_name = import
@@ -77,24 +73,21 @@ impl LintRule for NoRelativeImportRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_ast::Mod;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
 
     fn check_code(code: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, "test.py").unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = NoRelativeImportRule::new();
         let mut violations = Vec::new();
 
-        if let Mod::Module(module) = &ast {
-            for stmt in &module.body {
-                let context = RuleContext {
-                    stmt,
-                    file_path: "test.py",
-                    source: code,
-                    ast: &ast,
-                };
-                violations.extend(rule.check(&context));
-            }
+        for stmt in &ast.body {
+            let context = RuleContext {
+                stmt,
+                file_path: "test.py",
+                source: code,
+                ast: &ast,
+            };
+            violations.extend(rule.check(&context));
         }
 
         violations

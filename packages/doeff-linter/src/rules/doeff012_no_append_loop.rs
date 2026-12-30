@@ -34,8 +34,9 @@
 //! ```
 
 use crate::models::{RuleContext, Severity, Violation};
+use crate::python_syntax::{Branch, fields};
 use crate::rules::base::{LintRule, RuleReach};
-use rustpython_ast::{Expr, Mod, Stmt};
+use ruff_python_ast::{Expr, Stmt};
 use std::collections::HashSet;
 
 /// Known visualization library modules that are allowed to use append loops
@@ -165,26 +166,23 @@ impl NoAppendLoopRule {
             }
             Stmt::If(if_stmt) => {
                 Self::is_used_in_visualization_context(&if_stmt.body, var_name, viz_aliases)
-                    || Self::is_used_in_visualization_context(&if_stmt.orelse, var_name, viz_aliases)
+                    || if_stmt.elif_else_clauses.iter().any(|clause| Self::is_used_in_visualization_context(&clause.body, var_name, viz_aliases))
             }
-            Stmt::For(for_stmt) => {
+            Stmt::For(for_stmt) if !for_stmt.is_async => {
                 Self::is_used_in_visualization_context(&for_stmt.body, var_name, viz_aliases)
             }
             Stmt::While(while_stmt) => {
                 Self::is_used_in_visualization_context(&while_stmt.body, var_name, viz_aliases)
             }
-            Stmt::With(with_stmt) => {
+            Stmt::With(with_stmt) if !with_stmt.is_async => {
                 Self::is_used_in_visualization_context(&with_stmt.body, var_name, viz_aliases)
             }
-            Stmt::Try(try_stmt) => {
+            Stmt::Try(try_stmt) if !try_stmt.is_star => {
                 Self::is_used_in_visualization_context(&try_stmt.body, var_name, viz_aliases)
                     || Self::is_used_in_visualization_context(&try_stmt.orelse, var_name, viz_aliases)
                     || Self::is_used_in_visualization_context(&try_stmt.finalbody, var_name, viz_aliases)
             }
             Stmt::FunctionDef(func) => {
-                Self::is_used_in_visualization_context(&func.body, var_name, viz_aliases)
-            }
-            Stmt::AsyncFunctionDef(func) => {
                 Self::is_used_in_visualization_context(&func.body, var_name, viz_aliases)
             }
             _ => false,
@@ -199,8 +197,8 @@ impl NoAppendLoopRule {
                 let is_viz_call = Self::is_visualization_call(&call.func, viz_aliases);
 
                 // Check if var_name is used in the arguments
-                let var_used_in_args = call.args.iter().any(|arg| Self::expr_contains_var(arg, var_name))
-                    || call.keywords.iter().any(|kw| Self::expr_contains_var(&kw.value, var_name));
+                let var_used_in_args = call.arguments.args.iter().any(|arg| Self::expr_contains_var(arg, var_name))
+                    || call.arguments.keywords.iter().any(|kw| Self::expr_contains_var(&kw.value, var_name));
 
                 if is_viz_call && var_used_in_args {
                     return true;
@@ -208,21 +206,21 @@ impl NoAppendLoopRule {
 
                 // Recursively check call arguments and func
                 Self::expr_uses_var_in_viz_call(&call.func, var_name, viz_aliases)
-                    || call.args.iter().any(|arg| Self::expr_uses_var_in_viz_call(arg, var_name, viz_aliases))
-                    || call.keywords.iter().any(|kw| Self::expr_uses_var_in_viz_call(&kw.value, var_name, viz_aliases))
+                    || call.arguments.args.iter().any(|arg| Self::expr_uses_var_in_viz_call(arg, var_name, viz_aliases))
+                    || call.arguments.keywords.iter().any(|kw| Self::expr_uses_var_in_viz_call(&kw.value, var_name, viz_aliases))
             }
             Expr::List(list) => list.elts.iter().any(|e| Self::expr_uses_var_in_viz_call(e, var_name, viz_aliases)),
             Expr::Tuple(tuple) => tuple.elts.iter().any(|e| Self::expr_uses_var_in_viz_call(e, var_name, viz_aliases)),
             Expr::Dict(dict) => {
-                dict.keys.iter().filter_map(|k| k.as_ref()).any(|k| Self::expr_uses_var_in_viz_call(k, var_name, viz_aliases))
-                    || dict.values.iter().any(|v| Self::expr_uses_var_in_viz_call(v, var_name, viz_aliases))
+                dict.iter_keys().flatten().any(|k| Self::expr_uses_var_in_viz_call(k, var_name, viz_aliases))
+                    || dict.iter_values().any(|v| Self::expr_uses_var_in_viz_call(v, var_name, viz_aliases))
             }
             Expr::BinOp(binop) => {
                 Self::expr_uses_var_in_viz_call(&binop.left, var_name, viz_aliases)
                     || Self::expr_uses_var_in_viz_call(&binop.right, var_name, viz_aliases)
             }
             Expr::UnaryOp(unaryop) => Self::expr_uses_var_in_viz_call(&unaryop.operand, var_name, viz_aliases),
-            Expr::IfExp(ifexp) => {
+            Expr::If(ifexp) => {
                 Self::expr_uses_var_in_viz_call(&ifexp.test, var_name, viz_aliases)
                     || Self::expr_uses_var_in_viz_call(&ifexp.body, var_name, viz_aliases)
                     || Self::expr_uses_var_in_viz_call(&ifexp.orelse, var_name, viz_aliases)
@@ -242,14 +240,14 @@ impl NoAppendLoopRule {
             Expr::Name(name) => name.id.as_str() == var_name,
             Expr::Call(call) => {
                 Self::expr_contains_var(&call.func, var_name)
-                    || call.args.iter().any(|arg| Self::expr_contains_var(arg, var_name))
-                    || call.keywords.iter().any(|kw| Self::expr_contains_var(&kw.value, var_name))
+                    || call.arguments.args.iter().any(|arg| Self::expr_contains_var(arg, var_name))
+                    || call.arguments.keywords.iter().any(|kw| Self::expr_contains_var(&kw.value, var_name))
             }
             Expr::List(list) => list.elts.iter().any(|e| Self::expr_contains_var(e, var_name)),
             Expr::Tuple(tuple) => tuple.elts.iter().any(|e| Self::expr_contains_var(e, var_name)),
             Expr::Dict(dict) => {
-                dict.keys.iter().filter_map(|k| k.as_ref()).any(|k| Self::expr_contains_var(k, var_name))
-                    || dict.values.iter().any(|v| Self::expr_contains_var(v, var_name))
+                dict.iter_keys().flatten().any(|k| Self::expr_contains_var(k, var_name))
+                    || dict.iter_values().any(|v| Self::expr_contains_var(v, var_name))
             }
             Expr::BinOp(binop) => {
                 Self::expr_contains_var(&binop.left, var_name)
@@ -257,10 +255,9 @@ impl NoAppendLoopRule {
             }
             Expr::UnaryOp(unaryop) => Self::expr_contains_var(&unaryop.operand, var_name),
             Expr::Compare(cmp) => {
-                Self::expr_contains_var(&cmp.left, var_name)
-                    || cmp.comparators.iter().any(|c| Self::expr_contains_var(c, var_name))
+                cmp.operands.iter().any(|c| Self::expr_contains_var(c, var_name))
             }
-            Expr::IfExp(ifexp) => {
+            Expr::If(ifexp) => {
                 Self::expr_contains_var(&ifexp.test, var_name)
                     || Self::expr_contains_var(&ifexp.body, var_name)
                     || Self::expr_contains_var(&ifexp.orelse, var_name)
@@ -278,16 +275,15 @@ impl NoAppendLoopRule {
             Expr::Starred(starred) => Self::expr_contains_var(&starred.value, var_name),
             Expr::ListComp(lc) => Self::expr_contains_var(&lc.elt, var_name),
             Expr::SetComp(sc) => Self::expr_contains_var(&sc.elt, var_name),
-            Expr::GeneratorExp(ge) => Self::expr_contains_var(&ge.elt, var_name),
+            Expr::Generator(ge) => Self::expr_contains_var(&ge.elt, var_name),
             Expr::DictComp(dc) => {
-                Self::expr_contains_var(&dc.key, var_name)
+                dc.key.as_ref().is_some_and(|key| Self::expr_contains_var(key, var_name))
                     || Self::expr_contains_var(&dc.value, var_name)
             }
             Expr::Await(aw) => Self::expr_contains_var(&aw.value, var_name),
             Expr::Yield(y) => y.value.as_ref().map_or(false, |v| Self::expr_contains_var(v, var_name)),
             Expr::YieldFrom(yf) => Self::expr_contains_var(&yf.value, var_name),
-            Expr::FormattedValue(fv) => Self::expr_contains_var(&fv.value, var_name),
-            Expr::JoinedStr(js) => js.values.iter().any(|v| Self::expr_contains_var(v, var_name)),
+            Expr::FString(_) | Expr::TString(_) => fields(expr).any(|field| Self::expr_contains_var(&field.expression, var_name)),
             _ => false,
         }
     }
@@ -338,7 +334,7 @@ impl NoAppendLoopRule {
     }
 
     /// Check if a for loop body contains any append call to the variable
-    fn for_loop_appends_to(for_stmt: &rustpython_ast::StmtFor, var_name: &str) -> bool {
+    fn for_loop_appends_to(for_stmt: &ruff_python_ast::StmtFor, var_name: &str) -> bool {
         Self::body_contains_append(&for_stmt.body, var_name)
     }
 
@@ -352,12 +348,12 @@ impl NoAppendLoopRule {
             match stmt {
                 Stmt::If(if_stmt) => {
                     if Self::body_contains_append(&if_stmt.body, var_name)
-                        || Self::body_contains_append(&if_stmt.orelse, var_name)
+                        || if_stmt.elif_else_clauses.iter().any(|clause| Self::body_contains_append(&clause.body, var_name))
                     {
                         return true;
                     }
                 }
-                Stmt::For(nested_for) => {
+                Stmt::For(nested_for) if !nested_for.is_async => {
                     if Self::body_contains_append(&nested_for.body, var_name) {
                         return true;
                     }
@@ -367,20 +363,18 @@ impl NoAppendLoopRule {
                         return true;
                     }
                 }
-                Stmt::With(with_stmt) => {
+                Stmt::With(with_stmt) if !with_stmt.is_async => {
                     if Self::body_contains_append(&with_stmt.body, var_name) {
                         return true;
                     }
                 }
-                Stmt::Try(try_stmt) => {
+                Stmt::Try(try_stmt) if !try_stmt.is_star => {
                     if Self::body_contains_append(&try_stmt.body, var_name) {
                         return true;
                     }
-                    for handler in &try_stmt.handlers {
-                        if let rustpython_ast::ExceptHandler::ExceptHandler(h) = handler {
-                            if Self::body_contains_append(&h.body, var_name) {
-                                return true;
-                            }
+                    for ruff_python_ast::ExceptHandler::ExceptHandler(h) in &try_stmt.handlers {
+                        if Self::body_contains_append(&h.body, var_name) {
+                            return true;
                         }
                     }
                 }
@@ -396,24 +390,23 @@ impl NoAppendLoopRule {
             Expr::Yield(_) | Expr::YieldFrom(_) => true,
             Expr::Call(call) => {
                 Self::expr_contains_yield(&call.func)
-                    || call.args.iter().any(|arg| Self::expr_contains_yield(arg))
-                    || call.keywords.iter().any(|kw| Self::expr_contains_yield(&kw.value))
+                    || call.arguments.args.iter().any(|arg| Self::expr_contains_yield(arg))
+                    || call.arguments.keywords.iter().any(|kw| Self::expr_contains_yield(&kw.value))
             }
             Expr::List(list) => list.elts.iter().any(|e| Self::expr_contains_yield(e)),
             Expr::Tuple(tuple) => tuple.elts.iter().any(|e| Self::expr_contains_yield(e)),
             Expr::Dict(dict) => {
-                dict.keys.iter().filter_map(|k| k.as_ref()).any(|k| Self::expr_contains_yield(k))
-                    || dict.values.iter().any(|v| Self::expr_contains_yield(v))
+                dict.iter_keys().flatten().any(|k| Self::expr_contains_yield(k))
+                    || dict.iter_values().any(|v| Self::expr_contains_yield(v))
             }
             Expr::BinOp(binop) => {
                 Self::expr_contains_yield(&binop.left) || Self::expr_contains_yield(&binop.right)
             }
             Expr::UnaryOp(unaryop) => Self::expr_contains_yield(&unaryop.operand),
             Expr::Compare(cmp) => {
-                Self::expr_contains_yield(&cmp.left)
-                    || cmp.comparators.iter().any(|c| Self::expr_contains_yield(c))
+                cmp.operands.iter().any(|c| Self::expr_contains_yield(c))
             }
-            Expr::IfExp(ifexp) => {
+            Expr::If(ifexp) => {
                 Self::expr_contains_yield(&ifexp.test)
                     || Self::expr_contains_yield(&ifexp.body)
                     || Self::expr_contains_yield(&ifexp.orelse)
@@ -424,8 +417,7 @@ impl NoAppendLoopRule {
             Expr::Attribute(attr) => Self::expr_contains_yield(&attr.value),
             Expr::Starred(starred) => Self::expr_contains_yield(&starred.value),
             Expr::Await(aw) => Self::expr_contains_yield(&aw.value),
-            Expr::FormattedValue(fv) => Self::expr_contains_yield(&fv.value),
-            Expr::JoinedStr(js) => js.values.iter().any(|v| Self::expr_contains_yield(v)),
+            Expr::FString(_) | Expr::TString(_) => fields(expr).any(|field| Self::expr_contains_yield(&field.expression)),
             _ => false,
         }
     }
@@ -452,14 +444,14 @@ impl NoAppendLoopRule {
                     }
                 }
                 Stmt::If(if_stmt) => {
-                    if Self::expr_contains_yield(&if_stmt.test)
+                    if Branch::of(if_stmt).chain().any(|branch| Self::expr_contains_yield(branch.test))
                         || Self::body_contains_yield(&if_stmt.body)
-                        || Self::body_contains_yield(&if_stmt.orelse)
+                        || if_stmt.elif_else_clauses.iter().any(|clause| Self::body_contains_yield(&clause.body))
                     {
                         return true;
                     }
                 }
-                Stmt::For(for_stmt) => {
+                Stmt::For(for_stmt) if !for_stmt.is_async => {
                     if Self::body_contains_yield(&for_stmt.body) {
                         return true;
                     }
@@ -471,23 +463,21 @@ impl NoAppendLoopRule {
                         return true;
                     }
                 }
-                Stmt::With(with_stmt) => {
+                Stmt::With(with_stmt) if !with_stmt.is_async => {
                     if Self::body_contains_yield(&with_stmt.body) {
                         return true;
                     }
                 }
-                Stmt::Try(try_stmt) => {
+                Stmt::Try(try_stmt) if !try_stmt.is_star => {
                     if Self::body_contains_yield(&try_stmt.body)
                         || Self::body_contains_yield(&try_stmt.orelse)
                         || Self::body_contains_yield(&try_stmt.finalbody)
                     {
                         return true;
                     }
-                    for handler in &try_stmt.handlers {
-                        if let rustpython_ast::ExceptHandler::ExceptHandler(h) = handler {
-                            if Self::body_contains_yield(&h.body) {
-                                return true;
-                            }
+                    for ruff_python_ast::ExceptHandler::ExceptHandler(h) in &try_stmt.handlers {
+                        if Self::body_contains_yield(&h.body) {
+                            return true;
                         }
                     }
                 }
@@ -505,23 +495,24 @@ impl NoAppendLoopRule {
             match stmt {
                 Stmt::If(if_stmt) => {
                     count += Self::count_body_statements(&if_stmt.body);
-                    count += Self::count_body_statements(&if_stmt.orelse);
+                    for clause in &if_stmt.elif_else_clauses {
+                        // An `elif` is a statement of its own; an `else` is a part of the statement it closes.
+                        count += usize::from(clause.test.is_some()) + Self::count_body_statements(&clause.body);
+                    }
                 }
-                Stmt::For(for_stmt) => {
+                Stmt::For(for_stmt) if !for_stmt.is_async => {
                     count += Self::count_body_statements(&for_stmt.body);
                 }
                 Stmt::While(while_stmt) => {
                     count += Self::count_body_statements(&while_stmt.body);
                 }
-                Stmt::With(with_stmt) => {
+                Stmt::With(with_stmt) if !with_stmt.is_async => {
                     count += Self::count_body_statements(&with_stmt.body);
                 }
-                Stmt::Try(try_stmt) => {
+                Stmt::Try(try_stmt) if !try_stmt.is_star => {
                     count += Self::count_body_statements(&try_stmt.body);
-                    for handler in &try_stmt.handlers {
-                        if let rustpython_ast::ExceptHandler::ExceptHandler(h) = handler {
-                            count += Self::count_body_statements(&h.body);
-                        }
+                    for ruff_python_ast::ExceptHandler::ExceptHandler(h) in &try_stmt.handlers {
+                        count += Self::count_body_statements(&h.body);
                     }
                 }
                 _ => {}
@@ -563,7 +554,7 @@ impl NoAppendLoopRule {
             }
 
             // Check for for loop that appends to a previously empty-initialized variable
-            if let Stmt::For(for_stmt) = stmt {
+            if let Some(for_stmt) = stmt.as_for_stmt().filter(|for_stmt| !for_stmt.is_async) {
                 for (var_name, assign_idx) in &empty_list_vars {
                     // Only check if the for loop comes after the assignment
                     if idx > *assign_idx && Self::for_loop_appends_to(for_stmt, var_name) {
@@ -638,31 +629,28 @@ impl NoAppendLoopRule {
                 Stmt::FunctionDef(func) => {
                     violations.extend(Self::check_statement_sequence(&func.body, file_path, viz_aliases));
                 }
-                Stmt::AsyncFunctionDef(func) => {
-                    violations.extend(Self::check_statement_sequence(&func.body, file_path, viz_aliases));
-                }
                 Stmt::ClassDef(class_def) => {
                     violations.extend(Self::check_statement_sequence(&class_def.body, file_path, viz_aliases));
                 }
                 Stmt::If(if_stmt) => {
                     violations.extend(Self::check_statement_sequence(&if_stmt.body, file_path, viz_aliases));
-                    violations.extend(Self::check_statement_sequence(&if_stmt.orelse, file_path, viz_aliases));
+                    for clause in &if_stmt.elif_else_clauses {
+                        violations.extend(Self::check_statement_sequence(&clause.body, file_path, viz_aliases));
+                    }
                 }
-                Stmt::For(for_stmt) => {
+                Stmt::For(for_stmt) if !for_stmt.is_async => {
                     violations.extend(Self::check_statement_sequence(&for_stmt.body, file_path, viz_aliases));
                 }
                 Stmt::While(while_stmt) => {
                     violations.extend(Self::check_statement_sequence(&while_stmt.body, file_path, viz_aliases));
                 }
-                Stmt::With(with_stmt) => {
+                Stmt::With(with_stmt) if !with_stmt.is_async => {
                     violations.extend(Self::check_statement_sequence(&with_stmt.body, file_path, viz_aliases));
                 }
-                Stmt::Try(try_stmt) => {
+                Stmt::Try(try_stmt) if !try_stmt.is_star => {
                     violations.extend(Self::check_statement_sequence(&try_stmt.body, file_path, viz_aliases));
-                    for handler in &try_stmt.handlers {
-                        if let rustpython_ast::ExceptHandler::ExceptHandler(h) = handler {
-                            violations.extend(Self::check_statement_sequence(&h.body, file_path, viz_aliases));
-                        }
+                    for ruff_python_ast::ExceptHandler::ExceptHandler(h) in &try_stmt.handlers {
+                        violations.extend(Self::check_statement_sequence(&h.body, file_path, viz_aliases));
                     }
                     violations.extend(Self::check_statement_sequence(&try_stmt.orelse, file_path, viz_aliases));
                     violations.extend(Self::check_statement_sequence(&try_stmt.finalbody, file_path, viz_aliases));
@@ -690,34 +678,29 @@ impl LintRule for NoAppendLoopRule {
     }
 
     fn check(&self, context: &RuleContext) -> Vec<Violation> {
-        if let Mod::Module(module) = context.ast {
-            // Collect visualization library aliases from imports
-            let viz_aliases = Self::collect_visualization_aliases(&module.body);
-            return Self::check_statement_sequence(&module.body, context.file_path, &viz_aliases);
-        }
-        vec![]
+        // Collect visualization library aliases from imports
+        let viz_aliases = Self::collect_visualization_aliases(&context.ast.body);
+        Self::check_statement_sequence(&context.ast.body, context.file_path, &viz_aliases)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
 
     fn check_code(code: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, "test.py").unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = NoAppendLoopRule::new();
 
-        if let Mod::Module(module) = &ast {
-            if let Some(first_stmt) = module.body.first() {
-                let context = RuleContext {
-                    stmt: first_stmt,
-                    file_path: "test.py",
-                    source: code,
-                    ast: &ast,
-                };
-                return rule.check(&context);
-            }
+        if let Some(first_stmt) = ast.body.first() {
+            let context = RuleContext {
+                stmt: first_stmt,
+                file_path: "test.py",
+                source: code,
+                ast: &ast,
+            };
+            return rule.check(&context);
         }
         vec![]
     }

@@ -1038,7 +1038,7 @@ fn run_pairing(
                 }
                 if let Some(selection) = architecture.record_stubs.as_ref().filter(|_| enabled.contains(&ProjectRule::RecordStubNotKwOnly)) {
                     if record_stubs::wants(rel, &path, selection) {
-                        match record_stubs::judge_file(rel, &path, source) {
+                        match record_stubs::judge_file(&path, source) {
                             Ok(found) => drafts.extend(record_stub_drafts(rel, &path, source, found)),
                             Err(reason) => report.errors.push(format!("{}: cannot read the DOEFF145 judgment ({})", rel, reason)),
                         }
@@ -1046,7 +1046,7 @@ fn run_pairing(
                         // The pre-save .hy is the stdin contents, the adjacent type declaration (.pyi) is read from disk, and the hit is reported at the .pyi path.
                         let judged = std::fs::read_to_string(&stub_path)
                             .map_err(|error| error.to_string())
-                            .and_then(|stub| record_stubs::judge(source, &stub, &stub_rel).map(|found| (stub, found)));
+                            .and_then(|stub| record_stubs::judge(source, &stub).map(|found| (stub, found)));
                         match judged {
                             Ok((stub, found)) => drafts.extend(record_stub_drafts(&stub_rel, &stub_path, &stub, found)),
                             Err(reason) => report.errors.push(format!("{}: cannot read the DOEFF145 judgment ({})", stub_rel, reason)),
@@ -2090,7 +2090,7 @@ impl<'a> LayerJudge<'a> {
     fn wire_free(&self, enabled: &BTreeSet<ProjectRule>) -> Vec<Draft> {
         let read = match self.file.file.language {
             Language::Hy => typed_values::wire_free_hits(self.source),
-            Language::Python => typed_values::py_wire_free_hits(self.source, &self.file.file.rel),
+            Language::Python => typed_values::py_wire_free_hits(self.source),
         };
         let Ok(hits) = read else { return Vec::new() };
         let layer = self.layer_name(self.layer);
@@ -2123,7 +2123,7 @@ impl<'a> LayerJudge<'a> {
         // Python has no way to count places that build a mapping outside a handler (Hy forms only) — for Python only fields are counted.
         let read = match self.file.file.language {
             Language::Hy => typed_values::dict_smell_hits(self.source, fields),
-            Language::Python if fields => typed_values::py_dict_smell_hits(self.source, &self.file.file.rel),
+            Language::Python if fields => typed_values::py_dict_smell_hits(self.source),
             Language::Python => Ok(Vec::new()),
         };
         let Ok(hits) = read else { return Vec::new() };
