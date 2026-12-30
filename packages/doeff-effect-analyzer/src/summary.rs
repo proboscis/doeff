@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::{
@@ -7,9 +6,8 @@ use crate::{
     function_summary::{ArgumentValue, CallArgument, CallEdge, SummaryCollector},
     resolver, source, syntax, EffectTreeNode, EffectUsage, NodeKind, SourceSpan, TargetKind,
 };
-use anyhow::Result;
-use rustpython_ast::{self as ast, Stmt};
-use rustpython_parser::{parse, Mode};
+use doeff_indexer::python_syntax::{module_of, text_in, Unreadable, UnreadFile};
+use ruff_python_ast::Stmt;
 use tree_sitter::{Node, Tree};
 
 pub struct SummarizedEffects {
@@ -50,7 +48,7 @@ pub fn summarize_target(
     registry: &EffectRegistry,
 ) -> SummarizedEffects {
     let mut context = ModuleContext::new(root, registry);
-    let _ = context.insert_preloaded(
+    context.insert_preloaded(
         module_name,
         source_text,
         tree.clone(),
@@ -58,7 +56,7 @@ pub fn summarize_target(
     );
 
     let mut visited = BTreeSet::new();
-    match target_kind {
+    let mut summary = match target_kind {
         TargetKind::KleisliProgram => {
             summarize_function(&mut context, module_name, symbol, &mut visited)
         }
@@ -70,7 +68,9 @@ pub fn summarize_target(
             &mut visited,
         ),
         TargetKind::Other => summarize_function(&mut context, module_name, symbol, &mut visited),
-    }
+    };
+    summary.warnings.extend(context.unread_lines());
+    summary
 }
 
 fn summarize_function(
@@ -326,7 +326,8 @@ fn summarize_method(
 struct ModuleContext<'a> {
     root: &'a Path,
     registry: &'a EffectRegistry,
-    cache: BTreeMap<String, ModuleData>,
+    /// Every module read so far, or the file with the reason it could not be read.
+    cache: BTreeMap<String, Result<ModuleData, UnreadFile>>,
 }
 
 impl<'a> ModuleContext<'a> {
@@ -344,21 +345,27 @@ impl<'a> ModuleContext<'a> {
         source_text: &str,
         tree: Tree,
         file_path: PathBuf,
-    ) -> Result<()> {
-        let data = ModuleData::from_parts(module, file_path, source_text.to_string(), tree)?;
+    ) {
+        let data = ModuleData::from_parts(module, file_path, source_text.to_string(), tree);
         self.cache.insert(module.to_string(), data);
-        Ok(())
     }
 
+    /// The module named `module`, or None when it has no file under the root or the file cannot be read (`unread_lines` tells the latter).
     fn ensure_module(&mut self, module: &str) -> Option<&ModuleData> {
         if !self.cache.contains_key(module) {
-            let path = resolver::resolve_module_file(self.root, module).ok()?;
-            let source = fs::read_to_string(&path).ok()?;
-            let tree = syntax::parse_module(&source).ok()?;
-            let data = ModuleData::from_parts(module, path, source, tree).ok()?;
-            self.cache.insert(module.to_string(), data);
+            let path = resolver::module_file(self.root, module)?;
+            self.cache.insert(module.to_string(), ModuleData::read(module, path));
         }
-        self.cache.get(module)
+        self.cache.get(module)?.as_ref().ok()
+    }
+
+    /// One line per file that could not be read, however many calls lead to it.
+    fn unread_lines(&self) -> BTreeSet<String> {
+        self.cache
+            .values()
+            .filter_map(|module| module.as_ref().err())
+            .map(UnreadFile::to_string)
+            .collect()
     }
 
     fn resolve_call_target_internal(
@@ -638,10 +645,30 @@ struct ModuleData {
 }
 
 impl ModuleData {
-    fn from_parts(module: &str, file_path: PathBuf, source: String, tree: Tree) -> Result<Self> {
+    /// The module in the file `file_path`, or the file with the reason it cannot be read.
+    fn read(module: &str, file_path: PathBuf) -> Result<Self, UnreadFile> {
+        let parts = text_in(&file_path).and_then(|source| {
+            let tree = syntax::parse_module(&source)
+                .map_err(|error| Unreadable::NotPython(error.to_string()))?;
+            Ok((source, tree))
+        });
+        match parts {
+            Ok((source, tree)) => Self::from_parts(module, file_path, source, tree),
+            Err(reason) => Err(unread_file(&file_path, reason)),
+        }
+    }
+
+    /// The module of a source that has its tree-sitter tree, or the file with the reason its imports cannot be read.
+    fn from_parts(
+        module: &str,
+        file_path: PathBuf,
+        source: String,
+        tree: Tree,
+    ) -> Result<Self, UnreadFile> {
         let (functions, methods) = collect_symbols(&tree, &source);
         let is_package = file_path.file_name().is_some_and(|name| name == "__init__.py");
-        let imports = build_import_map(module, is_package, &source)?;
+        let imports = build_import_map(module, is_package, &source)
+            .map_err(|reason| unread_file(&file_path, reason))?;
         Ok(Self {
             file_path,
             source,
@@ -651,6 +678,11 @@ impl ModuleData {
             imports,
         })
     }
+}
+
+/// The file `path` with the reason it cannot be read.
+fn unread_file(path: &Path, reason: Unreadable) -> UnreadFile {
+    UnreadFile { file_path: path.to_string_lossy().into_owned(), reason }
 }
 
 #[derive(Clone, Debug)]
@@ -722,29 +754,23 @@ fn collect_class_methods(node: Node<'_>, source: &str, entry: &mut BTreeSet<Stri
     }
 }
 
+/// What every imported name of a source refers to, or why the source is not Python.
 fn build_import_map(
     module: &str,
     is_package: bool,
     source: &str,
-) -> Result<BTreeMap<String, ImportTarget>> {
-    let parsed = match parse(source, Mode::Module, module) {
-        Ok(parsed) => parsed,
-        Err(_) => return Ok(BTreeMap::new()),
-    };
-    let ast::Mod::Module(module_ast) = parsed else {
-        return Ok(BTreeMap::new());
-    };
+) -> Result<BTreeMap<String, ImportTarget>, Unreadable> {
+    let module_ast = module_of(source)?;
 
     let mut map = BTreeMap::new();
     for stmt in module_ast.body {
         match stmt {
             Stmt::ImportFrom(import_from) => {
-                let level = import_from.level.map(|lvl| lvl.to_u32());
                 let base = resolve_import_base(
                     module,
                     is_package,
                     import_from.module.as_ref().map(|id| id.as_str()),
-                    level,
+                    import_from.level,
                 );
                 for alias in import_from.names {
                     if alias.name.as_str() == "*" {
@@ -821,10 +847,9 @@ fn resolve_import_base(
     module: &str,
     is_package: bool,
     target: Option<&str>,
-    level: Option<u32>,
+    level: u32,
 ) -> String {
     let target = target.filter(|target| !target.is_empty());
-    let level = level.unwrap_or(0);
     if level == 0 {
         return target.unwrap_or_default().to_string();
     }
@@ -983,11 +1008,7 @@ mod import_base_tests {
     #[test]
     fn absolute_import_names_its_module() {
         assert_eq!(
-            resolve_import_base("pkg.scenarios.traverse", false, Some("pkg.core.alpha"), Some(0)),
-            "pkg.core.alpha"
-        );
-        assert_eq!(
-            resolve_import_base("pkg.scenarios.traverse", false, Some("pkg.core.alpha"), None),
+            resolve_import_base("pkg.scenarios.traverse", false, Some("pkg.core.alpha"), 0),
             "pkg.core.alpha"
         );
     }
@@ -995,17 +1016,17 @@ mod import_base_tests {
     #[test]
     fn relative_import_starts_from_the_containing_package() {
         assert_eq!(
-            resolve_import_base("pkg.orchestrate", false, Some("core.alpha"), Some(1)),
+            resolve_import_base("pkg.orchestrate", false, Some("core.alpha"), 1),
             "pkg.core.alpha"
         );
         assert_eq!(
-            resolve_import_base("pkg.scenarios.traverse", false, Some("core.alpha"), Some(2)),
+            resolve_import_base("pkg.scenarios.traverse", false, Some("core.alpha"), 2),
             "pkg.core.alpha"
         );
         assert_eq!(
-            resolve_import_base("pkg.scenarios", true, Some("traverse"), Some(1)),
+            resolve_import_base("pkg.scenarios", true, Some("traverse"), 1),
             "pkg.scenarios.traverse"
         );
-        assert_eq!(resolve_import_base("pkg.scenarios.traverse", false, None, Some(1)), "pkg.scenarios");
+        assert_eq!(resolve_import_base("pkg.scenarios.traverse", false, None, 1), "pkg.scenarios");
     }
 }

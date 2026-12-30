@@ -96,7 +96,7 @@ default_env: Program[dict] = Program.pure({"replay": 1})
 "#,
         );
 
-        let index = build_index(tmp.path()).expect("build_index failed");
+        let index = build_index(tmp.path()).expect("build_index failed").index;
         let result = find_all_envs_for_program(
             &index.entries,
             "placement.analysis.entrypoints.p_entrypoint",

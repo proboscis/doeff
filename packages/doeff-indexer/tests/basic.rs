@@ -55,7 +55,7 @@ workflow: Program[int] = Program.pure(5)
 "#,
     );
 
-    let index = build_index(root).expect("build index");
+    let index = build_index(root).expect("build index").index;
     let entries = index.entries;
 
     let greet = entries

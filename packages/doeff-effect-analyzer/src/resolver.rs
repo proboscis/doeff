@@ -1,9 +1,9 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use rustpython_ast::{self as ast, Expr, Stmt};
-use rustpython_parser::{parse, Mode};
+use doeff_indexer::python_syntax::source_and_module;
+use ruff_python_ast::{Expr, Stmt};
+use ruff_text_size::TextRange;
 
 use crate::{source, SourceSpan, TargetKind};
 
@@ -25,22 +25,11 @@ pub fn resolve(root: &Path, dotted_path: &str) -> Result<ResolvedTarget> {
 
     let file_path = resolve_module_file(root, module)?;
 
-    let source = fs::read_to_string(&file_path).with_context(|| {
-        format!(
-            "failed reading source for module '{module}' at '{}'",
-            file_path.display()
-        )
-    })?;
-
-    let module_ast = parse(&source, Mode::Module, &file_path.to_string_lossy())
-        .with_context(|| format!("failed to parse module '{}'", module))?;
-
-    let ast::Mod::Module(module_body) = module_ast else {
-        bail!("unsupported module type for '{module}'");
-    };
+    let (source, module_ast) = source_and_module(&file_path)
+        .with_context(|| format!("failed to read module '{module}'"))?;
 
     let mut resolved = None;
-    for statement in &module_body.body {
+    for statement in &module_ast.body {
         if let Some(info) = classify_statement(statement, symbol, &source, &file_path) {
             resolved = Some(info);
             break;
@@ -61,25 +50,25 @@ pub fn resolve(root: &Path, dotted_path: &str) -> Result<ResolvedTarget> {
     })
 }
 
+/// The file of `module`, or an error that tells where it was looked for.
 pub fn resolve_module_file(root: &Path, module: &str) -> Result<PathBuf> {
-    let module_path = module.replace('.', "/");
-    let mut file_path = root.join(format!("{module_path}.py"));
-
-    if !file_path.exists() {
-        let package_init = root.join(&module_path).join("__init__.py");
-        if package_init.exists() {
-            file_path = package_init;
-        }
-    }
-
-    if !file_path.exists() {
-        bail!(
+    module_file(root, module).with_context(|| {
+        format!(
             "could not resolve module file for '{module}' relative to root '{}'",
             root.display()
-        );
-    }
+        )
+    })
+}
 
-    Ok(file_path)
+/// The file of `module` under `root`, or None when the module is not there (the standard library, an installed package).
+pub fn module_file(root: &Path, module: &str) -> Option<PathBuf> {
+    let module_path = module.replace('.', "/");
+    [
+        root.join(format!("{module_path}.py")),
+        root.join(&module_path).join("__init__.py"),
+    ]
+    .into_iter()
+    .find(|file| file.exists())
 }
 
 fn classify_statement(
@@ -93,19 +82,7 @@ fn classify_statement(
             if func.name.as_str() != symbol {
                 return None;
             }
-            let kind = if func.decorator_list.iter().any(is_do_decorator) {
-                TargetKind::KleisliProgram
-            } else {
-                TargetKind::Other
-            };
-            let span = span_from_range(func.range, source, file_path);
-            Some((kind, span))
-        }
-        Stmt::AsyncFunctionDef(func) => {
-            if func.name.as_str() != symbol {
-                return None;
-            }
-            let kind = if func.decorator_list.iter().any(is_do_decorator) {
+            let kind = if func.decorator_list.iter().any(|d| is_do_decorator(&d.expression)) {
                 TargetKind::KleisliProgram
             } else {
                 TargetKind::Other
@@ -165,7 +142,7 @@ fn is_do_decorator(expr: &Expr) -> bool {
 }
 
 fn span_from_range(
-    range: rustpython_ast::text_size::TextRange,
+    range: TextRange,
     source: &str,
     file_path: &Path,
 ) -> SourceSpan {

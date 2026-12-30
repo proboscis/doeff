@@ -48,6 +48,9 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Analyze { target } => {
             let report: Report = analyze_dotted_path(&target)?;
+            for warning in &report.summary.warnings {
+                eprintln!("seda: {warning}");
+            }
             let json = serde_json::to_string_pretty(&report)?;
             println!("{}", json);
         }

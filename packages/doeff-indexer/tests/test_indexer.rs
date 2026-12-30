@@ -36,7 +36,7 @@ def fake_interpreter(p: Program[int]) -> Program[int]:  # doeff: interpreter
 "#,
     );
 
-    let index = build_index(temp_dir.path()).unwrap();
+    let index = build_index(temp_dir.path()).unwrap().index;
     let interpreters = find_interpreters(&index.entries);
 
     // Should find 2 interpreters with markers
@@ -77,7 +77,7 @@ def chain_program(p: Program[int]) -> Program[int]:
 "#,
     );
 
-    let index = build_index(temp_dir.path()).unwrap();
+    let index = build_index(temp_dir.path()).unwrap().index;
     let transforms = find_transforms(&index.entries);
 
     // Should only find map_program (has marker)
@@ -121,7 +121,7 @@ def make_program(x: int) -> Program[int]:
 "#,
     );
 
-    let index = build_index(temp_dir.path()).unwrap();
+    let index = build_index(temp_dir.path()).unwrap().index;
     let kleisli = find_kleisli(&index.entries);
 
     // Should find 3: two @do functions and one marked
@@ -171,7 +171,7 @@ def marked_str(s: str) -> Program[int]:  # doeff: kleisli
 "#,
     );
 
-    let index = build_index(temp_dir.path()).unwrap();
+    let index = build_index(temp_dir.path()).unwrap().index;
 
     // Filter by str type
     let str_kleisli = find_kleisli_with_type(&index.entries, "Program[str]");
@@ -263,7 +263,7 @@ class LogEffect(Effect):
 "#,
     );
 
-    let index = build_index(temp_dir.path()).unwrap();
+    let index = build_index(temp_dir.path()).unwrap().index;
     let interceptors = find_interceptors(&index.entries);
 
     // Should only find marked interceptors
@@ -304,7 +304,7 @@ def interceptor_func(e: Effect) -> str:
 "#,
     );
 
-    let index = build_index(temp_dir.path()).unwrap();
+    let index = build_index(temp_dir.path()).unwrap().index;
 
     // Check kleisli_func
     let kleisli_entry = index
@@ -369,7 +369,7 @@ class Controller:
 "#,
     );
 
-    let index = build_index(temp_dir.path()).unwrap();
+    let index = build_index(temp_dir.path()).unwrap().index;
 
     // Check interpreter detection
     let interpreters = find_interpreters(&index.entries);
@@ -403,7 +403,7 @@ def hybrid(x: int) -> Program[int]:  # doeff: kleisli transform
 "#,
     );
 
-    let index = build_index(temp_dir.path()).unwrap();
+    let index = build_index(temp_dir.path()).unwrap().index;
 
     // Should be found by both find-kleisli and find-transforms
     let kleisli = find_kleisli(&index.entries);
@@ -443,7 +443,7 @@ def lower(p: Program[int]) -> int:  # doeff: interpreter
 "#,
     );
 
-    let index = build_index(temp_dir.path()).unwrap();
+    let index = build_index(temp_dir.path()).unwrap().index;
     let interpreters = find_interpreters(&index.entries);
 
     // All three should be found regardless of case
@@ -480,7 +480,7 @@ def interceptor(e: Effect) -> Effect:
 "#,
     );
 
-    let index = build_index(temp_dir.path()).unwrap();
+    let index = build_index(temp_dir.path()).unwrap().index;
 
     // Check internal categorization (not marker-based)
     let interpreter_entry = index
@@ -562,7 +562,7 @@ def plain_function(program):
 "#,
     );
 
-    let index = build_index(temp_dir.path()).unwrap();
+    let index = build_index(temp_dir.path()).unwrap().index;
 
     let interpreters: Vec<&str> = find_interpreters(&index.entries)
         .iter()
@@ -602,7 +602,7 @@ def in_docstring(program):
 "##,
     );
 
-    let index = build_index(temp_dir.path()).unwrap();
+    let index = build_index(temp_dir.path()).unwrap().index;
     let mut names: Vec<&str> = find_interpreters(&index.entries)
         .iter()
         .map(|e| e.name.as_str())
@@ -626,6 +626,6 @@ def helper(program):
 "#,
     );
 
-    let index = build_index(temp_dir.path()).unwrap();
+    let index = build_index(temp_dir.path()).unwrap().index;
     assert!(index.entries.is_empty());
 }

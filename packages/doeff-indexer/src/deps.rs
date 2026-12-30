@@ -1,17 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Serialize;
 use walkdir::WalkDir;
 
-use rustpython_ast::{self as ast, Constant, Expr, Mod, Stmt};
-use rustpython_parser::{parse, Mode};
+use ruff_python_ast::{self as ast, Expr, InterpolatedStringElement, Stmt};
 
 use crate::indexer::{
     compute_module_path, expr_to_string, is_do_decorator, is_python_file, should_descend, LineIndex,
 };
+use crate::python_syntax::source_and_module;
 
 const DEFAULT_DO_WRAPPERS: &[&str] = &["cache", "doeff.cache.cache"];
 
@@ -218,7 +217,12 @@ impl<'a> FunctionContext<'a> {
             Stmt::If(if_stmt) => {
                 self.analyze_expr(&if_stmt.test);
                 self.analyze_statements(&if_stmt.body);
-                self.analyze_statements(&if_stmt.orelse);
+                for clause in &if_stmt.elif_else_clauses {
+                    if let Some(test) = &clause.test {
+                        self.analyze_expr(test);
+                    }
+                    self.analyze_statements(&clause.body);
+                }
             }
             Stmt::While(while_stmt) => {
                 self.analyze_expr(&while_stmt.test);
@@ -231,22 +235,7 @@ impl<'a> FunctionContext<'a> {
                 self.analyze_statements(&for_stmt.body);
                 self.analyze_statements(&for_stmt.orelse);
             }
-            Stmt::AsyncFor(for_stmt) => {
-                self.analyze_expr(&for_stmt.iter);
-                self.clear_aliases_in_target(&for_stmt.target);
-                self.analyze_statements(&for_stmt.body);
-                self.analyze_statements(&for_stmt.orelse);
-            }
             Stmt::With(with_stmt) => {
-                for item in &with_stmt.items {
-                    self.analyze_expr(&item.context_expr);
-                    if let Some(optional) = item.optional_vars.as_deref() {
-                        self.clear_aliases_in_target(optional);
-                    }
-                }
-                self.analyze_statements(&with_stmt.body);
-            }
-            Stmt::AsyncWith(with_stmt) => {
                 for item in &with_stmt.items {
                     self.analyze_expr(&item.context_expr);
                     if let Some(optional) = item.optional_vars.as_deref() {
@@ -282,7 +271,7 @@ impl<'a> FunctionContext<'a> {
                     self.analyze_statements(&case.body);
                 }
             }
-            Stmt::FunctionDef(_) | Stmt::AsyncFunctionDef(_) | Stmt::ClassDef(_) => {
+            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {
                 // Nested definitions create new scopes; ignore for dependency tracking.
             }
             _ => {}
@@ -302,10 +291,10 @@ impl<'a> FunctionContext<'a> {
                 self.analyze_expr(&yield_from.value);
             }
             Expr::Call(call) => {
-                for arg in &call.args {
+                for arg in &call.arguments.args {
                     self.analyze_expr(arg);
                 }
-                for keyword in &call.keywords {
+                for keyword in &call.arguments.keywords {
                     self.analyze_expr(&keyword.value);
                 }
             }
@@ -314,7 +303,7 @@ impl<'a> FunctionContext<'a> {
                     self.analyze_expr(value);
                 }
             }
-            Expr::NamedExpr(named_expr) => {
+            Expr::Named(named_expr) => {
                 let alias_target = self.resolve_alias_target(&named_expr.value);
                 self.analyze_expr(&named_expr.value);
                 self.assign_alias_to_target(&named_expr.target, alias_target);
@@ -329,19 +318,17 @@ impl<'a> FunctionContext<'a> {
             Expr::Lambda(lambda_expr) => {
                 self.analyze_expr(&lambda_expr.body);
             }
-            Expr::IfExp(if_expr) => {
+            Expr::If(if_expr) => {
                 self.analyze_expr(&if_expr.test);
                 self.analyze_expr(&if_expr.body);
                 self.analyze_expr(&if_expr.orelse);
             }
             Expr::Dict(dict_expr) => {
-                for key in &dict_expr.keys {
-                    if let Some(key_expr) = key.as_ref() {
-                        self.analyze_expr(key_expr);
-                    }
+                for key in dict_expr.items.iter().filter_map(|item| item.key.as_ref()) {
+                    self.analyze_expr(key);
                 }
-                for value in &dict_expr.values {
-                    self.analyze_expr(value);
+                for item in &dict_expr.items {
+                    self.analyze_expr(&item.value);
                 }
             }
             Expr::Set(set_expr) => {
@@ -351,57 +338,36 @@ impl<'a> FunctionContext<'a> {
             }
             Expr::ListComp(comp) => {
                 self.analyze_expr(&comp.elt);
-                for generator in &comp.generators {
-                    self.analyze_expr(&generator.iter);
-                    for if_expr in &generator.ifs {
-                        self.analyze_expr(if_expr);
-                    }
-                }
+                self.analyze_generators(&comp.generators);
             }
             Expr::SetComp(comp) => {
                 self.analyze_expr(&comp.elt);
-                for generator in &comp.generators {
-                    self.analyze_expr(&generator.iter);
-                    for if_expr in &generator.ifs {
-                        self.analyze_expr(if_expr);
-                    }
-                }
+                self.analyze_generators(&comp.generators);
             }
             Expr::DictComp(comp) => {
-                self.analyze_expr(&comp.key);
+                if let Some(key) = &comp.key {
+                    self.analyze_expr(key);
+                }
                 self.analyze_expr(&comp.value);
-                for generator in &comp.generators {
-                    self.analyze_expr(&generator.iter);
-                    for if_expr in &generator.ifs {
-                        self.analyze_expr(if_expr);
-                    }
-                }
+                self.analyze_generators(&comp.generators);
             }
-            Expr::GeneratorExp(gen_exp) => {
-                self.analyze_expr(&gen_exp.elt);
-                for generator in &gen_exp.generators {
-                    self.analyze_expr(&generator.iter);
-                    for if_expr in &generator.ifs {
-                        self.analyze_expr(if_expr);
-                    }
-                }
+            Expr::Generator(generator) => {
+                self.analyze_expr(&generator.elt);
+                self.analyze_generators(&generator.generators);
             }
             Expr::Await(await_expr) => {
                 self.analyze_expr(&await_expr.value);
             }
             Expr::Compare(compare_expr) => {
-                self.analyze_expr(&compare_expr.left);
-                for comparator in &compare_expr.comparators {
-                    self.analyze_expr(comparator);
+                for operand in &compare_expr.operands {
+                    self.analyze_expr(operand);
                 }
             }
-            Expr::FormattedValue(formatted) => {
-                self.analyze_expr(&formatted.value);
+            Expr::FString(text) => {
+                self.analyze_interpolations(text.value.elements());
             }
-            Expr::JoinedStr(joined) => {
-                for value in &joined.values {
-                    self.analyze_expr(value);
-                }
+            Expr::TString(text) => {
+                self.analyze_interpolations(text.value.elements());
             }
             Expr::Attribute(attr) => {
                 self.analyze_expr(&attr.value);
@@ -413,7 +379,14 @@ impl<'a> FunctionContext<'a> {
             Expr::Starred(starred) => {
                 self.analyze_expr(&starred.value);
             }
-            Expr::Name(_) | Expr::Constant(_) => {}
+            Expr::Name(_)
+            | Expr::StringLiteral(_)
+            | Expr::BytesLiteral(_)
+            | Expr::NumberLiteral(_)
+            | Expr::BooleanLiteral(_)
+            | Expr::NoneLiteral(_)
+            | Expr::EllipsisLiteral(_)
+            | Expr::IpyEscapeCommand(_) => {}
             Expr::List(list_expr) => {
                 for value in &list_expr.elts {
                     self.analyze_expr(value);
@@ -435,6 +408,26 @@ impl<'a> FunctionContext<'a> {
                     self.analyze_expr(step);
                 }
             }
+        }
+    }
+
+    /// Reads what the `for` clauses of a comprehension iterate over with their conditions.
+    fn analyze_generators(&mut self, generators: &[ast::Comprehension]) {
+        for generator in generators {
+            self.analyze_expr(&generator.iter);
+            for condition in &generator.ifs {
+                self.analyze_expr(condition);
+            }
+        }
+    }
+
+    /// Reads the expressions written in the replacement fields of a string.
+    fn analyze_interpolations<'b>(
+        &mut self,
+        elements: impl Iterator<Item = &'b InterpolatedStringElement>,
+    ) {
+        for interpolation in elements.filter_map(InterpolatedStringElement::as_interpolation) {
+            self.analyze_expr(&interpolation.expression);
         }
     }
 
@@ -570,19 +563,13 @@ impl<'a> FunctionContext<'a> {
 
     fn extract_effect_key_from_call(&self, call: &ast::ExprCall) -> Option<(EffectKind, String)> {
         let kind = identify_effect_kind(call.func.as_ref())?;
-        if let Some(first_arg) = call.args.first() {
-            if let Expr::Constant(constant) = first_arg {
-                if let Constant::Str(value) = &constant.value {
-                    return Some((kind, value.clone()));
-                }
-            }
+        if let Some(Expr::StringLiteral(text)) = call.arguments.args.first() {
+            return Some((kind, text.value.to_str().to_string()));
         }
-        for keyword in &call.keywords {
+        for keyword in &call.arguments.keywords {
             if keyword.arg.as_deref() == Some("key") {
-                if let Expr::Constant(constant) = &keyword.value {
-                    if let Constant::Str(inner) = &constant.value {
-                        return Some((kind, inner.clone()));
-                    }
+                if let Expr::StringLiteral(text) = &keyword.value {
+                    return Some((kind, text.value.to_str().to_string()));
                 }
             }
         }
@@ -704,20 +691,7 @@ pub fn analyze_dependencies(root: impl AsRef<Path>) -> Result<Vec<FunctionDepend
     let mut unresolved_calls: HashMap<String, BTreeSet<String>> = HashMap::new();
 
     for (file_path, stubs) in by_file {
-        let source = fs::read_to_string(&file_path)
-            .with_context(|| format!("Failed to read {}", file_path.display()))?;
-
-        if stubs.is_empty() {
-            continue;
-        }
-
-        let module = parse(&source, Mode::Module, &file_path.to_string_lossy())
-            .with_context(|| format!("Failed to parse {}", file_path.display()))?;
-
-        let Mod::Module(module) = module else {
-            continue;
-        };
-
+        let (source, module) = source_and_module(&file_path)?;
         let line_index = LineIndex::new(&source);
 
         for stub in stubs {
@@ -895,12 +869,6 @@ fn find_function_body<'a>(
                     return Some(&func.body);
                 }
             }
-            Stmt::AsyncFunctionDef(func) if func.name.as_str() == stub.simple_name => {
-                let line = line_index.line_number(func.range.start());
-                if line == stub.line {
-                    return Some(&func.body);
-                }
-            }
             _ => {}
         }
     }
@@ -913,10 +881,7 @@ fn collect_do_wrappers(root: &Path) -> Result<HashSet<String>> {
         .into_iter()
         .filter_entry(|e| should_descend(e))
     {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => continue,
-        };
+        let entry = entry?;
         if entry.file_type().is_file() && is_python_file(entry.path()) {
             let mut file_wrappers = collect_do_wrappers_from_file(entry.path(), root)?;
             wrappers.extend(file_wrappers.drain(..));
@@ -926,31 +891,14 @@ fn collect_do_wrappers(root: &Path) -> Result<HashSet<String>> {
 }
 
 fn collect_do_wrappers_from_file(path: &Path, root: &Path) -> Result<Vec<String>> {
-    let source =
-        fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
-
-    let module = parse(&source, Mode::Module, &path.to_string_lossy())
-        .with_context(|| format!("Failed to parse {}", path.display()))?;
-
-    let Mod::Module(module) = module else {
-        return Ok(Vec::new());
-    };
-
+    let (_, module) = source_and_module(path)?;
     let module_path = compute_module_path(root, path);
     let mut wrappers = Vec::new();
 
     for stmt in &module.body {
         match stmt {
             Stmt::FunctionDef(func) => {
-                if func.decorator_list.iter().any(is_do_wrapper_marker) {
-                    wrappers.push(func.name.to_string());
-                    if !module_path.is_empty() {
-                        wrappers.push(format!("{}.{}", module_path, func.name));
-                    }
-                }
-            }
-            Stmt::AsyncFunctionDef(func) => {
-                if func.decorator_list.iter().any(is_do_wrapper_marker) {
+                if func.decorator_list.iter().any(|d| is_do_wrapper_marker(&d.expression)) {
                     wrappers.push(func.name.to_string());
                     if !module_path.is_empty() {
                         wrappers.push(format!("{}.{}", module_path, func.name));
@@ -974,10 +922,7 @@ fn collect_do_functions(
         .into_iter()
         .filter_entry(|e| should_descend(e))
     {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => continue,
-        };
+        let entry = entry?;
         if entry.file_type().is_file() && is_python_file(entry.path()) {
             let (mut file_stubs, mut file_aliases) =
                 collect_do_functions_from_file(entry.path(), root, wrappers)?;
@@ -993,16 +938,7 @@ fn collect_do_functions_from_file(
     root: &Path,
     wrappers: &HashSet<String>,
 ) -> Result<(Vec<DoFunctionStub>, Vec<DoAlias>)> {
-    let source =
-        fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
-
-    let module = parse(&source, Mode::Module, &path.to_string_lossy())
-        .with_context(|| format!("Failed to parse {}", path.display()))?;
-
-    let Mod::Module(module) = module else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-
+    let (source, module) = source_and_module(path)?;
     let module_path = compute_module_path(root, path);
     let line_index = LineIndex::new(&source);
 
@@ -1012,23 +948,7 @@ fn collect_do_functions_from_file(
     for stmt in &module.body {
         match stmt {
             Stmt::FunctionDef(func) => {
-                if func.decorator_list.iter().any(is_do_decorator) {
-                    let qualified = if module_path.is_empty() {
-                        func.name.to_string()
-                    } else {
-                        format!("{}.{}", module_path, func.name)
-                    };
-                    let line = line_index.line_number(func.range.start());
-                    stubs.push(DoFunctionStub {
-                        qualified_name: qualified,
-                        simple_name: func.name.to_string(),
-                        file_path: path.to_path_buf(),
-                        line,
-                    });
-                }
-            }
-            Stmt::AsyncFunctionDef(func) => {
-                if func.decorator_list.iter().any(is_do_decorator) {
+                if func.decorator_list.iter().any(|d| is_do_decorator(&d.expression)) {
                     let qualified = if module_path.is_empty() {
                         func.name.to_string()
                     } else {
@@ -1126,7 +1046,7 @@ fn extract_wrapper_target(
 ) -> Option<(String, Option<String>)> {
     if let Expr::Call(call) = expr {
         if is_wrapper_expression(&call.func, wrappers) {
-            if let Some(arg) = call.args.first() {
+            if let Some(arg) = call.arguments.args.first() {
                 return Some((expr_to_string(arg), extract_simple_name(arg)));
             }
         }
