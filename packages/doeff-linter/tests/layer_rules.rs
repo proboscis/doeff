@@ -284,6 +284,27 @@ fn raw_side_effects_outside_allowed_layers() {
     assert!(via["message"].as_str().unwrap().contains("now"));
 }
 
+/// The names of the signals can be read in any layer, while installing a handler and sending a signal stay raw side effects.
+#[test]
+fn signal_constants_are_read_in_business_layers_and_signals_are_not_sent() {
+    let dir = repo(
+        &[(
+            "app/core/exits.hy",
+            "(val MODULE-TAGS {:context \"billing\" :role \"judgment\"})\n(import os)\n(import signal)\n\
+             (val LIMIT signal.NSIG)\n\
+             (defn name-of [number] (when (in number (sfor s signal.Signals s.value)) (. (signal.Signals number) name)))\n\
+             (defn listen [f] (signal.signal signal.SIGTERM f))\n\
+             (defn stop [pid] (os.kill pid signal.SIGKILL))\n",
+        )],
+        "",
+    );
+    let (_, report) = editor(dir.path());
+    let mut found = keys(&report, "DOEFF106");
+    found.sort();
+    assert_eq!(found, vec!["app/core/exits.hy::DOEFF106::listen::signal.signal", "app/core/exits.hy::DOEFF106::stop::os.kill"]);
+    assert_eq!(violation(&report, "app/core/exits.hy::DOEFF106::listen::signal.signal")["severity"], "error");
+}
+
 #[test]
 fn python_env_reads_outside_allowed_layers() {
     // Reading environment variables in a business layer's `.py` also hits DOEFF106 (not only Hy files).

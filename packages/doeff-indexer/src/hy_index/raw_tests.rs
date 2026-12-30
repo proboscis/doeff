@@ -200,6 +200,32 @@ fn qualified_call_counts_and_exception_type_does_not() {
     assert_eq!(direct(&files, "Fetch"), vec!["http httpx.post"]);
 }
 
+/// Reading a constant or an enumeration of `signal` changes nothing; its functions do, and a name the catalog does not know is counted.
+#[test]
+fn signal_constants_are_not_evidence_and_its_functions_are() {
+    let source = r#"(import os)
+(import signal)
+(import signal [Signals])
+(defn limit [code] (< 128 code (+ 128 signal.NSIG)))
+(defn name-of [number] (if (in number (sfor s signal.Signals s.value)) (. (signal.Signals number) name) (Signals number)))
+(defn numbers [] [signal.SIGKILL signal.SIG_DFL signal.ITIMER_REAL signal.Handlers.SIG_IGN signal.Sigmasks.SIG_BLOCK])
+(defn listen [f] (signal.signal signal.SIGTERM f))
+(defn mask [] (signal.siginterrupt signal.SIGINT False))
+(defn stop [pid] (os.kill pid signal.SIGKILL))
+(defn later [] (signal.brand-new 1))
+"#;
+    let mut files = vec![index_source(Path::new("/r"), Path::new("/r/pkg/signals.hy"), source)];
+    let catalog = RawCatalog::bundled().expect("the bundled catalog can be read");
+    annotate(&mut files, &catalog, ViaTrace::Skip);
+    for name in ["limit", "name-of", "numbers"] {
+        assert_eq!(direct(&files, name), Vec::<String>::new(), "{name}");
+    }
+    assert_eq!(direct(&files, "listen"), vec!["process signal.signal"]);
+    assert_eq!(direct(&files, "mask"), vec!["process signal.siginterrupt"]);
+    assert_eq!(direct(&files, "stop"), vec!["process os.kill"]);
+    assert_eq!(direct(&files, "later"), vec!["process signal.brand_new"]);
+}
+
 #[test]
 fn names_are_expanded_through_imports() {
     let files = judged(None);

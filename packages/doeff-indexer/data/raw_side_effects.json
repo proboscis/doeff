@@ -235,6 +235,12 @@
     }
   ],
   "ignored": [
+    "signal.NSIG",
+    "signal.SIG*",
+    "signal.ITIMER_*",
+    "signal.Signals",
+    "signal.Handlers",
+    "signal.Sigmasks",
     "urllib.parse",
     "socket.timeout",
     "socket.gaierror",
