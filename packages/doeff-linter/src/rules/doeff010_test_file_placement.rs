@@ -97,26 +97,23 @@ impl LintRule for TestFilePlacementRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_ast::Mod;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
     use std::fs;
     use tempfile::TempDir;
 
     fn check_code(code: &str, file_path: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, file_path).unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = TestFilePlacementRule::new();
         let mut violations = Vec::new();
 
-        if let Mod::Module(module) = &ast {
-            if let Some(first_stmt) = module.body.first() {
-                let context = RuleContext {
-                    stmt: first_stmt,
-                    file_path,
-                    source: code,
-                    ast: &ast,
-                };
-                violations.extend(rule.check(&context));
-            }
+        if let Some(first_stmt) = ast.body.first() {
+            let context = RuleContext {
+                stmt: first_stmt,
+                file_path,
+                source: code,
+                ast: &ast,
+            };
+            violations.extend(rule.check(&context));
         }
 
         violations

@@ -19,16 +19,16 @@
 //! (a base whose attributes are not all visible) — the failure direction is only "do not fire", never toward firing.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use rustpython_ast::text_size::TextRange;
-use rustpython_ast::{Constant, Expr, Fold, Mod, Ranged, Stmt, StmtClassDef};
-use rustpython_parser::{parse, Mode};
+use ruff_python_ast::{Expr, ModModule, Stmt, StmtClassDef};
+use ruff_python_ast::visitor::{walk_expr, Visitor};
+use ruff_text_size::Ranged;
 use serde::Deserialize;
 
 use crate::origins::{dotted_parts, lazy_exports, lookup, python_bindings, reexport_hop, Binding, RootBound, StartingDirs, MAX_REEXPORT_DEPTH, PYTHON_FILES};
+use crate::python_syntax::parse_module;
 use crate::utils::nested_bodies;
 
 /// Initialization methods — names written to `self` here are names the class places, and DOEFF002 does not fire. `__set_name__` is descriptor initialization
@@ -86,7 +86,6 @@ pub fn self_writes(class_def: &StmtClassDef) -> Vec<SelfWrite> {
 fn method_of(stmt: &Stmt) -> Option<(&str, &[Stmt])> {
     match stmt {
         Stmt::FunctionDef(func) => Some((func.name.as_str(), func.body.as_slice())),
-        Stmt::AsyncFunctionDef(func) => Some((func.name.as_str(), func.body.as_slice())),
         _ => None,
     }
 }
@@ -162,9 +161,6 @@ fn class_level_names(body: &[Stmt], names: &mut BTreeSet<String>) {
             Stmt::FunctionDef(func) => {
                 names.insert(func.name.to_string());
             }
-            Stmt::AsyncFunctionDef(func) => {
-                names.insert(func.name.to_string());
-            }
             Stmt::ClassDef(class_def) => {
                 names.insert(class_def.name.to_string());
             }
@@ -202,10 +198,8 @@ fn bound_names(target: &Expr, names: &mut BTreeSet<String>) {
 /// The string names of `__slots__ = ("a", "b")` (a single string, tuple, or list).
 fn slot_names(value: &Expr, names: &mut BTreeSet<String>) {
     match value {
-        Expr::Constant(constant) => {
-            if let Constant::Str(name) = &constant.value {
-                names.insert(name.clone());
-            }
+        Expr::StringLiteral(literal) => {
+            names.insert(literal.value.to_str().to_string());
         }
         Expr::Tuple(tuple) => tuple.elts.iter().for_each(|element| slot_names(element, names)),
         Expr::List(list) => list.elts.iter().for_each(|element| slot_names(element, names)),
@@ -256,24 +250,15 @@ struct SelfCalls {
     names: BTreeSet<String>,
 }
 
-impl Fold<TextRange> for SelfCalls {
-    type TargetU = TextRange;
-    type Error = Infallible;
-    type UserContext = ();
-
-    fn will_map_user(&mut self, _user: &TextRange) -> Self::UserContext {}
-
-    fn map_user(&mut self, user: TextRange, _context: ()) -> Result<TextRange, Infallible> {
-        Ok(user)
-    }
-
-    fn fold_expr(&mut self, node: Expr) -> Result<Expr, Infallible> {
-        if let Expr::Call(call) = &node {
+impl<'a> Visitor<'a> for SelfCalls {
+    /// Notes the name of a `self.<name>(…)` call anywhere in the expression.
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if let Expr::Call(call) = expr {
             if let Some(name) = self_attribute(&call.func) {
                 self.names.insert(name.to_string());
             }
         }
-        rustpython_ast::fold::fold_expr(self, node)
+        walk_expr(self, expr);
     }
 }
 
@@ -285,10 +270,7 @@ fn initialization_helpers(class_def: &StmtClassDef) -> BTreeSet<String> {
     let mut reached = BTreeSet::new();
     while let Some(name) = pending.pop() {
         let mut calls = SelfCalls::default();
-        for stmt in methods[name] {
-            // The error type is Infallible, so the result is always Ok
-            let _ = calls.fold_stmt(stmt.clone());
-        }
+        calls.visit_body(methods[name]);
         for called in calls.names {
             if let Some((&method, _)) = methods.get_key_value(called.as_str()) {
                 if !Phase::of_method(method).introduces() && reached.insert(method.to_string()) {
@@ -318,7 +300,7 @@ fn class_facts(class_def: &StmtClassDef, module_level: bool) -> ClassFacts {
         offset: class_def.range.start().to_usize(),
         module_level,
         introduced,
-        bases: class_def.bases.iter().map(base_ref).collect(),
+        bases: class_def.bases().iter().map(base_ref).collect(),
     }
 }
 
@@ -331,7 +313,6 @@ fn collect_classes(body: &[Stmt], module_level: bool, classes: &mut Vec<ClassFac
                 collect_classes(&class_def.body, false, classes);
             }
             Stmt::FunctionDef(func) => collect_classes(&func.body, false, classes),
-            Stmt::AsyncFunctionDef(func) => collect_classes(&func.body, false, classes),
             _ => {
                 for nested in nested_bodies(stmt) {
                     collect_classes(nested, module_level, classes);
@@ -352,13 +333,11 @@ struct ModuleFacts {
 }
 
 impl ModuleFacts {
-    fn of(ast: &Mod, path: PathBuf) -> Self {
+    fn of(ast: &ModModule, path: PathBuf) -> Self {
         let mut facts = Self { path, bindings: HashMap::new(), lazy: HashMap::new(), classes: Vec::new() };
-        if let Mod::Module(module) = ast {
-            facts.bindings = python_bindings(&module.body);
-            facts.lazy = lazy_exports(&module.body);
-            collect_classes(&module.body, true, &mut facts.classes);
-        }
+        facts.bindings = python_bindings(&ast.body);
+        facts.lazy = lazy_exports(&ast.body);
+        collect_classes(&ast.body, true, &mut facts.classes);
         facts
     }
 }
@@ -399,7 +378,7 @@ fn facts_of_file(path: &Path) -> Option<Arc<ModuleFacts>> {
     // Reading and parsing happen outside the lock (so as not to block runs that read other files). When read concurrently, the one stored first is used.
     let facts = std::fs::read_to_string(path)
         .ok()
-        .and_then(|source| parse(&source, Mode::Module, &path.to_string_lossy()).ok())
+        .and_then(|source| parse_module(&source).ok())
         .map(|ast| Arc::new(ModuleFacts::of(&ast, path.to_path_buf())));
     locked(file_cache()).entry(path.to_path_buf()).or_insert(facts).clone()
 }
@@ -600,7 +579,7 @@ pub struct FileClasses {
 }
 
 impl FileClasses {
-    pub fn of(ast: &Mod, file_path: &str) -> Self {
+    pub fn of(ast: &ModModule, file_path: &str) -> Self {
         Self { facts: Arc::new(ModuleFacts::of(ast, absolute_path(file_path))) }
     }
 
@@ -642,7 +621,7 @@ mod tests {
     }
 
     fn facts_of(code: &str) -> ModuleFacts {
-        let ast = parse(code, Mode::Module, "test.py").unwrap();
+        let ast = parse_module(code).unwrap();
         ModuleFacts::of(&ast, PathBuf::from("test.py"))
     }
 

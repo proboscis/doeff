@@ -14,8 +14,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use doeff_indexer::hy_index::reader::{Form, Node, Reader};
-use rustpython_ast::{Constant, Expr, Mod, Ranged, Stmt};
-use rustpython_parser::{parse, Mode};
+use ruff_python_ast::{Expr, Stmt};
+use ruff_text_size::Ranged;
+
+use crate::python_syntax::parse_module;
 
 use super::architecture::FileSelection;
 use super::names::hy_mangle;
@@ -95,16 +97,15 @@ fn dotted(node: &Expr) -> String {
 }
 
 /// Contents of the .hy and the same-named .pyi → mismatches (among the top-level @dataclass classes of the .pyi, those that are kw-only in the .hy but lack kw_only=True).
-pub fn judge(hy_source: &str, stub_source: &str, stub_rel: &str) -> Result<Vec<Mismatch>, String> {
+pub fn judge(hy_source: &str, stub_source: &str) -> Result<Vec<Mismatch>, String> {
     let classes = hy_kw_only_classes(hy_source).map_err(|reason| format!("cannot read the same-named .hy: {}", reason))?;
-    let module = parse(stub_source, Mode::Module, stub_rel).map_err(|error| format!("does not form a syntax tree: {}", error))?;
-    let Mod::Module(module) = module else { return Ok(Vec::new()) };
+    let module = parse_module(stub_source).map_err(|error| format!("does not form a syntax tree: {}", error))?;
     let mut out = Vec::new();
     for statement in &module.body {
         let Stmt::ClassDef(class) = statement else { continue };
         for decorator in &class.decorator_list {
-            let (target, keywords) = match decorator {
-                Expr::Call(call) => (call.func.as_ref(), Some(&call.keywords)),
+            let (target, keywords) = match &decorator.expression {
+                Expr::Call(call) => (call.func.as_ref(), Some(&call.arguments.keywords)),
                 other => (other, None),
             };
             if !DATACLASS_NAMES.contains(&dotted(target).as_str()) {
@@ -112,11 +113,11 @@ pub fn judge(hy_source: &str, stub_source: &str, stub_rel: &str) -> Result<Vec<M
             }
             let kw_only = keywords.is_some_and(|keywords| {
                 keywords.iter().any(|k| {
-                    k.arg.as_ref().is_some_and(|a| a.as_str() == "kw_only") && matches!(&k.value, Expr::Constant(c) if matches!(c.value, Constant::Bool(true)))
+                    k.arg.as_ref().is_some_and(|a| a.as_str() == "kw_only") && matches!(&k.value, Expr::BooleanLiteral(literal) if literal.value)
                 })
             });
             if let Some(form) = classes.get(class.name.as_str()).filter(|_| !kw_only) {
-                let range = decorator.range();
+                let range = decorator.expression.range();
                 out.push(Mismatch { start: range.start().to_usize(), end: range.end().to_usize(), name: class.name.to_string(), form });
             }
         }
@@ -135,10 +136,10 @@ pub fn wants(rel: &str, path: &Path, selection: &FileSelection) -> bool {
 }
 
 /// Judges one .pyi (its contents as passed in) together with the same-named .hy read from disk.
-pub fn judge_file(rel: &str, path: &Path, stub_source: &str) -> Result<Vec<Mismatch>, String> {
+pub fn judge_file(path: &Path, stub_source: &str) -> Result<Vec<Mismatch>, String> {
     let hy = sibling_hy(path);
     let hy_source = std::fs::read_to_string(&hy).map_err(|error| format!("cannot read the same-named .hy: {}", error))?;
-    judge(&hy_source, stub_source, rel)
+    judge(&hy_source, stub_source)
 }
 
 /// Reads and judges the declared .pyi files (only files under the focus if there is one). Unreadable files return a reason.
@@ -173,7 +174,7 @@ pub fn find(root: &Path, selection: &FileSelection, focus: Option<&[PathBuf]>) -
         focus,
         |rel, path| wants(rel, path, selection),
         |rel, path, source| {
-            let mismatches = judge_file(&rel, &path, &source).map_err(|reason| format!("{}: cannot read the DOEFF145 judgment ({})", rel, reason))?;
+            let mismatches = judge_file(&path, &source).map_err(|reason| format!("{}: cannot read the DOEFF145 judgment ({})", rel, reason))?;
             Ok((!mismatches.is_empty()).then(|| FileMismatches { rel, path, source, mismatches }))
         },
     )
@@ -184,7 +185,7 @@ mod tests {
     use super::*;
 
     fn names(hy: &str, stub: &str) -> Vec<(String, &'static str)> {
-        judge(hy, stub, "a.pyi").expect("readable").into_iter().map(|m| (m.name, m.form)).collect()
+        judge(hy, stub).expect("readable").into_iter().map(|m| (m.name, m.form)).collect()
     }
 
     #[test]
@@ -216,7 +217,7 @@ mod tests {
 
     #[test]
     fn unreadable_sides_are_reasons() {
-        assert!(judge("(defrecord A", "class A: ...\n", "a.pyi").is_err());
-        assert!(judge("(defrecord A)", "class A(:\n", "a.pyi").is_err());
+        assert!(judge("(defrecord A", "class A: ...\n").is_err());
+        assert!(judge("(defrecord A)", "class A(:\n").is_err());
     }
 }

@@ -20,7 +20,7 @@
 
 use crate::models::{RuleContext, Severity, Violation};
 use crate::rules::base::LintRule;
-use rustpython_ast::{Expr, Mod, Stmt, StmtAsyncFunctionDef, StmtFunctionDef};
+use ruff_python_ast::{Decorator, Expr, ModModule, Stmt, StmtFunctionDef};
 use std::collections::{HashMap, HashSet};
 
 pub struct NoRedundantDoWrapperEntrypointRule;
@@ -49,9 +49,9 @@ impl NoRedundantDoWrapperEntrypointRule {
         }
     }
 
-    fn has_do_decorator(decorators: &[Expr]) -> bool {
+    fn has_do_decorator(decorators: &[Decorator]) -> bool {
         for dec in decorators {
-            match dec {
+            match &dec.expression {
                 Expr::Name(name) if name.id.as_str() == "do" => return true,
                 Expr::Call(call) => {
                     if let Expr::Name(name) = &*call.func {
@@ -68,9 +68,7 @@ impl NoRedundantDoWrapperEntrypointRule {
 
     fn is_docstring_stmt(stmt: &Stmt) -> bool {
         if let Stmt::Expr(expr_stmt) = stmt {
-            if let Expr::Constant(constant) = &*expr_stmt.value {
-                return constant.value.is_str();
-            }
+            return expr_stmt.value.is_string_literal_expr();
         }
         false
     }
@@ -93,35 +91,35 @@ impl NoRedundantDoWrapperEntrypointRule {
         }
     }
 
-    fn collect_param_names(args: &rustpython_ast::Arguments) -> HashSet<String> {
+    fn collect_param_names(args: &ruff_python_ast::Parameters) -> HashSet<String> {
         let mut names = HashSet::new();
         for arg in &args.posonlyargs {
-            names.insert(arg.def.arg.to_string());
+            names.insert(arg.parameter.name.to_string());
         }
         for arg in &args.args {
-            names.insert(arg.def.arg.to_string());
+            names.insert(arg.parameter.name.to_string());
         }
         for arg in &args.kwonlyargs {
-            names.insert(arg.def.arg.to_string());
+            names.insert(arg.parameter.name.to_string());
         }
         if let Some(vararg) = &args.vararg {
-            names.insert(vararg.arg.to_string());
+            names.insert(vararg.name.to_string());
         }
         if let Some(kwarg) = &args.kwarg {
-            names.insert(kwarg.arg.to_string());
+            names.insert(kwarg.name.to_string());
         }
         names
     }
 
     fn is_direct_param_forwarding_call(
-        call: &rustpython_ast::ExprCall,
+        call: &ruff_python_ast::ExprCall,
         param_names: &HashSet<String>,
     ) -> bool {
-        if !call.args.is_empty() {
+        if !call.arguments.args.is_empty() {
             return false;
         }
 
-        for kw in &call.keywords {
+        for kw in &call.arguments.keywords {
             let Some(arg_name) = &kw.arg else {
                 // **kwargs
                 return false;
@@ -220,20 +218,13 @@ impl NoRedundantDoWrapperEntrypointRule {
         Self::get_trivial_yielded_call(assigned_value, param_names)
     }
 
-    fn collect_trivial_do_wrappers(ast: &Mod) -> HashMap<String, TrivialWrapperInfo> {
+    fn collect_trivial_do_wrappers(ast: &ModModule) -> HashMap<String, TrivialWrapperInfo> {
         let mut wrappers = HashMap::new();
 
-        let Mod::Module(module) = ast else {
-            return wrappers;
-        };
-
-        for stmt in &module.body {
+        for stmt in &ast.body {
             match stmt {
                 Stmt::FunctionDef(func) if Self::has_do_decorator(&func.decorator_list) => {
                     Self::collect_trivial_wrapper_from_function(func, &mut wrappers);
-                }
-                Stmt::AsyncFunctionDef(func) if Self::has_do_decorator(&func.decorator_list) => {
-                    Self::collect_trivial_wrapper_from_async_function(func, &mut wrappers);
                 }
                 _ => {}
             }
@@ -246,7 +237,7 @@ impl NoRedundantDoWrapperEntrypointRule {
         func: &StmtFunctionDef,
         wrappers: &mut HashMap<String, TrivialWrapperInfo>,
     ) {
-        let param_names = Self::collect_param_names(&func.args);
+        let param_names = Self::collect_param_names(&func.parameters);
         let Some(underlying_call) = Self::parse_trivial_wrapper_body(&func.body, &param_names) else {
             return;
         };
@@ -256,25 +247,11 @@ impl NoRedundantDoWrapperEntrypointRule {
         );
     }
 
-    fn collect_trivial_wrapper_from_async_function(
-        func: &StmtAsyncFunctionDef,
-        wrappers: &mut HashMap<String, TrivialWrapperInfo>,
-    ) {
-        let param_names = Self::collect_param_names(&func.args);
-        let Some(underlying_call) = Self::parse_trivial_wrapper_body(&func.body, &param_names) else {
-            return;
-        };
-        wrappers.insert(
-            func.name.to_string(),
-            TrivialWrapperInfo { underlying_call },
-        );
-    }
-
-    fn is_keyword_only_call(call: &rustpython_ast::ExprCall) -> bool {
-        if !call.args.is_empty() {
+    fn is_keyword_only_call(call: &ruff_python_ast::ExprCall) -> bool {
+        if !call.arguments.args.is_empty() {
             return false;
         }
-        call.keywords.iter().all(|kw| kw.arg.is_some())
+        call.arguments.keywords.iter().all(|kw| kw.arg.is_some())
     }
 }
 
@@ -356,23 +333,21 @@ If the wrapper exists intentionally (naming/tracing/doc), suppress with: # noqa:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
 
     fn check_code(code: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, "test.py").unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = NoRedundantDoWrapperEntrypointRule::new();
         let mut violations = Vec::new();
 
-        if let Mod::Module(module) = &ast {
-            for stmt in &module.body {
-                let context = RuleContext {
-                    stmt,
-                    file_path: "test.py",
-                    source: code,
-                    ast: &ast,
-                };
-                violations.extend(rule.check(&context));
-            }
+        for stmt in &ast.body {
+            let context = RuleContext {
+                stmt,
+                file_path: "test.py",
+                source: code,
+                ast: &ast,
+            };
+            violations.extend(rule.check(&context));
         }
 
         violations

@@ -1547,6 +1547,11 @@ fn build_followup_message(grouped: &BTreeMap<String, Vec<ViolationSummary>>) -> 
     message
 }
 
+/// The named paths that are not on disk.
+fn missing_paths(args: &Args) -> Vec<&str> {
+    args.paths.iter().filter(|p| p.as_str() != "." && !editor::normalize_path(Path::new(p)).exists()).map(String::as_str).collect()
+}
+
 /// The reason to refuse, among the paths named by `--semantic` / `--semantic-changed`, those that are not on disk (None if all exist). The named paths are the key of the set of targets to ask
 /// (SemanticMode's targets), so a nonexistent path hit no definition and the run silently ended with 0 asked, calibration not-run, and exit code 0
 /// (in the real case where 3 people read this as "silently 0 when many are asked", zsh did not split the unquoted `$FILES`, and 11 paths arrived joined by spaces as
@@ -1555,7 +1560,7 @@ fn missing_semantic_targets(args: &Args) -> Option<String> {
     if !(args.semantic || args.semantic_changed) || args.stdin {
         return None;
     }
-    let missing: Vec<&str> = args.paths.iter().filter(|p| p.as_str() != "." && !editor::normalize_path(Path::new(p)).exists()).map(String::as_str).collect();
+    let missing = missing_paths(args);
     if missing.is_empty() {
         return None;
     }
@@ -1573,6 +1578,9 @@ fn run_normal(args: &Args) -> ExitCode {
     if let Some(reason) = missing_semantic_targets(args) {
         eprintln!("doeff-linter: {}", reason);
         return ExitCode::from(2);
+    }
+    for path in missing_paths(args) {
+        eprintln!("{}: does not exist -- nothing was read for it", path);
     }
     // Load config (an unreadable config is not silently discarded; print the reason and exit with code 2)
     let setup = match prepare(args) {
@@ -1713,6 +1721,7 @@ fn run_normal(args: &Args) -> ExitCode {
     }
 
     // Output results
+    print_unread(&results);
     match OutputFormat::parse(&args.output_format) {
         OutputFormat::Json => {
             print_json(&results);
@@ -1804,16 +1813,21 @@ fn read_source_line(file_path: &str, line_num: usize) -> String {
     }
 }
 
+/// Writes to stderr each file that could not be read or parsed, with the reason. Every output format calls it: the JSON of the findings has no place for such a file, and leaving it out
+/// without a word reads as a file without findings.
+fn print_unread(results: &[doeff_linter::models::LintResult]) {
+    for result in results {
+        if let Some(error) = &result.error {
+            eprintln!("{}: {}", result.file_path.red(), error);
+        }
+    }
+}
+
 fn print_text_grouped(results: &[doeff_linter::models::LintResult]) {
     // Group violations by rule ID
     let mut grouped: BTreeMap<String, Vec<ViolationInfo>> = BTreeMap::new();
 
     for result in results {
-        if let Some(error) = &result.error {
-            eprintln!("{}: {}", result.file_path.red(), error);
-            continue;
-        }
-
         for v in &result.violations {
             let line = get_line_from_offset(&result.file_path, v.offset);
             let source_line = read_source_line(&v.file_path, line);

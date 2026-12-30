@@ -1,6 +1,6 @@
 //! Core data models for the doeff-linter
 
-use rustpython_ast::{Mod, Stmt};
+use ruff_python_ast::{ModModule, Stmt};
 use std::path::PathBuf;
 
 /// A violation detected by a lint rule
@@ -84,7 +84,7 @@ pub struct RuleContext<'a> {
     pub stmt: &'a Stmt,
     pub file_path: &'a str,
     pub source: &'a str,
-    pub ast: &'a Mod,
+    pub ast: &'a ModModule,
 }
 
 /// Result of linting a single file

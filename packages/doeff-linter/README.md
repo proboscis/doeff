@@ -117,7 +117,7 @@ DOEFF101-108 are rules judged from the repo's module list and the settings. They
 and check the direction of imports, tags, where raw side effects are placed, and environment words. Layer names, roles, environment words and the location of the registry are not
 written into Rust; all of them are received from per-repo settings. A rule with no settings section emits nothing.
 
-Hy files are read with the hy-index analysis of doeff-indexer (called as a function) and the reader. Python files are read with rustpython.
+Hy files are read with the hy-index analysis of doeff-indexer (called as a function) and the reader. Python files are read with the parser of Ruff (`ruff_python_parser`, entered through `src/python_syntax.rs`), which reads the f-strings of Python 3.12 and later (PEP 701).
 For the detailed conventions (key spellings, severities, how to read), see [docs/SPECIFICATION.md](docs/SPECIFICATION.md); for per-rule examples, see
 [docs/rules/DOEFF101-108.md](docs/rules/DOEFF101-108.md).
 

@@ -4,7 +4,7 @@
 
 use crate::models::{RuleContext, Severity, Violation};
 use crate::rules::base::LintRule;
-use rustpython_ast::{Expr, ExprAttribute, ExprName, Stmt, StmtClassDef, StmtFunctionDef};
+use ruff_python_ast::{Expr, ExprAttribute, ExprName, Stmt, StmtClassDef, StmtFunctionDef};
 use std::collections::HashSet;
 
 const DEFAULT_MAX_MUTABLE_ATTRIBUTES: usize = 5;
@@ -49,7 +49,7 @@ impl MaxMutableAttributesRule {
         let mut mutable_attrs = HashSet::new();
 
         for stmt in &class_def.body {
-            if let Stmt::FunctionDef(func) = stmt {
+            if let Some(func) = stmt.as_function_def_stmt().filter(|func| !func.is_async) {
                 Self::collect_from_function(func, &mut mutable_attrs);
             }
         }
@@ -92,7 +92,7 @@ impl MaxMutableAttributesRule {
                 for s in &if_stmt.body {
                     Self::collect_from_stmt(s, attrs);
                 }
-                for s in &if_stmt.orelse {
+                for s in if_stmt.elif_else_clauses.iter().flat_map(|clause| &clause.body) {
                     Self::collect_from_stmt(s, attrs);
                 }
             }
@@ -101,7 +101,7 @@ impl MaxMutableAttributesRule {
                     Self::collect_from_stmt(s, attrs);
                 }
             }
-            Stmt::For(for_stmt) => {
+            Stmt::For(for_stmt) if !for_stmt.is_async => {
                 for s in &for_stmt.body {
                     Self::collect_from_stmt(s, attrs);
                 }
@@ -152,24 +152,21 @@ impl LintRule for MaxMutableAttributesRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_ast::Mod;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
 
     fn check_code_with_max(code: &str, max: usize) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, "test.py").unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = MaxMutableAttributesRule::with_max(max);
         let mut violations = Vec::new();
 
-        if let Mod::Module(module) = &ast {
-            for stmt in &module.body {
-                let context = RuleContext {
-                    stmt,
-                    file_path: "test.py",
-                    source: code,
-                    ast: &ast,
-                };
-                violations.extend(rule.check(&context));
-            }
+        for stmt in &ast.body {
+            let context = RuleContext {
+                stmt,
+                file_path: "test.py",
+                source: code,
+                ast: &ast,
+            };
+            violations.extend(rule.check(&context));
         }
 
         violations

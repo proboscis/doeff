@@ -65,6 +65,7 @@
     "doeff-hy-no-bang-in-plain-nested-function",
     "doeff-job-path-imports-no-pydantic",
     "doeff-job-path-imports-no-pydantic-hy",
+    "doeff-linter-python-is-parsed-through-one-entry",
     "doeff-ml-nexus-runner-no-process-env",
     "doeff-no-async-in-do-function",
     "doeff-no-bare-return-in-generator",

@@ -1,14 +1,17 @@
 //! Extracts, from one layer module, the facts the layer rules read (tags, import targets, function definitions).
 //!
 //! Hy is turned into a tree of forms with doeff-indexer's reader (`doeff_indexer::hy_index::reader`) and then read -- the reader part of Hy is
-//! not copied here. Python is read from rustpython's syntax tree. Both keep positions as byte ranges and convert them to UTF-16 at output time.
+//! not copied here. Python is read from the syntax tree of `python_syntax`. Both keep positions as byte ranges and convert them to UTF-16 at output time.
 //!
 //! The reading is aligned with agora-controllers' `scripts/module_tags.hy` (`read-modules`, `hy-definitions`, `hy-imports`, `py-imports`) so that it gives
 //! the same result (so the registry keys line up).
 
 use doeff_indexer::hy_index::reader::{Delim, Form, Node, StrKind};
-use rustpython_ast::{Constant, Expr, Mod, Stmt};
-use rustpython_parser::{parse, Mode};
+use ruff_python_ast::token::TokenKind;
+use ruff_python_ast::{ExceptHandler, Expr, Number, Parameters, Stmt};
+use ruff_text_size::{Ranged, TextRange};
+
+use crate::python_syntax::{parse_module, parse_with_tokens};
 
 use super::names::{absolute_module, hy_mangle};
 use super::layers::TagReading;
@@ -208,13 +211,12 @@ pub fn module_dependencies(language: Language, source: &str, module: &str) -> Mo
                 error: (issues > 0).then(|| format!("there are {} places where a parenthesis or string is not closed", issues)),
             }
         }
-        Language::Python => match parse(source, Mode::Module, "<module>") {
-            Ok(Mod::Module(parsed)) => {
+        Language::Python => match parse_module(source) {
+            Ok(parsed) => {
                 let mut imports = Vec::new();
                 python_imports(&parsed.body, module, &mut imports);
                 ModuleDependencies { dependencies: as_dependencies(imports.into_iter().map(|i| i.target).collect(), DependencyKind::Import).collect(), error: None }
             }
-            Ok(_) => ModuleDependencies { dependencies: Vec::new(), error: None },
             Err(error) => ModuleDependencies { dependencies: Vec::new(), error: Some(format!("cannot be read as Python syntax: {}", error)) },
         },
     }
@@ -802,9 +804,8 @@ fn python_facts(source: &str, module: &str, reading: &TagReading) -> ModuleFacts
         classes: Vec::new(),
         bindings: std::collections::BTreeMap::new(),
     };
-    let body = match parse(source, Mode::Module, "<module>") {
-        Ok(Mod::Module(module)) => module.body,
-        Ok(_) => Vec::new(),
+    let body = match parse_module(source) {
+        Ok(module) => module.body,
         Err(error) => {
             facts.errors.push(format!("cannot be read as Python syntax: {}", error));
             return facts;
@@ -814,7 +815,6 @@ fn python_facts(source: &str, module: &str, reading: &TagReading) -> ModuleFacts
     for stmt in &body {
         match stmt {
             Stmt::FunctionDef(def) => facts.functions.push(python_def_name(source, def.name.as_str(), usize::from(def.range.start()))),
-            Stmt::AsyncFunctionDef(def) => facts.functions.push(python_def_name(source, def.name.as_str(), usize::from(def.range.start()))),
             _ => {}
         }
     }
@@ -833,14 +833,13 @@ fn python_module_tags(stmt: &Stmt, variable: &str) -> Option<TagSet> {
     let mut found = false;
     let (mut context, mut role) = (None, None);
     let mut keys = std::collections::BTreeSet::new();
-    for (key, value) in dict.keys.iter().zip(dict.values.iter()) {
-        if let (Some(Expr::Constant(key)), Expr::Constant(value)) = (key, value) {
+    for item in &dict.items {
+        if let (Some(key), Some(text)) = (item.key.as_ref().and_then(python_str), python_str(&item.value)) {
             found = true;
-            let text = python_str(&value.value);
             if !text.is_empty() {
-                keys.insert(python_str(&key.value));
+                keys.insert(key.clone());
             }
-            match python_str(&key.value).as_str() {
+            match key.as_str() {
                 "context" => context = Some(text),
                 "role" => role = Some(text),
                 _ => {}
@@ -850,18 +849,20 @@ fn python_module_tags(stmt: &Stmt, variable: &str) -> Option<TagSet> {
     found.then(|| ByteSpan { start: usize::from(dict.range.start()), end: usize::from(dict.range.end()) }).map(|span| TagSet { context, role, keys, span })
 }
 
-/// Turns a constant into the spelling of Python's `str()`.
-fn python_str(value: &Constant) -> String {
-    match value {
-        Constant::Str(text) => text.clone(),
-        Constant::None => "None".to_string(),
-        Constant::Bool(true) => "True".to_string(),
-        Constant::Bool(false) => "False".to_string(),
-        Constant::Int(number) => number.to_string(),
-        Constant::Float(number) => number.to_string(),
-        Constant::Bytes(bytes) => format!("b{:?}", String::from_utf8_lossy(bytes)),
-        Constant::Ellipsis => "Ellipsis".to_string(),
-        Constant::Tuple(_) | Constant::Complex { .. } => format!("{:?}", value),
+/// Turns a constant into the spelling of Python's `str()` (None when the expression is not a constant).
+fn python_str(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::StringLiteral(text) => Some(text.value.to_str().to_string()),
+        Expr::NoneLiteral(_) => Some("None".to_string()),
+        Expr::BooleanLiteral(value) => Some(if value.value { "True" } else { "False" }.to_string()),
+        Expr::NumberLiteral(number) => Some(match &number.value {
+            Number::Int(number) => number.to_string(),
+            Number::Float(number) => number.to_string(),
+            Number::Complex { real, imag } => format!("({}+{}j)", real, imag),
+        }),
+        Expr::BytesLiteral(literal) => Some(format!("b{:?}", String::from_utf8_lossy(&literal.value.bytes().collect::<Vec<u8>>()))),
+        Expr::EllipsisLiteral(_) => Some("Ellipsis".to_string()),
+        _ => None,
     }
 }
 
@@ -888,21 +889,15 @@ fn python_imports(body: &[Stmt], module: &str, out: &mut Vec<ImportTarget>) {
                 }
             }
             Stmt::ImportFrom(import) => {
-                let level = import.level.map(|l| l.to_usize()).unwrap_or(0);
-                let spelled = format!("{}{}", ".".repeat(level), import.module.as_ref().map(|m| m.as_str()).unwrap_or(""));
+                let spelled = format!("{}{}", ".".repeat(import.level as usize), import.module.as_ref().map(|m| m.as_str()).unwrap_or(""));
                 let base = absolute_module(module, &spelled);
                 for alias in &import.names {
                     out.push(ImportTarget { target: format!("{}.{}", base, alias.name.as_str()), span: text_span(alias.range) });
                 }
             }
             Stmt::FunctionDef(def) => python_imports(&def.body, module, out),
-            Stmt::AsyncFunctionDef(def) => python_imports(&def.body, module, out),
             Stmt::ClassDef(def) => python_imports(&def.body, module, out),
             Stmt::For(node) => {
-                python_imports(&node.body, module, out);
-                python_imports(&node.orelse, module, out);
-            }
-            Stmt::AsyncFor(node) => {
                 python_imports(&node.body, module, out);
                 python_imports(&node.orelse, module, out);
             }
@@ -912,10 +907,9 @@ fn python_imports(body: &[Stmt], module: &str, out: &mut Vec<ImportTarget>) {
             }
             Stmt::If(node) => {
                 python_imports(&node.body, module, out);
-                python_imports(&node.orelse, module, out);
+                node.elif_else_clauses.iter().for_each(|clause| python_imports(&clause.body, module, out));
             }
             Stmt::With(node) => python_imports(&node.body, module, out),
-            Stmt::AsyncWith(node) => python_imports(&node.body, module, out),
             Stmt::Match(node) => {
                 for case in &node.cases {
                     python_imports(&case.body, module, out);
@@ -923,17 +917,7 @@ fn python_imports(body: &[Stmt], module: &str, out: &mut Vec<ImportTarget>) {
             }
             Stmt::Try(node) => {
                 python_imports(&node.body, module, out);
-                for handler in &node.handlers {
-                    let rustpython_ast::ExceptHandler::ExceptHandler(h) = handler;
-                    python_imports(&h.body, module, out);
-                }
-                python_imports(&node.orelse, module, out);
-                python_imports(&node.finalbody, module, out);
-            }
-            Stmt::TryStar(node) => {
-                python_imports(&node.body, module, out);
-                for handler in &node.handlers {
-                    let rustpython_ast::ExceptHandler::ExceptHandler(h) = handler;
+                for ExceptHandler::ExceptHandler(h) in &node.handlers {
                     python_imports(&h.body, module, out);
                 }
                 python_imports(&node.orelse, module, out);
@@ -961,12 +945,11 @@ pub fn name_occurrences(language: Language, source: &str, names: &[&str]) -> Vec
             }
         }
         Language::Python => {
-            // Stop where the lexing can no longer read (names up to the readable point are counted).
-            found.extend(rustpython_parser::lexer::lex(source, Mode::Module).map_while(Result::ok).filter_map(|(token, range)| match token {
-                rustpython_parser::Tok::Name { name } if names.contains(&name.as_str()) => Some(text_span(range)),
-                _ => None,
-            }));
-            if let Ok(Mod::Module(module)) = parse(source, Mode::Module, "<module>") {
+            // The names are counted from the tokens, so a file whose syntax is broken still counts the names the lexer read.
+            let (tokens, parsed) = parse_with_tokens(source);
+            let of_names = |range: &TextRange| source.get(usize::from(range.start())..usize::from(range.end())).is_some_and(|text| names.contains(&text));
+            found.extend(tokens.iter().filter(|token| token.kind() == TokenKind::Identifier).map(Ranged::range).filter(of_names).map(text_span));
+            if let Ok(module) = parsed {
                 python_type_strings(source, &module.body, names, &mut found);
             }
         }
@@ -1023,14 +1006,7 @@ fn python_type_strings(source: &str, body: &[Stmt], names: &[&str], out: &mut Ve
             }
             Stmt::TypeAlias(node) => in_expr(&node.value, out),
             Stmt::FunctionDef(def) => {
-                python_arguments_strings(source, &def.args, names, out);
-                if let Some(returns) = &def.returns {
-                    in_expr(returns, out);
-                }
-                python_type_strings(source, &def.body, names, out);
-            }
-            Stmt::AsyncFunctionDef(def) => {
-                python_arguments_strings(source, &def.args, names, out);
+                python_arguments_strings(source, &def.parameters, names, out);
                 if let Some(returns) = &def.returns {
                     in_expr(returns, out);
                 }
@@ -1041,20 +1017,15 @@ fn python_type_strings(source: &str, body: &[Stmt], names: &[&str], out: &mut Ve
                 python_type_strings(source, &node.body, names, out);
                 python_type_strings(source, &node.orelse, names, out);
             }
-            Stmt::AsyncFor(node) => {
-                python_type_strings(source, &node.body, names, out);
-                python_type_strings(source, &node.orelse, names, out);
-            }
             Stmt::While(node) => {
                 python_type_strings(source, &node.body, names, out);
                 python_type_strings(source, &node.orelse, names, out);
             }
             Stmt::If(node) => {
                 python_type_strings(source, &node.body, names, out);
-                python_type_strings(source, &node.orelse, names, out);
+                node.elif_else_clauses.iter().for_each(|clause| python_type_strings(source, &clause.body, names, out));
             }
             Stmt::With(node) => python_type_strings(source, &node.body, names, out),
-            Stmt::AsyncWith(node) => python_type_strings(source, &node.body, names, out),
             Stmt::Match(node) => {
                 for case in &node.cases {
                     python_type_strings(source, &case.body, names, out);
@@ -1062,17 +1033,7 @@ fn python_type_strings(source: &str, body: &[Stmt], names: &[&str], out: &mut Ve
             }
             Stmt::Try(node) => {
                 python_type_strings(source, &node.body, names, out);
-                for handler in &node.handlers {
-                    let rustpython_ast::ExceptHandler::ExceptHandler(h) = handler;
-                    python_type_strings(source, &h.body, names, out);
-                }
-                python_type_strings(source, &node.orelse, names, out);
-                python_type_strings(source, &node.finalbody, names, out);
-            }
-            Stmt::TryStar(node) => {
-                python_type_strings(source, &node.body, names, out);
-                for handler in &node.handlers {
-                    let rustpython_ast::ExceptHandler::ExceptHandler(h) = handler;
+                for ExceptHandler::ExceptHandler(h) in &node.handlers {
                     python_type_strings(source, &h.body, names, out);
                 }
                 python_type_strings(source, &node.orelse, names, out);
@@ -1084,8 +1045,8 @@ fn python_type_strings(source: &str, body: &[Stmt], names: &[&str], out: &mut Ve
 }
 
 /// Collects the words in the strings inside a function argument's annotation.
-fn python_arguments_strings(source: &str, args: &rustpython_ast::Arguments, names: &[&str], out: &mut Vec<ByteSpan>) {
-    let with_default = args.posonlyargs.iter().chain(args.args.iter()).chain(args.kwonlyargs.iter()).map(|a| &a.def);
+fn python_arguments_strings(source: &str, args: &Parameters, names: &[&str], out: &mut Vec<ByteSpan>) {
+    let with_default = args.posonlyargs.iter().chain(args.args.iter()).chain(args.kwonlyargs.iter()).map(|a| &a.parameter);
     let bare = args.vararg.iter().chain(args.kwarg.iter()).map(|a| a.as_ref());
     for arg in with_default.chain(bare) {
         if let Some(annotation) = &arg.annotation {
@@ -1098,8 +1059,8 @@ fn python_arguments_strings(source: &str, args: &rustpython_ast::Arguments, name
 fn python_expr_strings(source: &str, expr: &Expr, names: &[&str], out: &mut Vec<ByteSpan>) {
     let recurse = |inner: &Expr, out: &mut Vec<ByteSpan>| python_expr_strings(source, inner, names, out);
     match expr {
-        Expr::Constant(constant) if matches!(constant.value, Constant::Str(_)) => {
-            let span = text_span(constant.range);
+        Expr::StringLiteral(literal) => {
+            let span = text_span(literal.range);
             out.extend(word_occurrences(source.get(span.start..span.end).unwrap_or(""), names).into_iter().map(|at| ByteSpan { start: span.start + at.start, end: span.start + at.end }));
         }
         Expr::Subscript(node) => {
@@ -1116,8 +1077,8 @@ fn python_expr_strings(source: &str, expr: &Expr, names: &[&str], out: &mut Vec<
         Expr::Starred(node) => recurse(&node.value, out),
         Expr::Call(node) => {
             recurse(&node.func, out);
-            node.args.iter().for_each(|e| recurse(e, out));
-            node.keywords.iter().for_each(|k| recurse(&k.value, out));
+            node.arguments.args.iter().for_each(|e| recurse(e, out));
+            node.arguments.keywords.iter().for_each(|k| recurse(&k.value, out));
         }
         _ => {}
     }
@@ -1139,8 +1100,8 @@ fn word_occurrences(text: &str, names: &[&str]) -> Vec<ByteSpan> {
     found
 }
 
-/// Turns rustpython's range into a ByteSpan.
-fn text_span(range: rustpython_parser::text_size::TextRange) -> ByteSpan {
+/// Turns a range of the syntax tree into a ByteSpan.
+fn text_span(range: TextRange) -> ByteSpan {
     ByteSpan { start: usize::from(range.start()), end: usize::from(range.end()) }
 }
 

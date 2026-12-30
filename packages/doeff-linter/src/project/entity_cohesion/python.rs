@@ -1,12 +1,16 @@
-//! The Python reader of the EntityCohesionIR (rustpython's syntax tree — no import, no type check, no run).
+//! The Python reader of the EntityCohesionIR (the syntax tree of `python_syntax` — no import, no type check, no run).
 //!
 //! Entities: top-level `def` / `class` / assigned names, the `if __name__ == "__main__":` block (as `__main__`), and the methods of each class (owned by it).
 //! A class is a type: its fields are its class-level annotations and the `self.x = …` targets of its methods; a method touches the fields it reads through `self`.
 
 use std::collections::BTreeSet;
 
-use rustpython_ast::{Constant, Expr, Mod, Ranged, Stmt};
-use rustpython_parser::{parse, Mode};
+use ruff_python_ast::{ExceptHandler, Expr, Parameters, Stmt, StmtClassDef, StmtFunctionDef, WithItem};
+use ruff_text_size::Ranged;
+
+use crate::python_syntax::strings::string_value;
+use crate::python_syntax::branches::{Branch, Otherwise};
+use crate::python_syntax::parse_module;
 
 use super::ir::{Access, Content, Declaration, Def, DefaultValue, FunctionBody, Language, MesoFacts, Method, ModuleIr, Param, TypeShape, Unit, UnitKind, Visibility};
 use super::lines::Lines;
@@ -15,8 +19,7 @@ use super::python_lambda::holds_lambda;
 
 /// Reads one Python module (Err = it does not parse).
 pub(crate) fn read(rel: &str, source: &str) -> Result<ModuleIr, String> {
-    let parsed = parse(source, Mode::Module, rel).map_err(|error| format!("does not form a syntax tree: {}", error))?;
-    let Mod::Module(module) = parsed else { return Err("not a module".to_string()) };
+    let module = parse_module(source).map_err(|error| format!("does not form a syntax tree: {}", error))?;
     let lines = Lines::new(source);
     let mut ir = ModuleIr { rel: rel.to_string(), language: Language::Python, doc: docstring(&module.body), defs: Vec::new(), types: Vec::new(), effects: Vec::new(), meso: MesoFacts::default() };
     for stmt in &module.body {
@@ -34,7 +37,7 @@ fn top_level(stmt: &Stmt, source: &str, lines: &Lines, ir: &mut ModuleIr) {
     }
 }
 
-fn stmt_text<'a>(source: &'a str, stmt: &Stmt) -> &'a str {
+fn stmt_text<'a>(source: &'a str, stmt: &impl Ranged) -> &'a str {
     let range = stmt.range();
     source.get(range.start().to_usize()..range.end().to_usize()).unwrap_or("")
 }
@@ -42,11 +45,7 @@ fn stmt_text<'a>(source: &'a str, stmt: &Stmt) -> &'a str {
 fn read_top_level(stmt: &Stmt, source: &str, lines: &Lines, ir: &mut ModuleIr) {
     let line = lines.line(stmt.range().start().to_usize());
     match stmt {
-        Stmt::FunctionDef(_) | Stmt::AsyncFunctionDef(_) => {
-            if let Some(syntax) = FnSyntax::of(stmt, source) {
-                ir.defs.push(function(&syntax, line, source, lines, None));
-            }
-        }
+        Stmt::FunctionDef(def) => ir.defs.push(function(def, line, source, lines, None)),
         Stmt::ClassDef(class) => class_def(stmt, class, line, source, lines, ir),
         Stmt::Assign(s) => {
             for target in &s.targets {
@@ -77,8 +76,7 @@ fn read_top_level(stmt: &Stmt, source: &str, lines: &Lines, ir: &mut ModuleIr) {
 
 fn is_main_guard(test: &Expr) -> bool {
     let Expr::Compare(compare) = test else { return false };
-    matches!(compare.left.as_ref(), Expr::Name(n) if n.id.as_str() == "__name__")
-        && matches!(compare.comparators.first(), Some(Expr::Constant(c)) if matches!(&c.value, Constant::Str(s) if s == "__main__"))
+    matches!(compare.first_operand(), Expr::Name(n) if n.id.as_str() == "__name__") && compare.comparators().first().and_then(string_value) == Some("__main__")
 }
 
 fn value_defs(target: &Expr, value: Option<&Expr>, annotation: Option<&Expr>, line: usize, ir: &mut ModuleIr) {
@@ -110,39 +108,8 @@ fn value_defs(target: &Expr, value: Option<&Expr>, annotation: Option<&Expr>, li
 /// The docstring of a body (its first statement as a string literal).
 fn docstring(body: &[Stmt]) -> Option<String> {
     match body.first() {
-        Some(Stmt::Expr(e)) => match e.value.as_ref() {
-            Expr::Constant(c) => match &c.value {
-                Constant::Str(text) => Some(text.clone()),
-                _ => None,
-            },
-            _ => None,
-        },
+        Some(Stmt::Expr(e)) => string_value(&e.value).map(str::to_string),
         _ => None,
-    }
-}
-
-/// The parts of a `def` or `async def` the reader reads.
-struct FnSyntax<'a> {
-    name: &'a str,
-    args: &'a rustpython_ast::Arguments,
-    returns: Option<&'a Expr>,
-    decorators: &'a [Expr],
-    body: &'a [Stmt],
-    text: &'a str,
-}
-
-impl<'a> FnSyntax<'a> {
-    fn of(stmt: &'a Stmt, source: &'a str) -> Option<FnSyntax<'a>> {
-        let text = stmt_text(source, stmt);
-        match stmt {
-            Stmt::FunctionDef(f) => {
-                Some(FnSyntax { name: f.name.as_str(), args: &f.args, returns: f.returns.as_deref(), decorators: &f.decorator_list, body: &f.body, text })
-            }
-            Stmt::AsyncFunctionDef(f) => {
-                Some(FnSyntax { name: f.name.as_str(), args: &f.args, returns: f.returns.as_deref(), decorators: &f.decorator_list, body: &f.body, text })
-            }
-            _ => None,
-        }
     }
 }
 
@@ -152,11 +119,12 @@ fn expr_text(source: &str, expr: &Expr) -> String {
     source.get(range.start().to_usize()..range.end().to_usize()).unwrap_or("").trim().to_string()
 }
 
-fn function(syntax: &FnSyntax<'_>, line: usize, source: &str, lines: &Lines, owner: Option<&str>) -> Def {
-    let (name, returns, body) = (syntax.name, syntax.returns, syntax.body);
+/// The definition a `def` or `async def` makes.
+fn function(def: &StmtFunctionDef, line: usize, source: &str, lines: &Lines, owner: Option<&str>) -> Def {
+    let (name, returns, body) = (def.name.as_str(), def.returns.as_deref(), &def.body);
     let mut mentions = Mentions::default();
-    mentions.function(syntax.args, returns, syntax.decorators, body);
-    let params = params(syntax.args, source);
+    mentions.function(&def.parameters, returns, &def.decorator_list, body);
+    let params = params(&def.parameters, source);
     Def {
         name: name.to_string(),
         content: Content::Function(body_of(&params, returns.map(|r| expr_text(source, r)), body, lines)),
@@ -168,24 +136,21 @@ fn function(syntax: &FnSyntax<'_>, line: usize, source: &str, lines: &Lines, own
         members: mentions.members,
         owner: owner.map(str::to_string),
         implements: None,
-        text: syntax.text.to_string(),
+        text: stmt_text(source, def).to_string(),
     }
 }
 
-fn params(args: &rustpython_ast::Arguments, source: &str) -> Vec<Param> {
+fn params(args: &Parameters, source: &str) -> Vec<Param> {
     args.posonlyargs
         .iter()
         .chain(&args.args)
         .chain(&args.kwonlyargs)
         .map(|arg| Param {
-            name: arg.def.arg.to_string(),
-            annotation: arg.def.annotation.as_deref().map(|a| expr_text(source, a)),
+            name: arg.parameter.name.to_string(),
+            annotation: arg.parameter.annotation.as_deref().map(|a| expr_text(source, a)),
             default: arg.default.as_deref().map(|d| match d {
-                Expr::Constant(c) => match c.value {
-                    Constant::Bool(_) => DefaultValue::Bool,
-                    Constant::None => DefaultValue::None,
-                    _ => DefaultValue::Other,
-                },
+                Expr::BooleanLiteral(_) => DefaultValue::Bool,
+                Expr::NoneLiteral(_) => DefaultValue::None,
                 _ => DefaultValue::Other,
             }),
         })
@@ -200,7 +165,7 @@ fn class_declaration(body: &[Stmt]) -> Declaration {
         let exprs: Vec<&Expr> = match stmt {
             Stmt::AnnAssign(s) => std::iter::once(s.annotation.as_ref()).chain(s.value.as_deref()).collect(),
             Stmt::Assign(s) => vec![s.value.as_ref()],
-            Stmt::Expr(s) if matches!(s.value.as_ref(), Expr::Constant(_)) => Vec::new(),
+            Stmt::Expr(s) if s.value.is_literal_expr() => Vec::new(),
             Stmt::Pass(_) => Vec::new(),
             _ => {
                 acts = true;
@@ -213,11 +178,11 @@ fn class_declaration(body: &[Stmt]) -> Declaration {
     Declaration { names: mentions.names, acts }
 }
 
-fn class_def(stmt: &Stmt, class: &rustpython_ast::StmtClassDef, line: usize, source: &str, lines: &Lines, ir: &mut ModuleIr) {
+fn class_def(stmt: &Stmt, class: &StmtClassDef, line: usize, source: &str, lines: &Lines, ir: &mut ModuleIr) {
     let name = class.name.to_string();
     let mut mentions = Mentions::default();
     mentions.stmts(std::slice::from_ref(stmt));
-    let is_enum = class.bases.iter().any(|b| expr_text(source, b).ends_with("Enum"));
+    let is_enum = class.bases().iter().any(|b| expr_text(source, b).ends_with("Enum"));
     let mut fields: Vec<String> = Vec::new();
     let mut methods = Vec::new();
     for stmt in &class.body {
@@ -228,11 +193,7 @@ fn class_def(stmt: &Stmt, class: &rustpython_ast::StmtClassDef, line: usize, sou
                     push_new(&mut fields, n.id.as_str());
                 }
             }
-            Stmt::FunctionDef(_) | Stmt::AsyncFunctionDef(_) => {
-                if let Some(syntax) = FnSyntax::of(stmt, source) {
-                    methods.push(function(&syntax, at, source, lines, Some(&name)));
-                }
-            }
+            Stmt::FunctionDef(def) => methods.push(function(def, at, source, lines, Some(&name))),
             _ => {}
         }
     }
@@ -371,12 +332,12 @@ impl BodyReader<'_> {
             }
             Stmt::Return(s) => match s.value.as_deref() {
                 Some(Expr::Tuple(t)) => t.elts.iter().for_each(|e| self.push(UnitKind::Return, line, Vec::new(), reads(e), conds)),
-                Some(Expr::Dict(d)) => d.values.iter().for_each(|e| self.push(UnitKind::Return, line, Vec::new(), reads(e), conds)),
+                Some(Expr::Dict(d)) => d.iter_values().for_each(|e| self.push(UnitKind::Return, line, Vec::new(), reads(e), conds)),
                 Some(value) => self.push(UnitKind::Return, line, Vec::new(), reads(value), conds),
                 None => self.push(UnitKind::Return, line, Vec::new(), Reads::default(), conds),
             },
             Stmt::Expr(s) => {
-                if !matches!(s.value.as_ref(), Expr::Constant(_)) {
+                if !s.value.is_literal_expr() {
                     self.push(UnitKind::Effect, line, Vec::new(), reads(&s.value), conds);
                 }
             }
@@ -394,15 +355,7 @@ impl BodyReader<'_> {
                 s.targets.iter().for_each(|t| found.uses.extend(reads(t).flat()));
                 self.push(UnitKind::Effect, line, Vec::new(), found, conds);
             }
-            Stmt::If(s) => {
-                let test = self.branch(line, &s.test);
-                let inner: Vec<Access> = conds.iter().cloned().chain(test.iter().cloned()).collect();
-                self.block(&s.body, &inner);
-                self.block(&s.orelse, &inner);
-                if leaves(&s.body) || (!s.orelse.is_empty() && leaves(&s.orelse)) {
-                    return Some(test);
-                }
-            }
+            Stmt::If(s) => return self.two_way(Branch::of(s), conds),
             Stmt::While(s) => {
                 let test = self.branch(line, &s.test);
                 let inner: Vec<Access> = conds.iter().cloned().chain(test).collect();
@@ -410,9 +363,7 @@ impl BodyReader<'_> {
                 self.block(&s.orelse, conds);
             }
             Stmt::For(s) => self.for_loop(&s.target, &s.iter, &s.body, &s.orelse, line, conds),
-            Stmt::AsyncFor(s) => self.for_loop(&s.target, &s.iter, &s.body, &s.orelse, line, conds),
             Stmt::With(s) => self.with(&s.items, &s.body, line, conds),
-            Stmt::AsyncWith(s) => self.with(&s.items, &s.body, line, conds),
             Stmt::Match(s) => {
                 let mut subject = self.branch(line, &s.subject);
                 for case in &s.cases {
@@ -425,9 +376,9 @@ impl BodyReader<'_> {
                     self.block(&case.body, &inner);
                 }
             }
-            Stmt::Try(s) => {
+            Stmt::Try(s) if !s.is_star => {
                 self.block(&s.body, conds);
-                for rustpython_ast::ExceptHandler::ExceptHandler(h) in &s.handlers {
+                for ExceptHandler::ExceptHandler(h) in &s.handlers {
                     if let Some(name) = &h.name {
                         self.push(UnitKind::Caught, line, vec![name.to_string()], Reads::default(), conds);
                     }
@@ -436,13 +387,12 @@ impl BodyReader<'_> {
                 self.block(&s.orelse, conds);
                 self.block(&s.finalbody, conds);
             }
-            Stmt::TryStar(s) => {
+            Stmt::Try(s) => {
                 self.block(&s.body, conds);
                 self.block(&s.orelse, conds);
                 self.block(&s.finalbody, conds);
             }
-            Stmt::FunctionDef(f) => self.closure(f.name.as_str(), &f.args, &f.body, line, conds),
-            Stmt::AsyncFunctionDef(f) => self.closure(f.name.as_str(), &f.args, &f.body, line, conds),
+            Stmt::FunctionDef(f) => self.closure(f.name.as_str(), &f.parameters, &f.body, line, conds),
             Stmt::Import(s) => {
                 let names = s.names.iter().map(|a| a.asname.as_ref().unwrap_or(&a.name).to_string()).collect();
                 self.push(UnitKind::Bind, line, names, Reads::default(), conds);
@@ -454,6 +404,24 @@ impl BodyReader<'_> {
             _ => {}
         }
         None
+    }
+
+    /// Reads one `if` or `elif` (an `elif` is a branch inside the condition of the one before it).
+    fn two_way(&mut self, branch: Branch<'_>, conds: &[Access]) -> Option<Vec<Access>> {
+        let test = self.branch(self.lines.line(branch.range.start().to_usize()), branch.test);
+        let inner: Vec<Access> = conds.iter().cloned().chain(test.iter().cloned()).collect();
+        self.block(branch.body, &inner);
+        let otherwise_leaves = match branch.otherwise() {
+            Otherwise::Elif(next) => {
+                self.two_way(next, &inner);
+                false
+            }
+            Otherwise::Else(stmts) => {
+                self.block(stmts, &inner);
+                leaves(stmts)
+            }
+        };
+        (leaves(branch.body) || otherwise_leaves).then_some(test)
     }
 
     fn assign(&mut self, targets: &[Expr], value: &Expr, line: usize, conds: &[Access]) {
@@ -488,7 +456,7 @@ impl BodyReader<'_> {
         self.block(orelse, conds);
     }
 
-    fn with(&mut self, items: &[rustpython_ast::WithItem], body: &[Stmt], line: usize, conds: &[Access]) {
+    fn with(&mut self, items: &[WithItem], body: &[Stmt], line: usize, conds: &[Access]) {
         for item in items {
             let mut names = Vec::new();
             if let Some(vars) = &item.optional_vars {
@@ -501,7 +469,7 @@ impl BodyReader<'_> {
     }
 
     /// A nested function binds its name from the names it reads (a closure is one value of the outer function).
-    fn closure(&mut self, name: &str, args: &rustpython_ast::Arguments, body: &[Stmt], line: usize, conds: &[Access]) {
+    fn closure(&mut self, name: &str, args: &Parameters, body: &[Stmt], line: usize, conds: &[Access]) {
         let mut mentions = Mentions::default();
         mentions.function(args, None, &[], body);
         let found = Reads { uses: mentions.names.iter().map(|n| Access::name(n)).collect(), calls: Vec::new() };

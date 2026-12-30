@@ -5,7 +5,7 @@
 
 use crate::models::{RuleContext, Severity, Violation};
 use crate::rules::base::LintRule;
-use rustpython_ast::{Expr, Stmt};
+use ruff_python_ast::{Decorator, Expr, Stmt};
 
 pub struct PreferDoFunctionRule {
     skip_private: bool,
@@ -22,9 +22,9 @@ impl PreferDoFunctionRule {
     }
 
     /// Check if a function has the @do decorator
-    fn has_do_decorator(decorators: &[Expr]) -> bool {
+    fn has_do_decorator(decorators: &[Decorator]) -> bool {
         for decorator in decorators {
-            match decorator {
+            match &decorator.expression {
                 Expr::Name(name) if name.id.as_str() == "do" => return true,
                 Expr::Call(call) => {
                     if let Expr::Name(name) = &*call.func {
@@ -40,7 +40,7 @@ impl PreferDoFunctionRule {
     }
 
     /// Check if the function has decorators that indicate it shouldn't use @do
-    fn has_excluding_decorator(decorators: &[Expr]) -> bool {
+    fn has_excluding_decorator(decorators: &[Decorator]) -> bool {
         let excluding_decorators = [
             "property",
             "staticmethod",
@@ -56,7 +56,7 @@ impl PreferDoFunctionRule {
         ];
 
         for decorator in decorators {
-            match decorator {
+            match &decorator.expression {
                 Expr::Name(name) => {
                     if excluding_decorators.contains(&name.id.as_str()) {
                         return true;
@@ -92,7 +92,7 @@ impl PreferDoFunctionRule {
     }
 
     /// Check if this function should be skipped
-    fn should_skip(&self, func_name: &str, decorators: &[Expr], is_method: bool) -> bool {
+    fn should_skip(&self, func_name: &str, decorators: &[Decorator], is_method: bool) -> bool {
         // Skip dunder methods (special methods)
         if func_name.starts_with("__") && func_name.ends_with("__") {
             return true;
@@ -147,13 +147,13 @@ impl PreferDoFunctionRule {
         false
     }
 
-    fn is_method(args: &rustpython_ast::Arguments) -> bool {
+    fn is_method(args: &ruff_python_ast::Parameters) -> bool {
         if let Some(first_arg) = args.args.first() {
-            let arg_name = first_arg.def.arg.as_str();
+            let arg_name = first_arg.parameter.name.as_str();
             return arg_name == "self" || arg_name == "cls";
         }
         if let Some(first_arg) = args.posonlyargs.first() {
-            let arg_name = first_arg.def.arg.as_str();
+            let arg_name = first_arg.parameter.name.as_str();
             return arg_name == "self" || arg_name == "cls";
         }
         false
@@ -173,8 +173,8 @@ impl LintRule for PreferDoFunctionRule {
         let mut violations = Vec::new();
 
         match context.stmt {
-            Stmt::FunctionDef(func) => {
-                let is_method = Self::is_method(&func.args);
+            Stmt::FunctionDef(func) if !func.is_async => {
+                let is_method = Self::is_method(&func.parameters);
 
                 // Skip if should be excluded
                 if self.should_skip(func.name.as_str(), &func.decorator_list, is_method) {
@@ -217,9 +217,9 @@ impl LintRule for PreferDoFunctionRule {
                     Severity::Info,
                 ));
             }
-            Stmt::AsyncFunctionDef(func) => {
-                let is_method = if let Some(first_arg) = func.args.args.first() {
-                    let arg_name = first_arg.def.arg.as_str();
+            Stmt::FunctionDef(func) => {
+                let is_method = if let Some(first_arg) = func.parameters.args.first() {
+                    let arg_name = first_arg.parameter.name.as_str();
                     arg_name == "self" || arg_name == "cls"
                 } else {
                     false
@@ -280,11 +280,11 @@ impl LintRule for PreferDoFunctionRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_ast::Mod;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
+    use ruff_python_ast::ModModule;
 
     fn check_code(code: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, "test.py").unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = PreferDoFunctionRule::new();
         let mut violations = Vec::new();
 
@@ -293,7 +293,7 @@ mod tests {
             rule: &PreferDoFunctionRule,
             violations: &mut Vec<Violation>,
             code: &str,
-            ast: &Mod,
+            ast: &ModModule,
         ) {
             for stmt in stmts {
                 let context = RuleContext {
@@ -314,9 +314,7 @@ mod tests {
             }
         }
 
-        if let Mod::Module(module) = &ast {
-            check_stmts(&module.body, &rule, &mut violations, code, &ast);
-        }
+        check_stmts(&ast.body, &rule, &mut violations, code, &ast);
 
         violations
     }

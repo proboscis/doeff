@@ -26,6 +26,7 @@ pub mod path_dep_flag;
 pub mod population;
 pub mod position;
 pub mod project;
+pub mod python_syntax;
 pub mod report;
 pub mod rule_info;
 pub mod rules;
@@ -41,8 +42,8 @@ use models::{LintResult, RuleContext, Severity, Violation};
 use noqa::{offset_to_line, NoqaDirectives};
 use rayon::prelude::*;
 use rules::base::{LintRule, RuleReach};
-use rustpython_ast::{Mod, Stmt};
-use rustpython_parser::{parse, Mode};
+use python_syntax::{parse_module, ParseError};
+use ruff_python_ast::{ModModule, Stmt};
 use std::path::Path;
 use walkdir::WalkDir;
 
@@ -70,17 +71,18 @@ pub fn lint_source_at(
     rules: &[Box<dyn LintRule>],
 ) -> LintResult {
     let population = population::population_of(Path::new(file_path));
-    let mut result = lint_source(file_path, source, rules);
+    let parsed = parse_module(source);
+    let mut result = lint_parsed(file_path, source, &parsed, rules);
     let named = rules.iter().any(|rule| rule.rule_id() == population::BUSINESS_IMPORT_RULE_ID);
     match population {
         Ok(population::FilePopulation::Plain) => {}
         Ok(population::FilePopulation::Exempt { layer, rules: exempt, forbid_modules, declaration }) => {
             result.violations.retain(|v| !exempt.contains(&v.rule_id));
             if named {
-                if let Ok(ast) = parse(source, Mode::Module, file_path) {
+                if let Ok(ast) = &parsed {
                     let noqa = NoqaDirectives::parse(source);
                     result.violations.extend(
-                        population::business_import_violations(file_path, &ast, &layer, &forbid_modules, &declaration)
+                        population::business_import_violations(file_path, ast, &layer, &forbid_modules, &declaration)
                             .into_iter()
                             .filter(|v| !noqa.is_suppressed(offset_to_line(source, v.offset), &v.rule_id)),
                     );
@@ -110,7 +112,17 @@ pub fn lint_source(
     source: &str,
     rules: &[Box<dyn LintRule>],
 ) -> LintResult {
-    let ast = match parse(source, Mode::Module, file_path) {
+    lint_parsed(file_path, source, &parse_module(source), rules)
+}
+
+/// Lint a source whose tree is already made (a source that does not parse is an error of the file)
+fn lint_parsed(
+    file_path: &str,
+    source: &str,
+    parsed: &Result<ModModule, ParseError>,
+    rules: &[Box<dyn LintRule>],
+) -> LintResult {
+    let ast = match parsed {
         Ok(ast) => ast,
         Err(e) => return LintResult::with_error(file_path.to_string(), format!("Parse error: {}", e)),
     };
@@ -130,22 +142,20 @@ pub fn lint_source(
         ));
     }
 
-    if let Mod::Module(module) = &ast {
-        // Rules that look at the whole module run once per file (with the module's first statement as stmt) — #2858.
-        if let Some(first) = module.body.first() {
-            let context = RuleContext {
-                stmt: first,
-                file_path,
-                source,
-                ast: &ast,
-            };
-            for rule in rules.iter().filter(|rule| rule.reach() == RuleReach::Module) {
-                apply_rule(rule.as_ref(), &context, &noqa, &mut result.violations);
-            }
+    // Rules that look at the whole module run once per file (with the module's first statement as stmt) — #2858.
+    if let Some(first) = ast.body.first() {
+        let context = RuleContext {
+            stmt: first,
+            file_path,
+            source,
+            ast,
+        };
+        for rule in rules.iter().filter(|rule| rule.reach() == RuleReach::Module) {
+            apply_rule(rule.as_ref(), &context, &noqa, &mut result.violations);
         }
-        for stmt in &module.body {
-            check_stmt_recursive(stmt, true, file_path, source, &ast, rules, &noqa, &mut result.violations);
-        }
+    }
+    for stmt in &ast.body {
+        check_stmt_recursive(stmt, true, file_path, source, ast, rules, &noqa, &mut result.violations);
     }
 
     result
@@ -191,7 +201,7 @@ fn check_stmt_recursive(
     top_level: bool,
     file_path: &str,
     source: &str,
-    ast: &Mod,
+    ast: &ModModule,
     rules: &[Box<dyn LintRule>],
     noqa: &NoqaDirectives,
     violations: &mut Vec<Violation>,

@@ -4,7 +4,7 @@
 
 use crate::models::{RuleContext, Severity, Violation};
 use crate::rules::base::LintRule;
-use rustpython_ast::{Constant, Expr, Stmt, StmtAsyncFunctionDef, StmtFunctionDef};
+use ruff_python_ast::{Expr, Stmt, StmtFunctionDef};
 
 pub struct NoTupleReturnsRule;
 
@@ -20,7 +20,7 @@ impl NoTupleReturnsRule {
         match slice {
             Expr::Tuple(tuple) => {
                 tuple.elts.len() == 2
-                    && matches!(&tuple.elts[1], Expr::Constant(c) if matches!(c.value, Constant::Ellipsis))
+                    && matches!(&tuple.elts[1], Expr::EllipsisLiteral(_))
             }
             _ => false,
         }
@@ -97,7 +97,7 @@ impl NoTupleReturnsRule {
         None
     }
 
-    fn check_async_function(func: &StmtAsyncFunctionDef, file_path: &str) -> Option<Violation> {
+    fn check_async_function(func: &StmtFunctionDef, file_path: &str) -> Option<Violation> {
         if let Some(returns) = &func.returns {
             if Self::is_tuple_type(returns) {
                 return Some(Violation::new(
@@ -129,12 +129,12 @@ impl LintRule for NoTupleReturnsRule {
         let mut violations = Vec::new();
 
         match context.stmt {
-            Stmt::FunctionDef(func) => {
+            Stmt::FunctionDef(func) if !func.is_async => {
                 if let Some(v) = Self::check_function(func, context.file_path) {
                     violations.push(v);
                 }
             }
-            Stmt::AsyncFunctionDef(func) => {
+            Stmt::FunctionDef(func) => {
                 if let Some(v) = Self::check_async_function(func, context.file_path) {
                     violations.push(v);
                 }
@@ -149,24 +149,21 @@ impl LintRule for NoTupleReturnsRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_ast::Mod;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
 
     fn check_code(code: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, "test.py").unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = NoTupleReturnsRule::new();
         let mut violations = Vec::new();
 
-        if let Mod::Module(module) = &ast {
-            for stmt in &module.body {
-                let context = RuleContext {
-                    stmt,
-                    file_path: "test.py",
-                    source: code,
-                    ast: &ast,
-                };
-                violations.extend(rule.check(&context));
-            }
+        for stmt in &ast.body {
+            let context = RuleContext {
+                stmt,
+                file_path: "test.py",
+                source: code,
+                ast: &ast,
+            };
+            violations.extend(rule.check(&context));
         }
 
         violations

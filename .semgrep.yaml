@@ -743,6 +743,28 @@ rules:
       exclude:
         - "**/packages/doeff-vm/src/python_call.rs"
 
+  - id: doeff-linter-python-is-parsed-through-one-entry
+    languages: [rust]
+    severity: ERROR
+    message: |
+      Parse Python through `crate::python_syntax` (parse_module, parse_with_tokens, annotations::parse_annotation),
+      never with a parser crate directly, and never with rustpython-parser.
+
+      rustpython-parser cannot read the f-strings of Python 3.12 and later (PEP 701), and
+      `python_syntax` puts a decorated definition at its `def` / `class` keyword, where findings
+      and `# noqa` are placed; a tree from another entry differs in that.
+
+      Regression (2026-12): one f-string in a file of agent-commons made every design review of
+      that file stop with `does not form a syntax tree`.
+    pattern-regex: \brustpython_(?:parser|ast)\b|\bruff_python_parser::(?:\{[^}]*\b)?parse\w*
+    paths:
+      include:
+        - "**/packages/doeff-linter/src/**/*.rs"
+        - "**/packages/doeff-design-gate/src/**/*.rs"
+      exclude:
+        - "**/packages/doeff-linter/src/python_syntax.rs"
+        - "**/packages/doeff-linter/src/python_syntax/annotations.rs"
+
   - id: doeff-watch-threads-and-poll-have-one-entry
     languages: [rust]
     severity: ERROR

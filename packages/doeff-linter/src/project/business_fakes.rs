@@ -440,14 +440,14 @@ pub fn entry_names(source: &str, decl: &BusinessFakes) -> Vec<String> {
 
 /// The X of `isinstance(<something>, X)` in Python source (resolved to a full name through imports -- `from m import X` and `m.X` of `import m`).
 pub fn python_isinstance_effects(source: &str, importer: &str) -> Vec<String> {
-    use rustpython_ast::{Expr, Mod, Stmt};
-    let Ok(Mod::Module(module)) = rustpython_parser::parse(source, rustpython_parser::Mode::Module, "<business-fakes>") else { return Vec::new() };
+    use crate::python_syntax::branches::Branch;
+    use ruff_python_ast::{Expr, Stmt};
+    let Ok(module) = crate::python_syntax::parse_module(source) else { return Vec::new() };
     let mut names: HashMap<String, String> = HashMap::new();
     for stmt in &module.body {
         match stmt {
             Stmt::ImportFrom(i) => {
-                let level = i.level.map(|l| l.to_usize()).unwrap_or(0);
-                let m = super::names::absolute_module(importer, &format!("{}{}", ".".repeat(level), i.module.as_ref().map(|m| m.as_str()).unwrap_or("")));
+                let m = super::names::absolute_module(importer, &format!("{}{}", ".".repeat(i.level as usize), i.module.as_ref().map(|m| m.as_str()).unwrap_or("")));
                 for alias in &i.names {
                     let local = alias.asname.as_ref().unwrap_or(&alias.name).to_string();
                     names.insert(local, format!("{}.{}", m, alias.name));
@@ -491,20 +491,19 @@ pub fn python_isinstance_effects(source: &str, importer: &str) -> Vec<String> {
         for stmt in stmts {
             match stmt {
                 Stmt::If(s) => {
-                    out.push(&s.test);
+                    out.extend(Branch::of(s).chain().map(|branch| branch.test));
                     exprs_of(&s.body, out);
-                    exprs_of(&s.orelse, out);
+                    s.elif_else_clauses.iter().for_each(|clause| exprs_of(&clause.body, out));
                 }
                 Stmt::While(s) => {
                     out.push(&s.test);
                     exprs_of(&s.body, out);
                 }
                 Stmt::FunctionDef(f) => exprs_of(&f.body, out),
-                Stmt::AsyncFunctionDef(f) => exprs_of(&f.body, out),
                 Stmt::ClassDef(c) => exprs_of(&c.body, out),
-                Stmt::For(s) => exprs_of(&s.body, out),
-                Stmt::With(s) => exprs_of(&s.body, out),
-                Stmt::Try(s) => {
+                Stmt::For(s) if !s.is_async => exprs_of(&s.body, out),
+                Stmt::With(s) if !s.is_async => exprs_of(&s.body, out),
+                Stmt::Try(s) if !s.is_star => {
                     exprs_of(&s.body, out);
                     exprs_of(&s.orelse, out);
                     exprs_of(&s.finalbody, out);
@@ -520,14 +519,14 @@ pub fn python_isinstance_effects(source: &str, importer: &str) -> Vec<String> {
     while let Some(expr) = stack.pop() {
         match expr {
             Expr::Call(call) => {
-                if matches!(call.func.as_ref(), Expr::Name(n) if n.id.as_str() == "isinstance") && call.args.len() == 2 {
-                    resolve(&call.args[1]);
+                if matches!(call.func.as_ref(), Expr::Name(n) if n.id.as_str() == "isinstance") && call.arguments.args.len() == 2 {
+                    resolve(&call.arguments.args[1]);
                 }
-                stack.extend(call.args.iter());
+                stack.extend(call.arguments.args.iter());
             }
             Expr::BoolOp(b) => stack.extend(b.values.iter()),
             Expr::UnaryOp(u) => stack.push(&u.operand),
-            Expr::IfExp(i) => stack.extend([i.test.as_ref(), i.body.as_ref(), i.orelse.as_ref()]),
+            Expr::If(i) => stack.extend([i.test.as_ref(), i.body.as_ref(), i.orelse.as_ref()]),
             _ => {}
         }
     }

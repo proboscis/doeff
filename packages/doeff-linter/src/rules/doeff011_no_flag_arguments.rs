@@ -5,9 +5,10 @@
 //! accept a callback or protocol object that implements the varying behavior.
 
 use crate::models::{RuleContext, Severity, Violation};
+use crate::python_syntax::strings::string_value;
 use crate::rules::base::LintRule;
 use crate::utils::has_dataclass_decorator;
-use rustpython_ast::{Arguments, Constant, Expr, Stmt, StmtAsyncFunctionDef, StmtClassDef, StmtFunctionDef};
+use ruff_python_ast::{Expr, Parameters, Stmt, StmtClassDef, StmtFunctionDef};
 
 pub struct NoFlagArgumentsRule {
     /// Skip parameters with these exact names
@@ -108,19 +109,10 @@ impl NoFlagArgumentsRule {
                         match &*subscript.slice {
                             Expr::Tuple(tuple) => {
                                 for elt in &tuple.elts {
-                                    if let Expr::Constant(c) = elt {
-                                        if let Constant::Str(s) = &c.value {
-                                            options.push(s.to_string());
-                                        }
-                                    }
+                                    options.extend(string_value(elt).map(str::to_string));
                                 }
                             }
-                            Expr::Constant(c) => {
-                                if let Constant::Str(s) = &c.value {
-                                    options.push(s.to_string());
-                                }
-                            }
-                            _ => {}
+                            single => options.extend(string_value(single).map(str::to_string)),
                         }
                         // Only flag if 2-4 options (typical mode pattern)
                         if options.len() >= 2 && options.len() <= 4 {
@@ -142,7 +134,7 @@ impl NoFlagArgumentsRule {
     /// Check function arguments for flag patterns
     fn check_arguments(
         &self,
-        args: &Arguments,
+        args: &Parameters,
         func_name: &str,
         is_method: bool,
         file_path: &str,
@@ -156,7 +148,7 @@ impl NoFlagArgumentsRule {
             .collect();
         
         for (idx, arg) in all_args.iter().enumerate() {
-            let param_name = arg.def.arg.as_str();
+            let param_name = arg.parameter.name.as_str();
             
             // Skip 'self' and 'cls'
             if is_method && idx == 0 && (param_name == "self" || param_name == "cls") {
@@ -169,7 +161,7 @@ impl NoFlagArgumentsRule {
             }
             
             // Check for boolean type annotation with flag-like name
-            if let Some(annotation) = &arg.def.annotation {
+            if let Some(annotation) = &arg.parameter.annotation {
                 if Self::is_bool_annotation(annotation) && Self::is_flag_like_name(param_name) {
                     violations.push(Violation::new(
                         "DOEFF011".to_string(),
@@ -180,7 +172,7 @@ impl NoFlagArgumentsRule {
                              use 'def process(data, cache: CacheProtocol)' or 'def process(data, get_cached: Callable)'.",
                             func_name, param_name
                         ),
-                        arg.def.range.start().to_usize(),
+                        arg.parameter.range.start().to_usize(),
                         file_path.to_string(),
                         Severity::Warning,
                     ));
@@ -199,7 +191,7 @@ impl NoFlagArgumentsRule {
                              use 'processor: Callable[[Data], Result]' or 'processor: ProcessorProtocol'.",
                             func_name, param_name, options.join(", ")
                         ),
-                        arg.def.range.start().to_usize(),
+                        arg.parameter.range.start().to_usize(),
                         file_path.to_string(),
                         Severity::Warning,
                     ));
@@ -210,7 +202,7 @@ impl NoFlagArgumentsRule {
             // Check for flag-like name even without bool annotation
             // (might be using a string mode or similar)
             if Self::is_flag_like_name(param_name) {
-                if let Some(annotation) = &arg.def.annotation {
+                if let Some(annotation) = &arg.parameter.annotation {
                     // Skip if it's clearly a function/callable (already using strategy pattern)
                     if Self::is_callable_annotation(annotation) {
                         continue;
@@ -218,7 +210,7 @@ impl NoFlagArgumentsRule {
                 }
                 
                 // For parameters without annotation or with string/enum-like types
-                if arg.def.annotation.is_none() || Self::is_string_or_enum_annotation(arg.def.annotation.as_deref()) {
+                if arg.parameter.annotation.is_none() || Self::is_string_or_enum_annotation(arg.parameter.annotation.as_deref()) {
                     violations.push(Violation::new(
                         "DOEFF011".to_string(),
                         format!(
@@ -227,7 +219,7 @@ impl NoFlagArgumentsRule {
                              instead of a flag that requires internal branching.",
                             func_name, param_name
                         ),
-                        arg.def.range.start().to_usize(),
+                        arg.parameter.range.start().to_usize(),
                         file_path.to_string(),
                         Severity::Info,
                     ));
@@ -269,12 +261,12 @@ impl NoFlagArgumentsRule {
     }
 
     /// Check if this is a method (has self or cls first param)
-    fn is_method(args: &Arguments) -> bool {
+    fn is_method(args: &Parameters) -> bool {
         let first = args.posonlyargs.first()
             .or_else(|| args.args.first());
         
         if let Some(arg) = first {
-            let name = arg.def.arg.as_str();
+            let name = arg.parameter.name.as_str();
             return name == "self" || name == "cls";
         }
         false
@@ -286,18 +278,8 @@ impl NoFlagArgumentsRule {
         func: &StmtFunctionDef,
         file_path: &str,
     ) -> Vec<Violation> {
-        let is_method = Self::is_method(&func.args);
-        self.check_arguments(&func.args, func.name.as_str(), is_method, file_path)
-    }
-
-    /// Check an async function definition
-    fn check_async_function(
-        &self,
-        func: &StmtAsyncFunctionDef,
-        file_path: &str,
-    ) -> Vec<Violation> {
-        let is_method = Self::is_method(&func.args);
-        self.check_arguments(&func.args, func.name.as_str(), is_method, file_path)
+        let is_method = Self::is_method(&func.parameters);
+        self.check_arguments(&func.parameters, func.name.as_str(), is_method, file_path)
     }
 
     /// Check dataclass attributes for flag patterns
@@ -378,9 +360,6 @@ impl LintRule for NoFlagArgumentsRule {
             Stmt::FunctionDef(func) => {
                 self.check_function(func, context.file_path)
             }
-            Stmt::AsyncFunctionDef(func) => {
-                self.check_async_function(func, context.file_path)
-            }
             Stmt::ClassDef(class_def) => {
                 self.check_dataclass(class_def, context.file_path)
             }
@@ -392,14 +371,14 @@ impl LintRule for NoFlagArgumentsRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_ast::Mod;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
+    use ruff_python_ast::ModModule;
 
     fn check_stmt_recursive(
         stmt: &Stmt,
         rule: &NoFlagArgumentsRule,
         code: &str,
-        ast: &Mod,
+        ast: &ModModule,
         violations: &mut Vec<Violation>,
     ) {
         let context = RuleContext {
@@ -422,25 +401,18 @@ mod tests {
                     check_stmt_recursive(s, rule, code, ast, violations);
                 }
             }
-            Stmt::AsyncFunctionDef(func) => {
-                for s in &func.body {
-                    check_stmt_recursive(s, rule, code, ast, violations);
-                }
-            }
             _ => {}
         }
     }
 
     fn check_code(code: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, "test.py").unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = NoFlagArgumentsRule::new();
         let mut violations = Vec::new();
 
         // Check all statements in the module recursively
-        if let Mod::Module(module) = &ast {
-            for stmt in &module.body {
-                check_stmt_recursive(stmt, &rule, code, &ast, &mut violations);
-            }
+        for stmt in &ast.body {
+            check_stmt_recursive(stmt, &rule, code, &ast, &mut violations);
         }
 
         violations

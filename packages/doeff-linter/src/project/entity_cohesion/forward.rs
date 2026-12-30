@@ -27,7 +27,7 @@ pub struct Forward {
 pub fn forwards(rel: &str, source: &str) -> Result<BTreeMap<String, Forward>, String> {
     match Language::of(rel) {
         Some(Language::Hy) => hy::forwards(source),
-        Some(Language::Python) => python::forwards(rel, source),
+        Some(Language::Python) => python::forwards(source),
         Some(Language::Rust) => Ok(BTreeMap::new()),
         None => Err(format!("{} is not a .py, .hy, or .rs file", rel)),
     }

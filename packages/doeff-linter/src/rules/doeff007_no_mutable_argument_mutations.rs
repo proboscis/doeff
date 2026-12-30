@@ -4,7 +4,7 @@
 
 use crate::models::{RuleContext, Severity, Violation};
 use crate::rules::base::LintRule;
-use rustpython_ast::{Arguments, Expr, Stmt, StmtAsyncFunctionDef, StmtFunctionDef};
+use ruff_python_ast::{Expr, Parameters, Stmt};
 use std::collections::HashSet;
 
 pub struct NoMutableArgumentMutationsRule;
@@ -14,23 +14,23 @@ impl NoMutableArgumentMutationsRule {
         Self
     }
 
-    fn get_parameter_names(args: &Arguments) -> HashSet<String> {
+    fn get_parameter_names(args: &Parameters) -> HashSet<String> {
         let mut names = HashSet::new();
 
         for arg in &args.posonlyargs {
-            names.insert(arg.def.arg.to_string());
+            names.insert(arg.parameter.name.to_string());
         }
         for arg in &args.args {
-            names.insert(arg.def.arg.to_string());
+            names.insert(arg.parameter.name.to_string());
         }
         for arg in &args.kwonlyargs {
-            names.insert(arg.def.arg.to_string());
+            names.insert(arg.parameter.name.to_string());
         }
         if let Some(arg) = &args.vararg {
-            names.insert(arg.arg.to_string());
+            names.insert(arg.name.to_string());
         }
         if let Some(arg) = &args.kwarg {
-            names.insert(arg.arg.to_string());
+            names.insert(arg.name.to_string());
         }
 
         names
@@ -167,7 +167,7 @@ impl NoMutableArgumentMutationsRule {
                 for s in &if_stmt.body {
                     violations.extend(Self::check_stmt(s, param_names, func_name, file_path));
                 }
-                for s in &if_stmt.orelse {
+                for s in if_stmt.elif_else_clauses.iter().flat_map(|clause| &clause.body) {
                     violations.extend(Self::check_stmt(s, param_names, func_name, file_path));
                 }
             }
@@ -176,25 +176,23 @@ impl NoMutableArgumentMutationsRule {
                     violations.extend(Self::check_stmt(s, param_names, func_name, file_path));
                 }
             }
-            Stmt::For(for_stmt) => {
+            Stmt::For(for_stmt) if !for_stmt.is_async => {
                 for s in &for_stmt.body {
                     violations.extend(Self::check_stmt(s, param_names, func_name, file_path));
                 }
             }
-            Stmt::With(with_stmt) => {
+            Stmt::With(with_stmt) if !with_stmt.is_async => {
                 for s in &with_stmt.body {
                     violations.extend(Self::check_stmt(s, param_names, func_name, file_path));
                 }
             }
-            Stmt::Try(try_stmt) => {
+            Stmt::Try(try_stmt) if !try_stmt.is_star => {
                 for s in &try_stmt.body {
                     violations.extend(Self::check_stmt(s, param_names, func_name, file_path));
                 }
-                for handler in &try_stmt.handlers {
-                    if let rustpython_ast::ExceptHandler::ExceptHandler(h) = handler {
-                        for s in &h.body {
-                            violations.extend(Self::check_stmt(s, param_names, func_name, file_path));
-                        }
+                for ruff_python_ast::ExceptHandler::ExceptHandler(h) in &try_stmt.handlers {
+                    for s in &h.body {
+                        violations.extend(Self::check_stmt(s, param_names, func_name, file_path));
                     }
                 }
             }
@@ -217,20 +215,7 @@ impl LintRule for NoMutableArgumentMutationsRule {
     fn check(&self, context: &RuleContext) -> Vec<Violation> {
         match context.stmt {
             Stmt::FunctionDef(func) => {
-                let param_names = Self::get_parameter_names(&func.args);
-                let mut violations = Vec::new();
-                for stmt in &func.body {
-                    violations.extend(Self::check_stmt(
-                        stmt,
-                        &param_names,
-                        func.name.as_str(),
-                        context.file_path,
-                    ));
-                }
-                violations
-            }
-            Stmt::AsyncFunctionDef(func) => {
-                let param_names = Self::get_parameter_names(&func.args);
+                let param_names = Self::get_parameter_names(&func.parameters);
                 let mut violations = Vec::new();
                 for stmt in &func.body {
                     violations.extend(Self::check_stmt(
@@ -250,24 +235,21 @@ impl LintRule for NoMutableArgumentMutationsRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_ast::Mod;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
 
     fn check_code(code: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, "test.py").unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = NoMutableArgumentMutationsRule::new();
         let mut violations = Vec::new();
 
-        if let Mod::Module(module) = &ast {
-            for stmt in &module.body {
-                let context = RuleContext {
-                    stmt,
-                    file_path: "test.py",
-                    source: code,
-                    ast: &ast,
-                };
-                violations.extend(rule.check(&context));
-            }
+        for stmt in &ast.body {
+            let context = RuleContext {
+                stmt,
+                file_path: "test.py",
+                source: code,
+                ast: &ast,
+            };
+            violations.extend(rule.check(&context));
         }
 
         violations

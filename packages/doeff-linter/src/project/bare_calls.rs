@@ -393,7 +393,7 @@ const PROGRAM_BASES: &[&str] = &["Program", "EffectBase", "DoExpr", "Protocol"];
 /// Type names (`<module>.<class name>`) of the top-level classes of a Python source that cannot accept a Program (including those inside a top-level `if` — `if TYPE_CHECKING:`).
 /// A class is counted unless one of its bases names a type in PROGRAM_BASES (`Generic[T]`, `Protocol[T]` are read by the subscripted name). Empty if the source does not parse.
 pub fn py_value_classes_in(source: &str, module: &str) -> ProgramFields {
-    use rustpython_ast::{Expr, Mod, Stmt};
+    use ruff_python_ast::{Expr, Stmt};
     fn base_name(base: &Expr) -> Option<&str> {
         match base {
             Expr::Name(n) => Some(n.id.as_str()),
@@ -406,13 +406,13 @@ pub fn py_value_classes_in(source: &str, module: &str) -> ProgramFields {
         for stmt in body {
             match stmt {
                 Stmt::ClassDef(class) => {
-                    if !class.bases.iter().any(|b| base_name(b).is_some_and(|name| PROGRAM_BASES.contains(&name))) {
+                    if !class.bases().iter().any(|b| base_name(b).is_some_and(|name| PROGRAM_BASES.contains(&name))) {
                         found.records.insert(format!("{}.{}", module, class.name));
                     }
                 }
                 Stmt::If(s) => {
                     visit(&s.body, module, found);
-                    visit(&s.orelse, module, found);
+                    s.elif_else_clauses.iter().for_each(|clause| visit(&clause.body, module, found));
                 }
                 _ => {}
             }
@@ -420,7 +420,7 @@ pub fn py_value_classes_in(source: &str, module: &str) -> ProgramFields {
     }
     let mut found = ProgramFields::default();
     found.insert_module(module.to_string());
-    if let Ok(Mod::Module(parsed)) = rustpython_parser::parse(source, rustpython_parser::Mode::Module, "<value-classes>") {
+    if let Ok(parsed) = crate::python_syntax::parse_module(source) {
         visit(&parsed.body, module, &mut found);
     }
     found

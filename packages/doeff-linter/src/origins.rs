@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use doeff_indexer::hy_index::{self, HyFileIndex};
-use rustpython_parser::{parse, Mode};
+use crate::python_syntax::parse_module;
 
 use crate::path_dep_flag::PathDependencyDirs;
 use crate::project::batch_memo::Reads;
@@ -271,7 +271,7 @@ impl<'a> Origins<'a> {
             self.kept_by_contents(file, || {
                 std::fs::read_to_string(file)
                     .ok()
-                    .and_then(|source| parse(&source, Mode::Module, &file.to_string_lossy()).ok())
+                    .and_then(|source| parse_module(&source).ok())
                     .map_or(Facts::Unreadable, |ast| Facts::Python(PythonModule::from(&ast)))
             })
         };

@@ -9,7 +9,7 @@
 
 use crate::models::{RuleContext, Severity, Violation};
 use crate::rules::base::LintRule;
-use rustpython_ast::{Expr, Stmt};
+use ruff_python_ast::{Decorator, Expr, ExprNumberLiteral, Number, Stmt};
 
 pub struct NoProgramTypeParamRule;
 
@@ -19,9 +19,9 @@ impl NoProgramTypeParamRule {
     }
 
     /// Check if a function has the @do decorator
-    fn has_do_decorator(decorators: &[Expr]) -> bool {
+    fn has_do_decorator(decorators: &[Decorator]) -> bool {
         for decorator in decorators {
-            match decorator {
+            match &decorator.expression {
                 Expr::Name(name) if name.id.as_str() == "do" => return true,
                 Expr::Call(call) => {
                     if let Expr::Name(name) = &*call.func {
@@ -99,14 +99,10 @@ impl NoProgramTypeParamRule {
                 let right = Self::expr_to_string(&binop.right);
                 format!("{} | {}", left, right)
             }
-            Expr::Constant(c) => {
-                match &c.value {
-                    rustpython_ast::Constant::None => "None".to_string(),
-                    rustpython_ast::Constant::Str(s) => s.to_string(),
-                    rustpython_ast::Constant::Int(i) => i.to_string(),
-                    _ => "<constant>".to_string(),
-                }
-            }
+            Expr::NoneLiteral(_) => "None".to_string(),
+            Expr::StringLiteral(literal) => literal.value.to_str().to_string(),
+            Expr::NumberLiteral(ExprNumberLiteral { value: Number::Int(int), .. }) => int.to_string(),
+            literal if literal.is_literal_expr() => "<constant>".to_string(),
             _ => "<type>".to_string(),
         }
     }
@@ -115,8 +111,8 @@ impl NoProgramTypeParamRule {
     fn check_function_params(
         &self,
         func_name: &str,
-        params: &rustpython_ast::Arguments,
-        decorators: &[Expr],
+        params: &ruff_python_ast::Parameters,
+        decorators: &[Decorator],
         offset: usize,
         file_path: &str,
     ) -> Vec<Violation> {
@@ -130,10 +126,10 @@ impl NoProgramTypeParamRule {
         // Check all parameter types
         // Check regular args
         for arg in &params.args {
-            if let Some(annotation) = &arg.def.annotation {
+            if let Some(annotation) = &arg.parameter.annotation {
                 if Self::is_program_type(annotation) {
                     violations.push(self.create_violation(
-                        &arg.def.arg.to_string(),
+                        &arg.parameter.name.to_string(),
                         func_name,
                         annotation,
                         offset,
@@ -145,10 +141,10 @@ impl NoProgramTypeParamRule {
 
         // Check keyword-only args
         for arg in &params.kwonlyargs {
-            if let Some(annotation) = &arg.def.annotation {
+            if let Some(annotation) = &arg.parameter.annotation {
                 if Self::is_program_type(annotation) {
                     violations.push(self.create_violation(
-                        &arg.def.arg.to_string(),
+                        &arg.parameter.name.to_string(),
                         func_name,
                         annotation,
                         offset,
@@ -160,10 +156,10 @@ impl NoProgramTypeParamRule {
 
         // Check positional-only args
         for arg in &params.posonlyargs {
-            if let Some(annotation) = &arg.def.annotation {
+            if let Some(annotation) = &arg.parameter.annotation {
                 if Self::is_program_type(annotation) {
                     violations.push(self.create_violation(
-                        &arg.def.arg.to_string(),
+                        &arg.parameter.name.to_string(),
                         func_name,
                         annotation,
                         offset,
@@ -178,7 +174,7 @@ impl NoProgramTypeParamRule {
             if let Some(annotation) = &vararg.annotation {
                 if Self::is_program_type(annotation) {
                     violations.push(self.create_violation(
-                        &vararg.arg.to_string(),
+                        &vararg.name.to_string(),
                         func_name,
                         annotation,
                         offset,
@@ -193,7 +189,7 @@ impl NoProgramTypeParamRule {
             if let Some(annotation) = &kwarg.annotation {
                 if Self::is_program_type(annotation) {
                     violations.push(self.create_violation(
-                        &kwarg.arg.to_string(),
+                        &kwarg.name.to_string(),
                         func_name,
                         annotation,
                         offset,
@@ -274,14 +270,7 @@ impl LintRule for NoProgramTypeParamRule {
         match context.stmt {
             Stmt::FunctionDef(func) => self.check_function_params(
                 func.name.as_str(),
-                &func.args,
-                &func.decorator_list,
-                func.range.start().to_usize(),
-                context.file_path,
-            ),
-            Stmt::AsyncFunctionDef(func) => self.check_function_params(
-                func.name.as_str(),
-                &func.args,
+                &func.parameters,
                 &func.decorator_list,
                 func.range.start().to_usize(),
                 context.file_path,
@@ -294,24 +283,21 @@ impl LintRule for NoProgramTypeParamRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustpython_ast::Mod;
-    use rustpython_parser::{parse, Mode};
+    use crate::python_syntax::parse_module;
 
     fn check_code(code: &str) -> Vec<Violation> {
-        let ast = parse(code, Mode::Module, "test.py").unwrap();
+        let ast = parse_module(code).unwrap();
         let rule = NoProgramTypeParamRule::new();
         let mut violations = Vec::new();
 
-        if let Mod::Module(module) = &ast {
-            for stmt in &module.body {
-                let context = RuleContext {
-                    stmt,
-                    file_path: "test.py",
-                    source: code,
-                    ast: &ast,
-                };
-                violations.extend(rule.check(&context));
-            }
+        for stmt in &ast.body {
+            let context = RuleContext {
+                stmt,
+                file_path: "test.py",
+                source: code,
+                ast: &ast,
+            };
+            violations.extend(rule.check(&context));
         }
 
         violations
