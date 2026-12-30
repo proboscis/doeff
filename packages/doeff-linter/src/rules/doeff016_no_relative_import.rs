@@ -31,7 +31,6 @@ impl LintRule for NoRelativeImportRule {
             // level = 1 means "from . import ..." or "from .module import ..."
             // level = 2 means "from .. import ..." or "from ..module import ..."
             // etc.
-            // Note: level is Option<Int>, where Int has to_u32() method
             let level = import.level;
 
             if level > 0 {

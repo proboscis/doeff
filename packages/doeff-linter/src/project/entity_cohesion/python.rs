@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use ruff_python_ast::{Decorator, ExceptHandler, Expr, Parameters, Stmt, StmtClassDef, WithItem};
+use ruff_python_ast::{ExceptHandler, Expr, Parameters, Stmt, StmtClassDef, StmtFunctionDef, WithItem};
 use ruff_text_size::Ranged;
 
 use crate::python_syntax::strings::string_value;
@@ -37,7 +37,7 @@ fn top_level(stmt: &Stmt, source: &str, lines: &Lines, ir: &mut ModuleIr) {
     }
 }
 
-fn stmt_text<'a>(source: &'a str, stmt: &Stmt) -> &'a str {
+fn stmt_text<'a>(source: &'a str, stmt: &impl Ranged) -> &'a str {
     let range = stmt.range();
     source.get(range.start().to_usize()..range.end().to_usize()).unwrap_or("")
 }
@@ -45,11 +45,7 @@ fn stmt_text<'a>(source: &'a str, stmt: &Stmt) -> &'a str {
 fn read_top_level(stmt: &Stmt, source: &str, lines: &Lines, ir: &mut ModuleIr) {
     let line = lines.line(stmt.range().start().to_usize());
     match stmt {
-        Stmt::FunctionDef(_) => {
-            if let Some(syntax) = FnSyntax::of(stmt, source) {
-                ir.defs.push(function(&syntax, line, source, lines, None));
-            }
-        }
+        Stmt::FunctionDef(def) => ir.defs.push(function(def, line, source, lines, None)),
         Stmt::ClassDef(class) => class_def(stmt, class, line, source, lines, ir),
         Stmt::Assign(s) => {
             for target in &s.targets {
@@ -117,39 +113,18 @@ fn docstring(body: &[Stmt]) -> Option<String> {
     }
 }
 
-/// The parts of a `def` or `async def` the reader reads.
-struct FnSyntax<'a> {
-    name: &'a str,
-    args: &'a Parameters,
-    returns: Option<&'a Expr>,
-    decorators: &'a [Decorator],
-    body: &'a [Stmt],
-    text: &'a str,
-}
-
-impl<'a> FnSyntax<'a> {
-    fn of(stmt: &'a Stmt, source: &'a str) -> Option<FnSyntax<'a>> {
-        let text = stmt_text(source, stmt);
-        match stmt {
-            Stmt::FunctionDef(f) => {
-                Some(FnSyntax { name: f.name.as_str(), args: &f.parameters, returns: f.returns.as_deref(), decorators: &f.decorator_list, body: &f.body, text })
-            }
-            _ => None,
-        }
-    }
-}
-
 /// The source spelling of an expression.
 fn expr_text(source: &str, expr: &Expr) -> String {
     let range = expr.range();
     source.get(range.start().to_usize()..range.end().to_usize()).unwrap_or("").trim().to_string()
 }
 
-fn function(syntax: &FnSyntax<'_>, line: usize, source: &str, lines: &Lines, owner: Option<&str>) -> Def {
-    let (name, returns, body) = (syntax.name, syntax.returns, syntax.body);
+/// The definition a `def` or `async def` makes.
+fn function(def: &StmtFunctionDef, line: usize, source: &str, lines: &Lines, owner: Option<&str>) -> Def {
+    let (name, returns, body) = (def.name.as_str(), def.returns.as_deref(), &def.body);
     let mut mentions = Mentions::default();
-    mentions.function(syntax.args, returns, syntax.decorators, body);
-    let params = params(syntax.args, source);
+    mentions.function(&def.parameters, returns, &def.decorator_list, body);
+    let params = params(&def.parameters, source);
     Def {
         name: name.to_string(),
         content: Content::Function(body_of(&params, returns.map(|r| expr_text(source, r)), body, lines)),
@@ -161,7 +136,7 @@ fn function(syntax: &FnSyntax<'_>, line: usize, source: &str, lines: &Lines, own
         members: mentions.members,
         owner: owner.map(str::to_string),
         implements: None,
-        text: syntax.text.to_string(),
+        text: stmt_text(source, def).to_string(),
     }
 }
 
@@ -218,11 +193,7 @@ fn class_def(stmt: &Stmt, class: &StmtClassDef, line: usize, source: &str, lines
                     push_new(&mut fields, n.id.as_str());
                 }
             }
-            Stmt::FunctionDef(_) => {
-                if let Some(syntax) = FnSyntax::of(stmt, source) {
-                    methods.push(function(&syntax, at, source, lines, Some(&name)));
-                }
-            }
+            Stmt::FunctionDef(def) => methods.push(function(def, at, source, lines, Some(&name))),
             _ => {}
         }
     }
