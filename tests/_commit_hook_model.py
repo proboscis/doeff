@@ -19,6 +19,8 @@ args = sys.argv[1:]
 if args[:2] == ["tool", "run"]:
     if args[6] == "pre-commit":
         os.execv({sys.executable!r}, [{sys.executable!r}, "-m", "pre_commit", *args[7:]])
+    if args[6] == "semgrep" and "--json" in args:
+        print('{{"results": [], "errors": []}}')
     raise SystemExit(0)
 rest = args[args.index("python") + 1:]
 os.execv({sys.executable!r}, [{sys.executable!r}, *rest])
