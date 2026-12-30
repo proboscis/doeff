@@ -12,8 +12,8 @@ READMEs only, and does move for changes to the src of a path dependency (doeff-i
 Search order (nothing is built on the machine inside the hook -- a cold build keeps the commit waiting 3-5 minutes and overlaps land-arm's rustc):
   1. The land-arm dev build (~/.local/share/doeff-linter-dev) -- compute the key from the commit in the record installed.json.
   2. The snapshot store (~/.cache/doeff-linter-snapshots -- the default of packages/doeff-linter/scripts/linter_snapshot.py) -- from the sha in the dir name.
-  3. If neither has it, None. The commit hook then calls fetch(), which gets the published linter of HEAD through the `--fetch` of the snapshot tool (12-13 seconds,
-     measured 2026-12-31); when that is refused too, the caller names it "unmeasurable" with the reason.
+  3. If neither has it, None. The commit hook then calls fetch(), which gets HEAD's linter with `--fetch` of the snapshot tool: its store, a copy with the same input,
+     then the off-machine wheel entry (12-13 seconds for a published wheel, measured 2026-12-31). Nothing is compiled on this machine. When that is refused too, the caller names it "unmeasurable" with the reason.
 Stores where the key was written at build time (the record field input_key, the file input_key in a snapshot dir -- land-arm asks through the `key <commit>` entry and writes it) are
 checked against that key without consulting git -- because doeff's daily lint stage runs on a tree without .git (a copy made by remote_check) (4th change of #2906).
 The stores are at fixed places under HOME and are not replaced by environment variables (DOEFF004 -- tests point HOME at a temporary dir). On a machine where the snapshot tool was placed elsewhere with
@@ -206,8 +206,8 @@ def locate(top: Path, key: str) -> Located | None:
 
 
 def fetch(top: Path, key: str) -> Located | FetchRefused:
-    """Get the binary of a key that no store holds, from the published linter of HEAD (placed in the snapshot store, never compiled on this machine). FetchRefused with the
-    reason when the key is not HEAD's (the commit that changes the linter measures with its own build), or the snapshot tool is absent, fails, or exceeds FETCH_SECONDS."""
+    """Get HEAD's linter with `--fetch` of the snapshot tool, which places it in that tool's store (from the store, a copy with the same input, or the off-machine wheel entry;
+    never compiled on this machine). FetchRefused with the reason when the key is not HEAD's (the commit that changes the linter measures with its own build), or the snapshot tool is absent, fails, or exceeds FETCH_SECONDS."""
     tool: Path = top / SNAPSHOT_TOOL
     if not same_key(input_key(top, "HEAD"), key):
         return FetchRefused("the key is not that of HEAD's linter inputs")
@@ -221,7 +221,7 @@ def fetch(top: Path, key: str) -> Located | FetchRefused:
         return FetchRefused(f"the fetch took more than {FETCH_SECONDS} seconds")
     if done.returncode != 0:
         return FetchRefused((done.stderr.strip().splitlines() or [f"exit {done.returncode}"])[-1])
-    return Located(Path(done.stdout.strip()), "published linter")
+    return Located(Path(done.stdout.strip()), "snapshot tool --fetch")
 
 
 def searched() -> str:

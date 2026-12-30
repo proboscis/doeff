@@ -12,7 +12,7 @@ not an "allow list" but the reference for comparison. Keys do not depend on line
                          the next new finding in silently). Without path, all files of
                          the repo. doeff-linter looks for a binary with the same build-input key as the one the baseline names, in the land-arm
                          dev build -> the snapshot store, and calls it (scripts/doeff_linter_locked.py, #2906 -- the linter on the search path is not used).
-                         If it is not in the store, the published linter of HEAD is fetched into it. If that is refused too (a commit that modifies the linter, a machine
+                         If it is not in the store, the snapshot tool's `--fetch` gets HEAD's linter into it. If that is refused too (a commit that modifies the linter, a machine
                          that names no builder, a failed fetch), it is neither red nor green:
                          it names "cannot be measured" with the reason and passes -- the hook does not build. --strict (daily) is red if the tree's linter build-input
                          key differs from the baseline key (the change that modified the linter did not lower). The semgrep version is determined only by uv.lock in the tree

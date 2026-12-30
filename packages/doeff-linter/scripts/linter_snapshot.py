@@ -86,6 +86,7 @@ import zipfile
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from typing import assert_never
 
 # Root crate of the linter (transitive local path dependencies are read from its Cargo.toml at sha).
 ROOT_CRATE = "packages/doeff-linter"
@@ -443,59 +444,121 @@ class Supply(Enum):
     BUILD = ""  # also a build on this machine
 
 
+@dataclass(frozen=True)
+class Wanted:
+    """The linter a call asks for: doeff's checkout and the sha, the store it goes to, the caller's env, and the env for git (without its GIT_ names)."""
+
+    checkout: Path
+    sha: str
+    store: Path
+    environ: dict[str, str]
+    env: dict[str, str]
+
+    @property
+    def binary(self) -> Path:
+        """The linter's place in the store."""
+        return self.store / self.sha / BIN_NAME
+
+    @property
+    def lock(self) -> Path:
+        """The file whose flock serializes the calls that place this sha."""
+        return self.store / (self.sha + ".lock")
+
+    @property
+    def partial(self) -> Path:
+        """The temporary name a linter is written to before it is placed by rename."""
+        return self.store / (self.sha + ".partial")
+
+
+def held_or_copied(wanted: Wanted, key: str | None) -> SnapshotReady | None:
+    """Answer from the store: the placed linter, or a copy, placed under the sha, of a linter with the same input key. None if neither exists. The caller holds the sha's lock."""
+    if wanted.binary.exists():
+        return SnapshotReady(wanted.binary, built=False)
+    same = same_inputs(wanted.checkout, wanted.store, key, wanted.env)
+    if same is None:
+        return None
+    shutil.copy2(same, wanted.partial)
+    return SnapshotReady(place(wanted.store, wanted.sha, wanted.partial, key), built=False)
+
+
+def from_entry(wanted: Wanted, key: str | None) -> SnapshotReady | SnapshotUnavailable | None:
+    """Answer from the off-machine entry: the linter it gave, placed in the store, or the reason it failed or env DOEFF_WHEEL_BUILDER is malformed. None if the machine names no
+    builder. The caller holds the sha's lock."""
+    builder = wheel_builder(wanted.environ)
+    if builder is None:
+        return None
+    failure = builder if isinstance(builder, str) else away_into(wanted.checkout, wanted.sha, wanted.partial, wanted.env)
+    return SnapshotUnavailable(failure) if failure else SnapshotReady(place(wanted.store, wanted.sha, wanted.partial, key), built=True)
+
+
+def compiled(wanted: Wanted, key: str | None) -> SnapshotReady | SnapshotUnavailable:
+    """Build the linter on this machine from the sha's cross-section and place it in the store, or answer the reason it failed. The caller holds the sha's lock."""
+    work = Path(tempfile.mkdtemp(prefix="doeff-linter-snapshot-" + wanted.sha[:12] + "-"))
+    try:
+        failure = extract_inputs(wanted.checkout, wanted.sha, work, wanted.env) or build_into(
+            work, wanted.sha, shared_cargo_target(wanted.environ), wanted.partial, wanted.env
+        )
+        return SnapshotUnavailable(failure) if failure else SnapshotReady(place(wanted.store, wanted.sha, wanted.partial, key), built=True)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def looked_up(wanted: Wanted) -> SnapshotReady | SnapshotUnavailable:
+    """Answer from the store only (held_or_copied), or the reason: absent, or another process is building the sha, whose lock is not waited for."""
+    # A placed binary is only ever put by rename, so it is read without the lock (a lookup does not queue behind a build of the same sha).
+    if wanted.binary.exists():
+        return SnapshotReady(wanted.binary, built=False)
+    with open(wanted.lock, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return SnapshotUnavailable("the linter of " + wanted.sha + " is being built by another process (lookup only — not waited for)")
+        return held_or_copied(wanted, inputs_key(wanted.checkout, wanted.sha, wanted.env)) or SnapshotUnavailable(
+            "the store " + str(wanted.store) + " has no linter of " + wanted.sha + " (lookup only — not built)"
+        )
+
+
+def fetched(wanted: Wanted) -> SnapshotReady | SnapshotUnavailable:
+    """Answer from the store, then from the off-machine entry, waiting for the sha's lock; the reason if the entry fails or the machine names no builder. Never builds on this
+    machine."""
+    with open(wanted.lock, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        key = inputs_key(wanted.checkout, wanted.sha, wanted.env)
+        return held_or_copied(wanted, key) or from_entry(wanted, key) or SnapshotUnavailable(
+            WHEEL_BUILDER_ENV + " is not set, and a fetch does not build on this machine"
+        )
+
+
+def built(wanted: Wanted) -> SnapshotReady | SnapshotUnavailable:
+    """Answer from the store, then from the off-machine entry, then, on a machine that names no builder, by building here; waits for the sha's lock. The reason if that fails."""
+    with open(wanted.lock, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        key = inputs_key(wanted.checkout, wanted.sha, wanted.env)
+        return held_or_copied(wanted, key) or from_entry(wanted, key) or compiled(wanted, key)
+
+
 def snapshot_linter(checkout: Path, rev: str, environ: dict[str, str], supply: Supply = Supply.BUILD) -> SnapshotReady | SnapshotUnavailable:
-    """Return from the store the linter built from the cross-section of doeff's rev — if absent, take the sha's lock; if a linter with the same input exists, copy it; if not, build it only once
-    (see the header comment). supply limits what is done for an absent one; the lookup also does not wait for the lock."""
+    """Return the store's linter built from the cross-section of doeff's rev, supplying an absent one as far as supply allows (looked_up, fetched, built). The reason if there is
+    none, rev is not a commit of the checkout, or the store cannot be created."""
     env = git_environ(environ)
     sha = resolve_commit(checkout, rev, env)
     if not sha:
         return SnapshotUnavailable("commit " + rev + " is not in doeff's " + str(checkout))
     store = snapshot_store(environ)
-    binary = store / sha / BIN_NAME
     try:
         store.mkdir(parents=True, exist_ok=True)
     except OSError as error:
         return SnapshotUnavailable("cannot create store " + str(store) + ": " + str(error))
-    # A placed binary is only ever put by rename, so it is read without the lock (a lookup does not queue behind a build of the same sha).
-    if supply is Supply.LOOKUP and binary.exists():
-        return SnapshotReady(binary, built=False)
-    with open(store / (sha + ".lock"), "w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB if supply is Supply.LOOKUP else fcntl.LOCK_EX)
-        except BlockingIOError:
-            return SnapshotUnavailable("the linter of " + sha + " is being built by another process (lookup only — not waited for)")
-        if binary.exists():
-            return SnapshotReady(binary, built=False)
-        partial = store / (sha + ".partial")
-        key = inputs_key(checkout, sha, env)
-        same = same_inputs(checkout, store, key, env)
-        if same is not None:
-            shutil.copy2(same, partial)
-            return SnapshotReady(place(store, sha, partial, key), built=False)
-        if supply is Supply.LOOKUP:
-            return SnapshotUnavailable("the store " + str(store) + " has no linter of " + sha + " (lookup only — not built)")
-        match wheel_builder(environ):
-            case str() as refused:
-                return SnapshotUnavailable(refused)
-            case list():
-                failure = away_into(checkout, sha, partial, env)
-                if failure:
-                    return SnapshotUnavailable(failure)
-                return SnapshotReady(place(store, sha, partial, key), built=True)
-            case None if supply is Supply.FETCH:
-                return SnapshotUnavailable(WHEEL_BUILDER_ENV + " is not set, and a fetch does not build on this machine")
-            case None:
-                pass
-        work =Path(tempfile.mkdtemp(prefix="doeff-linter-snapshot-" + sha[:12] + "-"))
-        try:
-            failure = extract_inputs(checkout, sha, work, env) or build_into(
-                work, sha, shared_cargo_target(environ), partial, env
-            )
-            if failure:
-                return SnapshotUnavailable(failure)
-            return SnapshotReady(place(store, sha, partial, key), built=True)
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
+    wanted = Wanted(checkout, sha, store, environ, env)
+    match supply:
+        case Supply.LOOKUP:
+            return looked_up(wanted)
+        case Supply.FETCH:
+            return fetched(wanted)
+        case Supply.BUILD:
+            return built(wanted)
+        case _:
+            assert_never(supply)
 
 
 def main(argv: list[str]) -> int:
