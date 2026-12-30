@@ -124,6 +124,36 @@ def _run_scheduled_with_timeout(program: Any, timeout: float = 0.5) -> Any:
     return result["value"]
 
 
+STALL_REPORT_LIMIT_SECONDS = 10.0
+
+
+@pytest.fixture
+def stall_reported(monkeypatch, caplog):
+    """An event set once the scheduler logs its stall warning (watchdog period cut to 50 ms).
+
+    A test that expects the warning ends its external wait on this event, not
+    after a fixed sleep: on a loaded machine the sleep ends before the scheduler
+    blocks, and no warning is due. STALL_REPORT_LIMIT_SECONDS only bounds a run
+    whose warning never comes."""
+    import logging
+
+    import doeff_core_effects._scheduler as sched_module
+
+    monkeypatch.setattr(sched_module, "EXTERNAL_STALL_LOG_INTERVAL_SECONDS", 0.05)
+    caplog.set_level(logging.WARNING, logger=sched_module.__name__)
+    reported = threading.Event()
+
+    class OnStall(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if "scheduler stalled" in record.getMessage():
+                reported.set()
+
+    logger, watcher = logging.getLogger(sched_module.__name__), OnStall(level=logging.WARNING)
+    logger.addHandler(watcher)
+    yield reported
+    logger.removeHandler(watcher)
+
+
 # ---------------------------------------------------------------------------
 # Spawn + Wait
 # ---------------------------------------------------------------------------
@@ -1735,30 +1765,23 @@ class TestDeadlockDiagnostics:
         assert exc_info.value.semaphore_waiters
 
     @pytest.mark.realtime
-    def test_stall_diagnostic_logged_while_blocking_on_external(self, monkeypatch, caplog):
+    def test_stall_diagnostic_logged_while_blocking_on_external(self, stall_reported, caplog):
         """#495b: a long block on external completions logs a stall warning
         with the parked-waiter summary, then keeps blocking (semantics
         unchanged: the run still completes once the completion arrives)."""
-        import logging
-        import time
-
-        import doeff_core_effects._scheduler as sched_module
-
-        monkeypatch.setattr(sched_module, "EXTERNAL_STALL_LOG_INTERVAL_SECONDS", 0.05)
-        caplog.set_level(logging.WARNING, logger="doeff_core_effects._scheduler")
 
         @do
         def body():
             ep = yield CreateExternalPromise()
 
             def completer():
-                time.sleep(0.3)
+                stall_reported.wait(timeout=STALL_REPORT_LIMIT_SECONDS)
                 ep.complete("late")
 
             threading.Thread(target=completer, daemon=True).start()
             return (yield Wait(ep.future))
 
-        assert _run_scheduled_with_timeout(body(), timeout=5.0) == "late"
+        assert _run_scheduled_with_timeout(body(), timeout=2 * STALL_REPORT_LIMIT_SECONDS) == "late"
         stall_messages = [
             record.getMessage()
             for record in caplog.records
@@ -1770,19 +1793,14 @@ class TestDeadlockDiagnostics:
     @pytest.mark.realtime
     @pytest.mark.parametrize("implementation", ["python", "rust"])
     def test_stall_diagnostic_counts_many_waiters_instead_of_naming_each(
-        self, implementation, monkeypatch, caplog
+        self, implementation, stall_reported, caplog
     ):
         """A stalled service with 57,003 parked
         waiters wrote every one of them into each stall line (~2.7 MB, twice
         per interval). The line names the first STALL_LOG_WAITERS_SHOWN
         waiters and only counts the rest, by waiter type."""
-        import logging
-        import time
-
         import doeff_core_effects._scheduler as sched_module
 
-        monkeypatch.setattr(sched_module, "EXTERNAL_STALL_LOG_INTERVAL_SECONDS", 0.05)
-        caplog.set_level(logging.WARNING, logger="doeff_core_effects._scheduler")
         waiting = 300
 
         @do
@@ -1799,7 +1817,7 @@ class TestDeadlockDiagnostics:
                 tasks = (*tasks, (yield Spawn(child(ep))))
 
             def completer():
-                time.sleep(0.3)
+                stall_reported.wait(timeout=STALL_REPORT_LIMIT_SECONDS)
                 for index, ep in enumerate(promises):
                     ep.complete(index)
 
@@ -1859,46 +1877,28 @@ class TestDeadlockDiagnostics:
     @pytest.mark.realtime
     @pytest.mark.parametrize("implementation", ["python", "rust"])
     def test_watched_external_wait_whose_source_ended_is_reported(
-        self, implementation, monkeypatch, caplog
+        self, implementation, stall_reported
     ):
         """S1 counterexample: the watched source has ended (the child is
         gone) yet its completion never arrives — a lost wake, the hang #495b
         watches for. The scheduler must report it once one interval has
         passed since it saw the end. The completion arrives only when the
-        stall is reported; if it never is, the completer gives up after 40
-        intervals and the assertion fails."""
-        import logging
-
-        import doeff_core_effects._scheduler as sched_module
-
-        monkeypatch.setattr(sched_module, "EXTERNAL_STALL_LOG_INTERVAL_SECONDS", 0.05)
-        caplog.set_level(logging.WARNING, logger="doeff_core_effects._scheduler")
-        reported = threading.Event()
-
-        class OnStall(logging.Handler):
-            def emit(self, record: logging.LogRecord) -> None:
-                if "scheduler stalled" in record.getMessage():
-                    reported.set()
-
-        watcher = OnStall(level=logging.WARNING)
-        logging.getLogger("doeff_core_effects._scheduler").addHandler(watcher)
+        stall is reported; if it never is, the completer gives up and the
+        assertion fails."""
 
         @do
         def body():
             ep = yield CreateExternalPromise(source_alive=lambda: False)
 
             def completer():
-                reported.wait(timeout=0.05 * 40)
+                stall_reported.wait(timeout=STALL_REPORT_LIMIT_SECONDS)
                 ep.complete("woken")
 
             threading.Thread(target=completer, daemon=True).start()
             return (yield Wait(ep.future))
 
-        try:
-            assert doeff_run(scheduled(body(), implementation=implementation)) == "woken"
-        finally:
-            logging.getLogger("doeff_core_effects._scheduler").removeHandler(watcher)
-        assert reported.is_set(), "a watched wait whose source ended must be reported as stalled"
+        assert doeff_run(scheduled(body(), implementation=implementation)) == "woken"
+        assert stall_reported.is_set(), "a watched wait whose source ended is a stall"
 
 
 # ---------------------------------------------------------------------------
