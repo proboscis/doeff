@@ -257,8 +257,8 @@ fn opened(path: &str) -> std::io::Result<UnixListener> {
     Ok(listener)
 }
 
-/// Starts the thread that serves takes on the socket `opened` at `path` and writes the listening line to stderr, or answers the error of the
-/// socket or of the thread with no file left at `path`.
+/// Serves takes on a thread from the socket `opened` at `path`, or answers the error of the socket or of the thread with no file left at `path`.
+/// The listening line on stderr tells a waiting reader that it can connect.
 pub fn listen(path: &str, loss: &Arc<OwnerLoss>) -> std::io::Result<()> {
     let listener = opened(path)?;
     let loss = Arc::clone(loss);
