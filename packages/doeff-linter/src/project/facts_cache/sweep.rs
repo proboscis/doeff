@@ -161,7 +161,7 @@ enum Growth {
     Objects,
 }
 
-/// Runs the cap sweep if the interval has passed since the last cap sweep finished, or if the whole store has grown (growth — see the header note).
+/// When the interval has passed since the last cap sweep finished, or the whole store has grown (growth — see the header note), and no other run holds the in-progress marker, places the marker and either hands the cap sweep to another process or, if it cannot, sweeps within this run; otherwise does nothing.
 /// The finish time is written after the sweep including the facts store has finished — a run aborted by, e.g., the commit hook's seconds limit writes no record, so
 /// the next run redoes it (this avoids a shape that only takes the turn and ends). If we did not check on growth, the store would stay over the cap by however much the worktrees grew within the turn interval
 /// (node-h's 7.9G). While a concurrently running run is sweeping, do not overlap even on growth.
@@ -181,22 +181,25 @@ fn sweep_over_cap_when_due(base: &Path, root_dir: &Path, cap: u64, now: u64, gro
     if held_by_other || std::fs::create_dir_all(base).is_err() || std::fs::write(&lock, b"").is_err() {
         return;
     }
-    let with_objects = due || growth == Growth::Objects;
+    let counted = if due || growth == Growth::Objects { Counted::RootDirsAndFacts } else { Counted::RootDirs };
     // The run does not wait for a sweep: counting the facts store takes 3 to 19 seconds (node-h, about 400k facts) against the hook's deadline right after a write (4 seconds), and
     // walking the root dirs alone took 62 seconds on the first run of a new working tree (2026-12-28). Hand it to another process while it holds the in-progress marker, and
     // the process it was handed to removes the marker at the end. If it cannot be handed over, sweep in this run.
-    if std::env::var_os(SWEEP_INLINE_ENV).is_none() && hand_off(base, root_dir, cap, now, with_objects) {
+    if std::env::var_os(SWEEP_INLINE_ENV).is_none() && hand_off(base, root_dir, cap, now, counted) {
         crate::timing::count("facts-cache.sweep", "handed", 1);
         return;
     }
-    finish_sweep(base, root_dir, cap, now, with_objects);
+    finish_sweep(base, root_dir, cap, now, counted);
 }
 
-/// Runs the cap sweep and, if it counted up to the facts store, records the finish time and removes the in-progress marker (the same steps within this run and in a handed-over process).
-fn finish_sweep(base: &Path, root_dir: &Path, cap: u64, now: u64, with_objects: bool) {
-    sweep_over_cap(base, root_dir, cap, now, with_objects);
-    if with_objects {
-        let _ = std::fs::write(base.join(CAP_SWEEP_RECORD), now.to_string());
+/// Runs the cap sweep (deleting what exceeds the cap), records the finish time only if `counted` includes the facts store, and removes the in-progress marker — the same steps within this run and in a handed-over process.
+fn finish_sweep(base: &Path, root_dir: &Path, cap: u64, now: u64, counted: Counted) {
+    sweep_over_cap(base, root_dir, cap, now, counted);
+    match counted {
+        Counted::RootDirsAndFacts => {
+            let _ = std::fs::write(base.join(CAP_SWEEP_RECORD), now.to_string());
+        }
+        Counted::RootDirs => {}
     }
     let _ = std::fs::remove_file(base.join(CAP_SWEEP_LOCK));
 }
@@ -205,13 +208,37 @@ fn finish_sweep(base: &Path, root_dir: &Path, cap: u64, now: u64, with_objects: 
 pub const SWEEP_INLINE_ENV: &str = "DOEFF_LINTER_SWEEP_INLINE";
 /// The command entry of the linter itself that runs a handed-over sweep (`doeff-linter sweep-facts-cache <store> <root dir> <cap> <time> <counted>` — main recognizes it).
 pub const SWEEP_COMMAND: &str = "sweep-facts-cache";
-/// The `<counted>` argument of `SWEEP_COMMAND`: the root dirs and the facts store, or the root dirs alone.
-const COUNT_OBJECTS: &str = "objects";
-const COUNT_ROOT_DIRS: &str = "roots";
+/// What one cap sweep counts — also the `<counted>` argument of `SWEEP_COMMAND`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Counted {
+    /// The root dirs alone.
+    RootDirs,
+    /// The root dirs and the facts store.
+    RootDirsAndFacts,
+}
 
-/// Hands a cap sweep to a separate process that does not wait (the linter's own `SWEEP_COMMAND`). The handed-over process is in a new session and
-/// has no standard input or output — it does not stop when the hook cuts off its own process group, and it does not make the hook wait for the end of its output. Returns true if handed over.
-fn hand_off(base: &Path, root_dir: &Path, cap: u64, now: u64, with_objects: bool) -> bool {
+impl Counted {
+    /// The spelling of this value on the command line of `SWEEP_COMMAND`.
+    fn arg(self) -> &'static str {
+        match self {
+            Counted::RootDirs => "roots",
+            Counted::RootDirsAndFacts => "objects",
+        }
+    }
+}
+
+impl std::str::FromStr for Counted {
+    type Err = ();
+
+    /// Reads the spelling written by `arg`; Err for any other text.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        [Counted::RootDirs, Counted::RootDirsAndFacts].into_iter().find(|counted| counted.arg() == text).ok_or(())
+    }
+}
+
+/// Starts a separate process (the linter's own `SWEEP_COMMAND`) that runs the cap sweep without being waited for, returning true if it was started and false if it could not be. The handed-over process is in a new session and
+/// has no standard input or output — it does not stop when the hook cuts off its own process group, and it does not make the hook wait for the end of its output.
+fn hand_off(base: &Path, root_dir: &Path, cap: u64, now: u64, counted: Counted) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut command = std::process::Command::new(exe);
     command
@@ -220,7 +247,7 @@ fn hand_off(base: &Path, root_dir: &Path, cap: u64, now: u64, with_objects: bool
         .arg(root_dir)
         .arg(cap.to_string())
         .arg(now.to_string())
-        .arg(if with_objects { COUNT_OBJECTS } else { COUNT_ROOT_DIRS })
+        .arg(counted.arg())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -238,21 +265,17 @@ fn hand_off(base: &Path, root_dir: &Path, cap: u64, now: u64, with_objects: bool
     command.spawn().is_ok()
 }
 
-/// The body of `SWEEP_COMMAND` — finishes at low priority the sweep that the handing-over run passed while holding the in-progress marker, and removes the marker. Returns 2 if the arguments cannot be read.
+/// The body of `SWEEP_COMMAND` — lowers its own priority, runs the sweep that the handing-over run passed while holding the in-progress marker (deleting what exceeds the cap, recording the finish time if the facts were counted), removes the marker and returns success, or returns 2 and does nothing if the arguments cannot be read.
 pub fn run_handed_sweep(args: &[String]) -> std::process::ExitCode {
     let [base, root_dir, cap, now, counted] = args else { return std::process::ExitCode::from(2) };
     let (Ok(cap), Ok(now)) = (cap.parse::<u64>(), now.parse::<u64>()) else { return std::process::ExitCode::from(2) };
-    let with_objects = match counted.as_str() {
-        COUNT_OBJECTS => true,
-        COUNT_ROOT_DIRS => false,
-        _ => return std::process::ExitCode::from(2),
-    };
+    let Ok(counted) = counted.parse::<Counted>() else { return std::process::ExitCode::from(2) };
     // SAFETY: nice only changes the priority of its own process (touches no memory). The sweep is the same even if it cannot be lowered.
     #[cfg(unix)]
     unsafe {
         libc::nice(10);
     }
-    finish_sweep(Path::new(base), Path::new(root_dir), cap, now, with_objects);
+    finish_sweep(Path::new(base), Path::new(root_dir), cap, now, counted);
     std::process::ExitCode::SUCCESS
 }
 
@@ -260,8 +283,8 @@ pub fn run_handed_sweep(args: &[String]) -> std::process::ExitCode {
 /// oldest last-used first. Worktree dirs whose root keeps existing were not deleted by sweep_vanished_roots and kept growing
 /// as many as there were roots (62G on node-h, about 4G per hour). The root dir of this run, and dirs and facts used within IN_USE_SECONDS (roots used by
 /// concurrently running runs) are not deleted — even if the cap is briefly exceeded, roots in use are not deleted and forced to be rebuilt. Deleting does not change answers (unreadable chunks and facts are rebuilt —
-/// see the header note). If `with_objects` is false, the facts store is not counted (checked with root dirs alone — the store's facts are numerous and heavy to walk).
-fn sweep_over_cap(base: &Path, root_dir: &Path, cap: u64, now: u64, with_objects: bool) {
+/// see the header note). If `counted` is `RootDirs`, the facts store is not counted (checked with root dirs alone — the store's facts are numerous and heavy to walk).
+fn sweep_over_cap(base: &Path, root_dir: &Path, cap: u64, now: u64, counted: Counted) {
     let Ok(entries) = std::fs::read_dir(base) else { return };
     let mut dirs: Vec<(u64, u64, PathBuf)> = entries
         .flatten()
@@ -269,7 +292,10 @@ fn sweep_over_cap(base: &Path, root_dir: &Path, cap: u64, now: u64, with_objects
         .flat_map(|entry| units_of(entry.path()))
         .map(|dir| (last_used(&dir), dir_bytes(&dir), dir))
         .collect();
-    let mut objects = if with_objects { store::list(&base.join(OBJECTS_DIR), now) } else { Vec::new() };
+    let mut objects = match counted {
+        Counted::RootDirsAndFacts => store::list(&base.join(OBJECTS_DIR), now),
+        Counted::RootDirs => Vec::new(),
+    };
     let mut total: u64 = dirs.iter().map(|(_, bytes, _)| bytes).sum::<u64>() + objects.iter().map(|object| object.bytes).sum::<u64>();
     if total <= cap {
         return;
