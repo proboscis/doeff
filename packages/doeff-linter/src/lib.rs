@@ -272,30 +272,27 @@ pub fn collect_python_files_with_options(
 
 /// Merge paths that point to the same real file (a symlink and its target, or another symlink to the same file) into one.
 ///
-/// The path to name: the real (non-symlink) path if one is among the targets, otherwise the first path seen. The order is
-/// the order in which each file was first seen. A path whose real file cannot be resolved (such as a broken symlink) counts as one by itself.
+/// The path to name: the real (non-symlink) path if one is among the targets, otherwise the first in path order. The answer is
+/// in path order whatever the order given: a dir walk follows the disk, which differs between machines. A path whose real file cannot be resolved (such as a broken symlink) counts as one by itself.
 /// This is the single point that prevents counting the same finding once per path; every route that collects files (dir traversal, named files,
 /// `--modified`) goes through here. Whether a rule applies is decided by the real file
 /// (the population declaration is also looked up after resolving symlinks), so merging does not shrink the range examined.
-pub fn one_path_per_file(files: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
-    let mut seen: Vec<std::path::PathBuf> = Vec::new();
+pub fn one_path_per_file(mut files: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    files.sort();
     let mut chosen: std::collections::HashMap<std::path::PathBuf, std::path::PathBuf> =
         std::collections::HashMap::new();
     for file in files {
         let real = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
         match chosen.get(&real) {
-            None => {
-                seen.push(real.clone());
+            Some(kept) if !is_symlink(kept) || is_symlink(&file) => {}
+            _ => {
                 chosen.insert(real, file);
-            }
-            Some(kept) => {
-                if is_symlink(kept) && !is_symlink(&file) {
-                    chosen.insert(real, file);
-                }
             }
         }
     }
-    seen.into_iter().filter_map(|real| chosen.remove(&real)).collect()
+    let mut named: Vec<std::path::PathBuf> = chosen.into_values().collect();
+    named.sort();
+    named
 }
 
 /// Whether the path itself is a symlink (looked at without following it). This is asked only when two paths resolved to the same real file,
@@ -958,7 +955,19 @@ p: Program = process()"#,
         let other = dir.path().join("other.py");
         std::fs::write(&other, "x = 1\n").unwrap();
         let named = [dir.path().join("a").join("backend.py"), other.clone(), real.clone()];
-        assert_eq!(one_path_per_file(named.to_vec()), vec![real, other]);
+        assert_eq!(one_path_per_file(named.to_vec()), vec![other, real]);
+    }
+
+    #[test]
+    fn the_order_the_files_are_found_in_does_not_change_the_answer() {
+        let (dir, real) = real_file_and_two_links(ONE_ENVIRON_READ);
+        let other = dir.path().join("other.py");
+        std::fs::write(&other, "x = 1\n").unwrap();
+        let mut found = vec![dir.path().join("b").join("backend.py"), real.clone(), other.clone(), dir.path().join("a").join("backend.py")];
+        for _ in 0..found.len() {
+            found.rotate_left(1);
+            assert_eq!(one_path_per_file(found.clone()), vec![other.clone(), real.clone()]);
+        }
     }
 
     fn default_excludes() -> Vec<String> {

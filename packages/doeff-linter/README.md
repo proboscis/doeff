@@ -313,7 +313,8 @@ doeff-linter --output-format editor-json --config lint.toml --root .  # specify 
 The output is one JSON of the contract lint-contract version 1 (`version`, `root`, `violations`, `modules`, `rules`, `errors`). Each violation has
 `rule` (the DOEFF ID), `law`, `adr`, `severity`, `path`, `range` (0-based line, UTF-16 column), `message`, `hint`, `key`, and
 `registered`. Line-only rules (DOEFF001-031) also output the range of that line. For the details of the shape, see
-[docs/SPECIFICATION.md](docs/SPECIFICATION.md). The shape of the existing `--output-format json` is unchanged (layer-rule violations are listed in the same shape).
+[docs/SPECIFICATION.md](docs/SPECIFICATION.md). `--output-format json` lists one entry per rule (layer rules in the same shape). One rule can give findings of several severities: each item of
+`violations` has its own `severity`, and the `severity` of the entry is the heaviest of them -- a reader that counts findings by severity reads the items.
 
 ## Inline Suppression
 

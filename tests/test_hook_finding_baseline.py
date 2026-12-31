@@ -75,9 +75,11 @@ def test_lower_only_lowers() -> None:
 
 def test_only_linter_errors_are_counted_and_paths_are_from_the_root(tmp_path: Path) -> None:
     report = [
+        # One rule with findings of two severities: the entry's severity is the heaviest, and only the findings that are errors are counted.
         {"rule": "DOEFF016", "severity": "error",
-         "violations": [{"file": str(tmp_path / "pkg" / "a.py")}, {"file": "pkg/a.py"}, {"file": "pkg/b.py"}]},
-        {"rule": "DOEFF009", "severity": "warning", "violations": [{"file": "pkg/a.py"}]},
+         "violations": [{"file": str(tmp_path / "pkg" / "a.py"), "severity": "error"}, {"file": "pkg/a.py", "severity": "error"},
+                        {"file": "pkg/b.py", "severity": "error"}, {"file": "pkg/b.py", "severity": "warning"}]},
+        {"rule": "DOEFF009", "severity": "warning", "violations": [{"file": "pkg/a.py", "severity": "warning"}]},
     ]
     assert TOOL.linter_error_counts(report, tmp_path) == {"DOEFF016": {"pkg/a.py": 2, "pkg/b.py": 1}}
 
@@ -102,7 +104,7 @@ if sys.argv[1:] == ["--version"]:
 with open(Path(__file__).with_name("calls"), "a") as out:
     out.write(" ".join(sys.argv[1:]) + "\\n")
 paths = [a for a in sys.argv[1:] if a.endswith(".py")]
-violations = [{"file": p} for p in paths for line in Path(p).read_text().splitlines() if "BAD" in line]
+violations = [{"file": p, "severity": "error"} for p in paths for line in Path(p).read_text().splitlines() if "BAD" in line]
 print(json.dumps([{"rule": "DOEFF999", "severity": "error", "violations": violations}]))
 raise SystemExit(1 if violations else 0)
 """

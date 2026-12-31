@@ -69,6 +69,17 @@ impl Violation {
     }
 }
 
+impl Severity {
+    /// The heavier of two severities (error, then warning, then info).
+    pub fn heavier(self, other: Severity) -> Severity {
+        match (self, other) {
+            (Severity::Error, _) | (_, Severity::Error) => Severity::Error,
+            (Severity::Warning, _) | (_, Severity::Warning) => Severity::Warning,
+            (Severity::Info, Severity::Info) => Severity::Info,
+        }
+    }
+}
+
 impl std::fmt::Display for Severity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

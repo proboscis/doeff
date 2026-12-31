@@ -115,13 +115,15 @@ def tally(pairs: list[tuple[str, str]]) -> Counts:
 
 
 def linter_error_counts(report: list[dict[str, object]], top: Path) -> Counts:
-    """From the doeff-linter JSON (a list of per-rule entries), count only severity-error findings by rule x file."""
+    """From the doeff-linter JSON (a list of per-rule entries), count only severity-error findings by rule x file. One rule can give findings of several severities, so the
+    severity read is the finding's own, not the entry's."""
     return tally(
         [
             (str(entry["rule"]), repo_path(top, str(violation["file"])))
             for entry in report
-            if entry.get("severity") == "error" and isinstance(violations := entry.get("violations"), list)
+            if isinstance(violations := entry.get("violations"), list)
             for violation in violations
+            if violation["severity"] == "error"
         ]
     )
 

@@ -1798,14 +1798,39 @@ fn outside_line(path: &Path, root: &Path) -> String {
     )
 }
 
-/// Violation info for grouping
-struct ViolationInfo {
+/// One finding as the output shows it.
+struct ShownFinding {
     file_path: String,
     line: usize,
     severity: Severity,
-    #[allow(dead_code)]
     message: String,
     source_line: String,
+}
+
+/// The findings of one rule, in the order of the files.
+struct RuleFindings {
+    severity: Severity,
+    shown: Vec<ShownFinding>,
+}
+
+/// Group the findings by rule, for the text and the JSON output alike. This is the one place that decides the severity of a group: the heaviest of its findings.
+fn findings_by_rule(results: &[doeff_linter::models::LintResult]) -> BTreeMap<String, RuleFindings> {
+    let mut grouped: BTreeMap<String, RuleFindings> = BTreeMap::new();
+    for result in results {
+        for v in &result.violations {
+            let line = get_line_from_offset(&result.file_path, v.offset);
+            let group = grouped.entry(v.rule_id.clone()).or_insert_with(|| RuleFindings { severity: v.severity, shown: Vec::new() });
+            group.severity = group.severity.heavier(v.severity);
+            group.shown.push(ShownFinding {
+                file_path: v.file_path.clone(),
+                line,
+                severity: v.severity,
+                message: v.message.clone(),
+                source_line: read_source_line(&v.file_path, line),
+            });
+        }
+    }
+    grouped
 }
 
 /// Read a specific line from a file
@@ -1843,33 +1868,12 @@ fn print_unread(results: &[doeff_linter::models::LintResult]) {
 }
 
 fn print_text_grouped(results: &[doeff_linter::models::LintResult]) {
-    // Group violations by rule ID
-    let mut grouped: BTreeMap<String, Vec<ViolationInfo>> = BTreeMap::new();
-
-    for result in results {
-        for v in &result.violations {
-            let line = get_line_from_offset(&result.file_path, v.offset);
-            let source_line = read_source_line(&v.file_path, line);
-            grouped
-                .entry(v.rule_id.clone())
-                .or_default()
-                .push(ViolationInfo {
-                    file_path: v.file_path.clone(),
-                    line,
-                    severity: v.severity,
-                    message: v.message.clone(),
-                    source_line,
-                });
-        }
-    }
-
     // Print grouped output
-    for (rule_id, violations) in &grouped {
+    for (rule_id, RuleFindings { severity, shown }) in &findings_by_rule(results) {
         let rule_info = get_rule_info(rule_id);
-        let count = violations.len();
-        
+        let count = shown.len();
+
         // Determine severity color for header
-        let severity = violations.first().map(|v| v.severity).unwrap_or(Severity::Warning);
         let header_color = match severity {
             Severity::Error => "error".red().bold(),
             Severity::Warning => "warning".yellow().bold(),
@@ -1889,7 +1893,7 @@ fn print_text_grouped(results: &[doeff_linter::models::LintResult]) {
         println!("  {}  {}", "Fix:".bright_green(), rule_info.fix);
         println!();
 
-        for v in violations {
+        for v in shown {
             println!(
                 "    {}:{}",
                 v.file_path.dimmed(),
@@ -1908,105 +1912,37 @@ fn print_text_grouped(results: &[doeff_linter::models::LintResult]) {
     }
 }
 
-/// Violation location info for JSON output
-struct ViolationLocation {
-    file: String,
-    line: usize,
-    severity: Severity,
-    source: String,
-    /// Optional case-specific detail (for future extensibility)
-    /// Can contain variable-specific info extracted from the violation message
-    detail: Option<String>,
-}
-
+/// Prints one JSON list with an entry per rule. The severity of an entry is the heaviest of its findings; each finding carries its own, and that is the one to count by.
 fn print_json(results: &[doeff_linter::models::LintResult]) {
-    // Group by rule for JSON output
-    // Message is now per-rule, not per-violation
-    let mut grouped: BTreeMap<String, Vec<ViolationLocation>> = BTreeMap::new();
-
-    for result in results {
-        for v in &result.violations {
-            let line = get_line_from_offset(&result.file_path, v.offset);
-            let source_line = read_source_line(&v.file_path, line);
-            
-            // Extract case-specific detail if the message contains variable-specific info
-            // For now, we don't include detail (keeping it simple per user request)
-            // Future: parse v.message to extract variable names or other context
-            let detail = extract_violation_detail(&v.message);
-            
-            grouped
-                .entry(v.rule_id.clone())
-                .or_default()
-                .push(ViolationLocation {
-                    file: v.file_path.clone(),
-                    line,
-                    severity: v.severity,
-                    source: source_line,
-                    detail,
-                });
-        }
-    }
-
-    let output: Vec<serde_json::Value> = grouped
+    let output: Vec<serde_json::Value> = findings_by_rule(results)
         .into_iter()
-        .map(|(rule_id, violations)| {
+        .map(|(rule_id, RuleFindings { severity, shown })| {
             let rule_info = get_rule_info(&rule_id);
-            let severity = violations.first().map(|v| v.severity).unwrap_or(Severity::Warning);
-            
-            // Build violation entries - only include detail if present
-            let violation_entries: Vec<serde_json::Value> = violations
+            let entries: Vec<serde_json::Value> = shown
                 .iter()
                 .map(|v| {
-                    let mut entry = serde_json::json!({
-                        "file": v.file,
+                    serde_json::json!({
+                        "file": v.file_path,
                         "line": v.line,
-                        "source": v.source,
-                    });
-                    // Only include detail if it has meaningful content
-                    if let Some(ref detail) = v.detail {
-                        entry.as_object_mut().unwrap().insert(
-                            "detail".to_string(),
-                            serde_json::Value::String(detail.clone()),
-                        );
-                    }
-                    entry
+                        "severity": v.severity.to_string(),
+                        "source": v.source_line,
+                    })
                 })
                 .collect();
-            
+
             serde_json::json!({
                 "rule": rule_id,
                 "name": rule_info.name,
-                "severity": format!("{}", severity),
+                "severity": severity.to_string(),
                 "message": rule_info.description,
                 "fix": rule_info.fix,
-                "count": violations.len(),
-                "violations": violation_entries,
+                "count": shown.len(),
+                "violations": entries,
             })
         })
         .collect();
 
     println!("{}", serde_json::to_string_pretty(&output).unwrap_or_default());
-}
-
-/// Extract case-specific detail from a violation message
-/// Returns Some(detail) if there's meaningful context-specific info,
-/// None if the message is just a generic rule description
-fn extract_violation_detail(message: &str) -> Option<String> {
-    // For now, we return None to keep the output simple
-    // Future: parse messages to extract variable names, etc.
-    // Examples of patterns we could extract:
-    // - "Consider refactoring: 'data' is initialized..." -> extract "data"
-    // - "Parameter 'list' shadows builtin" -> extract "list"
-    
-    // Currently disabled per user request - message is at rule level only
-    // To enable, uncomment and implement pattern matching:
-    // if message.contains("'") {
-    //     // Extract quoted variable/parameter names
-    //     ...
-    // }
-    
-    let _ = message; // silence unused warning
-    None
 }
 
 fn get_line_from_offset(file_path: &str, offset: usize) -> usize {
