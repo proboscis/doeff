@@ -820,9 +820,16 @@ def pytest_collection_finish(session):
 # machine's environment nor a later change that honours the prefix can split
 # the answer again.
 #
-# Session scope, so module- and session-scoped fixtures run under it too.  It
-# starts after collection, so collecting (and pytest's assertion rewrite) still
-# writes and reuses the bytecode cache on a developer's machine.  The env vars
+# Set around the whole test loop (pytest_runtestloop below), not by a fixture:
+# the first test's setup can import a module before any fixture starts (doeff-adr
+# imports a Hy test file there when it was collected from its record).  Set by a
+# session fixture, the pin came after that import; under pytest-xdist the
+# bytecode one worker wrote then was younger than the start another worker had
+# noted, so runs whose tests all passed ended with ERRORs (measured 2026-12-31: 5
+# of 5 runs).  Every xdist worker finishes collecting before any test starts, so
+# no worker writes after another has noted its start.
+# Collection comes before the loop, so collecting (and pytest's assertion rewrite)
+# still writes and reuses the bytecode cache on a developer's machine.  The env vars
 # are set as well, so subprocesses started by tests inherit them.  Package
 # suites are covered too: `make test-packages` runs `pytest packages/<p>/tests`
 # from the repo root, whose pyproject.toml makes it the rootdir, so this
@@ -987,20 +994,15 @@ def _import_bytecode_guard_modules() -> None:
 
 @pytest.fixture(scope="session", autouse=True)
 def _bytecode_settings_pinned(request: pytest.FixtureRequest):
+    """Fail the run at its end when the pin (set in pytest_runtestloop) did not hold or bytecode was written."""
     started = time.time()
     # Only a run that is not split looks per test (below); a pytest-xdist worker finds the list itself.
     startup = request.config.stash.get(_STARTUP_BYTECODE, None)
     if startup is None:
         timeout = _STARTUP_PROBE_TIMEOUT_S * _DEADLINE_SCALE
         startup = startup_bytecode(_CHECKOUT, sys.executable, timeout)
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(sys, "dont_write_bytecode", True)
-        patch.setattr(sys, "pycache_prefix", None)
-        patch.setenv("PYTHONDONTWRITEBYTECODE", "1")
-        patch.delenv("PYTHONPYCACHEPREFIX", raising=False)
-        _import_bytecode_guard_modules()
-        yield
-        at_the_end = (sys.dont_write_bytecode, sys.pycache_prefix)
+    yield
+    at_the_end = (sys.dont_write_bytecode, sys.pycache_prefix)
     assert at_the_end == (True, None), (
         f"a test or fixture changed the bytecode settings and did not restore them "
         f"(dont_write_bytecode, pycache_prefix) = {at_the_end} — change them with "
@@ -1093,14 +1095,20 @@ def _removed(path: Path) -> bool:
 
 @pytest.hookimpl(wrapper=True)
 def pytest_runtestloop(session: pytest.Session) -> Generator[None, object, object]:
-    """Remove the startup bytecode under the checkout before the tests start, and watch for it."""
+    """Pin the bytecode settings around the tests; remove the startup bytecode under the checkout first, and watch for it."""
     config = session.config
-    if not (hasattr(config, "workerinput") or getattr(config.option, "numprocesses", None)):
-        timeout = _STARTUP_PROBE_TIMEOUT_S * _DEADLINE_SCALE
-        files = startup_bytecode(_CHECKOUT, sys.executable, timeout)
-        _remove_present(files)
-        config.stash[_STARTUP_BYTECODE] = files
-    return (yield)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "dont_write_bytecode", True)
+        patch.setattr(sys, "pycache_prefix", None)
+        patch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+        patch.delenv("PYTHONPYCACHEPREFIX", raising=False)
+        _import_bytecode_guard_modules()
+        if not (hasattr(config, "workerinput") or getattr(config.option, "numprocesses", None)):
+            timeout = _STARTUP_PROBE_TIMEOUT_S * _DEADLINE_SCALE
+            files = startup_bytecode(_CHECKOUT, sys.executable, timeout)
+            _remove_present(files)
+            config.stash[_STARTUP_BYTECODE] = files
+        return (yield)
 
 
 @pytest.hookimpl(wrapper=True)

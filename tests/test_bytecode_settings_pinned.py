@@ -225,6 +225,41 @@ def test_a_run_that_writes_bytecode_into_the_checkout_fails(tmp_path: Path) -> N
     assert "in-tree-cache/" in result.stdout
 
 
+# doeff-adr imports a Hy test file in the setup of its first test, before any fixture starts, when the file was
+# collected from its record.  This plugin does the same with a Python module.
+IMPORTS_A_MODULE_BEFORE_THE_FIXTURES = """
+import pytest
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_setup(item):
+    import imported_in_setup
+    return (yield)
+"""
+
+
+def test_a_module_the_first_setup_imports_writes_no_bytecode(tmp_path: Path) -> None:
+    # Under pytest-xdist this bytecode failed runs whose tests all passed: another worker had already noted its start.
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "imports_in_setup.py").write_text(IMPORTS_A_MODULE_BEFORE_THE_FIXTURES, encoding="utf-8")
+    (checkout / "imported_in_setup.py").write_text("VALUE = 1\n", encoding="utf-8")
+    bytecode = tmp_path / "bytecode"
+
+    # The inner run starts with writing on, as a developer's does; what it writes before its tests goes to ``bytecode``.
+    result = run_under_root_conftest(
+        checkout,
+        "def test_uses_it():\n    import imported_in_setup\n\n    assert imported_in_setup.VALUE == 1\n",
+        pytest_args=["-p", "imports_in_setup"],
+        env={"PYTHONPATH": str(checkout), "PYTHONDONTWRITEBYTECODE": "", "PYTHONPYCACHEPREFIX": str(bytecode)},
+        budget=50.0,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert list(bytecode.rglob("imports_in_setup.*.pyc")), "the inner run did not start with bytecode writing on"
+    assert list(tmp_path.rglob("imported_in_setup.*.pyc")) == []
+
+
 # The inner checkout's startup module is a sitecustomize on PYTHONPATH (the inner run's own interpreter is this
 # repository's .venv, whose startup modules are the outer run's to watch).  The children start Python the way a
 # child with an environment of its own (EnvMode.REPLACE) does: only the allowed names, so the conftest's
