@@ -15,13 +15,14 @@
 //! Exit codes:
 //! - `0`: pass (or `count` succeeded)
 //! - `1`: rejected (violations printed on stdout)
-//! - `2`: cannot judge / unreadable input (reason printed on stderr)
+//! - `2`: cannot judge / unreadable input (reason printed on stderr, with the line of `land_gate::Unparsed` when a changed file has a syntax error)
 #![forbid(unsafe_code)]
 
 pub mod charter;
 pub mod counts;
 pub mod git;
 pub mod judge;
+pub mod land_gate;
 pub mod measure;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +33,7 @@ use charter::{parse_gate_thresholds, parse_optional_thresholds, OptionalThreshol
 use counts::{CountsBuilder, CountsFile};
 use git::{FileRead, GitRepo};
 use judge::{judge_changes, Violation};
+use land_gate::Unparsed;
 use measure::{is_prod_hy, measure_source, normalize_path, FileMetrics};
 
 const CHARTER_FILE: &str = "repo-charter.toml";
@@ -41,6 +43,8 @@ pub enum CliOutcome {
     Pass,
     Reject(Vec<Violation>),
     Unjudgeable(String),
+    /// A changed file has a syntax error, so it cannot be judged.
+    Unparsed(Unparsed),
 }
 
 impl From<CliOutcome> for ExitCode {
@@ -59,6 +63,10 @@ impl From<CliOutcome> for ExitCode {
             }
             CliOutcome::Unjudgeable(reason) => {
                 eprintln!("doeff-complexity: cannot judge — {}", reason);
+                ExitCode::from(2)
+            }
+            CliOutcome::Unparsed(file) => {
+                eprintln!("doeff-complexity: cannot judge — {}\n{}", file.reason, file.line());
                 ExitCode::from(2)
             }
         }
@@ -363,6 +371,11 @@ fn load_base_blobs(
     Ok(())
 }
 
+/// Measures the contents of a changed file after the change (the one failure of the measure is a syntax error).
+fn measure_after(path: &str, src: &str) -> Result<FileMetrics, Unparsed> {
+    measure_source(path, src).map_err(|reason| Unparsed { path: path.to_string(), reason })
+}
+
 fn judge_gate_counts(
     git: &GitRepo,
     base_commit: &str,
@@ -380,11 +393,11 @@ fn judge_gate_counts(
     let mut removed: BTreeSet<String> = BTreeSet::new();
     for path in prod_paths {
         match git.read_worktree(path) {
-            FileRead::Present(src) => match measure_source(path, &src) {
+            FileRead::Present(src) => match measure_after(path, &src) {
                 Ok(m) => {
                     after_files.insert(path.clone(), m);
                 }
-                Err(reason) => return CliOutcome::Unjudgeable(reason),
+                Err(file) => return CliOutcome::Unparsed(file),
             },
             FileRead::Absent => {
                 removed.insert(path.clone());
@@ -551,11 +564,11 @@ fn run_gate_staged(args: GateArgs) -> CliOutcome {
         // Read staged index version (`:0:<path>`) via the same cat-file --batch (regular files only).
         if staged_diff.index_regular.contains(path) {
             match git.read_blob(&format!(":0:{}", path)) {
-                FileRead::Present(src) => match measure_source(path, &src) {
+                FileRead::Present(src) => match measure_after(path, &src) {
                     Ok(m) => {
                         after_files.insert(path.clone(), m);
                     }
-                    Err(reason) => return CliOutcome::Unjudgeable(reason),
+                    Err(file) => return CliOutcome::Unparsed(file),
                 },
                 FileRead::Absent => {}
                 FileRead::Unreadable(reason) => return CliOutcome::Unjudgeable(reason),

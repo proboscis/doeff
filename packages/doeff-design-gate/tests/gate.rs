@@ -214,3 +214,31 @@ fn a_types_only_module_gaining_a_field_has_no_doeff215_or_doeff216_hit() {
     assert!(!out.contains("DOEFF215") && !out.contains("DOEFF216"), "a module with no function bodies has no false hit: {}", out);
     assert!(code == 0 || out.contains("DOEFF212"), "only the evidence of the reshape is asked: {}", out);
 }
+
+/// A changed file with a syntax error is told to the land gate in one line in every format (a retry cannot judge it). A file that is gone, a base that is not a commit,
+/// and a syntax error at the base alone are not.
+#[test]
+fn only_a_syntax_error_after_the_change_is_told_to_the_land_gate() {
+    const BROKEN: &str = "(defrecord Kept\n  (#^ str card)\n";
+    let told = |out: &str| out.lines().filter(|line| line.starts_with("charter-gate-unparsed:")).map(str::to_string).collect::<Vec<_>>();
+    let line = vec!["charter-gate-unparsed: app/core/kept.hy".to_string()];
+    let dir = base(DECLARATION, "");
+    let root = dir.path();
+    write(root, "app/core/kept.hy", BROKEN);
+    let (code, out) = gate(root, "main", &["app/core/kept.hy"]);
+    assert_eq!((code, told(&out)), (2, line.clone()), "{}", out);
+    let json = Command::new(env!("CARGO_BIN_EXE_doeff-design-gate")).args(["--base", "main", "--format", "json", "--paths", "app/core/kept.hy"]).current_dir(root).output().unwrap();
+    assert_eq!((json.status.code(), told(&String::from_utf8_lossy(&json.stderr))), (Some(2), line), "{:?}", json);
+    let (code, out) = gate(root, "no-such-base", &["app/core/kept.hy"]);
+    assert_eq!((code, told(&out)), (2, vec![]), "{}", out);
+
+    std::fs::remove_file(root.join("app/core/kept.hy")).unwrap();
+    let (_, out) = gate(root, "main", &["app/core/kept.hy"]);
+    assert_eq!(told(&out), Vec::<String>::new(), "{}", out);
+
+    write(root, "app/core/kept.hy", BROKEN);
+    git(root, &["commit", "-q", "-a", "-m", "broken base"]);
+    write(root, "app/core/kept.hy", KEPT);
+    let (_, out) = gate(root, "work", &["app/core/kept.hy"]);
+    assert_eq!(told(&out), Vec::<String>::new(), "{}", out);
+}

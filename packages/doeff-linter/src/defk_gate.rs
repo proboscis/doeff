@@ -65,6 +65,7 @@ impl<'a> GateWork<'a> {
         match self.judged(&asked.named, &asked.counts, by) {
             Ok(outcome) => Some(outcome),
             Err(Stopped::Cannot(reason)) => Some(Outcome::Unjudgeable(reason)),
+            Err(Stopped::Unparsed(file)) => Some(Outcome::Unparsed(file)),
             Err(Stopped::NoRoom) => None,
         }
     }

@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use doeff_complexity::land_gate::Unparsed;
+use doeff_indexer::hy_index::source_forms;
 use rayon::prelude::*;
 
 use super::change::{ChangedFile, Touched};
@@ -57,8 +59,20 @@ fn calls_one_of(callee: &BareCallee, defks: &BTreeSet<String>) -> bool {
 pub(super) enum Stopped {
     /// A file, or what the run read, cannot be judged (the reason).
     Cannot(String),
+    /// A changed file has a syntax error, so it cannot be judged.
+    Unparsed(Unparsed),
     /// The CPU limit came near while the files were judged for a guest (`FileJudge::may_go_on`).
     NoRoom,
+}
+
+impl Stopped {
+    /// This stop as the stop of judging `source`, the contents of `rel` after the change: a source with a syntax error is why it could not be judged.
+    fn at_tip(self, rel: &str, source: &str) -> Self {
+        match self {
+            Self::Cannot(reason) if !source_forms::read(source).issues.is_empty() => Self::Unparsed(Unparsed { path: rel.to_string(), reason }),
+            other => other,
+        }
+    }
 }
 
 impl From<String> for Stopped {
@@ -121,7 +135,7 @@ impl FileJudge<'_> {
     fn judge(&self, changed: &ChangedFile, fresh: &BTreeSet<String>) -> Result<FileJudged, Stopped> {
         let file = changed.rel.as_str();
         let source = std::fs::read_to_string(self.run.root.join(file)).map_err(|error| format!("cannot read {file}: {error}"))?;
-        let tip = crate::timing::timed("defk-calls.gate.file", || self.hits_in(file, &source, ""))?;
+        let tip = crate::timing::timed("defk-calls.gate.file", || self.hits_in(file, &source, "")).map_err(|stopped| stopped.at_tip(file, &source))?;
         // A file with no hit at the tip has nothing that can be new: its base blob is not judged (the usual case, and half of the gate's cost).
         if tip.is_empty() {
             return Ok(FileJudged { new: Vec::new(), base_judged: false, base_had_hits: false });

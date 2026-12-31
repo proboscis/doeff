@@ -42,6 +42,7 @@ mod timings;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use doeff_complexity::land_gate::Unparsed;
 use facts::{Fact, Trigger};
 use git::ReadSource;
 use judge::Hit;
@@ -53,6 +54,8 @@ enum Verdict {
     Pass,
     Reject(Vec<Hit>),
     Unjudgeable(String),
+    /// A changed file has a syntax error, so it cannot be judged.
+    Unparsed(Unparsed),
 }
 
 /// How the outcome is written.
@@ -130,7 +133,7 @@ impl<'a> JsonVerdict<'a> {
         let (name, reason, hits): (&str, Option<&str>, &[Hit]) = match verdict {
             Verdict::Pass => ("pass", None, &[]),
             Verdict::Reject(hits) => ("reject", None, hits),
-            Verdict::Unjudgeable(reason) => ("unjudgeable", Some(reason.as_str()), &[]),
+            Verdict::Unjudgeable(reason) | Verdict::Unparsed(Unparsed { reason, .. }) => ("unjudgeable", Some(reason.as_str()), &[]),
         };
         JsonVerdict {
             verdict: name,
@@ -151,7 +154,7 @@ impl JsonClassification {
     /// The classification that the triggers of the facts give (an unjudgeable verdict needs the review, fail closed).
     fn of(verdict: &Verdict, facts: &[Fact]) -> JsonClassification {
         let triggers = facts::triggers(facts);
-        JsonClassification { srp_review_required: !triggers.is_empty() || matches!(verdict, Verdict::Unjudgeable(_)), triggers }
+        JsonClassification { srp_review_required: !triggers.is_empty() || matches!(verdict, Verdict::Unjudgeable(_) | Verdict::Unparsed(_)), triggers }
     }
 }
 
@@ -190,7 +193,7 @@ fn exit_code(verdict: &Verdict) -> ExitCode {
     match verdict {
         Verdict::Pass => ExitCode::SUCCESS,
         Verdict::Reject(_) => ExitCode::from(1),
-        Verdict::Unjudgeable(_) => ExitCode::from(2),
+        Verdict::Unjudgeable(_) | Verdict::Unparsed(_) => ExitCode::from(2),
     }
 }
 
@@ -211,7 +214,7 @@ fn write_text(verdict: &Verdict, declared: Option<Declared>, clock: &Clock) {
                 clock.tallied("removed_modules_skipped")
             );
         }
-        Verdict::Unjudgeable(reason) => eprintln!("doeff-design-gate: cannot judge — {}", reason),
+        Verdict::Unjudgeable(reason) | Verdict::Unparsed(Unparsed { reason, .. }) => eprintln!("doeff-design-gate: cannot judge — {}", reason),
     }
 }
 
@@ -313,7 +316,8 @@ fn judge_at(base: &git::BaseTree, args: Args, report: &Report, clock: &Clock) ->
     };
     let facts = match facts::facts(base, &now, decl.map(|d| &d.decl), &args.paths) {
         Ok(facts) => facts,
-        Err(reason) => return (Verdict::Unjudgeable(reason), Vec::new(), state),
+        Err(facts::Stopped::Cannot(reason)) => return (Verdict::Unjudgeable(reason), Vec::new(), state),
+        Err(facts::Stopped::Unparsed(file)) => return (Verdict::Unparsed(file), Vec::new(), state),
     };
     clock.mark("facts");
     let judged = match decl {
@@ -398,6 +402,10 @@ fn judge_paths(given: impl Iterator<Item = String>) -> ExitCode {
         Format::Text => write_text(&verdict, declared, &clock),
         Format::Json => write_json(&verdict, &facts, declared, None, binary),
         Format::JsonClassified => write_json(&verdict, &facts, declared, Some(JsonClassification::of(&verdict, &facts)), binary),
+    }
+    // The land gate reads this line in every format, so it is not part of the text one.
+    if let Verdict::Unparsed(file) = &verdict {
+        eprintln!("{}", file.line());
     }
     clock.mark("output");
     if timings == Timings::Written {

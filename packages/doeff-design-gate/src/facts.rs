@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use doeff_complexity::land_gate::Unparsed;
 use doeff_linter::project::architecture::DesignEvidenceDecl;
 use doeff_linter::project::design_evidence::{shapes_of, RecordShape, ShapeKind};
 use doeff_linter::project::srp_metrics::{cohesion_of, degrades, Cohesion};
@@ -61,6 +62,21 @@ pub(crate) struct Trigger {
     detail: String,
 }
 
+/// Why the facts of the changed paths were not read.
+pub(crate) enum Stopped {
+    /// A changed file or its base version cannot be read (the reason).
+    Cannot(String),
+    /// A changed file has a syntax error.
+    Unparsed(Unparsed),
+}
+
+impl From<String> for Stopped {
+    /// The stop with `reason`, so a step that fails with a reason alone is passed on with `?`.
+    fn from(reason: String) -> Self {
+        Self::Cannot(reason)
+    }
+}
+
 fn kind_of(shape: &RecordShape) -> FactKind {
     match shape.kind {
         ShapeKind::Defrecord => FactKind::Defrecord,
@@ -94,15 +110,16 @@ fn is_design_doc(rel: &str) -> bool {
 }
 
 /// The facts of the changed types of one module.
-fn module_facts(base: &BaseTree, rel: &str, source: &str, changed: &BTreeMap<String, String>) -> Result<Vec<Fact>, String> {
+fn module_facts(base: &BaseTree, rel: &str, source: &str, changed: &BTreeMap<String, String>) -> Result<Vec<Fact>, Stopped> {
     let was = match base.read(rel) {
         FileRead::Present(text) => Some(text),
         // A link at the base holds no source: the module has no base (every type is new — more review, never less).
         FileRead::Absent | FileRead::Link(_) => None,
-        FileRead::Unreadable(reason) => return Err(format!("{} at the base cannot be read: {}", rel, reason)),
+        FileRead::Unreadable(reason) => return Err(Stopped::Cannot(format!("{}: {} at the base cannot be read: {}", rel, rel, reason))),
     };
-    let shapes = shapes_of(rel, source)?;
-    let cohesion = cohesion_of(rel, source)?;
+    let unparsed = |reason: String| Stopped::Unparsed(Unparsed { path: rel.to_string(), reason: format!("{}: {}", rel, reason) });
+    let shapes = shapes_of(rel, source).map_err(unparsed)?;
+    let cohesion = cohesion_of(rel, source).map_err(unparsed)?;
     // A base the readers cannot read counts as no base: every type of the module is then new (more review, never less).
     let (was_shapes, was_cohesion) = match was.as_deref() {
         Some(text) => (shapes_of(rel, text).unwrap_or_default(), cohesion_of(rel, text).unwrap_or_default()),
@@ -164,7 +181,7 @@ fn design_doc_fact(rel: &str, text: &str) -> Fact {
 
 /// The facts of the changed paths (Err = cannot judge: a changed file or its base version cannot be read or parsed). Without a declaration (None — `--undeclared`)
 /// every changed .hy and .rs is of the population.
-pub(crate) fn facts(base: &BaseTree, now: &ChangedTree, decl: Option<&DesignEvidenceDecl>, paths: &[String]) -> Result<Vec<Fact>, String> {
+pub(crate) fn facts(base: &BaseTree, now: &ChangedTree, decl: Option<&DesignEvidenceDecl>, paths: &[String]) -> Result<Vec<Fact>, Stopped> {
     let mut changed: BTreeMap<String, String> = BTreeMap::new();
     for rel in paths.iter().filter(|rel| rel.ends_with(".hy") || rel.ends_with(".rs") || is_design_doc(rel)) {
         if let Some(text) = now_text(now, rel)? {
@@ -180,7 +197,7 @@ pub(crate) fn facts(base: &BaseTree, now: &ChangedTree, decl: Option<&DesignEvid
                 None => continue,
             },
         };
-        out.extend(module_facts(base, &rel, &source, &changed).map_err(|reason| format!("{}: {}", rel, reason))?);
+        out.extend(module_facts(base, &rel, &source, &changed)?);
     }
     out.extend(changed.iter().filter(|(rel, _)| is_design_doc(rel)).map(|(rel, text)| design_doc_fact(rel, text)));
     Ok(out)

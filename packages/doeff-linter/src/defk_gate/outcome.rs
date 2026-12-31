@@ -2,6 +2,8 @@
 
 use std::io::Write;
 
+use doeff_complexity::land_gate::Unparsed;
+
 use crate::gate_share::Said;
 use crate::project::Finding;
 
@@ -17,6 +19,8 @@ pub enum Outcome {
     Judged { reads: String, note: String, new: Vec<Finding> },
     /// Exit 2. The reason, printed on stderr.
     Unjudgeable(String),
+    /// Exit 2. A changed file has a syntax error: the reason and the line for the land gate, printed on stderr.
+    Unparsed(Unparsed),
 }
 
 impl Outcome {
@@ -36,6 +40,7 @@ impl Outcome {
                 err: format!("{PREFIX}{reads}\n{note}\n{PREFIX}{} new bare call(s) of a defk — the change is refused\n", new.len()),
             },
             Outcome::Unjudgeable(reason) => Said { code: 2, out: String::new(), err: format!("{PREFIX}cannot judge — {reason}\n") },
+            Outcome::Unparsed(file) => Said { code: 2, out: String::new(), err: format!("{PREFIX}cannot judge — {}\n{}\n", file.reason, file.line()) },
         }
     }
 }

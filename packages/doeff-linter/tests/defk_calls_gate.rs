@@ -701,3 +701,33 @@ fn an_unread_python_module_is_told_and_does_not_stop_the_gate() {
     assert_eq!(told.len(), 1, "{}", describe(&judged));
     assert!(told[0].starts_with("charter-gate-note: defk-calls controllers/entry.py: cannot read the Python syntax tree: "), "{}", told[0]);
 }
+
+/// Puts every file of `controllers` in one layer: a file of no layer is judged by what of it can be read.
+const ONE_LAYER: &str = "\n[tool.doeff-linter.layers]\norder = [\"core\"]\npaths = { core = \"controllers\" }\n";
+
+/// A changed file with a syntax error is told to the land gate in one line (a retry cannot judge it). A file that is gone and a syntax error at the base alone are not.
+#[test]
+fn only_a_syntax_error_after_the_change_is_told_to_the_land_gate() {
+    let told = |out: &Output| stderr(out).lines().filter(|line| line.starts_with("charter-gate-unparsed:")).map(str::to_string).collect::<Vec<_>>();
+    let none = Vec::<String>::new();
+    let broken = format!("{USER_BAD}\n(defn torn [x]\n");
+    let repo = repo_with_config(&format!("{CONFIG}{ONE_LAYER}"), &[("controllers/lib.hy", LIB), ("controllers/user.hy", USER_OK)]);
+    assert_eq!(code(&repo.count()), 0);
+    write(repo.root(), "controllers/user.hy", &broken);
+    let after = repo.gate(&["controllers/user.hy"]);
+    assert_eq!((code(&after), told(&after)), (2, vec!["charter-gate-unparsed: controllers/user.hy".to_string()]), "{}", describe(&after));
+
+    std::fs::remove_file(repo.root().join("controllers/user.hy")).unwrap();
+    let gone = repo.gate(&["controllers/user.hy"]);
+    assert_eq!((code(&gone), told(&gone)), (0, none.clone()), "{}", describe(&gone));
+
+    // The counts of the base before, said to be of the base whose file is broken: `count` does not count a tree it cannot read.
+    let before = repo.base();
+    write(repo.root(), "controllers/user.hy", &broken);
+    git(repo.root(), &["commit", "-q", "-a", "-m", "broken base"]);
+    let counts = std::fs::read_to_string(repo.counts()).unwrap().replace(&before, &repo.base());
+    std::fs::write(repo.counts(), counts).unwrap();
+    write(repo.root(), "controllers/user.hy", USER_BAD);
+    let at_base = repo.gate(&["controllers/user.hy"]);
+    assert_eq!((code(&at_base), told(&at_base)), (2, none), "{}", describe(&at_base));
+}

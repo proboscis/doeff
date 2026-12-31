@@ -384,6 +384,7 @@ name = "doeff-design-gate"
 version = "0.1.0"
 dependencies = [
  "aho-corasick",
+ "doeff-complexity",
  "doeff-indexer",
  "doeff-linter",
  "opentelemetry",

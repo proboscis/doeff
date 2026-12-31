@@ -612,3 +612,42 @@ fn removals_do_not_hide_inputs_that_cannot_be_read() {
     let (rc, _, err) = run_cmd(root, &args);
     assert_eq!(rc, 2, "a changed path that is a directory must exit 2: {}", err);
 }
+
+/// The lines of `err` that tell the land gate of a changed file with a syntax error.
+fn unparsed_lines(err: &str) -> Vec<&str> {
+    err.lines().filter(|line| line.starts_with("charter-gate-unparsed:")).collect()
+}
+
+/// A changed file with a syntax error is told to the land gate in one line (a retry cannot judge it), by both modes of the gate. The other ways to exit 2 are not: a file
+/// that cannot be read, and a syntax error at the base alone, which the change does not hold.
+#[test]
+fn only_a_syntax_error_after_the_change_is_told_to_the_land_gate() {
+    const BROKEN: &str = "(defk broken [x]\n  (if x 1\n";
+    let dir = init_repo(DEFAULT_CHARTER);
+    let root = dir.path();
+    write_file(root, "pkg/ok.hy", &hy_fn("good", 2));
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "base"]);
+    let base = git(root, &["rev-parse", "HEAD"]);
+    let counts = root.join(".counts.json");
+    let counts_str = counts.to_str().unwrap();
+    assert_eq!(run_cmd(root, &["count", "--out", counts_str]).0, 0);
+    let gate = ["gate", "--base", &base, "--counts", counts_str, "--paths", "pkg/ok.hy"];
+
+    write_file(root, "pkg/ok.hy", BROKEN);
+    let (rc, _, err) = run_cmd(root, &gate);
+    assert_eq!((rc, unparsed_lines(&err)), (2, vec!["charter-gate-unparsed: pkg/ok.hy"]), "stderr: {}", err);
+    git(root, &["add", "pkg/ok.hy"]);
+    let (rc, _, err) = run_cmd(root, &["gate", "--staged"]);
+    assert_eq!((rc, unparsed_lines(&err)), (2, vec!["charter-gate-unparsed: pkg/ok.hy"]), "stderr: {}", err);
+
+    fs::write(root.join("pkg/ok.hy"), [0xffu8, 0xfe, 0x00]).unwrap();
+    let (rc, _, err) = run_cmd(root, &gate);
+    assert_eq!((rc, unparsed_lines(&err)), (2, vec![]), "stderr: {}", err);
+
+    git(root, &["commit", "-q", "-m", "broken base"]);
+    write_file(root, "pkg/ok.hy", &hy_fn("good", 2));
+    git(root, &["add", "pkg/ok.hy"]);
+    let (rc, _, err) = run_cmd(root, &["gate", "--staged"]);
+    assert_eq!((rc, unparsed_lines(&err)), (2, vec![]), "stderr: {}", err);
+}
