@@ -264,4 +264,74 @@ mod tests {
         assert!(loss.vanished(1));
         assert_eq!(loss.took(), None);
     }
+
+    /// The longest owner socket path the worker hands out (SOCKET_PATH_LIMIT in doeff-cluster's job_owners).
+    const LONGEST_PATH: usize = 103;
+
+    /// A fresh directory under /tmp (short, so a path of exactly LONGEST_PATH bytes fits), removed when the test ends.
+    struct Place(std::path::PathBuf);
+
+    impl Place {
+        fn new(name: &str) -> Place {
+            let place = Place(std::path::PathBuf::from(format!("/tmp/dw-{name}-{}", std::process::id())));
+            let _ = std::fs::remove_dir_all(&place.0);
+            std::fs::create_dir(&place.0).unwrap();
+            place
+        }
+
+        /// A socket path of exactly LONGEST_PATH bytes, a different one for each serial.
+        fn longest(&self, serial: usize) -> String {
+            let head = format!("{}/{serial:04}", self.0.display());
+            format!("{head}{}.sock", "x".repeat(LONGEST_PATH - head.len() - ".sock".len()))
+        }
+    }
+
+    impl Drop for Place {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_visible_path_of_the_longest_length_accepts_at_once() {
+        let place = Place::new("ready");
+        for serial in 0..500 {
+            let path = place.longest(serial);
+            assert_eq!(path.len(), LONGEST_PATH);
+            let seen = path.clone();
+            // Connects as soon as the path is there: until then the only answer may be "no such file", never a refusal.
+            let first = std::thread::spawn(move || loop {
+                match UnixStream::connect(&seen) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::hint::spin_loop(),
+                    answer => return answer.map(|_| ()),
+                }
+            });
+            listen(&path, &OwnerLoss::new(false, None, None)).unwrap();
+            assert!(first.join().unwrap().is_ok(), "the path was visible before it accepted (try {serial})");
+        }
+    }
+
+    #[test]
+    fn a_socket_that_cannot_open_leaves_no_path() {
+        let place = Place::new("blocked");
+        let path = place.longest(0);
+        // Something else holds the name the socket is opened under, so the opening fails before anything is shown at the path.
+        let held = format!("{}.open", path.strip_suffix(".sock").unwrap());
+        std::fs::create_dir(&held).unwrap();
+        assert!(listen(&path, &OwnerLoss::new(false, None, None)).is_err());
+        assert!(!std::path::Path::new(&path).exists());
+    }
+
+    #[test]
+    fn leftovers_of_an_earlier_watcher_do_not_stop_the_opening() {
+        let place = Place::new("stale");
+        let path = place.longest(0);
+        let opening = format!("{}.open", path.strip_suffix(".sock").unwrap());
+        for left in [&path, &opening] {
+            std::fs::write(left, b"").unwrap();
+        }
+        listen(&path, &OwnerLoss::new(false, None, None)).unwrap();
+        assert!(UnixStream::connect(&path).is_ok());
+        assert!(!std::path::Path::new(&opening).exists());
+    }
 }
