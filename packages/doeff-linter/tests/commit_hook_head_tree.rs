@@ -188,8 +188,8 @@ fn commits_on_two_bases_in_turn_each_advance_the_tree_near_their_base() {
 }
 
 /// Failure case: a HEAD that moved by more than 4,000 paths since the tree's sha (a working tree on an old base, after another working tree moved the
-/// tree to a newer main) advances by the difference -- before, over 4,000 paths the whole tree was written out again (git archive takes the paths in chunks, so there was no
-/// need for the limit, and a difference is never more work than the whole tree).
+/// tree to a newer main) advances by the difference -- before, over 4,000 paths the whole tree was written out again (a difference
+/// is never more work than the whole tree, so there was no need for the limit).
 #[test]
 fn a_large_difference_advances_by_the_difference() {
     use doeff_linter::commit_hook::TreeUpdate;
@@ -206,6 +206,42 @@ fn a_large_difference_advances_by_the_difference() {
     let advanced = place(root, &[], &home, &scratch);
     assert_eq!(advanced.update, TreeUpdate::Advanced { rewritten: 4100, removed: 0 });
     assert!(advanced.path.join("app/bulk/m4099.py").is_file());
+}
+
+/// Failure case (2026-12-31, a new working tree on a remote disk): advancing the tree by 4,753 files read the tree object of every dir of HEAD in each `git archive`, 90 s in all.
+/// Now only the blobs of the files that differ are read: with the tree object of an unchanged dir gone, the tree still advances, and a link, a program and an empty file come out as in HEAD.
+#[cfg(unix)]
+#[test]
+fn advancing_the_tree_does_not_read_the_dirs_nothing_changed_in() {
+    use doeff_linter::commit_hook::TreeUpdate;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = baseline_repo();
+    let root = dir.path();
+    let side = tempfile::TempDir::new().unwrap();
+    let (home, scratch) = (side.path().join("commit-hook-tree"), side.path().join("scratch"));
+    write(root, "quiet/deep/still.py", "x = 1\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "quiet"]);
+    assert_eq!(place(root, &[], &home, &scratch).update, TreeUpdate::Rebuilt);
+    write(root, "app/queue/main.hy", "(defk cycle [] 2)");
+    write(root, "app/new/odd name\nline.py", "");
+    write(root, "app/new/run.sh", "#!/bin/sh\n");
+    std::fs::set_permissions(root.join("app/new/run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("run.sh", root.join("app/new/link")).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-q", "-m", "next"]);
+    let quiet = Command::new("git").args(["rev-parse", "HEAD:quiet/deep"]).current_dir(root).env_remove("GIT_DIR").output().unwrap();
+    let quiet = String::from_utf8(quiet.stdout).unwrap().trim().to_string();
+    std::fs::remove_file(root.join(".git/objects").join(&quiet[..2]).join(&quiet[2..])).unwrap();
+    let advanced = place(root, &[], &home, &scratch);
+    assert_eq!(advanced.update, TreeUpdate::Advanced { rewritten: 4, removed: 0 });
+    let tree = &advanced.path;
+    assert_eq!(std::fs::read_to_string(tree.join("app/queue/main.hy")).unwrap(), "(defk cycle [] 2)");
+    assert_eq!(std::fs::read_to_string(tree.join("app/new/odd name\nline.py")).unwrap(), "");
+    assert_eq!(std::fs::read_link(tree.join("app/new/link")).unwrap(), Path::new("run.sh"));
+    assert_eq!(std::fs::metadata(tree.join("app/new/run.sh")).unwrap().permissions().mode() & 0o111, 0o111);
+    assert_eq!(std::fs::metadata(tree.join("app/queue/main.hy")).unwrap().permissions().mode() & 0o111, 0);
+    assert_eq!(std::fs::read_to_string(tree.join("quiet/deep/still.py")).unwrap(), "x = 1\n");
 }
 
 /// Failure case: every hook run names on stderr how the HEAD tree was prepared -- written whole (with the reason, printed before the write starts) or

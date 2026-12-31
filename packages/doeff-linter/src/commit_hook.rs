@@ -46,6 +46,7 @@
 //! change either (one line on stderr -- recording diagnostics does not stop a commit).
 
 mod answer_key;
+mod commit_blobs;
 mod commit_files;
 mod commit_listing;
 mod kept_answer;
@@ -53,6 +54,7 @@ mod kept_answer;
 pub use answer_key::answer_key;
 
 use answer_key::{file_digest, linter_identity, outside_of, quick_keys};
+use commit_blobs::write_files;
 use commit_files::files_of_commit;
 use commit_listing::listing_of;
 use kept_answer::{Answered, KeptAnswer};
@@ -747,7 +749,7 @@ fn unique_dir(base: &Path, prefix: &str) -> Result<PathBuf, String> {
 //   the first free one (slot_order: already at HEAD, then the fewest files away from it, then not made yet) instead of waiting for, or writing a whole tree beside, the one another run holds.
 //   Only when every slot stays in use for LOCK_WAIT does it write the tree out into this run's temporary dir (the fact cache does not work, but it does not stop) -- that and
 //   every other whole write print their reason on stderr before starting (with one slot and a 30-second wait, 2 of 33 hooks on one busy machine in 30 minutes wrote
-//   a whole temporary tree, 72 CPU seconds each). There is no limit on the number of paths advanced by difference (git archive takes them in chunks of ARCHIVE_CHUNK) --
+//   a whole temporary tree, 72 CPU seconds each). There is no limit on the number of paths advanced by difference (commit_blobs::write_files reads only their blobs) --
 //   a difference is never more work than the whole tree.
 //   Cleanup: delete trees per sha in the previous form (`<sha>`, `<sha>-<16 digits>`, and leftover write-outs `.partial-…`) when found. Also delete repo dirs of the previous form named by
 //   the git common dir's path (record `repo.path`) whose recorded common dir no longer exists (only those whose lock could be taken). One whose working tree still exists is left to
@@ -790,8 +792,6 @@ const LOCK_WAIT: Duration = Duration::from_secs(240);
 /// whole tree into its temporary dir while another run holds the first one (on one busy machine 2 of 33 hooks in 30 minutes wrote a whole temporary tree, 72 CPU
 /// seconds each, because the one tree was held by a concurrent run for longer than the old 30-second wait).
 pub const TREE_SLOTS: usize = 4;
-/// The number of paths passed to git archive at once.
-const ARCHIVE_CHUNK: usize = 500;
 
 /// How the tree was prepared.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1184,7 +1184,7 @@ fn rebuild_tree(root: &Path, listing: &HeadListing, overlay: &[String], place: &
 
 /// Writes all of HEAD into the existing dir tree, and overlays the declaration files from the tip.
 fn write_whole_tree(root: &Path, head: &str, overlay: &[String], tree: &Path) -> Result<(), String> {
-    extract(root, head, &[], tree)?;
+    extract(root, head, tree)?;
     lay_overlay(root, overlay, tree)
 }
 
@@ -1209,14 +1209,12 @@ fn advance_tree(root: &Path, record: &TreeRecord, listing: &HeadListing, overlay
     if refresh.is_empty() && had_listing {
         return Ok(TreeUpdate::Unchanged);
     }
-    let present: Vec<String> = refresh.iter().filter(|rel| now.contains_key(*rel)).cloned().collect();
+    let present: Vec<(&str, &str)> = refresh.iter().filter_map(|rel| now.get_key_value(rel)).map(|(rel, entry)| (rel.as_str(), entry.as_str())).collect();
     remove_record(&place.record)?;
     for rel in &refresh {
         remove_path(&place.tree, rel)?;
     }
-    if !present.is_empty() {
-        extract(root, head, &present, &place.tree)?;
-    }
+    write_files(root, &present, &place.tree)?;
     lay_overlay(root, overlay, &place.tree)?;
     if !listed_for_head {
         write_listing(&place.listing, head, listed)?;
@@ -1260,29 +1258,24 @@ fn remove_path(tree: &Path, rel: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Writes the paths of commit sha (all if empty) into the existing dir dest (`git archive --format=tar <sha> -- <paths> | tar -x -m -C dest` --
-/// the files' mtime is the time of writing).
-fn extract(root: &Path, sha: &str, paths: &[String], dest: &Path) -> Result<(), String> {
-    let whole: [Vec<String>; 1] = [Vec::new()];
-    let chunks: Vec<&[String]> = if paths.is_empty() { whole.iter().map(Vec::as_slice).collect() } else { paths.chunks(ARCHIVE_CHUNK).collect() };
-    for chunk in chunks {
-        let mut archive = Command::new("git")
-            .args(["--literal-pathspecs", "archive", "--format=tar", sha, "--"])
-            .args(chunk)
-            .current_dir(root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("cannot start git archive: {}", e))?;
-        let pipe = archive.stdout.take().ok_or("cannot read the output of git archive")?;
-        let extracted = Command::new("tar").arg("-x").arg("-m").arg("-C").arg(dest).stdin(pipe).status();
-        let archived = archive.wait().map_err(|e| format!("cannot wait for git archive: {}", e))?;
-        let extracted = extracted.map_err(|e| format!("cannot start tar: {}", e))?;
-        if !archived.success() || !extracted.success() {
-            return Err(format!("cannot write out the HEAD tree (git archive {}, tar {})", archived, extracted));
-        }
+/// Writes all of commit sha into the existing dir dest (`git archive --format=tar <sha> | tar -x -m -C dest` -- the files' mtime is the time of writing).
+fn extract(root: &Path, sha: &str, dest: &Path) -> Result<(), String> {
+    let mut archive = Command::new("git")
+        .args(["archive", "--format=tar", sha])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start git archive: {}", e))?;
+    let pipe = archive.stdout.take().ok_or("cannot read the output of git archive")?;
+    let extracted = Command::new("tar").arg("-x").arg("-m").arg("-C").arg(dest).stdin(pipe).status();
+    let archived = archive.wait().map_err(|e| format!("cannot wait for git archive: {}", e))?;
+    let extracted = extracted.map_err(|e| format!("cannot start tar: {}", e))?;
+    if archived.success() && extracted.success() {
+        Ok(())
+    } else {
+        Err(format!("cannot write out the HEAD tree (git archive {}, tar {})", archived, extracted))
     }
-    Ok(())
 }
 
 /// Copies the declaration files from the tip to the tree (files not on the tip are not copied).
