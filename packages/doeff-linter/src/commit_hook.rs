@@ -50,6 +50,7 @@ mod commit_blobs;
 mod commit_files;
 mod commit_listing;
 mod kept_answer;
+mod object_batch;
 
 pub use answer_key::answer_key;
 

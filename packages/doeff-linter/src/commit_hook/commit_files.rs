@@ -1,9 +1,9 @@
 //! Asks git which paths are files of a commit, without writing the commit's tree.
 
+use super::object_batch::ask_objects;
 use std::collections::BTreeSet;
-use std::io::Write;
+use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 /// Returns the `candidates` that are files of the commit `sha`, None when git alone cannot tell, or git's failure as Err.
 ///
@@ -17,22 +17,11 @@ pub(super) fn files_of_commit(root: &Path, sha: &str, prefix: &str, candidates: 
         return Ok(None);
     }
     let asked: String = candidates.iter().map(|path| format!("{}:{}{}\n", sha, prefix, path)).collect();
-    let mut child = Command::new("git")
-        .args(["cat-file", "--batch-check=%(objecttype)", "--follow-symlinks"])
-        .current_dir(root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot start git: {}", e))?;
-    let mut input = child.stdin.take().ok_or("cannot write to git cat-file")?;
-    // Written beside the reading, so neither pipe fills while the other waits.
-    let writer = std::thread::spawn(move || input.write_all(asked.as_bytes()));
-    let output = child.wait_with_output().map_err(|e| format!("cannot wait for git cat-file: {}", e))?;
-    let written = writer.join().is_ok_and(|result| result.is_ok());
-    if !output.status.success() || !written {
-        return Err(format!("git cat-file failed ({})", output.status));
-    }
-    let is_file: Option<Vec<bool>> = String::from_utf8_lossy(&output.stdout)
+    let mut output = Vec::new();
+    ask_objects(root, &["--batch-check=%(objecttype)", "--follow-symlinks"], asked, |mut answers| {
+        answers.read_to_end(&mut output).map(drop).map_err(|e| format!("cannot read the output of git cat-file: {}", e))
+    })?;
+    let is_file: Option<Vec<bool>> = String::from_utf8_lossy(&output)
         .lines()
         .map(|line| match line {
             "blob" => Some(true),

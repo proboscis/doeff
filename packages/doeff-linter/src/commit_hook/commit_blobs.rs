@@ -1,8 +1,8 @@
 //! Writes named files of a commit from their blobs, without reading the commit's trees.
 
-use std::io::{BufRead, BufReader, Write};
+use super::object_batch::ask_objects;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 /// Writes `files` (path below `dest`, and its entry `<mode> <type> <object>` in the commit's listing) into the existing dir `dest`, or says which one could not be written as Err.
 ///
@@ -11,70 +11,79 @@ use std::process::{Command, Stdio};
 /// are read (3,664 for the same 4,116 files). The contents are those git stores: no attribute of the repo (line ends, export-subst) is applied. A submodule becomes an empty dir, as in the archive.
 pub(super) fn write_files(root: &Path, files: &[(&str, &str)], dest: &Path) -> Result<(), String> {
     let files: Vec<File> = files.iter().map(|(path, entry)| File::of(path, entry)).collect::<Result<_, _>>()?;
-    for submodule in files.iter().filter(|file| file.mode == SUBMODULE) {
-        let dir = dest.join(submodule.path);
-        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    let (blobs, submodules): (Vec<File>, Vec<File>) = files.into_iter().partition(|file| file.kind != Kind::Submodule);
+    for submodule in &submodules {
+        submodule.place(dest, &[])?;
     }
-    let blobs: Vec<File> = files.into_iter().filter(|file| file.mode != SUBMODULE).collect();
     if blobs.is_empty() {
         return Ok(());
     }
     let asked: String = blobs.iter().map(|file| format!("{}\n", file.object)).collect();
-    let mut child = Command::new("git")
-        .args(["cat-file", "--batch"])
-        .current_dir(root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot start git cat-file: {}", e))?;
-    let mut input = child.stdin.take().ok_or("cannot write to git cat-file")?;
-    let output = child.stdout.take().ok_or("cannot read the output of git cat-file")?;
-    // Written beside the reading, so neither pipe fills while the other waits.
-    let writer = std::thread::spawn(move || input.write_all(asked.as_bytes()));
-    // The output is dropped here even when a file fails, so git and the writer end instead of waiting for a reader.
-    let placed = place_blobs(BufReader::new(output), &blobs, dest);
-    let status = child.wait().map_err(|e| format!("cannot wait for git cat-file: {}", e))?;
-    let asked_all = writer.join().is_ok_and(|result| result.is_ok());
-    placed?;
-    if status.success() && asked_all {
-        Ok(())
-    } else {
-        Err(format!("git cat-file failed ({})", status))
-    }
+    ask_objects(root, &["--batch"], asked, |output| {
+        let mut answers = BufReader::new(output);
+        // The answers come in the order asked.
+        blobs.iter().try_for_each(|file| {
+            let contents = next_blob(&mut answers, file.object).map_err(|reason| format!("cannot read {} of the commit: {}", file.path, reason))?;
+            file.place(dest, &contents)
+        })
+    })
 }
 
-/// The mode of a submodule's entry.
-const SUBMODULE: &str = "160000";
-/// The mode of a symbolic link's entry (its blob is the link's target).
-const LINK: &str = "120000";
-/// The mode of a program's entry.
-const PROGRAM: &str = "100755";
-
-/// One file of the commit's listing.
-struct File<'a> {
-    path: &'a str,
-    mode: &'a str,
-    object: &'a str,
+/// What an entry of a commit's listing is (git writes no other mode for a file).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Plain,
+    Program,
+    /// A symbolic link, whose blob is the link's target.
+    Link,
+    Submodule,
 }
 
-impl<'a> File<'a> {
-    /// Pure: reads the entry `<mode> <type> <object>` of `path`, Err when it is of another form.
-    fn of(path: &'a str, entry: &'a str) -> Result<Self, String> {
-        let mut fields = entry.split(' ');
-        match (fields.next(), fields.next(), fields.next(), fields.next()) {
-            (Some(mode), Some(_), Some(object), None) => Ok(File { path, mode, object }),
-            _ => Err(format!("cannot read the listing of {}: {}", path, entry)),
+impl Kind {
+    /// Pure: the kind git's `mode` names (100664 is the plain file of old repos), None for a mode that is not a file's.
+    fn of(mode: &str) -> Option<Self> {
+        match mode {
+            "100644" | "100664" => Some(Kind::Plain),
+            "100755" => Some(Kind::Program),
+            "120000" => Some(Kind::Link),
+            "160000" => Some(Kind::Submodule),
+            _ => None,
         }
     }
 }
 
-/// Places each of `blobs` below `dest` from the answers of `git cat-file --batch`, which come in the order asked.
-fn place_blobs(mut answers: impl BufRead, blobs: &[File], dest: &Path) -> Result<(), String> {
-    for file in blobs {
-        let contents = next_blob(&mut answers, file.object).map_err(|reason| format!("cannot read {} of the commit: {}", file.path, reason))?;
-        place(&dest.join(file.path), file.mode, &contents).map_err(|e| format!("cannot write {}: {}", dest.join(file.path).display(), e))?;
+/// One file of the commit's listing.
+struct File<'a> {
+    path: &'a str,
+    kind: Kind,
+    object: &'a str,
+}
+
+impl<'a> File<'a> {
+    /// Pure: reads the entry `<mode> <type> <object>` of `path`, Err when it is of another form or its mode is not a file's.
+    fn of(path: &'a str, entry: &'a str) -> Result<Self, String> {
+        let fields: Vec<&str> = entry.split(' ').collect();
+        match fields[..] {
+            [mode, _, object] => Kind::of(mode).map(|kind| File { path, kind, object }),
+            _ => None,
+        }
+        .ok_or_else(|| format!("cannot read the listing of {}: {}", path, entry))
     }
-    Ok(())
+
+    /// Writes this file with `contents` below `dest`, where nothing is, making the dirs above it, or says why it cannot as Err. A submodule is an empty dir.
+    fn place(&self, dest: &Path, contents: &[u8]) -> Result<(), String> {
+        let path = dest.join(self.path);
+        let write = || {
+            path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+            match self.kind {
+                Kind::Plain => std::fs::write(&path, contents),
+                Kind::Program => std::fs::write(&path, contents).and_then(|()| make_program(&path)),
+                Kind::Link => make_link(contents, &path),
+                Kind::Submodule => std::fs::create_dir_all(&path),
+            }
+        };
+        write().map_err(|e| format!("cannot write {}: {}", path.display(), e))
+    }
 }
 
 /// Reads one answer (`<object> blob <size>`, the contents, a line break), or git's words for an object it cannot give as Err.
@@ -89,28 +98,30 @@ fn next_blob(answers: &mut impl BufRead, object: &str) -> Result<Vec<u8>, String
     Ok(contents)
 }
 
-/// Writes one file, link or program where nothing is, making the dirs above it.
-fn place(path: &Path, mode: &str, contents: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
-        if mode == LINK {
-            return std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(contents), path);
-        }
-        std::fs::write(path, contents)?;
-        if mode == PROGRAM {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = mode;
-        std::fs::write(path, contents)
-    }
+/// Makes the file at `path` one that can be run.
+#[cfg(unix)]
+fn make_program(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+}
+
+/// Does nothing: a file has no such mark here.
+#[cfg(not(unix))]
+fn make_program(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Makes `path` a symbolic link to `target`.
+#[cfg(unix)]
+fn make_link(target: &[u8], path: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), path)
+}
+
+/// Writes the target as the file's contents, as git does where links cannot be made.
+#[cfg(not(unix))]
+fn make_link(target: &[u8], path: &Path) -> std::io::Result<()> {
+    std::fs::write(path, target)
 }
 
 #[cfg(all(test, unix))]
@@ -152,7 +163,11 @@ mod tests {
     #[test]
     fn an_entry_of_another_form_is_a_failure() {
         let dest = tempfile::tempdir().unwrap();
-        assert!(write_files(dest.path(), &[("a", "100644 blob")], dest.path()).is_err());
+        let object = "0".repeat(40);
+        for entry in ["100644 blob".to_string(), format!("040000 tree {object}"), format!("100600 blob {object}"), format!("100644 blob {object} more")] {
+            let failure = write_files(dest.path(), &[("a", &entry)], dest.path()).unwrap_err();
+            assert!(failure.contains("cannot read the listing of a"), "{failure}");
+        }
         assert!(write_files(dest.path(), &[], dest.path()).is_ok());
     }
 }
