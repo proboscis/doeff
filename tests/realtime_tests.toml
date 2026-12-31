@@ -65,5 +65,6 @@
 "packages/doeff-core-effects/tests/test_sql_effects.hy" = "Real PostgreSQL: waits, with a deadline, for a query from another thread to appear in pg_stat_activity and then disconnects that backend; also the real time until a real child process finishes reading a fake ClickHouse answer after SIGTERM (real wall-clock time of an external process)"
 "packages/doeff-core-effects/tests/test_ws_client.hy" = "Waits, with a deadline, for a real aiohttp client session to finish closing on a shared asyncio loop (real wall-clock time of a real loop)"
 "packages/doeff-core-effects/tests/ws_client_contract_handlers.hy" = "Counterpart for the contract test: a real aiohttp server delays the ws handshake answer in real time (to make two simultaneous connections overlap; real wall-clock time of a real loop)"
+"packages/doeff-vm/tests/test_deadline_clock.py" = "Waits, with a deadline, until the process's real deadline thread (Rust) calls a function after real milliseconds (real OS thread and clock)"
 
 [suites]

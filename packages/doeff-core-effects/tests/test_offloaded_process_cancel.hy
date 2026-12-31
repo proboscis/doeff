@@ -627,40 +627,21 @@
 ;; the gate opens, red at budgets.scenario-limit.
 
 (defclass HeldPopen [subprocess.Popen]
-  "A Popen whose start of a sleep does not return until gate opens or hold seconds pass (the stand-in for a machine that cannot start a child). child = the sleep it started, first-wait = the
-   seconds the first wait for that child was given. All four are set per test; other commands pass straight through. A test shell - a resource, so not a value type."
+  "A Popen whose start of a sleep does not return until gate opens or hold seconds pass (the stand-in for a machine that cannot start a child). child = the sleep it started. All
+   three are set per test; other commands pass straight through. A test shell - a resource, so not a value type."
   (setv gate None
         hold 0.0
-        child None
-        first-wait None)
+        child None)
 
   (deff __init__ [self argv #** kwargs]  ; cannot be a defk: initializing a Popen (the subprocess contract - outside the VM)
     {:pre [(: self HeldPopen) (: argv list) (: kwargs dict)] :post [(: % None)]}
     "To hold back the start of a sleep, then start the real child."
-    (setv self.held (= (get argv 0) "sleep"))
-    (when self.held
+    (setv held (= (get argv 0) "sleep"))
+    (when held
       (.wait HeldPopen.gate HeldPopen.hold))
     (.__init__ (super) argv #** kwargs)
-    (when self.held
-      (setv HeldPopen.child self)))
-
-  (deff note-wait [self timeout]  ; cannot be a defk: part of a Popen (outside the VM)
-    {:pre [(: self HeldPopen) (: timeout (| int float None))] :post [(: % None)]}
-    "To note the limit of the first wait for the held child."
-    (when (and self.held (is HeldPopen.first-wait None))
-      (setv HeldPopen.first-wait timeout)))
-
-  (deff communicate [self [input None] [timeout None]]  ; cannot be a defk: the wait of a Popen (the subprocess contract - outside the VM)
-    {:pre [(: self HeldPopen) (: input (| str None)) (: timeout (| int float None))] :post [(: % tuple)]}
-    "To note the limit, then wait for real (run-communicated)."
-    (.note-wait self timeout)
-    (.communicate (super) :input input :timeout timeout))
-
-  (deff wait [self [timeout None]]  ; cannot be a defk: the wait of a Popen (the subprocess contract - outside the VM)
-    {:pre [(: self HeldPopen) (: timeout (| int float None))] :post [(: % int)]}
-    "To note the limit, then wait for real (run-watched)."
-    (.note-wait self timeout)
-    (.wait (super) :timeout timeout)))
+    (when held
+      (setv HeldPopen.child self))))
 
 
 (defrecord StuckStart
@@ -672,11 +653,11 @@
   (#^ bool begun-later))
 
 
-(defk timed-run [argv grouped budgets]
-  {:pre [(: argv tuple) (: grouped bool) (: budgets CancelBudgets)] :post [(: % tuple)] :tags {:context "process-test" :role "program"}}
-  "To run argv once with the child limit and answer #(outcome seconds)."
+(defk timed-run [argv limit grouped budgets]
+  {:pre [(: argv tuple) (: limit float) (: grouped bool) (: budgets CancelBudgets)] :post [(: % tuple)] :tags {:context "process-test" :role "program"}}
+  "To run argv once with the timeout limit and answer #(outcome seconds)."
   (val called-at (time.monotonic))
-  (<- outcome ProcessOutcome (RunProcess :argv argv :timeout budgets.child-limit :process-group grouped :stop-grace budgets.cancel-grace))
+  (<- outcome ProcessOutcome (RunProcess :argv argv :timeout limit :process-group grouped :stop-grace budgets.cancel-grace))
   #(outcome (- (time.monotonic) called-at)))
 
 
@@ -689,7 +670,7 @@
   (val gate (threading.Event))
   (.setattr monkeypatch process-module "PROCESS_THREADS" (GatedStart gate submitted decided (* 2 budgets.scenario-limit)))
   (<- script str (pid-then-sleep-script budgets.child-sleep-seconds))
-  (<- timed tuple (timed-run #("/bin/sh" "-c" script "sh" pid-file) False budgets))
+  (<- timed tuple (timed-run #("/bin/sh" "-c" script "sh" pid-file) budgets.child-limit False budgets))
   (.undo monkeypatch)
   (<- after ProcessOutcome (RunProcess :argv NEXT-ARGV))
   (.set gate)
@@ -711,7 +692,7 @@
 (defk timed-out-before-popen-returns [grouped budgets]
   {:pre [(: grouped bool) (: budgets CancelBudgets)] :post [(: % StuckStart)] :tags {:context "process-test" :role "program"}}
   "Scenario (h), Popen does not return: read the timeout answer while Popen is held, run the next child, then let Popen return and see whether its child is stopped and reaped."
-  (<- timed tuple (timed-run #("sleep" (str budgets.unbounded-sleep-seconds)) grouped budgets))
+  (<- timed tuple (timed-run #("sleep" (str budgets.unbounded-sleep-seconds)) budgets.child-limit grouped budgets))
   (<- after ProcessOutcome (RunProcess :argv NEXT-ARGV))
   (assert (is HeldPopen.child None) "Popen returned before the gate opened")
   (.set HeldPopen.gate)
@@ -722,7 +703,7 @@
 (deff hold-popen [monkeypatch hold]  ; cannot be a defk: swaps the subprocess module's Popen for the test (outside the VM)
   {:pre [(: monkeypatch pytest.MonkeyPatch) (: hold float)] :post [(: % None)]}
   "To put HeldPopen in place of Popen with a closed gate, holding each start of a sleep at most hold seconds."
-  (for [#(name value) #(#("gate" (threading.Event)) #("hold" hold) #("child" None) #("first_wait" None))]
+  (for [#(name value) #(#("gate" (threading.Event)) #("hold" hold) #("child" None))]
     (.setattr monkeypatch HeldPopen name value))
   (.setattr monkeypatch subprocess "Popen" HeldPopen))
 
@@ -763,13 +744,15 @@
 
 (deftest test-the-seconds-a-start-took-are-taken-from-the-wait-for-the-child [#^ bool grouped monkeypatch deadline-scale-factor]
   {:params {"grouped" [False True]}}
-  ;; A start that takes half the limit and then returns: the child is waited for only the rest, so the call as a whole keeps to the limit.
+  ;; A start that takes half the limit and then returns: the child is waited for only the rest, so the call as a whole keeps to the limit. The limit is 3 gone-graces, so an answer half a
+  ;; limit late (a limit that starts after the start) lies outside the one gone-grace allowed here.
   (<- budgets CancelBudgets (cancel-budgets deadline-scale-factor))
-  (val held (/ budgets.child-limit 2))
-  (hold-popen monkeypatch held)
-  (<- timed tuple (settled-within (timed-run #("sleep" (str budgets.unbounded-sleep-seconds)) grouped budgets) "timeout of a slow start" budgets.scenario-limit))
+  (val limit (* 3 budgets.gone-grace))
+  (hold-popen monkeypatch (/ limit 2))
+  (<- timed tuple (settled-within (timed-run #("sleep" (str budgets.unbounded-sleep-seconds)) limit grouped budgets) "timeout of a slow start"
+                                        (* 2 budgets.scenario-limit)))
   (assert (. (get timed 0) timed-out) timed)
-  (assert (<= HeldPopen.first-wait (- budgets.child-limit held)) #(HeldPopen.first-wait held))
+  (assert (<= limit (get timed 1) (+ limit budgets.gone-grace)) timed)
   (assert (is-not HeldPopen.child.returncode None) "the child was not reaped"))
 
 

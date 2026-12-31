@@ -7,7 +7,14 @@
 # Functions starting with _ are VM counts and switches, not public names (not listed in the extension's __all__ - bind_internal in src/lib.rs).
 # Users emit doeff effects (ReadVmWorkCounts, SetInvariantChecks, etc.), and doeff_core_effects._handlers.vm_probe_handler answers them
 # by calling these. The only other callers are the scheduler and world_phases in doeff_core_effects.
+from collections.abc import Callable
+
 from _typeshed import Incomplete
+
+def _call_after(seconds: float, call: Callable[[], object]) -> ArmedDeadline:
+    """Call call() on the process's one deadline thread (a Rust thread, on the clock of time.monotonic) once seconds have passed, unless the answer's
+    cancel takes it out first. call must not wait - the caller is doeff_core_effects._offloaded_call (src/deadline.rs)."""
+    ...
 
 def _vm_live_counts() -> tuple[int, int, int]:
     """Number of live objects inside the VM (segments, continuations, IR streams) - returns to the original count once a run ends (effect ReadVmLiveCounts)."""
@@ -68,6 +75,13 @@ def gc_type_counts() -> dict[type, int]:
     """Count the objects the cycle collector tracks, by type, without listing them (as gc.get_objects() does) and without
     holding a reference to any of them past the walk. Objects frozen by gc.freeze() are counted or not, as the interpreter's own walk does - CPython 3.12+ (NotImplementedError on 3.11). See gc_type_counts in src/gc.rs."""
     ...
+
+class ArmedDeadline:
+    """One armed deadline, the answer of _call_after."""
+
+    def cancel(self) -> bool:
+        """Take the deadline out - False when its function was already called (or is being called), or it was taken out before."""
+        ...
 
 class StateHandler:
     """Responder for state (a Rust handler - src/state_handler.rs). Answers Get / Put (instances of two classes) from the store inside the VM.

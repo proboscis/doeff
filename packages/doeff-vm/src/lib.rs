@@ -10,6 +10,7 @@
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 
+pub mod deadline;
 pub mod do_expr;
 pub mod gc;
 pub mod untrack;
@@ -136,6 +137,7 @@ fn doeff_vm(m: &Bound<'_, PyModule>) -> PyResult<()> {
     scheduler::register(m)?;
     state_handler::register(m)?;
 
+    bind_internal(m, pyo3::wrap_pyfunction!(deadline::call_after, m)?)?;
     bind_internal(m, pyo3::wrap_pyfunction!(vm_live_counts, m)?)?;
     bind_internal(m, pyo3::wrap_pyfunction!(vm_work_counts, m)?)?;
     bind_internal(m, pyo3::wrap_pyfunction!(vm_scan_counts, m)?)?;

@@ -17,6 +17,9 @@
 ;;; (needed SIGKILL - when rendered, _total is appended to the name). Counting happens outside the requesting run, so the caller that installs the handler supplies the meter (the requesting run's responder
 ;;; stack does not reach it). The stopping VM is new, so state is placed outside the meter - what keeps the count across runs is the per-process single-store responder
 ;;; (process-meter-handler); passing a responder inside one run (memory-meter-handler) does not show up in the requesting run's cross-section.
+;;; :timeout counts from the moment the handler receives the call, on the clock of time.monotonic: the wait for the child gets what the start left of it. In offloaded-subprocess-handler a call whose
+;;; child has not started by then (its thread does not start, or Popen does not return) is given the timeout answer at the deadline (Expiry of offloaded_call.hy); if Popen returns later, the
+;;; work thread finds the watch cancelled and stops the child. subprocess-handler runs on the caller's thread, so there a Popen that does not return is still waited for.
 ;;; offloaded-subprocess-handler is the form without a meter (it does not count, only logs - so users without a meter responder do not fail with "no responder").
 ;;; If the child already finished before the cancellation, nothing is sent and nothing is counted. For a child whose SIGKILL the OS refused (EPERM - e.g. a machine where AppArmor denies
 ;;; signals inside a container), it does not wait for the end, does not count it as stopped, and names it in one warning line (the child keeps running). The wait of subprocess-handler (not run on a thread) is not left by cancellation (it waits for the child to finish).
@@ -53,7 +56,7 @@
 (import doeff_core_effects._process_stat [ProcStat ENDED-STATES])
 (import doeff_core_effects._os_warm_process [proc-stat-of WarmProcUnavailable PROC-ROOT])
 (import doeff_core_effects._darwin_proc [darwin-group-has-live-member])
-(import doeff_core_effects._offloaded_call [ReusedThreads offloaded run-detached keep-nothing])
+(import doeff_core_effects._offloaded_call [Expiry ReusedThreads offloaded run-detached keep-nothing])
 (import doeff_lifeline._watch [Lifeline])
 (import doeff_core_effects._process_effects [ChildLifetime EnvEntry EnvMode ProcessOutcome RunProcess ExecutableAt ReadEnvironment WorkingDirectory
                                             ProcessAlive StartProcess PollProcess StopProcess ProcessStarted ProcessNotStarted
@@ -91,45 +94,59 @@
   (#^ bool process-group))
 
 
+;; Where the child of one RunProcess stands when it is not running (a running one is its WatchedChild): UNSTARTED = no child was placed yet, ENDED = the child was seen to end,
+;; CANCELLED = the request was cancelled (a child placed after this is stopped by the work thread that places it).
+(defenum ChildPhase UNSTARTED ENDED CANCELLED)
+
+
 (defclass ChildWatch []
   "The rendezvous between one RunProcess's child and the cancellation of that request (header note). The work thread puts the child it started (attach) and removes it (release) once it has seen it end.
     The cancellation handler marks the watch and takes out the child that is placed (cancel). Whichever comes first, the running child passes to the stopping side exactly once -
     if the request was cancelled before the child is put, attach does not put it and reports so, and the work thread that tried to put it stops it. stop-grace = the grace seconds
-    from SIGTERM to SIGKILL (RunProcess's stop-grace), meter = the meter responder that counts stopped children (None = do not count). Reads and writes of the slot are under one lock (the work
+    from SIGTERM to SIGKILL (RunProcess's stop-grace), meter = the meter responder that counts stopped children (None = do not count), state = where the child stands (a WatchedChild while
+    it runs, else a ChildPhase). Reads and writes of the slot are under one lock (the work
     thread and the cancellation thread touch it concurrently). It is a resource handle, not a value type."
 
   (deff __init__ [self stop-grace meter]  ; cannot be a defk: initialization of a resource class
     {:pre [(: self ChildWatch) (: stop-grace float) (: meter (| Callable None))] :post [(: % None)]}
-    "To hold the stop grace and the meter, and start with an empty child slot."
+    "To hold the stop grace and the meter, and start with no child placed."
     (setv self.stop-grace stop-grace
           self.meter meter
           self.lock (threading.Lock)
-          self.cancelled False
-          self.running None))
+          self.state ChildPhase.UNSTARTED))
 
   (deff attach [self child process-group]  ; cannot be a defk: lock entry of a resource class (synchronization between the work thread and the cancellation thread - a lock outside the VM)
     {:pre [(: self ChildWatch) (: child subprocess.Popen) (: process-group bool)] :post [(: % bool)]}
     "To put the started child. Answer = whether it was already cancelled (if True, do not put it - the caller stops it on the spot)."
     (with [self.lock]
-      (if self.cancelled
-          True
-          (do (setv self.running (WatchedChild :child child :process-group process-group))
-              False))))
+      (setv cancelled (is self.state ChildPhase.CANCELLED))
+      (when (not cancelled)
+        (setv self.state (WatchedChild :child child :process-group process-group)))
+      cancelled))
 
   (deff release [self]  ; cannot be a defk: lock entry of a resource class (synchronization between the work thread and the cancellation thread - a lock outside the VM)
     {:pre [(: self ChildWatch)] :post [(: % None)]}
-    "To empty the slot after seeing the child end (a later cancellation has no child to stop)."
+    "To let go of the child after seeing it end (a later cancellation has no child to stop)."
     (with [self.lock]
-      (setv self.running None)))
+      (when (isinstance self.state WatchedChild)
+        (setv self.state ChildPhase.ENDED))))
+
+  (deff cancel-unstarted [self]  ; cannot be a defk: lock entry of a resource class (synchronization between the work thread and the deadline clock's thread - a lock outside the VM)
+    {:pre [(: self ChildWatch)] :post [(: % bool)]}
+    "To mark the cancellation only if no child was ever placed. Answer = whether it was marked now (False = a child started, or the request was already cancelled)."
+    (with [self.lock]
+      (setv unstarted (is self.state ChildPhase.UNSTARTED))
+      (when unstarted
+        (setv self.state ChildPhase.CANCELLED))
+      unstarted))
 
   (deff cancel [self]  ; cannot be a defk: lock entry of a resource class (synchronization between the work thread and the cancellation thread - a lock outside the VM)
     {:pre [(: self ChildWatch)] :post [(: % (| WatchedChild None))]}
     "To mark the cancellation and take out the child that is placed (None = not placed yet, or already removed - the work thread stops it when it puts the child)."
     (with [self.lock]
-      (setv self.cancelled True)
-      (setv found self.running)
-      (setv self.running None)
-      found)))
+      (setv before self.state
+            self.state ChildPhase.CANCELLED)
+      (if (isinstance before WatchedChild) before None))))
 
 
 ;; The starter-side entry of the promise that children end when the started process ends (one per process - Lifeline of doeff_lifeline._watch, #3866). Whenever a child whose lifetime is WITH-STARTER
@@ -527,8 +544,20 @@
   None)
 
 
-(defk run-watched [argv stdin timeout cwd child-env output-path process-group stop-grace stream-output watch]
-  {:pre [(: argv tuple) (: stdin (| str None)) (: timeout (| int float None)) (: cwd (| str None)) (: child-env (| dict None))
+(deff deadline-of [request]  ; cannot be a defk: one read of the OS clock
+  {:pre [(: request RunProcess)] :post [(: % (| float None))]}
+  "The deadline (time.monotonic) of a RunProcess received now, None when it has no timeout."
+  (if (is request.timeout None) None (+ (time.monotonic) request.timeout)))
+
+
+(deff seconds-left [until]  ; cannot be a defk: one read of the OS clock
+  {:pre [(: until float)] :post [(: % float)]}
+  "The seconds left until the deadline until (time.monotonic), 0 once it has passed."
+  (max 0.0 (- until (time.monotonic))))
+
+
+(defk run-watched [argv stdin until cwd child-env output-path process-group stop-grace stream-output watch]
+  {:pre [(: argv tuple) (: stdin (| str None)) (: until (| float None)) (: cwd (| str None)) (: child-env (| dict None))
          (: output-path (| str None)) (: process-group bool) (: stop-grace float) (: stream-output bool) (: watch ChildWatch)]
    :post [(: % ProcessOutcome)] :tags {:context "process" :role "foundation"}}
   "To start the child with Popen and wait while reading its output on threads (a call that uses process-group or stream-output - header note). The wait is the same as communicate
@@ -563,9 +592,8 @@
         (val pipes (ChildPipes child sink))
         (.start pipes stdin)
         (:= started True)
-        (val until (if (is timeout None) None (+ (time.monotonic) timeout)))
         (val finished (try
-                        (do (.wait child :timeout (if (is until None) None (max 0.0 (- until (time.monotonic)))))
+                        (do (.wait child :timeout (if (is until None) None (seconds-left until)))
                             (.drained pipes until))
                         (except [subprocess.TimeoutExpired] False)))
         (if finished
@@ -591,8 +619,8 @@
   outcome)
 
 
-(defk run-communicated [argv stdin timeout cwd child-env stop-grace watch]
-  {:pre [(: argv tuple) (: stdin (| str None)) (: timeout (| int float None)) (: cwd (| str None)) (: child-env (| dict None))
+(defk run-communicated [argv stdin until cwd child-env stop-grace watch]
+  {:pre [(: argv tuple) (: stdin (| str None)) (: until (| float None)) (: cwd (| str None)) (: child-env (| dict None))
          (: stop-grace float) (: watch ChildWatch)]
    :post [(: % ProcessOutcome)] :tags {:context "process" :role "foundation"}}
   "To run the child once with the same wait as subprocess.run (Popen communicate - on timeout kill only the child and reap it, making a timeout answer holding the output so far)
@@ -614,7 +642,7 @@
       (<- (watched-child watch child False))
       ;; As subprocess.run: on timeout or any other failure, kill the child, reap it and re-raise - the reaping waits only stop-grace seconds.
       (val texts (try
-                   (.communicate child stdin :timeout timeout)
+                   (.communicate child stdin :timeout (if (is until None) None (seconds-left until)))
                    (except [BaseException]
                      (.kill child)
                      (<- (reaped-within child stop-grace))
@@ -636,24 +664,25 @@
   outcome)
 
 
-(defk run-subprocess [argv stdin timeout cwd env env-mode output-path env-drop process-group stop-grace stream-output [watch None]]
-  {:pre [(: argv tuple) (: stdin (| str None)) (: timeout (| int float None)) (: cwd (| str None)) (: env (| tuple None))
+(defk run-subprocess [argv stdin until cwd env env-mode output-path env-drop process-group stop-grace stream-output [watch None]]
+  {:pre [(: argv tuple) (: stdin (| str None)) (: until (| float None)) (: cwd (| str None)) (: env (| tuple None))
          (: env-mode EnvMode) (: output-path (| str None)) (: env-drop tuple) (: process-group bool) (: stop-grace (| int float))
          (: stream-output bool) (: watch (| ChildWatch None))]
    :post [(: % ProcessOutcome)]}
   "To run a child process once into a ProcessOutcome (see child-environment for how env and env-mode are read).
       exit-code does not round returncode. A timeout and a form that cannot be started are returned as values (header note of process_effects.hy). A call that uses process-group or stream-output
       goes to run-watched, otherwise to run-communicated, which waits the same way as subprocess.run. Nothing is appended later to an output-path written by stream-output.
+      until = the deadline of the call on time.monotonic (None = no limit).
       watch = the rendezvous between the request's cancellation and the child (passed by offloaded-subprocess-handler - header note). None = a request that is not cancelled (make a watch that only
       holds the child)."
   (<- child-env (| dict None) (child-environment env env-mode env-drop))
   (val watching (if (is watch None) (ChildWatch (float stop-grace) None) watch))
   (var outcome None)
   (if (or process-group stream-output)
-      (do (<- watched ProcessOutcome (run-watched argv stdin timeout cwd child-env output-path process-group (float stop-grace) stream-output
+      (do (<- watched ProcessOutcome (run-watched argv stdin until cwd child-env output-path process-group (float stop-grace) stream-output
                                                   watching))
           (:= outcome watched))
-      (do (<- communicated ProcessOutcome (run-communicated argv stdin timeout cwd child-env (float stop-grace) watching))
+      (do (<- communicated ProcessOutcome (run-communicated argv stdin until cwd child-env (float stop-grace) watching))
           (:= outcome communicated)))
   (when (not stream-output)
     (<- (append-output output-path outcome.stdout outcome.stderr)))
@@ -795,7 +824,7 @@
   "Answer process effects with real child processes and this process's environment."
   ;; Real child processes and this process's environment (header note).
   (RunProcess [argv stdin timeout cwd env env-mode output-path env-drop process-group stop-grace stream-output]
-    (<- outcome (run-subprocess argv stdin timeout cwd env env-mode output-path env-drop process-group stop-grace stream-output))
+    (<- outcome (run-subprocess argv stdin (deadline-of effect) cwd env env-mode output-path env-drop process-group stop-grace stream-output))
     (resume outcome))
   (ExecutableAt [path]
     (<- found (os-executable-at path))
@@ -833,20 +862,23 @@
     (resume stopped)))
 
 
-(defk offloaded-run [argv stdin timeout cwd env env-mode output-path env-drop process-group stop-grace stream-output meter]
-  {:pre [(: argv tuple) (: stdin (| str None)) (: timeout (| int float None)) (: cwd (| str None)) (: env (| tuple None))
+(defk offloaded-run [argv stdin until cwd env env-mode output-path env-drop process-group stop-grace stream-output meter]
+  {:pre [(: argv tuple) (: stdin (| str None)) (: until (| float None)) (: cwd (| str None)) (: env (| tuple None))
          (: env-mode EnvMode) (: output-path (| str None)) (: env-drop tuple) (: process-group bool) (: stop-grace (| int float))
          (: stream-output bool) (: meter (| Callable None))]
    :post [(: % ProcessOutcome)] :tags {:context "process" :role "foundation"}}
   "To run one RunProcess on a PROCESS-THREADS thread and wait (the answer of offloaded-subprocess-handler - header note). If the waiting task is cancelled,
-      drop the answer (keep-nothing), stop the running child on another thread, name it, and count it if a meter exists (stop-on-cancel)."
+      drop the answer (keep-nothing), stop the running child on another thread, name it, and count it if a meter exists (stop-on-cancel).
+      until = the deadline of the call (deadline-of). If no child has started by then, answer the timeout then (header note)."
   (val watch (ChildWatch (float stop-grace) meter))
+  (<- unstarted ProcessOutcome (timed-out-outcome "" ""))
   (<- outcome ProcessOutcome
       (offloaded PROCESS-THREADS
-                 (fn [] (run-detached (run-subprocess argv stdin timeout cwd env env-mode output-path env-drop process-group stop-grace
+                 (fn [] (run-detached (run-subprocess argv stdin until cwd env env-mode output-path env-drop process-group stop-grace
                                                       stream-output watch)))
                  keep-nothing
-                 (fn [] (run-detached (stop-on-cancel watch)))))
+                 (fn [] (run-detached (stop-on-cancel watch)))
+                 :expiry (if (is until None) None (Expiry :left (fn [] (seconds-left until)) :claim watch.cancel-unstarted :answer unstarted))))
   outcome)
 
 
@@ -856,7 +888,7 @@
   ;; Why it remains an argument: counting the stopped child happens outside the requesting run (a new VM on another thread after cancellation), and neither the requesting run's responder stack nor Ask
   ;; reaches it - the meter responder is supplied by the caller that installs the handler (header note).
   (RunProcess [argv stdin timeout cwd env env-mode output-path env-drop process-group stop-grace stream-output]
-    (<- outcome ProcessOutcome (offloaded-run argv stdin timeout cwd env env-mode output-path env-drop process-group stop-grace
+    (<- outcome ProcessOutcome (offloaded-run argv stdin (deadline-of effect) cwd env env-mode output-path env-drop process-group stop-grace
                                               stream-output meter))
     (resume outcome))
   (ExecutableAt [path]

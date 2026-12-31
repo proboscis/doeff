@@ -35,11 +35,15 @@
 ;;;     apart while its thread used 2 to 3% of a CPU, and the stack dumps found it in Thread.start's wait under ThreadPerCall.submit (2026-11-13). submit now only puts the
 ;;;     thread that is not started on the starter's queue. The starter itself is started by the first submit of the process (and again in the child of a fork, where it does
 ;;;     not exist). A thread that cannot be started (RuntimeError at the OS thread limit) fails its call's Future instead of raising from submit.
+;;;   - Expiry = an answer for the waiter when the work has not begun by a deadline (the deadline of a call whose thread does not start, or whose work is stuck before the part that
+;;;     has its own limit). The deadline is watched by the process's one Rust thread (_call_after of doeff-vm), not by a Python thread: starting a Python thread is what may be stuck.
 (require doeff-hy.macros [defk deff <- val])
+(require doeff-hy.record [defrecord])
 (val MODULE-TAGS {:context "sql" :role "foundation"})
 (import atexit)
 (import collections.abc [Callable])
 (import concurrent.futures [Executor Future])
+(import dataclasses [dataclass])
 (import os)
 (import queue [Empty SimpleQueue])
 (import sys)
@@ -47,6 +51,7 @@
 (import time)
 (import weakref)
 (import doeff [PyVM])
+(import doeff._vm [native])
 (import doeff_core_effects._scheduler [CreateExternalPromise Wait TaskCancelledError])
 
 ;; A mark that the answer has not been handed over yet (to tell it apart from work whose answer is None).
@@ -73,6 +78,16 @@
     (setv value self._mut-value)
     (setv self._mut-value None)
     value))
+
+
+(defrecord Expiry
+  "The answer a waiter gets when its job has not begun by a deadline.
+   left = answers the seconds left until the deadline (0 once it has passed). claim = marks the job given up if it has not begun, and answers whether it did (it never waits; the job must see the mark at the moment it begins).
+   answer = the answer handed to the waiter."
+  {:tags {:context "sql" :role "type"}}
+  (#^ (get Callable #([] float)) left)
+  (#^ (get Callable #([] bool)) claim)
+  (#^ object answer))
 
 
 (deff run-detached [program]  ; cannot be a defk: entry run on the Executor's thread (starts a new VM from outside the VM)
@@ -282,7 +297,9 @@
 
 
 (defclass Handoff []
-  "The handler that hands the answer of one Executor job to the promise (it touches them taking a lock between the scheduler's thread and the job's thread). When the waiter is cancelled, work that has
+  "The handler that gives the waiter of one Executor job its answer exactly once: the job's answer, or the answer of an Expiry when the job has not begun by its deadline (it touches the promise
+   taking a lock between the scheduler's thread, the job's thread and the deadline clock's thread). abandoned = the waiter no longer takes the job's answer, because it was cancelled (give-up) or was
+   given the Expiry's answer (expire); an answer the job still produces then goes to abandon. When the waiter is cancelled, work that has
    not started is removed, an answer produced before or after the cancellation goes to abandon (cleanup run on the Executor - returning a leased connection, etc.), and work that is running with no answer yet
    goes to interrupt (a way of stopping run on the Executor), exactly once for either one."
 
@@ -330,27 +347,52 @@
         (cond
           removed None
           (is-not self.delivered NOT-DELIVERED) (.submit self.pool self.abandon (.take self.delivered))
-          True (.submit self.pool self.interrupt))))))
+          True (.submit self.pool self.interrupt)))))
+
+  (deff arm [self job promise expiry]  ; cannot be a defk: starts the wait of a clock outside the VM
+    {:pre [(: self Handoff) (: job Future) (: promise "scheduler ExternalPromise") (: expiry Expiry)] :post [(: % "the armed deadline (cancel)")]}
+    "To have expire called at the deadline of expiry. If the clock's thread cannot be started (RuntimeError at the OS thread limit), the job is given up and the error is raised (nobody would be left to
+     wait for it)."
+    (try
+      (native._call-after (expiry.left) (fn [] (.expire self job promise expiry)))
+      (except [Exception]
+        (.give-up self job)
+        (raise))))
+
+  (deff expire [self job promise expiry]  ; cannot be a defk: called from the clock's thread (outside the VM)
+    {:pre [(: self Handoff) (: job Future) (: promise "scheduler ExternalPromise") (: expiry Expiry)] :post [(: % "None")]}
+    "At the deadline, if the job has not begun (claim), remove it and hand expiry's answer to the promise. An answer the job still produces goes to abandon. A job that has begun, ended or
+     was given up by a cancellation is left alone - its own path answers. It only takes locks held for a moment, so it does not hold up the clock."
+    (with [_ self.lock]
+      (when (and (not self.abandoned) (not (.done job)) (expiry.claim))
+        (setv self.abandoned True)
+        (.cancel job)
+        (.complete promise (Delivered expiry.answer))))))
 
 
-(defk offloaded [pool call abandon [interrupt keep-going] [withdraw keep-going]]
+(defk offloaded [pool call abandon [interrupt keep-going] [withdraw keep-going] [expiry None]]
   {:pre [(: pool Executor) (: call (get Callable #([] object))) (: abandon (get Callable #([object] None)))
-         (: interrupt (get Callable #([] None))) (: withdraw (get Callable #([] None)))]
+         (: interrupt (get Callable #([] None))) (: withdraw (get Callable #([] None))) (: expiry (| Expiry None))]
    :post [(: % "answer of call")]
    :tags {:context "sql" :role "foundation"}}
   "To run call on a pool thread and wait with a promise that only this task completes from outside (the scheduler's other tasks keep running). When the wait is cancelled,
    work that has not started is removed and an answer that did not arrive is cleaned up with abandon (both for a cancellation before the completion value arrives and for one after it arrives but before resumption).
    Running work is stopped with interrupt (default keep-going = let it run to completion without stopping - header comment). withdraw = a mark that never waits, called on the
-   cancelling thread before Cancel returns (default keep-going = no mark; see give-up). The answer is taken out of the box Delivered and returned, and
+   cancelling thread before Cancel returns (default keep-going = no mark; see give-up). expiry = the answer to give when the work has not begun by a deadline
+   (default None = wait however long; see expire). The answer is taken out of the box Delivered and returned, and
    only the empty box is left in the scheduler's promise table (header comment)."
   (<- promise (CreateExternalPromise))
   (val handoff (Handoff pool abandon interrupt withdraw))
   (val job (.submit pool call))
   (.on-cancel promise (fn [] (.give-up handoff job)))
   (.add-done-callback job (fn [done] (.deliver handoff promise done)))
+  (val alarm (if (is expiry None) None (.arm handoff job promise expiry)))
   (try
     (<- delivered (Wait promise.future))
     (except [TaskCancelledError]
       (.give-up handoff job)
-      (raise)))
+      (raise))
+    (finally
+      (when (is-not alarm None)
+        (.cancel alarm))))
   (.take delivered))
