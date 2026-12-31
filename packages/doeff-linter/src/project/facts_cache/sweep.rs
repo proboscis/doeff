@@ -182,9 +182,10 @@ fn sweep_over_cap_when_due(base: &Path, root_dir: &Path, cap: u64, now: u64, gro
         return;
     }
     let with_objects = due || growth == Growth::Objects;
-    // A sweep that counts the facts store (on node-h about 400k facts, 3 to 19 seconds) does not wait within the deadline right after a write (4 seconds) of the hook — hand it to another process
-    // while it holds the in-progress marker, and the process it was handed to removes the marker at the end. If it cannot be handed over, sweep in this run.
-    if with_objects && std::env::var_os(SWEEP_INLINE_ENV).is_none() && hand_off(base, root_dir, cap, now) {
+    // The run does not wait for a sweep: counting the facts store takes 3 to 19 seconds (node-h, about 400k facts) against the hook's deadline right after a write (4 seconds), and
+    // walking the root dirs alone took 62 seconds on the first run of a new working tree (2026-12-28). Hand it to another process while it holds the in-progress marker, and
+    // the process it was handed to removes the marker at the end. If it cannot be handed over, sweep in this run.
+    if std::env::var_os(SWEEP_INLINE_ENV).is_none() && hand_off(base, root_dir, cap, now, with_objects) {
         crate::timing::count("facts-cache.sweep", "handed", 1);
         return;
     }
@@ -202,12 +203,15 @@ fn finish_sweep(base: &Path, root_dir: &Path, cap: u64, now: u64, with_objects: 
 
 /// Environment variable (if present) that makes the sweep run inside the run — so that a test can see the sweep's result right after the run. The default hands it to another process and does not wait.
 pub const SWEEP_INLINE_ENV: &str = "DOEFF_LINTER_SWEEP_INLINE";
-/// The command entry of the linter itself that runs a handed-over sweep (`doeff-linter sweep-facts-cache <store> <root dir> <cap> <time>` — main recognizes it).
+/// The command entry of the linter itself that runs a handed-over sweep (`doeff-linter sweep-facts-cache <store> <root dir> <cap> <time> <counted>` — main recognizes it).
 pub const SWEEP_COMMAND: &str = "sweep-facts-cache";
+/// The `<counted>` argument of `SWEEP_COMMAND`: the root dirs and the facts store, or the root dirs alone.
+const COUNT_OBJECTS: &str = "objects";
+const COUNT_ROOT_DIRS: &str = "roots";
 
-/// Hands a sweep that counts up to the facts store to a separate process that does not wait (the linter's own `SWEEP_COMMAND`). The handed-over process is in a new session and
+/// Hands a cap sweep to a separate process that does not wait (the linter's own `SWEEP_COMMAND`). The handed-over process is in a new session and
 /// has no standard input or output — it does not stop when the hook cuts off its own process group, and it does not make the hook wait for the end of its output. Returns true if handed over.
-fn hand_off(base: &Path, root_dir: &Path, cap: u64, now: u64) -> bool {
+fn hand_off(base: &Path, root_dir: &Path, cap: u64, now: u64, with_objects: bool) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut command = std::process::Command::new(exe);
     command
@@ -216,6 +220,7 @@ fn hand_off(base: &Path, root_dir: &Path, cap: u64, now: u64) -> bool {
         .arg(root_dir)
         .arg(cap.to_string())
         .arg(now.to_string())
+        .arg(if with_objects { COUNT_OBJECTS } else { COUNT_ROOT_DIRS })
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -235,14 +240,19 @@ fn hand_off(base: &Path, root_dir: &Path, cap: u64, now: u64) -> bool {
 
 /// The body of `SWEEP_COMMAND` — finishes at low priority the sweep that the handing-over run passed while holding the in-progress marker, and removes the marker. Returns 2 if the arguments cannot be read.
 pub fn run_handed_sweep(args: &[String]) -> std::process::ExitCode {
-    let [base, root_dir, cap, now] = args else { return std::process::ExitCode::from(2) };
+    let [base, root_dir, cap, now, counted] = args else { return std::process::ExitCode::from(2) };
     let (Ok(cap), Ok(now)) = (cap.parse::<u64>(), now.parse::<u64>()) else { return std::process::ExitCode::from(2) };
+    let with_objects = match counted.as_str() {
+        COUNT_OBJECTS => true,
+        COUNT_ROOT_DIRS => false,
+        _ => return std::process::ExitCode::from(2),
+    };
     // SAFETY: nice only changes the priority of its own process (touches no memory). The sweep is the same even if it cannot be lowered.
     #[cfg(unix)]
     unsafe {
         libc::nice(10);
     }
-    finish_sweep(Path::new(base), Path::new(root_dir), cap, now, true);
+    finish_sweep(Path::new(base), Path::new(root_dir), cap, now, with_objects);
     std::process::ExitCode::SUCCESS
 }
 

@@ -514,9 +514,10 @@ if, try, and so on, and `from m import a` gives `m.a`, `import a.b` gives `a.b`.
     one name was wrong about 1-3% of the time, and `requests_projection.hy`, which searches for 12 callee names, re-read about 500 of 4,620 files even on a warm working tree (19-34 after the fix).
   - Whether to increase the threads that overlap waits is decided by whether that thread asked for a disk read (`ru_inblock` of `getrusage`'s `RUSAGE_THREAD`) (`bulk_read::Widen` — when distinguished by time,
     it increased even for delays where a thread was merely stopped on a busy machine).
-  - The upper-limit cleanup that counts the facts store (once an hour; on node-h about 400,000 facts and 3-19 seconds — the hook that drew the turn was cut off by its limit) is handed, with an in-progress mark, to the linter's own
-    `sweep-facts-cache` entry and not waited for (new session, no standard I/O, nice 10. If it cannot be handed over, it is cleaned within that run). The cleanup that counts only root dirs and the cleanup of dirs whose root has disappeared
-    are light, so they remain within the run. Tests clean within the run with `DOEFF_LINTER_SWEEP_INLINE` and look at the result.
+  - The upper-limit cleanup is handed, with an in-progress mark, to the linter's own `sweep-facts-cache` entry and not waited for (new session, no standard I/O, nice 10. If it cannot be handed over, it is cleaned within that run).
+    This covers both the cleanup that counts the facts store (once an hour; on node-h about 400,000 facts and 3-19 seconds — the hook that drew the turn was cut off by its limit) and the check that counts only root dirs when a
+    run makes a new root dir (62 seconds on the first run of a new working tree — 2026-12-28). The cleanup of dirs whose root has disappeared remains within the run. Tests clean within the run with
+    `DOEFF_LINTER_SWEEP_INLINE` and look at the result.
 - Measured (2026-10-23, agora-controllers main line Hy 4,620 files, release without LTO, the facts store is the machine's shared one):
   - Answers: the editor-json of old (branch base a16b2b97f) and new did not differ by even one byte except the linter-version field, over 1,240 runs of real repo files x 5 rewrites (as is, a binding turned into a plain assignment, `:effects` removed, an effect that is not fired added,
     a class type added to a handler argument) (the version with the spelling memory fixed) and 1,195 runs with a different selection (the version with the walk fixed)

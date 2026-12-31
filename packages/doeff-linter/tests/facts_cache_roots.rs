@@ -437,3 +437,28 @@ fn the_sweep_over_the_facts_is_handed_to_a_process_that_finishes_it_after_the_ru
     assert!(!idle.exists(), "the process it was handed to deletes the old facts that exceed the cap");
     assert!(root_dir_of(cache.path(), live.path()).is_some(), "this run's root dir remains");
 }
+
+#[test]
+fn a_new_root_hands_the_root_dir_check_to_a_process_that_does_not_count_the_facts() {
+    let cache = tempfile::TempDir::new().unwrap();
+    let kept_root = repo();
+    let live = repo();
+    let old = stale_root_dir(cache.path(), "0000000000000301", kept_root.path(), 8000, 30 * 86400);
+    let fact = stale_object(cache.path(), "00000000000000000000000000f2", 10_000, 30 * 86400);
+    // The cap cleanup just finished, so only the new root dir makes this run check the cap.
+    let swept = unix_now().to_string();
+    std::fs::write(cache.path().join(".swept-cap"), &swept).unwrap();
+    let stderr = run_handing_the_sweep(live.path(), cache.path(), 1000);
+    assert!(stderr.contains("facts-cache.sweep handed=1"), "the first run of a new working tree does not walk the store itself: {stderr}");
+    // The in-progress marker is placed before the hand-over and removed by the process it was handed to (up to 60 seconds).
+    let lock = cache.path().join(".swept-cap.lock");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while lock.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(!lock.exists(), "the process it was handed to removes the in-progress marker");
+    assert!(!old.exists(), "the process it was handed to deletes the old root dir that exceeds the cap");
+    assert!(fact.is_file(), "a check for a new root dir does not count the facts store, so no fact is deleted");
+    assert_eq!(std::fs::read_to_string(cache.path().join(".swept-cap")).unwrap(), swept, "the turn of the cleanup that counts facts is not taken");
+    assert!(root_dir_of(cache.path(), live.path()).is_some(), "this run's root dir remains");
+}
