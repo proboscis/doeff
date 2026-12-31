@@ -1,4 +1,4 @@
-"""Whether a process kept running between uses can serve the next one, or has to be started again.
+"""Whether a process kept running between uses can serve the next one, and whether its owner can let go of it.
 
 What a process was started with (arguments, environment, directory) is fixed for its lifetime. The owner spells those conditions as one string, the launch
 key, and keeps what it knows of the start as a ``Launch``. The next use asks with the key of the conditions it wants: a process is reused only when the two
@@ -6,7 +6,8 @@ keys are equal, and every other answer says why. The owner decides what goes int
 """
 
 from dataclasses import dataclass
-from typing import Generic, Protocol, TypeVar
+from enum import StrEnum
+from typing import Generic, Protocol, TypeVar, runtime_checkable
 
 SpecT = TypeVar("SpecT")
 SpecT_co = TypeVar("SpecT_co", covariant=True)
@@ -95,6 +96,23 @@ class RunningProcess(Protocol):
         ...
 
 
+@runtime_checkable
+class DetachableProcess(RunningProcess, Protocol):
+    """A process that goes on running after its owner let go of it."""
+
+    def detach(self) -> None:
+        """Let go of the process without ending it."""
+        ...
+
+
+class DetachObstacle(StrEnum):
+    """Why an owner cannot let go of its process."""
+
+    NOT_RUNNING = "not-running"
+    OWN_CHILD = "own-child"
+    IN_USE = "in-use"
+
+
 class ProcessOwner(Protocol[SpecT_co]):
     """An owner that keeps at most one process."""
 
@@ -138,3 +156,18 @@ def judge_reuse(owner: ProcessOwner[SpecT], asked_key: str) -> ReuseProcess | Re
     if not owner.process.alive():
         return RestartProcess("process-exited")
     return judge_launch(owner.launched, asked_key)
+
+
+def judge_detach(process: RunningProcess | None, in_use: bool) -> DetachObstacle | None:
+    """Tell what keeps an owner from letting go of ``process``, None when it can.
+
+    ``in_use`` says that a use is going on, or that somebody still waits for an answer of the process. When several obstacles hold, the answer names the
+    one that waiting does not remove: a process that ended, then one that would end with its owner, then the use.
+    """
+    if process is None or not process.alive():
+        return DetachObstacle.NOT_RUNNING
+    if not isinstance(process, DetachableProcess):
+        return DetachObstacle.OWN_CHILD
+    if in_use:
+        return DetachObstacle.IN_USE
+    return None

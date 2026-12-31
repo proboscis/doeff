@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 import pytest
 from doeff_core_effects._kept_process import (
+    DetachObstacle,
     KeyedLaunch,
     Launch,
     NoLaunch,
@@ -15,6 +16,7 @@ from doeff_core_effects._kept_process import (
     ReuseProcess,
     SpentLaunch,
     UnkeyedLaunch,
+    judge_detach,
     judge_launch,
     judge_reuse,
 )
@@ -26,6 +28,12 @@ class Process:
 
     def alive(self) -> bool:
         return self.running
+
+
+@dataclass
+class HeldOutside(Process):
+    def detach(self) -> None:
+        pass
 
 
 @dataclass
@@ -81,3 +89,23 @@ def test_only_a_keyed_launch_passes_its_key_on(launch: Launch[str]) -> None:
 def test_a_launch_is_judged_without_its_owner() -> None:
     assert judge_launch(KeyedLaunch("k-1"), "k-1") == ReuseProcess("k-1", "k-1")
     assert judge_launch(NoLaunch(), "k-1") == RestartProcess("no-process")
+
+
+@pytest.mark.parametrize(
+    ("process", "in_use", "obstacle"),
+    [
+        (None, False, DetachObstacle.NOT_RUNNING),
+        (None, True, DetachObstacle.NOT_RUNNING),
+        (HeldOutside(running=False), False, DetachObstacle.NOT_RUNNING),
+        (HeldOutside(running=False), True, DetachObstacle.NOT_RUNNING),
+        (Process(running=False), True, DetachObstacle.NOT_RUNNING),
+        (Process(), False, DetachObstacle.OWN_CHILD),
+        (Process(), True, DetachObstacle.OWN_CHILD),
+        (HeldOutside(), True, DetachObstacle.IN_USE),
+        (HeldOutside(), False, None),
+    ],
+)
+def test_only_an_unused_process_that_outlives_its_owner_is_let_go(
+    process: Process | None, in_use: bool, obstacle: DetachObstacle | None
+) -> None:
+    assert judge_detach(process, in_use) == obstacle
