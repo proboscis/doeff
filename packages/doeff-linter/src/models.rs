@@ -22,12 +22,12 @@ pub struct Fix {
     pub content: String,
 }
 
-/// Severity level of a violation
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Severity level of a violation. The heavier one is the greater one, so the variants are listed from the lightest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
-    Error,
-    Warning,
     Info,
+    Warning,
+    Error,
 }
 
 impl Violation {
@@ -65,17 +65,6 @@ impl Violation {
             file_path,
             severity,
             fix: Some(fix),
-        }
-    }
-}
-
-impl Severity {
-    /// The heavier of two severities (error, then warning, then info).
-    pub fn heavier(self, other: Severity) -> Severity {
-        match (self, other) {
-            (Severity::Error, _) | (_, Severity::Error) => Severity::Error,
-            (Severity::Warning, _) | (_, Severity::Warning) => Severity::Warning,
-            (Severity::Info, Severity::Info) => Severity::Info,
         }
     }
 }

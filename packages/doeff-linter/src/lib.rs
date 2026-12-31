@@ -278,25 +278,15 @@ pub fn collect_python_files_with_options(
 /// `--modified`) goes through here. Whether a rule applies is decided by the real file
 /// (the population declaration is also looked up after resolving symlinks), so merging does not shrink the range examined.
 pub fn one_path_per_file(mut files: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    // The path to name comes first among the paths of one real file: not a symlink, then path order.
+    files.sort_by_cached_key(|file| (is_symlink(file), file.clone()));
+    let mut seen: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
+    files.retain(|file| seen.insert(std::fs::canonicalize(file).unwrap_or_else(|_| file.clone())));
     files.sort();
-    let mut chosen: std::collections::HashMap<std::path::PathBuf, std::path::PathBuf> =
-        std::collections::HashMap::new();
-    for file in files {
-        let real = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
-        match chosen.get(&real) {
-            Some(kept) if !is_symlink(kept) || is_symlink(&file) => {}
-            _ => {
-                chosen.insert(real, file);
-            }
-        }
-    }
-    let mut named: Vec<std::path::PathBuf> = chosen.into_values().collect();
-    named.sort();
-    named
+    files
 }
 
-/// Whether the path itself is a symlink (looked at without following it). This is asked only when two paths resolved to the same real file,
-/// and then both are readable — unreadable happens only when removed during the run, and naming by either path gives the same result.
+/// Whether the path itself is a symlink (looked at without following it; a path that cannot be looked at is not one).
 fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).map_or(false, |meta| meta.file_type().is_symlink())
 }

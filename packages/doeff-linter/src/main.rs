@@ -1820,7 +1820,7 @@ fn findings_by_rule(results: &[doeff_linter::models::LintResult]) -> BTreeMap<St
         for v in &result.violations {
             let line = get_line_from_offset(&result.file_path, v.offset);
             let group = grouped.entry(v.rule_id.clone()).or_insert_with(|| RuleFindings { severity: v.severity, shown: Vec::new() });
-            group.severity = group.severity.heavier(v.severity);
+            group.severity = group.severity.max(v.severity);
             group.shown.push(ShownFinding {
                 file_path: v.file_path.clone(),
                 line,
