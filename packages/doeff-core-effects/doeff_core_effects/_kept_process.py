@@ -1,4 +1,4 @@
-"""Whether a process kept running between uses can serve the next one, and whether its owner can let go of it.
+"""What the owner of a process kept running between uses may do with it.
 
 What a process was started with (arguments, environment, directory) is fixed for its lifetime. The owner spells those conditions as one string, the launch
 key, and keeps what it knows of the start as a ``Launch``. The next use asks with the key of the conditions it wants: a process is reused only when the two
@@ -105,6 +105,17 @@ class DetachableProcess(RunningProcess, Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class HeldProcess:
+    """What an owner sees of its process when it wants to let go of it.
+
+    ``process`` is None when nothing runs. ``in_use`` says that a use is going on, or that somebody still waits for an answer of the process.
+    """
+
+    process: RunningProcess | None
+    in_use: bool
+
+
 class DetachObstacle(StrEnum):
     """Why an owner cannot let go of its process."""
 
@@ -158,16 +169,16 @@ def judge_reuse(owner: ProcessOwner[SpecT], asked_key: str) -> ReuseProcess | Re
     return judge_launch(owner.launched, asked_key)
 
 
-def judge_detach(process: RunningProcess | None, in_use: bool) -> DetachObstacle | None:
-    """Tell what keeps an owner from letting go of ``process``, None when it can.
+def judge_detach(held: HeldProcess) -> DetachObstacle | None:
+    """Tell what keeps an owner from letting go of its process, None when it can.
 
-    ``in_use`` says that a use is going on, or that somebody still waits for an answer of the process. When several obstacles hold, the answer names the
-    one that waiting does not remove: a process that ended, then one that would end with its owner, then the use.
+    When several obstacles hold, the answer names the one that waiting does not remove: a process that ended, then one that would end with its owner, then
+    the use.
     """
-    if process is None or not process.alive():
+    if held.process is None or not held.process.alive():
         return DetachObstacle.NOT_RUNNING
-    if not isinstance(process, DetachableProcess):
+    if not isinstance(held.process, DetachableProcess):
         return DetachObstacle.OWN_CHILD
-    if in_use:
+    if held.in_use:
         return DetachObstacle.IN_USE
     return None

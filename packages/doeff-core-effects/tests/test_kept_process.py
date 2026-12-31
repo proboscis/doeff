@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 import pytest
 from doeff_core_effects._kept_process import (
     DetachObstacle,
+    HeldProcess,
     KeyedLaunch,
     Launch,
     NoLaunch,
@@ -92,20 +93,20 @@ def test_a_launch_is_judged_without_its_owner() -> None:
 
 
 @pytest.mark.parametrize(
-    ("process", "in_use", "obstacle"),
+    ("held", "obstacle"),
     [
-        (None, False, DetachObstacle.NOT_RUNNING),
-        (None, True, DetachObstacle.NOT_RUNNING),
-        (HeldOutside(running=False), False, DetachObstacle.NOT_RUNNING),
-        (HeldOutside(running=False), True, DetachObstacle.NOT_RUNNING),
-        (Process(running=False), True, DetachObstacle.NOT_RUNNING),
-        (Process(), False, DetachObstacle.OWN_CHILD),
-        (Process(), True, DetachObstacle.OWN_CHILD),
-        (HeldOutside(), True, DetachObstacle.IN_USE),
-        (HeldOutside(), False, None),
+        (HeldProcess(None, in_use=False), DetachObstacle.NOT_RUNNING),
+        (HeldProcess(None, in_use=True), DetachObstacle.NOT_RUNNING),
+        (HeldProcess(HeldOutside(running=False), in_use=False), DetachObstacle.NOT_RUNNING),
+        (HeldProcess(HeldOutside(running=False), in_use=True), DetachObstacle.NOT_RUNNING),
+        (HeldProcess(Process(running=False), in_use=True), DetachObstacle.NOT_RUNNING),
+        (HeldProcess(Process(), in_use=False), DetachObstacle.OWN_CHILD),
+        (HeldProcess(Process(), in_use=True), DetachObstacle.OWN_CHILD),
+        (HeldProcess(HeldOutside(), in_use=True), DetachObstacle.IN_USE),
+        (HeldProcess(HeldOutside(), in_use=False), None),
     ],
 )
 def test_only_an_unused_process_that_outlives_its_owner_is_let_go(
-    process: Process | None, in_use: bool, obstacle: DetachObstacle | None
+    held: HeldProcess, obstacle: DetachObstacle | None
 ) -> None:
-    assert judge_detach(process, in_use) == obstacle
+    assert judge_detach(held) == obstacle
