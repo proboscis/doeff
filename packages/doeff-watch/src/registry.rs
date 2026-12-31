@@ -201,7 +201,8 @@ mod tests {
         dir
     }
 
-    const PROGRAM: &[u8] = b"\x7fELF-program-from-the-wire";
+    /// A script: every kind of machine runs it, so these tests hold on Linux and on macOS alike.
+    const PROGRAM: &[u8] = b"#!/bin/sh\n# a program from the wire\n";
 
     #[test]
     fn a_blob_is_fetched_over_http_and_placed() {
