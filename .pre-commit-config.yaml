@@ -15,8 +15,11 @@ repos:
       # All 4 semgrep items have the alias semgrep-rules — the plain commit hook (scripts/git-hooks/pre-commit, installed by
       # make hooks-install and by agora's worker Pods) fires the same 4 items with `pre-commit run semgrep-rules`. When adding a semgrep
       # item, write the alias too (forgetting it turns test_plain_hook_runs_every_semgrep_hook_of_the_config in tests/test_lint_entrypoint_wiring.py red).
+      # They also have require_serial: by default pre-commit splits a long file list into batches and runs them at the same time, and each semgrep
+      # starts several processes, so the memory of a commit grew with its number of files. One semgrep takes the whole list instead.
       - id: semgrep
         alias: semgrep-rules
+        require_serial: true
         name: semgrep architectural rules (Python, stops only findings not in the baseline)
         entry: uv run --no-project --python 3.12 python scripts/hook_finding_baseline.py check semgrep
         language: system
@@ -31,6 +34,7 @@ repos:
       # identify has no type tag for Hy. Do not pass it to Python-only linters; check it with the existing generic rules.
       - id: semgrep-hy
         alias: semgrep-rules
+        require_serial: true
         name: semgrep Hy architectural rules
         entry: &semgrep-entry uv run --no-project --python 3.12 python scripts/semgrep_locked.py --metrics=off --disable-version-check
           --config .semgrep.yaml --error
@@ -49,6 +53,7 @@ repos:
       # (2026-10-11), the rules had 0 findings in the 707 files of this range.
       - id: semgrep-other-files
         alias: semgrep-rules
+        require_serial: true
         name: semgrep (files other than Python and Hy under doeff/ and packages/ — the rules' paths choose where they apply)
         entry: *semgrep-entry
         language: system

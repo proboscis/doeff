@@ -6,7 +6,8 @@ called the search-path one -- the baseline comparison declared itself "unmeasura
 and calls it from uv's tool store as `uv tool run --from semgrep==<version> semgrep`. The version is decided only by the uv.lock in the tree, and the store is
 one per machine (installed only once however many working trees there are; no `.venv` is made in the working tree).
 
-Usage: uv run --no-project --python <version> python scripts/semgrep_locked.py <semgrep arguments...> (at the repo root. Returns semgrep's output and exit value as they are).
+Usage: uv run --no-project --python <version> python scripts/semgrep_locked.py <semgrep arguments...> (at the repo root. Returns semgrep's output and exit value as they are;
+semgrep is given `-j SEMGREP_JOBS` before those arguments).
 If uv.lock has no semgrep, name the reason and stop with 1 (never silently fall back to the search-path one). The pre-commit called by the plain commit hook decides its version
 by the same reading (scripts/precommit_locked.py).
 
@@ -26,6 +27,8 @@ import tomllib
 
 LOCK_FILE: str = "uv.lock"
 PACKAGE: str = "semgrep"
+#: How many parallel jobs one semgrep may use (its own default is one per core). The commit hook and the full scan of hook_finding_baseline.py both read it here.
+SEMGREP_JOBS: str = "2"
 
 
 def locked_version(top: Path, package: str = PACKAGE) -> str:
@@ -59,9 +62,9 @@ def locked_command(top: Path, package: str = PACKAGE) -> list[str]:
 
 
 def main(argv: list[str]) -> int:
-    """Replace the process, passing the arguments to the semgrep of the version in the uv.lock at the repo root (the current dir)."""
+    """Replace the process, passing the job limit and the arguments to the semgrep of the version in the uv.lock at the repo root (the current dir)."""
     command: list[str] = locked_command(Path.cwd())
-    os.execvp(command[0], [*command, *argv])
+    os.execvp(command[0], [*command, "-j", SEMGREP_JOBS, *argv])
 
 
 if __name__ == "__main__":

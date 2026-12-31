@@ -49,7 +49,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from doeff_linter_locked import FetchRefused, binary_key, dev_key, fetch, input_key, input_paths, locate, same_key, searched
-from semgrep_locked import locked_command, locked_version
+from semgrep_locked import SEMGREP_JOBS, locked_command, locked_version
 
 BASELINE_DIR: str = "scripts/hook_finding_baseline"
 LINTER_BASELINE: str = f"{BASELINE_DIR}/doeff-linter.json"
@@ -63,7 +63,6 @@ RECOUNT: str = (
 )
 TOOLS: tuple[str, ...] = ("doeff-linter", "semgrep")
 SEMGREP_FIXTURES: str = "tests/semgrep/fixtures/"
-SEMGREP_JOBS: str = "2"
 
 # The JSON shape of the baseline file itself (rule -> file -> count). It is a value at the JSON boundary, so it is kept as a mapping.
 Counts = dict[str, dict[str, int]]
