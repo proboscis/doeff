@@ -228,15 +228,16 @@ fn served(listener: UnixListener, loss: Arc<OwnerLoss>) {
     }
 }
 
-/// The name the owner socket is opened under before it is shown at `path`: the same directory and length (`.sock` becomes `.open`), so a path
-/// that fits the limit of a unix socket name still fits.
+/// Answers the name the owner socket is opened under before it is shown at `path` (`.sock` becomes `.open`), or an InvalidInput error when
+/// `path` does not end in `.sock`. The directory and the length stay the same, so a path within the limit of a unix socket name still fits.
 fn opening_name(path: &str) -> std::io::Result<String> {
     let stem = path.strip_suffix(".sock").ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path does not end in .sock"))?;
     Ok(format!("{stem}.open"))
 }
 
-/// Opens the owner socket under umask 077 (stale files of the same names are removed first) and serves takes on a thread. The socket listens
-/// under another name and is renamed to `path` only then, so whoever sees `path` can connect to it.
+/// Removes stale files of the two names, opens the owner socket under umask 077, shows it at `path`, writes the listening line to stderr and
+/// serves takes on a thread, or answers the error of the step that failed (the name, the bind, the rename or the thread). The socket listens
+/// under `opening_name` and is renamed to `path` only then, so whoever sees `path` can connect to it.
 pub fn listen(path: &str, loss: &Arc<OwnerLoss>) -> std::io::Result<()> {
     let opening = opening_name(path)?;
     let _ = std::fs::remove_file(path);
