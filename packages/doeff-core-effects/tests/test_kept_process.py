@@ -42,7 +42,6 @@ class Owner:
     [
         (Owner(), ReuseProcess("k-1", "k-1")),
         (Owner(launched=taken_over("k-1")), ReuseProcess("k-1", "k-1")),
-        (None, RestartProcess("not-held")),
         (Owner(closed=True), RestartProcess("closed")),
         (Owner(process=None), RestartProcess("no-process")),
         (Owner(process=Process(running=False)), RestartProcess("process-exited")),
@@ -57,7 +56,7 @@ class Owner:
     ],
 )
 def test_only_a_running_process_with_the_asked_key_is_reused(
-    owner: Owner | None, answer: ReuseProcess | RestartProcess[str]
+    owner: Owner, answer: ReuseProcess | RestartProcess[str]
 ) -> None:
     assert judge_reuse(owner, "k-1") == answer
 

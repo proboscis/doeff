@@ -82,7 +82,7 @@ class RunningProcess(Protocol):
 
 
 class ProcessOwner(Protocol[SpecT]):
-    """The state of an owner that keeps at most one process: whether it was closed, its process, and how that process was started."""
+    """An owner that keeps at most one process."""
 
     closed: bool
     process: RunningProcess | None
@@ -114,12 +114,8 @@ def judge_launch(launch: Launch[SpecT], asked_key: str) -> ReuseProcess | Restar
             return RestartProcess("launch-key-differs", spec)
 
 
-def judge_reuse(
-    owner: ProcessOwner[SpecT] | None, asked_key: str
-) -> ReuseProcess | RestartProcess[SpecT]:
-    """Decide from the owner's state (None when nobody keeps a process for this use) and then from how the process was started."""
-    if owner is None:
-        return RestartProcess("not-held")
+def judge_reuse(owner: ProcessOwner[SpecT], asked_key: str) -> ReuseProcess | RestartProcess[SpecT]:
+    """Decide whether the owner's process serves a use that asks for ``asked_key``."""
     if owner.closed:
         return RestartProcess("closed")
     if owner.process is None:
