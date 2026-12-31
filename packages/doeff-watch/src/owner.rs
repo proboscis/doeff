@@ -228,12 +228,22 @@ fn served(listener: UnixListener, loss: Arc<OwnerLoss>) {
     }
 }
 
-/// Opens the owner socket under umask 077 (a stale file of the same path is removed first) and serves takes on a thread.
+/// The name the owner socket is opened under before it is shown at `path`: the same directory and length (`.sock` becomes `.open`), so a path
+/// that fits the limit of a unix socket name still fits.
+fn opening_name(path: &str) -> std::io::Result<String> {
+    let stem = path.strip_suffix(".sock").ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path does not end in .sock"))?;
+    Ok(format!("{stem}.open"))
+}
+
+/// Opens the owner socket under umask 077 (stale files of the same names are removed first) and serves takes on a thread. The socket listens
+/// under another name and is renamed to `path` only then, so whoever sees `path` can connect to it.
 pub fn listen(path: &str, loss: &Arc<OwnerLoss>) -> std::io::Result<()> {
+    let opening = opening_name(path)?;
     let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(&opening);
     // SAFETY: umask takes and returns a mode.
     let previous = unsafe { libc::umask(0o077) };
-    let bound = UnixListener::bind(path);
+    let bound = UnixListener::bind(&opening);
     unsafe { libc::umask(previous) };
     let listener = bound?;
     let fd = listener.into_raw_fd();
@@ -241,6 +251,7 @@ pub fn listen(path: &str, loss: &Arc<OwnerLoss>) -> std::io::Result<()> {
     unsafe { libc::listen(fd, 4) };
     // SAFETY: the fd is the listener we just took apart.
     let listener = unsafe { UnixListener::from_raw_fd(fd) };
+    std::fs::rename(&opening, path)?;
     eprintln!("{OWNER_LISTENING} {path}");
     let loss = Arc::clone(loss);
     helper_thread("owner-socket", 64 << 10, move || served(listener, loss)).map(|_| ())
