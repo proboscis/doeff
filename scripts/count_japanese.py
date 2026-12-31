@@ -101,19 +101,20 @@ KEEP_IN: dict[str, tuple[str, ...]] = {
         "defn のまま",  # "stays a defn": the other spelling of the keep-a-defn marker, written in existing comments
     ),
     "packages/doeff-linter/src/project/explain.rs": _DITTO_WORDS,
-    "packages/doeff-linter/src/project/mod.rs": (*_LEGACY_DEFF_MARKER, *_DITTO_WORDS),
+    "packages/doeff-linter/src/project/reason_comment.rs": (*_LEGACY_DEFF_MARKER, *_DITTO_WORDS),
     "packages/doeff-linter/src/project/rule.rs": _TIMED_REFETCH_VOCABULARY,
     "packages/doeff-linter/src/project/settings.rs": _LEGACY_DEFF_MARKER,
     "packages/doeff-linter/src/project/timed_refetch.rs": _TIMED_REFETCH_VOCABULARY,
     "packages/doeff-linter/tests/check_slot.rs": _CHECK_SLOT_MESSAGES,
     "packages/doeff-linter/tests/fixtures/program_sleep/waits.hy": _LEGACY_DEFF_MARKER,
-    "packages/doeff-linter/tests/layer_rules.rs": (
-        *_LEGACY_DEFF_MARKER, *_DITTO_WORDS, *_TIMED_REFETCH_VOCABULARY,
-        # Test inputs on Japanese text, which the linter reads in the repositories it checks: a module tag ("billing")
-        # and a module name ("Japanese") whose UTF-16 positions are checked, the CJK retired word "seat" (no ASCII
-        # word boundary) and the Japanese form of a semantic pattern ("conversation", "meaning").
-        "請求", "日本.語", "席", "会話", "意味は",
-    ),
+    # Test inputs on Japanese text, which the linter reads in the repositories it checks: a module tag ("billing")
+    # and a module name ("Japanese") whose UTF-16 positions are checked, the CJK retired word "seat" (no ASCII
+    # word boundary) and the Japanese form of a semantic pattern ("conversation", "meaning").
+    "packages/doeff-linter/tests/layer_rules/definitions.rs": (*_LEGACY_DEFF_MARKER, *_DITTO_WORDS),
+    "packages/doeff-linter/tests/layer_rules/layers.rs": ("請求", "日本.語"),
+    "packages/doeff-linter/tests/layer_rules/main.rs": ("席", "会話", "意味は"),
+    "packages/doeff-linter/tests/layer_rules/retired.rs": ("席", "会話", "意味は"),
+    "packages/doeff-linter/tests/layer_rules/services.rs": _TIMED_REFETCH_VOCABULARY,
     "packages/doeff-linter/tests/semantic_rules.rs": (*_LEGACY_DEFF_MARKER, *_DITTO_WORDS),
     # Test inputs on Japanese text: a line of the letter "day" truncated without splitting a letter, and a short line.
     "packages/doeff-linter/src/logging.rs": ("日", "短い"),

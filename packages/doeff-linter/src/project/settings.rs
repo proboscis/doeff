@@ -387,7 +387,7 @@ impl ProjectSettings {
             paths: section.paths.iter().map(|p| normalize_dir(p)).collect(),
             exclude: section.exclude.iter().map(|p| normalize_dir(p)).collect(),
             exclude_parts: section.exclude_parts.iter().cloned().collect(),
-            deff_reason_marker: section.deff_reason_marker.clone().unwrap_or_else(|| super::DEFAULT_REASON_MARKER.to_string()),
+            deff_reason_marker: section.deff_reason_marker.clone().unwrap_or_else(|| super::reason_comment::DEFAULT_REASON_MARKER.to_string()),
             tags: tag_reading(sections.tags, sections.layers.and_then(|l| l.function_definers.as_ref())),
             test_paths: section.test_paths.clone(),
             bare_call_places: sections.bare_calls.map(|places| ProgramSleepSettings {

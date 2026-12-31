@@ -21,8 +21,8 @@ primary_language = "python"
 repo_lines = 665034
 # Largest unit (a Cargo.toml [package] or package.json directory): packages/doeff-linter.
 unit_lines = 96890
-# Largest file: packages/doeff-linter/tests/layer_rules.rs.
-file_lines = 6836
+# Largest file: packages/doeff-effect-analyzer/python/doeff_effect_analyzer/_program_effects.py.
+file_lines = 5040
 
 [artifacts]
 # Committed test results and logs. One file matches today (benchmarks/results/), held by the ceiling below.

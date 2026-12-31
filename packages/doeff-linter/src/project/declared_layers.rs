@@ -2,7 +2,8 @@
 
 use super::layers::{self, LayerSettings, LayerSpec};
 use super::settings::{ProjectSections, ProjectSettings};
-use super::{architecture, classify_layer_file, infer_layer_site};
+use super::layer_files::{classify_layer_file, infer_layer_site};
+use super::architecture;
 
 /// The layers of one architecture declaration, with the placement the layer rules judge modules by.
 pub struct DeclaredLayers(LayerSettings);
