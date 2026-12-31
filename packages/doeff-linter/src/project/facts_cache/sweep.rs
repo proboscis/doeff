@@ -161,8 +161,9 @@ enum Growth {
     Objects,
 }
 
-/// When the interval has passed since the last cap sweep finished, or the whole store has grown (growth — see the header note), and no other run holds the in-progress marker, places the marker and either hands the cap sweep to another process or, if it cannot, sweeps within this run; otherwise does nothing.
-/// The finish time is written after the sweep including the facts store has finished — a run aborted by, e.g., the commit hook's seconds limit writes no record, so
+/// Starts the cap sweep, handed to another process or else run within this run, when it is due and no other run holds the in-progress marker.
+/// It is due when the interval has passed since the last cap sweep finished or when the whole store has grown (growth — see the header note).
+/// Starting places the marker. The finish time is written after the sweep including the facts store has finished — a run aborted by, e.g., the commit hook's seconds limit writes no record, so
 /// the next run redoes it (this avoids a shape that only takes the turn and ends). If we did not check on growth, the store would stay over the cap by however much the worktrees grew within the turn interval
 /// (node-h's 7.9G). While a concurrently running run is sweeping, do not overlap even on growth.
 fn sweep_over_cap_when_due(base: &Path, root_dir: &Path, cap: u64, now: u64, growth: Growth) {
@@ -192,7 +193,8 @@ fn sweep_over_cap_when_due(base: &Path, root_dir: &Path, cap: u64, now: u64, gro
     finish_sweep(base, root_dir, cap, now, counted);
 }
 
-/// Runs the cap sweep (deleting what exceeds the cap), records the finish time only if `counted` includes the facts store, and removes the in-progress marker — the same steps within this run and in a handed-over process.
+/// Completes one cap sweep of `counted` under the in-progress marker, deleting what exceeds the cap before removing that marker.
+/// The finish time is recorded only when the facts store was counted. The steps are the same within this run as in a handed-over process.
 fn finish_sweep(base: &Path, root_dir: &Path, cap: u64, now: u64, counted: Counted) {
     sweep_over_cap(base, root_dir, cap, now, counted);
     match counted {
@@ -208,7 +210,8 @@ fn finish_sweep(base: &Path, root_dir: &Path, cap: u64, now: u64, counted: Count
 pub const SWEEP_INLINE_ENV: &str = "DOEFF_LINTER_SWEEP_INLINE";
 /// The command entry of the linter itself that runs a handed-over sweep (`doeff-linter sweep-facts-cache <store> <root dir> <cap> <time> <counted>` — main recognizes it).
 pub const SWEEP_COMMAND: &str = "sweep-facts-cache";
-/// What one cap sweep counts — also the `<counted>` argument of `SWEEP_COMMAND`.
+/// What one cap sweep counts.
+/// Its spelling is the `<counted>` argument of `SWEEP_COMMAND`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Counted {
     /// The root dirs alone.
@@ -228,9 +231,10 @@ impl Counted {
 }
 
 impl std::str::FromStr for Counted {
+    /// The text is not a spelling written by `arg`.
     type Err = ();
 
-    /// Reads the spelling written by `arg`; Err for any other text.
+    /// Reads the spelling written by `arg`, with Err for any other text.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         [Counted::RootDirs, Counted::RootDirsAndFacts].into_iter().find(|counted| counted.arg() == text).ok_or(())
     }
@@ -265,7 +269,8 @@ fn hand_off(base: &Path, root_dir: &Path, cap: u64, now: u64, counted: Counted) 
     command.spawn().is_ok()
 }
 
-/// The body of `SWEEP_COMMAND` — lowers its own priority, runs the sweep that the handing-over run passed while holding the in-progress marker (deleting what exceeds the cap, recording the finish time if the facts were counted), removes the marker and returns success, or returns 2 and does nothing if the arguments cannot be read.
+/// Runs a handed-over sweep as the body of `SWEEP_COMMAND`, with exit code 2 and no sweep when the arguments cannot be read.
+/// It lowers its own priority before it completes the sweep that the handing-over run passed while holding the in-progress marker (`finish_sweep`).
 pub fn run_handed_sweep(args: &[String]) -> std::process::ExitCode {
     let [base, root_dir, cap, now, counted] = args else { return std::process::ExitCode::from(2) };
     let (Ok(cap), Ok(now)) = (cap.parse::<u64>(), now.parse::<u64>()) else { return std::process::ExitCode::from(2) };
