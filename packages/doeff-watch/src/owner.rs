@@ -235,10 +235,10 @@ fn opening_name(path: &str) -> std::io::Result<String> {
     Ok(format!("{stem}.open"))
 }
 
-/// Removes stale files of the two names, opens the owner socket under umask 077, shows it at `path`, writes the listening line to stderr and
-/// serves takes on a thread, or answers the error of the step that failed (the name, the bind, the rename or the thread). The socket listens
-/// under `opening_name` and is renamed to `path` only then, so whoever sees `path` can connect to it.
-pub fn listen(path: &str, loss: &Arc<OwnerLoss>) -> std::io::Result<()> {
+/// Answers the owner socket listening at `path`, or the error of the step that failed (the name, the bind or the rename) with neither `path` nor
+/// its `opening_name` left behind. Stale files of both names are removed first, and the socket is bound under umask 077 and listens under
+/// `opening_name` before it is renamed to `path`, so `path` is never there without accepting.
+fn opened(path: &str) -> std::io::Result<UnixListener> {
     let opening = opening_name(path)?;
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(&opening);
@@ -246,16 +246,27 @@ pub fn listen(path: &str, loss: &Arc<OwnerLoss>) -> std::io::Result<()> {
     let previous = unsafe { libc::umask(0o077) };
     let bound = UnixListener::bind(&opening);
     unsafe { libc::umask(previous) };
-    let listener = bound?;
-    let fd = listener.into_raw_fd();
+    let fd = bound?.into_raw_fd();
     // SAFETY: listen on the socket we own (a backlog of 4, as the Python shim).
     unsafe { libc::listen(fd, 4) };
     // SAFETY: the fd is the listener we just took apart.
     let listener = unsafe { UnixListener::from_raw_fd(fd) };
-    std::fs::rename(&opening, path)?;
-    eprintln!("{OWNER_LISTENING} {path}");
+    std::fs::rename(&opening, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&opening);
+    })?;
+    Ok(listener)
+}
+
+/// Starts the thread that serves takes on the socket `opened` at `path` and writes the listening line to stderr, or answers the error of the
+/// socket or of the thread with no file left at `path`.
+pub fn listen(path: &str, loss: &Arc<OwnerLoss>) -> std::io::Result<()> {
+    let listener = opened(path)?;
     let loss = Arc::clone(loss);
-    helper_thread("owner-socket", 64 << 10, move || served(listener, loss)).map(|_| ())
+    helper_thread("owner-socket", 64 << 10, move || served(listener, loss)).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })?;
+    eprintln!("{OWNER_LISTENING} {path}");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -328,17 +339,27 @@ mod tests {
         let place = Place::new("blocked");
         let path = place.longest(0);
         // Something else holds the name the socket is opened under, so the opening fails before anything is shown at the path.
-        let held = format!("{}.open", path.strip_suffix(".sock").unwrap());
+        let held = opening_name(&path).unwrap();
         std::fs::create_dir(&held).unwrap();
         assert!(listen(&path, &OwnerLoss::new(false, None, None)).is_err());
         assert!(!std::path::Path::new(&path).exists());
     }
 
     #[test]
+    fn a_socket_that_cannot_be_shown_leaves_no_opening_name() {
+        let place = Place::new("unshown");
+        let path = place.longest(0);
+        // A directory at the path cannot be replaced by the socket, so the rename fails after the socket listens.
+        std::fs::create_dir(&path).unwrap();
+        assert!(listen(&path, &OwnerLoss::new(false, None, None)).is_err());
+        assert!(!std::path::Path::new(&opening_name(&path).unwrap()).exists());
+    }
+
+    #[test]
     fn leftovers_of_an_earlier_watcher_do_not_stop_the_opening() {
         let place = Place::new("stale");
         let path = place.longest(0);
-        let opening = format!("{}.open", path.strip_suffix(".sock").unwrap());
+        let opening = opening_name(&path).unwrap();
         for left in [&path, &opening] {
             std::fs::write(left, b"").unwrap();
         }
