@@ -12,13 +12,22 @@ SpecT = TypeVar("SpecT")
 SpecT_co = TypeVar("SpecT_co", covariant=True)
 
 
+class _Launch:
+    """What the owner of a process knows of its start."""
+
+    @property
+    def carried_key(self) -> str | None:
+        """The key to pass on with the process, None when its next owner has to start a new one."""
+        return None
+
+
 @dataclass(frozen=True)
-class NoLaunch:
+class NoLaunch(_Launch):
     """Nothing is running for this owner: not started yet, or handed over to another owner."""
 
 
 @dataclass(frozen=True)
-class KeyedLaunch(Generic[SpecT_co]):
+class KeyedLaunch(_Launch, Generic[SpecT_co]):
     """A process started with the conditions of ``key``.
 
     ``spec`` is the owner's own description of those conditions, for telling what differs. It is None for a process taken over from another owner, who
@@ -33,14 +42,19 @@ class KeyedLaunch(Generic[SpecT_co]):
         if not self.key:
             raise ValueError("a KeyedLaunch needs a key; a process without one is an UnkeyedLaunch")
 
+    @property
+    def carried_key(self) -> str:
+        """The key the process was started with."""
+        return self.key
+
 
 @dataclass(frozen=True)
-class UnkeyedLaunch:
+class UnkeyedLaunch(_Launch):
     """A process taken over from an owner that did not pass on the key it was started with."""
 
 
 @dataclass(frozen=True)
-class SpentLaunch:
+class SpentLaunch(_Launch):
     """A process that must not serve another use although its key may still match. ``reason`` is one word for the log."""
 
     reason: str
@@ -98,16 +112,6 @@ class ProcessOwner(Protocol[SpecT_co]):
     def launched(self) -> Launch[SpecT_co]:
         """How that process was started."""
         ...
-
-
-def taken_over(key: str | None) -> KeyedLaunch[SpecT] | UnkeyedLaunch:
-    """Return the launch of a process taken over with the key its previous owner passed on, if any."""
-    return KeyedLaunch(key) if key else UnkeyedLaunch()
-
-
-def carried_key(launch: Launch[object]) -> str | None:
-    """Return the key to pass on with the process, or None when the next owner has to start a new one."""
-    return launch.key if isinstance(launch, KeyedLaunch) else None
 
 
 def judge_launch(launch: Launch[SpecT], asked_key: str) -> ReuseProcess | RestartProcess[SpecT]:
