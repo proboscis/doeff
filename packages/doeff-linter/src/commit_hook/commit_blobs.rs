@@ -98,27 +98,27 @@ fn next_blob(answers: &mut impl BufRead, object: &str) -> Result<Vec<u8>, String
     Ok(contents)
 }
 
-/// Makes the file at `path` one that can be run.
+/// Sets the permissions of the file at `path` to 755, or returns the failure of the file system as Err.
 #[cfg(unix)]
 fn make_program(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
 }
 
-/// Does nothing: a file has no such mark here.
+/// Returns Ok with the file at `path` left as it was written: this platform keeps no mark of a program on a file.
 #[cfg(not(unix))]
 fn make_program(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Makes `path` a symbolic link to `target`.
+/// Creates a symbolic link at `path` whose target is `target`, or returns the failure of the file system as Err.
 #[cfg(unix)]
 fn make_link(target: &[u8], path: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), path)
 }
 
-/// Writes the target as the file's contents, as git does where links cannot be made.
+/// Writes `target` as the contents of the file at `path` (as git does where links cannot be made), or returns the failure of the file system as Err.
 #[cfg(not(unix))]
 fn make_link(target: &[u8], path: &Path) -> std::io::Result<()> {
     std::fs::write(path, target)
