@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from types import ModuleType
 
@@ -462,6 +463,32 @@ def test_plain_hook_runs_every_semgrep_hook_of_the_config() -> None:
     assert semgrep_hooks
     assert aliased == semgrep_hooks
     assert f"run {PLAIN_HOOK_ALIAS}" in PLAIN_HOOK.read_text(encoding="utf-8")
+
+
+def test_every_semgrep_hook_of_the_config_runs_one_at_a_time() -> None:
+    # Without require_serial, pre-commit splits a long file list into batches and starts one semgrep per batch at the same time (about 55 files became
+    # 14 semgrep runs), so the memory of one commit grows with the number of files.
+    hooks = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text())["repos"][0]["hooks"]
+    semgrep_hooks: list[dict[str, object]] = [hook for hook in hooks if "semgrep" in hook["entry"]]
+    assert semgrep_hooks
+    assert [hook["id"] for hook in semgrep_hooks if hook.get("require_serial") is not True] == []
+
+
+# The number of parallel jobs one semgrep of the hook may use (the expected value -- the hook scripts decide it in scripts/semgrep_locked.py).
+EXPECTED_SEMGREP_JOBS: str = "2"
+
+
+@pytest.mark.parametrize("changed", ["doeff/example.py", "packages/example.hy", "packages/example.md"])
+def test_every_semgrep_run_of_the_hook_is_given_the_job_limit(tmp_path: Path, changed: str) -> None:
+    # Read from the arguments semgrep really received, not from the text of the config: without -j, semgrep starts one worker per core.
+    hook: _HookRun = _pre_commit(tmp_path, changed)
+    output: str = hook.result.stdout + hook.result.stderr
+    assert hook.result.exit_code == 0, output
+    semgrep_calls: list[list[str]] = [call for call in hook.calls if call[0] == "semgrep" and "--version" not in call]
+    assert len(semgrep_calls) == 1, output
+    assert semgrep_calls[0][-1] == changed
+    jobs: list[str] = [value for flag, value in pairwise(semgrep_calls[0]) if flag in ("-j", "--jobs")]
+    assert jobs == [EXPECTED_SEMGREP_JOBS], semgrep_calls[0]
 
 
 # The plain hook also fires the doeff-linter baseline-comparison entry -- the 3 commits of 10-18 came in from a Pod (plain hook only) and
