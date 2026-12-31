@@ -123,6 +123,7 @@ enum Format {
 const NATIVE: Format = if cfg!(target_os = "macos") { Format::MachO64 } else { Format::Elf };
 
 impl Format {
+    /// The first 4 bytes of every file in this format.
     fn magic(self) -> &'static [u8] {
         match self {
             Format::Elf => b"\x7fELF",
@@ -130,6 +131,7 @@ impl Format {
         }
     }
 
+    /// The format's name in the refusal's line.
     fn name(self) -> &'static str {
         match self {
             Format::Elf => "ELF",
