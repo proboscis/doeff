@@ -81,12 +81,23 @@ class RunningProcess(Protocol):
         ...
 
 
-class ProcessOwner(Protocol[SpecT]):
+class ProcessOwner(Protocol[SpecT_co]):
     """An owner that keeps at most one process."""
 
-    closed: bool
-    process: RunningProcess | None
-    launched: Launch[SpecT]
+    @property
+    def closed(self) -> bool:
+        """Whether the owner stopped keeping its process."""
+        ...
+
+    @property
+    def process(self) -> RunningProcess | None:
+        """The process it keeps."""
+        ...
+
+    @property
+    def launched(self) -> Launch[SpecT_co]:
+        """How that process was started."""
+        ...
 
 
 def taken_over(key: str | None) -> KeyedLaunch[SpecT] | UnkeyedLaunch:
@@ -94,7 +105,7 @@ def taken_over(key: str | None) -> KeyedLaunch[SpecT] | UnkeyedLaunch:
     return KeyedLaunch(key) if key else UnkeyedLaunch()
 
 
-def carried_key(launch: Launch[SpecT]) -> str | None:
+def carried_key(launch: Launch[object]) -> str | None:
     """Return the key to pass on with the process, or None when the next owner has to start a new one."""
     return launch.key if isinstance(launch, KeyedLaunch) else None
 
