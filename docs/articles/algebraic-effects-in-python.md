@@ -491,7 +491,7 @@ print(run(quiet_stats(silent(dice(3)(monte_carlo(PLAYOUTS)(turns()(battle())))))
 
 [![Video (1:42): a hundred fights, the same program under different handlers](https://img.youtube.com/vi/45ue4QQt4PQ/maxresdefault.jpg)](https://youtu.be/45ue4QQt4PQ)
 
-[![A hundred fights as tasks on one thread, step by step: each Spawn runs a battle to its end, Gather gives back the results, the random bot wins 73 and the Monte Carlo bot all 100, and one handler outside hears every Played](../assets/figures/hundred-fights.gif)](../assets/figures/hundred-fights.gif)
+[![A hundred fights as tasks on one thread, step by step: each Spawn runs a battle to its end, Gather gives back the results, the random bot wins 79 and the Monte Carlo bot all 100, and one handler outside hears every Played](../assets/figures/hundred-fights.gif)](../assets/figures/hundred-fights.gif)
 
 [The same video as an mp4 file (1:42)](../assets/videos/article-hundred-fights.mp4)
 
@@ -818,7 +818,7 @@ UnhandledEffect: no handler found for effect: Played (Played(card='Defend', dama
   hint: install a handler for Played: run(fn(prog)), where fn is a def (effect: Played, k) marked with @handler that returns (yield Resume(k, value))
 ~~~
 
-[![Leaving out the handler for Played, step by step: Played passes scripted, dice and silent, and the run stops at its yield; a forgotten mock.patch lets the real thing run instead](../assets/figures/missing-handler.gif)](../assets/figures/missing-handler.gif)
+[![Leaving out the handler for Played, step by step: Played passes turns, scripted, dice and silent, and the run stops at its yield; a forgotten mock.patch lets the real thing run instead](../assets/figures/missing-handler.gif)](../assets/figures/missing-handler.gif)
 
 ## Where doeff sits
 

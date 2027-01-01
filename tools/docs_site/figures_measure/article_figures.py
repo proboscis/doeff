@@ -1,12 +1,11 @@
 """Writes three click-through figures of docs/articles/algebraic-effects-in-python.md: article-opening, monte-carlo and
-hundred-fights (docs/assets/figures/<name>.html). They tell what the article's videos tell, one step per click, with the
-narration of the video (tools/docs-video/src/pages/article-*/narration.json) as the captions, in finer steps.
+hundred-fights (docs/assets/figures/<name>.html), one step per click.
 
-The numbers come from the runs behind the videos (tools/docs-video/src/pages/article-*/measure/*.py): the random bot's wins
-by seed, seed 3's second Choose and its playouts, the results of the first three tasks and the damage by card. A figure is
-written here, not by hand, because a hundred task squares and a dozen JSON states are easy to get wrong by hand.
+The code lines are the ones of examples/effects_tour/spire.py, and every result and count comes from running it: article_battle.py
+in this directory makes the runs, and this file puts their values in the steps. A figure is written here, not by hand, because a
+hundred task squares and a dozen JSON states are easy to get wrong by hand.
 
-Usage (from the repository root): uv run --no-project python tools/docs_site/figures_measure/article_figures.py
+Usage (from the repository root): uv run --no-project --with doeff==0.8.0 python tools/docs_site/figures_measure/article_figures.py
 """
 
 from __future__ import annotations
@@ -14,11 +13,29 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from article_battle import (
+    SEED,
+    hundred_fights,
+    monte_carlo_fight,
+    random_result,
+    recorded_and_replayed,
+    scripted_result,
+)
+
 FIGURES = Path(__file__).resolve().parents[3] / "docs" / "assets" / "figures"
 
-# random_wins_by_seed of article-hundred-fights/measure/hundred.py: seed n won when character n is "W".
-RANDOM_WINS = "WWWWW.WWW.WWWWWWW.WWW.WW.W.W.WWWWWWWW.WW.WWW.WW.WW.WW.WW..W.WWWWWW.WWWWWWWW.WWW.WW.W.WWW..W...W.WWWW"
-assert len(RANDOM_WINS) == 100 and RANDOM_WINS.count("W") == 73
+# ---- The runs the figures show. An assert holds each thing a caption says in words.
+SCRIPTED = scripted_result()
+assert SCRIPTED == scripted_result() == scripted_result()
+RANDOM = random_result()
+RECORDING = recorded_and_replayed()
+TAPE = RECORDING.answers
+assert RECORDING.first == RECORDING.again == RANDOM
+FIGHT = monte_carlo_fight()
+HUNDRED = hundred_fights()
+WINS = sum(outcome == "win" for outcome, _ in HUNDRED.results)
+assert len(HUNDRED.results) == HUNDRED.spawns == 100 and HUNDRED.rate == WINS / 100 and HUNDRED.monte_carlo_rate == 1.0
+assert HUNDRED.at_scheduler == ("Gather", "Spawn")  # no effect of a fight reaches scheduled
 
 
 def step(caption: str, **state: object) -> str:
@@ -31,10 +48,10 @@ def tasks(anchors: tuple[int, ...]) -> str:
     """The hundred fights as squares; the seeds the random bot lost are "is-loss", and the named seeds are anchors."""
     cells = (
         "<span"
-        + ("" if won == "W" else ' class="is-loss"')
+        + ("" if outcome == "win" else ' class="is-loss"')
         + (f' data-anchor="t{seed}"' if seed in anchors else "")
         + "></span>"
-        for seed, won in enumerate(RANDOM_WINS)
+        for seed, (outcome, _) in enumerate(HUNDRED.results)
     )
     return f'<div class="sf-tasks" data-anchor="tasks">{"".join(cells)}</div>'
 
@@ -66,10 +83,15 @@ OPENING_CORE = f"""      <div class="sf-core" data-anchor="core">
           <div class="sf-line"><span class="co"># spire.py (excerpt)</span></div>
           <div class="sf-line" data-anchor="c-while"><span class="kw">while</span> s.hp &gt; 0 <span class="kw">and</span> s.enemy_hp &gt; 0:</div>
           <div class="sf-line" data-anchor="c-draw">    s, hand = <span class="kw">yield</span> draw_hand(s)  <span class="co"># it yields Roll</span></div>
-          <div class="sf-line" data-anchor="c-show">    <span class="kw">yield</span> Show(<span class="st">f"T{{s.turn}} you {{s.hp}} | enemy {{s.enemy_hp}}"</span>)</div>
-          <div class="sf-line" data-anchor="c-choose">    pick = <span class="kw">yield</span> Choose(s, hand, energy)</div>
-          <div class="sf-line" data-anchor="c-hit">    s, dmg = hit(s, hand[pick])</div>
-          <div class="sf-line" data-anchor="c-played">    <span class="kw">yield</span> Played(card, dmg)</div>
+          <div class="sf-line">    <span class="kw">while</span> energy &gt; 0 <span class="kw">and</span> hand:</div>
+          <div class="sf-line" data-anchor="c-show">        <span class="kw">yield</span> Show(<span class="st">f"T{{s.turn}} you {{s.hp}} ({{s.block}} block) | enemy {{s.enemy_hp}} | {{energy}} energy | {{' '.join(hand)}}"</span>)</div>
+          <div class="sf-line" data-anchor="c-choose">        pick = <span class="kw">yield</span> Choose(s, hand, energy)</div>
+          <div class="sf-line" data-anchor="c-card">        card = hand[pick]</div>
+          <div class="sf-line" data-anchor="c-hit">        dealt = hit(s, card)</div>
+          <div class="sf-line" data-anchor="c-played">        <span class="kw">yield</span> Played(card, dealt.damage)</div>
+          <div class="sf-line" data-anchor="c-poison">        <span class="kw">if</span> card == <span class="st">"Poison"</span>:</div>
+          <div class="sf-line" data-anchor="c-lasting">            <span class="kw">yield</span> Lasting(poison(3, turns=3))  <span class="co"># it outlives this turn</span></div>
+          <div class="sf-line" data-anchor="c-endturn">    poisoned = <span class="kw">yield</span> EndTurn()</div>
           <div class="sf-line" data-anchor="c-roll">    intent = <span class="kw">yield</span> Roll(3)</div>
           <div class="sf-line" data-anchor="c-return"><span class="kw">return</span> (<span class="st">"win"</span> <span class="kw">if</span> s.enemy_hp &lt;= 0 <span class="kw">else</span> <span class="st">"lose"</span>), s.turn</div>
         </div>
@@ -80,155 +102,198 @@ OPENING_STAGE = f"""  <div class="sf-call">
     <code data-slot="call"></code>
     <span class="sf-result is-text" data-anchor="result"><span data-slot="result"></span></span>
   </div>
-{rings(5, OPENING_CORE)}
+{rings(6, OPENING_CORE)}
   <div class="sf-token is-effect" data-token="choose">Choose</div>
   <div class="sf-token is-effect" data-token="roll">Roll</div>
   <div class="sf-token is-effect" data-token="show">Show</div>
   <div class="sf-token is-effect" data-token="played">Played</div>
+  <div class="sf-token is-effect" data-token="endturn">EndTurn</div>
   <div class="sf-token is-k" data-token="k">k <small>the rest of battle</small></div>
   <div class="sf-token is-value" data-token="answer">the next move</div>
   <div class="sf-token is-value" data-token="tape">tape</div>
   <div class="sf-token is-value" data-token="note">runs battle(s) itself</div>"""
 
-OFF5 = {f"r{i}": "is-off" for i in range(1, 6)}
-REST_OF_BATTLE = {"c-hit": "is-k", "c-played": "is-k", "c-roll": "is-k", "c-return": "is-k"}
-LAYER1 = {"r1": "scripted(moves)", "r2": "dice(7)", "r3": "printed", "r4": "quiet_stats", "r5": ""}
+BARE = {f"r{i}": "is-off" for i in range(1, 7)}
+YIELDS = ["c-draw", "c-show", "c-choose", "c-played", "c-lasting", "c-endturn", "c-roll"]
+REST_OF_BATTLE = {
+    f"c-{line}": "is-k" for line in ("card", "hit", "played", "poison", "lasting", "endturn", "roll", "return")
+}
+LAYER1 = {"r1": "turns()", "r2": "scripted(moves)", "r3": "dice(7)", "r4": "printed", "r5": "quiet_stats", "r6": ""}
 OUT = {"from": end("core-name")}
+IN_A_TASK = {f"r{i}": "is-off" for i in range(1, 5)}
 
 OPENING_STEPS = [
     step(
         "This is one function: <code>battle</code>, a small card fight. It asks for dice (<code>Roll</code>), a player "
-        "(<code>Choose</code>), a screen (<code>Show</code>) and a count (<code>Played</code>). It never says who answers.",
-        now=["c-draw", "c-show", "c-choose", "c-played", "c-roll"],
-        marks=OFF5,
-        values={"call": "battle()", "result": "", "core": "battle()", **{f"r{i}": "" for i in range(1, 6)}},
+        "(<code>Choose</code>), a screen (<code>Show</code>) and a count (<code>Played</code>), and it tells the game of a "
+        "lasting card and of the end of a turn (<code>Lasting</code>, <code>EndTurn</code>). It never says who answers.",
+        now=YIELDS,
+        marks=BARE,
+        values={"call": "battle()", "result": "", "core": "battle()", **{f"r{i}": "" for i in range(1, 7)}},
     ),
     step(
         "Each question is an effect. At <code>yield Choose(...)</code> the function stops and hands the question out, and what "
         "it has left to do becomes a value too.",
         now=["c-choose"],
-        marks={**OFF5, **REST_OF_BATTLE},
+        marks={**BARE, **REST_OF_BATTLE},
         tokens={"choose": end("c-choose"), "k": end("c-return")},
     ),
     step(
-        "The effect travels out to a handler, and the handler also gets the rest of the function, called <code>k</code>.",
+        "The effect travels out to a handler, past the game's turn clock <code>turns()</code>, which does not take it. The "
+        "handler also gets the rest of the function, called <code>k</code>.",
         now=["c-choose"],
-        marks={**OFF5, "r1": "is-new", "m1": "is-on", **REST_OF_BATTLE},
-        values={"call": "run(scripted(moves)(battle()))", "r1": "scripted(moves)"},
-        tokens={"choose": {"from": end("c-choose"), **end("n1")}, "k": {"from": end("c-return"), "at": "m1"}},
+        marks={**BARE, "r1": "is-new", "r2": "is-new", "m2": "is-on", **REST_OF_BATTLE},
+        values={"call": "run(scripted(moves)(turns()(battle())))", "r1": "turns()", "r2": "scripted(moves)"},
+        tokens={
+            "choose": {"from": end("c-choose"), "via": [end("n1")], **end("n2")},
+            "k": {"from": end("c-return"), "at": "m2"},
+        },
     ),
     step(
         "<code>scripted</code> answers from its list of moves. It resumes <code>k</code> with the next move, and "
         "<code>battle</code> goes on from its <code>yield</code>.",
-        now=["c-choose", "c-hit"],
-        marks={**{f"r{i}": "is-off" for i in range(2, 6)}, "m1": "is-on"},
+        now=["c-choose", "c-card"],
+        marks={**{f"r{i}": "is-off" for i in range(3, 7)}, "m2": "is-on"},
         tokens={
-            "answer": {"from": end("n1"), **end("c-choose"), "merge": True},
-            "k": {"from": "m1", **end("c-choose"), "merge": True, "delay": 0.3},
+            "answer": {"from": end("n2"), **end("c-choose"), "merge": True},
+            "k": {"from": "m2", **end("c-choose"), "merge": True, "delay": 0.3},
         },
     ),
     step(
-        "Stack handlers around it. Each effect travels out to the first ring whose handler takes it: <code>Choose</code> to "
-        "the script, <code>Roll</code> to the dice, <code>Show</code> to the screen, <code>Played</code> to the counter.",
-        marks={"r2": "is-new", "r3": "is-new", "r4": "is-new", "r5": "is-off"},
-        values={"call": "run(quiet_stats(printed(dice(7)(scripted(moves)(battle())))))", **LAYER1},
+        "Stack handlers around it. Each effect travels out to the first ring whose handler takes it: <code>EndTurn</code> to "
+        "the turn clock, <code>Choose</code> to the script, <code>Roll</code> to the dice, <code>Show</code> to the screen, "
+        "<code>Played</code> to the counter.",
+        marks={"r3": "is-new", "r4": "is-new", "r5": "is-new", "r6": "is-off"},
+        values={"call": "run(quiet_stats(printed(dice(7)(scripted(moves)(turns()(battle()))))))", **LAYER1},
         tokens={
-            "choose": {**OUT, **end("n1")},
-            "roll": {**OUT, **end("n2"), "delay": 0.15},
-            "show": {**OUT, **end("n3"), "delay": 0.3},
-            "played": {**OUT, **end("n4"), "delay": 0.45},
+            "endturn": {**OUT, **end("n1")},
+            "choose": {**OUT, **end("n2"), "delay": 0.15},
+            "roll": {**OUT, **end("n3"), "delay": 0.3},
+            "show": {**OUT, **end("n4"), "delay": 0.45},
+            "played": {**OUT, **end("n5"), "delay": 0.6},
         },
     ),
     step(
-        "A scripted player and a screen give the same fight on every run: three runs, <code>('win', 6)</code> each time.",
-        marks={"r5": "is-off"},
-        values={"result": "('win', 6) ×3"},
+        f"A scripted player and a screen give the same fight on every run: three runs, <code>{SCRIPTED}</code> each time.",
+        marks={"r6": "is-off"},
+        values={"result": f"{SCRIPTED} ×3"},
     ),
     step(
         "Swap in a random bot for the script. It answers <code>Choose</code> with a <code>Roll</code> of its own, which "
         "travels on out to the dice.",
-        marks={"r1": "is-new", "r5": "is-off"},
-        values={"call": "run(quiet_stats(printed(dice(3)(random_bot(battle())))))", "r1": "random_bot", "r2": "dice(3)", "result": ""},
-        tokens={"choose": {**OUT, **end("n1")}, "roll": {"from": end("n1"), **end("n2"), "delay": 0.6}},
+        marks={"r2": "is-new", "r6": "is-off"},
+        values={
+            "call": f"run(quiet_stats(printed(dice({SEED})(random_bot(turns()(battle()))))))",
+            "r2": "random_bot", "r3": f"dice({SEED})", "result": "",
+        },
+        tokens={"choose": {**OUT, **end("n2")}, "roll": {"from": end("n2"), **end("n3"), "delay": 0.6}},
     ),
     step(
         "Take the screen away: <code>silent</code> takes every <code>Show</code> and draws nothing. The function does not "
         "change, not one line of <code>battle</code>.",
-        marks={"r3": "is-new", "r5": "is-off", "unchanged": "is-on"},
-        values={"call": "run(quiet_stats(silent(dice(3)(random_bot(battle())))))", "r3": "silent", "result": "('win', 4)"},
-        tokens={"show": {**OUT, **end("n3")}},
+        marks={"r4": "is-new", "r6": "is-off", "unchanged": "is-on"},
+        values={
+            "call": f"run(quiet_stats(silent(dice({SEED})(random_bot(turns()(battle()))))))",
+            "r4": "silent", "result": str(RANDOM),
+        },
+        tokens={"show": {**OUT, **end("n4")}},
     ),
     step(
         "Add a recorder. <code>record</code> passes each effect on out and keeps the answer that comes back: one fight leaves "
-        "32 answers on the tape.",
-        marks={"r1": "is-new"},
+        f"{TAPE} answers on the tape.",
+        marks={"r2": "is-new"},
         values={
-            "call": "run(quiet_stats(silent(dice(3)(random_bot(record(tape)(battle()))))))",
-            "r1": "record(tape)", "r2": "random_bot", "r3": "dice(3)", "r4": "silent", "r5": "quiet_stats",
-            "result": "tape: 32 answers",
+            "call": f"run(quiet_stats(silent(dice({SEED})(random_bot(record(tape)(turns()(battle())))))))",
+            "r2": "record(tape)", "r3": "random_bot", "r4": f"dice({SEED})", "r5": "silent", "r6": "quiet_stats",
+            "result": f"tape: {TAPE} answers",
         },
         tokens={
-            "choose": {**OUT, **end("n2"), "via": [end("n1")]},
-            "roll": {**OUT, **end("n3"), "via": [end("n1")], "delay": 0.3},
-            "tape": {"from": end("n2"), **end("n1"), "delay": 1.4},
+            "choose": {**OUT, **end("n3"), "via": [end("n2")]},
+            "roll": {**OUT, **end("n4"), "via": [end("n2")], "delay": 0.3},
+            "tape": {"from": end("n3"), **end("n2"), "delay": 1.4},
         },
     ),
     step(
         "<code>replay(tape)</code> answers every <code>Choose</code> and <code>Roll</code> from the tape. With no dice and "
         "no player, the whole fight comes out the same.",
-        marks={"r1": "is-new", "r4": "is-off", "r5": "is-off"},
+        marks={"r2": "is-new", "r5": "is-off", "r6": "is-off"},
         values={
-            "call": "run(quiet_stats(silent(replay(tape)(battle()))))",
-            "r1": "replay(tape)", "r2": "silent", "r3": "quiet_stats", "r4": "", "r5": "", "result": "('win', 4) same: True",
+            "call": "run(quiet_stats(silent(replay(tape)(turns()(battle())))))",
+            "r2": "replay(tape)", "r3": "silent", "r4": "quiet_stats", "r5": "", "r6": "",
+            "result": f"{RECORDING.again} same: {RECORDING.first == RECORDING.again}",
         },
         tokens={
-            "choose": {**OUT, **end("n1"), "merge": True},
-            "roll": {**OUT, **end("n1"), "delay": 0.15, "merge": True},
-            "tape": end("n1"),
+            "choose": {**OUT, **end("n2"), "merge": True},
+            "roll": {**OUT, **end("n2"), "delay": 0.15, "merge": True},
+            "tape": end("n2"),
         },
     ),
     step(
         "A Monte Carlo bot answers a question by running the fight itself, while the fight that asked waits as <code>k</code>.",
-        marks={"r1": "is-new", "r5": "is-off", "m1": "is-on", **REST_OF_BATTLE},
+        marks={"r2": "is-new", "r6": "is-off", "m2": "is-on", **REST_OF_BATTLE},
         values={
-            "call": "run(quiet_stats(silent(dice(3)(monte_carlo(PLAYOUTS)(battle())))))",
-            "r1": "monte_carlo(PLAYOUTS)", "r2": "dice(3)", "r3": "silent", "r4": "quiet_stats", "r5": "", "result": "('win', 4)",
+            "call": f"run(quiet_stats(silent(dice({SEED})(monte_carlo(PLAYOUTS)(turns()(battle()))))))",
+            "r2": "monte_carlo(PLAYOUTS)", "r3": f"dice({SEED})", "r4": "silent", "r5": "quiet_stats", "r6": "",
+            "result": str(FIGHT.result),
         },
         tokens={
-            "choose": {"from": end("c-choose"), **end("n1")},
+            "choose": {"from": end("c-choose"), **end("n2")},
             "k": end("c-return"),
-            "note": {"from": "m1", "at": "m1", "delay": 1.0},
+            "note": {"from": "m2", "at": "m2", "delay": 1.0},
         },
     ),
     step(
-        "Run a hundred fights at once, each a task with its own dice, under <code>scheduled</code>. The random bot wins 73.",
-        marks={"r1": "is-off", "r2": "is-off", "r3": "is-off", "r5": "is-new", "tasks": "is-on is-scored"},
+        "Run a hundred fights at once, each a task with its own dice and turn clock, under <code>scheduled</code>. The random "
+        f"bot wins {WINS}.",
+        marks={**IN_A_TASK, "r6": "is-new", "tasks": "is-on is-scored"},
         values={
             "call": "run(scheduled(quiet_stats(win_rate(random_bot, 100))))",
-            "r1": "", "r2": "", "r3": "", "r4": "quiet_stats", "r5": "scheduled",
-            "core": "100 × battle(), each with random_bot · dice(seed) · silent", "result": "73 of 100 won",
+            "r1": "", "r2": "", "r3": "", "r4": "", "r5": "quiet_stats", "r6": "scheduled",
+            "core": "100 × battle(), each with turns() · random_bot · dice(seed) · silent", "result": f"{WINS} of 100 won",
         },
     ),
     step(
         "Give the same hundred fights the Monte Carlo bot, and it wins all one hundred.",
-        marks={"r1": "is-off", "r2": "is-off", "r3": "is-off", "tasks": "is-on is-scored is-all-win"},
+        marks={**IN_A_TASK, "tasks": "is-on is-scored is-all-win"},
         values={
             "call": "run(scheduled(quiet_stats(win_rate(monte_carlo(PLAYOUTS), 100))))",
-            "core": "100 × battle(), each with monte_carlo(PLAYOUTS) · dice(seed) · silent", "result": "100 of 100 won",
+            "core": "100 × battle(), each with turns() · monte_carlo(PLAYOUTS) · dice(seed) · silent", "result": "100 of 100 won",
         },
     ),
     step(
         "One function, unchanged, in every stack: a script, a random bot, a recorder, a replay, a Monte Carlo bot and a "
         "hundred tasks. That is algebraic effects in Python, with doeff.",
-        now=["c-draw", "c-show", "c-choose", "c-played", "c-roll"],
-        marks={**OFF5, "unchanged": "is-on"},
-        values={"call": "battle(), in all of these stacks", "core": "battle()", "result": "", "r4": "", "r5": ""},
+        now=YIELDS,
+        marks={**BARE, "unchanged": "is-on"},
+        values={"call": "battle(), in all of these stacks", "core": "battle()", "result": "", "r5": "", "r6": ""},
     ),
 ]
 
-# ---- monte-carlo: Layer 4, monte_carlo answering seed 3's second Choose (video article-monte-carlo). ----------------------
+# ---- monte-carlo: Layer 4, monte_carlo answering seed 3's second Choose. ---------------------------------------------------
 
-CANDIDATES = ("Bash", "Strike", "Strike", "Defend", "end turn")
+ASKED, NEXT = FIGHT.answered[1:3]
+TRIED = ASKED.candidates
+CANDIDATES = tuple(candidate.name for candidate in TRIED)
+HIT_BY_STRIKE = TRIED[1]
+# What the captions say in words: the moves tried and their order, every playout won, and the tie that keeps the first move.
+assert (ASKED.state.turn, FIGHT.answered[0].hand[FIGHT.answered[0].answer]) == (1, "Strike")
+assert CANDIDATES == ("Poison", "Strike", "Defend", "Defend", "end turn") and ASKED.answer == 0
+assert all(candidate.playouts == ("win",) * 3 for candidate in TRIED)
+assert TRIED[0].enemy_after == ASKED.state.enemy_hp == NEXT.state.enemy_hp
+
+
+def cards(hand: tuple[str, ...]) -> str:
+    return f"[{', '.join(hand)}]"
+
+
+def enemy_after(*rows: int) -> dict[str, str]:
+    return {f"e{i}": str(TRIED[i].enemy_after) for i in rows}
+
+
+def won(*rows: int) -> dict[str, str]:
+    return {f"w{i}": f"{TRIED[i].wins} of 3" for i in rows}
+
+
 TABLE_ROWS = "\n".join(
     f'          <div class="sf-line" data-anchor="row{i}"><span>{move}</span><span data-slot="e{i}"></span><span data-slot="w{i}"></span></div>'
     for i, move in enumerate(CANDIDATES)
@@ -240,14 +305,16 @@ MONTE_STAGE = f"""  <div class="sf-call">
   </div>
   <div class="sf-panels">
     <section class="sf-panel is-program" data-panel="fight">
-      <div class="sf-head"><span>the fight that asked</span><span>seed 3, turn 1</span></div>
-      <div class="sf-vars"><span>hp = 40</span><span>enemy = <span data-slot="enemy"></span></span><span>energy = <span data-slot="energy"></span></span><span data-anchor="f-dice">its dice: <span data-slot="dice"></span></span></div>
+      <div class="sf-head"><span>the fight that asked</span><span>seed {SEED}, turn {ASKED.state.turn}</span></div>
+      <div class="sf-vars"><span>hp = {ASKED.state.hp}</span><span>enemy = <span data-slot="enemy"></span></span><span>energy = <span data-slot="energy"></span></span><span data-anchor="f-dice">its dice: <span data-slot="dice"></span></span></div>
       <div class="sf-vars"><span>hand = <span data-slot="hand"></span></span></div>
       <div class="sf-code">
         <div class="sf-line" data-anchor="f-choose">pick = <span class="kw">yield</span> Choose(s, hand, energy)</div>
         <div class="sf-line" data-anchor="f-card">card = hand[pick]</div>
-        <div class="sf-line" data-anchor="f-hit">s, dmg = hit(s, card)</div>
-        <div class="sf-line" data-anchor="f-played"><span class="kw">yield</span> Played(card, dmg)</div>
+        <div class="sf-line" data-anchor="f-hit">dealt = hit(s, card)</div>
+        <div class="sf-line" data-anchor="f-played"><span class="kw">yield</span> Played(card, dealt.damage)</div>
+        <div class="sf-line" data-anchor="f-poison"><span class="kw">if</span> card == <span class="st">"Poison"</span>:</div>
+        <div class="sf-line" data-anchor="f-lasting">    <span class="kw">yield</span> Lasting(poison(3, turns=3))</div>
       </div>
       <div class="sf-waiting" data-anchor="f-wait">Paused: the fight waits inside <code>k</code> and has not moved</div>
     </section>
@@ -262,9 +329,9 @@ MONTE_STAGE = f"""  <div class="sf-call">
         <div class="sf-line" data-anchor="h-def"><span class="kw">def</span> <span class="fn">choose</span>(effect: Choose, k):</div>
         <div class="sf-line" data-anchor="h-for">  <span class="kw">for</span> i <span class="kw">in</span> [*affordable(effect), None]:</div>
         <div class="sf-line" data-anchor="h-n">    <span class="kw">for</span> n <span class="kw">in</span> range(playouts):</div>
-        <div class="sf-line" data-anchor="h-hit">      s = hit(effect.state, effect.hand[i])[0]</div>
+        <div class="sf-line" data-anchor="h-hit">      s = hit(effect.state, effect.hand[i]).state</div>
         <div class="sf-line" data-anchor="h-run">      result, _ = run(quiet_stats(silent(</div>
-        <div class="sf-line" data-anchor="h-run2">        dice(n)(random_bot(battle(s))))))</div>
+        <div class="sf-line" data-anchor="h-run2">        dice(n)(random_bot(turns()(battle(s)))))))</div>
         <div class="sf-line" data-anchor="h-wins">      wins += result == <span class="st">"win"</span></div>
         <div class="sf-line" data-anchor="h-best">    <span class="kw">if</span> wins / playouts &gt; best_score: best = i</div>
         <div class="sf-line" data-anchor="h-resume">  <span class="kw">return</span> (<span class="kw">yield</span> Resume(k, best))</div>
@@ -274,7 +341,7 @@ MONTE_STAGE = f"""  <div class="sf-call">
 {TABLE_ROWS}
       </div>
       <div class="sf-box" data-anchor="p-box">
-        <div><span>a playout: </span><span class="sf-box-stack" data-anchor="p-stack">quiet_stats · silent · dice(<span data-slot="pdice"></span>) · random_bot</span></div>
+        <div><span>a playout: </span><span class="sf-box-stack" data-anchor="p-stack">quiet_stats · silent · dice(<span data-slot="pdice"></span>) · random_bot · turns()</span></div>
         <div>battle(s) from enemy <span data-slot="pfrom"></span> → <span data-slot="pres"></span></div>
         <div class="sf-box-room" data-anchor="p-room"></div>
       </div>
@@ -283,21 +350,21 @@ MONTE_STAGE = f"""  <div class="sf-call">
   <div class="sf-token is-effect" data-token="choose">Choose</div>
   <div class="sf-token is-k" data-token="k">k <small>the rest of the fight</small></div>
   <div class="sf-token is-value" data-token="playout">battle(s)</div>
-  <div class="sf-token is-value" data-token="answer">0: Bash</div>"""
+  <div class="sf-token is-value" data-token="answer">0: {CANDIDATES[0]}</div>"""
 
-HELD = {"f-card": "is-k", "f-hit": "is-k", "f-played": "is-k", "f-wait": "is-on"}
+HELD = {**{f"f-{line}": "is-k" for line in ("card", "hit", "played", "poison", "lasting")}, "f-wait": "is-on"}
 IN_HAND = {"choose": {"at": "in-effect"}, "k": {"at": "in-k"}}
 BOX = {"p-box": "is-on"}
 
 MONTE_STEPS = [
     step(
-        "The fight is on seed 3, turn 1, after one Strike: 2 energy and Bash, Strike, Strike, Defend in hand. It pauses at "
+        f"The fight is on seed {SEED}, turn 1, after one Strike: {ASKED.energy} energy and {', '.join(ASKED.hand)} in hand. It pauses at "
         "<code>yield Choose</code>.",
         active="fight",
         now=["f-choose"],
         values={
-            "call": "run(quiet_stats(silent(dice(3)(monte_carlo(PLAYOUTS)(battle())))))", "result": "",
-            "enemy": "38", "energy": "2", "dice": "dice(3)", "hand": "[Bash, Strike, Strike, Defend]",
+            "call": f"run(quiet_stats(silent(dice({SEED})(monte_carlo(PLAYOUTS)(turns()(battle()))))))", "result": "",
+            "enemy": str(ASKED.state.enemy_hp), "energy": str(ASKED.energy), "dice": f"dice({SEED})", "hand": cards(ASKED.hand),
             **{f"e{i}": "" for i in range(5)}, **{f"w{i}": "" for i in range(5)}, "pdice": "", "pfrom": "", "pres": "",
         },
         tokens={"choose": end("f-choose")},
@@ -308,7 +375,7 @@ MONTE_STEPS = [
         active="handler",
         now=["h-def"],
         marks=HELD,
-        tokens={"choose": {"from": end("f-choose"), "at": "in-effect"}, "k": {"from": end("f-played"), "at": "in-k", "delay": 0.2}},
+        tokens={"choose": {"from": end("f-choose"), "at": "in-effect"}, "k": {"from": end("f-lasting"), "at": "in-k", "delay": 0.2}},
     ),
     step(
         "To answer, it runs <code>battle</code> itself: the same function a person plays. It needs no model of the game.",
@@ -319,11 +386,11 @@ MONTE_STEPS = [
     ),
     step(
         "For each card it can play, and for ending the turn, it plays that card on the state with <code>hit</code>, a plain "
-        "function. Bash takes the enemy from 38 to 30.",
+        f"function. Poison deals nothing when it is played, and the state does not carry it: the enemy stays at {TRIED[0].enemy_after}.",
         active="handler",
         now=["h-for", "h-hit", "row0"],
         marks=HELD,
-        values={"e0": "30"},
+        values=enemy_after(0),
         tokens=IN_HAND,
     ),
     step(
@@ -332,12 +399,12 @@ MONTE_STEPS = [
         active="handler",
         now=["h-n", "h-run", "h-run2", "row0"],
         marks={**HELD, **BOX},
-        values={"pdice": "0", "pfrom": "30", "pres": "win", "w0": "1 of 3"},
+        values={"pdice": "0", "pfrom": str(TRIED[0].enemy_after), "pres": TRIED[0].playouts[0], "w0": "1 of 3"},
         tokens={**IN_HAND, "playout": {"from": end("h-run2"), "at": "p-room"}},
     ),
     step(
         "Each run has a stack of its own, here <code>dice(1)</code>, so it does not use up the dice of the paused fight: that "
-        "fight still has <code>dice(3)</code> to itself.",
+        f"fight still has <code>dice({SEED})</code> to itself.",
         active="handler",
         now=["p-stack", "f-dice", "row0"],
         marks={**HELD, **BOX},
@@ -345,33 +412,33 @@ MONTE_STEPS = [
         tokens={**IN_HAND, "playout": {"from": end("h-run2"), "at": "p-room"}},
     ),
     step(
-        "Playout 3, on <code>dice(2)</code>, wins as well. The handler counts the wins: Bash, 3 of 3.",
+        "Playout 3, on <code>dice(2)</code>, wins as well. The handler counts the wins: Poison, 3 of 3.",
         active="handler",
         now=["h-wins", "row0"],
         marks={**HELD, **BOX},
-        values={"pdice": "2", "w0": "3 of 3"},
+        values={"pdice": "2", **won(0)},
         tokens={**IN_HAND, "playout": {"from": end("h-run2"), "at": "p-room"}},
     ),
     step(
-        "The next move is Strike: the enemy at 32, and the three playouts, on <code>dice(0)</code>, <code>dice(1)</code> and "
+        f"The next move is Strike: the enemy at {HIT_BY_STRIKE.enemy_after}, and the three playouts, on <code>dice(0)</code>, <code>dice(1)</code> and "
         "<code>dice(2)</code>, win all three.",
         active="handler",
         now=["h-for", "h-hit", "row1"],
         marks={**HELD, **BOX},
-        values={"e1": "32", "w1": "3 of 3", "pfrom": "32"},
+        values={**enemy_after(1), **won(1), "pfrom": str(HIT_BY_STRIKE.enemy_after)},
         tokens={**IN_HAND, "playout": {"from": end("h-run2"), "at": "p-room"}},
     ),
     step(
-        "Then the other Strike, Defend and ending the turn. Here every move wins all three. The paused fight has not moved: "
-        "still turn 1, enemy 38.",
+        "Then each Defend and ending the turn. Here every move wins all three. The paused fight has not moved: still turn 1, "
+        f"enemy {ASKED.state.enemy_hp}.",
         active="handler",
         now=["row2", "row3", "row4", "f-choose"],
         marks={**HELD, **BOX},
-        values={"e2": "32", "w2": "3 of 3", "e3": "38", "w3": "3 of 3", "e4": "38", "w4": "3 of 3", "pfrom": "38"},
+        values={**enemy_after(2, 3, 4), **won(2, 3, 4), "pfrom": str(TRIED[4].enemy_after)},
         tokens=IN_HAND,
     ),
     step(
-        "With a tie it keeps the first move, Bash: <code>best</code> changes only when a move scores higher, and no move "
+        "With a tie it keeps the first move, Poison: <code>best</code> changes only when a move scores higher, and no move "
         "beats 3 of 3.",
         active="handler",
         now=["h-best"],
@@ -380,25 +447,25 @@ MONTE_STEPS = [
     ),
     step(
         "It resumes <code>k</code> with that move, the one time <code>k</code> is resumed, and the fight goes on from its "
-        "<code>yield</code>: Bash hits for 8, and the enemy is at 30.",
+        "<code>yield</code>: it plays the Poison and hands it to <code>turns()</code>, to deal 3 at the end of each of three turns.",
         active="fight",
-        now=["h-resume", "f-card", "f-hit"],
+        now=["h-resume", "f-card", "f-hit", "f-played", "f-lasting"],
         marks={"row0": "is-best"},
-        values={"enemy": "30", "energy": "0", "hand": "[Strike, Strike, Defend]"},
+        values={"enemy": str(NEXT.state.enemy_hp), "energy": str(NEXT.energy), "hand": cards(NEXT.hand)},
         tokens={
             "answer": {"from": end("h-resume"), **end("f-choose"), "merge": True},
             "k": {"from": "in-k", **end("f-choose"), "merge": True, "delay": 0.3},
         },
     ),
     step(
-        "On seed 3 the bot answers eleven <code>Choose</code> effects this way, with a hundred and sixty-five playouts (3 for "
-        "each move it could make), and wins on turn 4.",
+        f"On seed {SEED} the bot answers {len(FIGHT.answered)} <code>Choose</code> effects this way, with {FIGHT.playouts_run} "
+        f"playouts (3 for each move that does not win at once), and wins on turn {FIGHT.result[1]}.",
         active="run",
-        values={"result": "('win', 4)"},
+        values={"result": str(FIGHT.result)},
     ),
 ]
 
-# ---- hundred-fights: Layer 5, win_rate as a hundred tasks (video article-hundred-fights). ----------------------------------
+# ---- hundred-fights: Layer 5, win_rate as a hundred tasks. -----------------------------------------------------------------
 
 HUNDRED_CORE = f"""      <div class="sf-core" data-anchor="core">
         <div class="sf-core-head"><span data-anchor="core-name" data-slot="core"></span><span class="sf-unchanged">battle: 0 lines changed</span></div>
@@ -407,12 +474,12 @@ HUNDRED_CORE = f"""      <div class="sf-core" data-anchor="core">
           <div class="sf-line" data-anchor="w-def"><span class="kw">def</span> <span class="fn">win_rate</span>(player, fights: int):</div>
           <div class="sf-line" data-anchor="w-init">    tasks = []</div>
           <div class="sf-line" data-anchor="w-for">    <span class="kw">for</span> seed <span class="kw">in</span> range(fights):</div>
-          <div class="sf-line" data-anchor="w-spawn">        tasks.append((<span class="kw">yield</span> Spawn(silent(dice(seed)(player(battle()))))))</div>
+          <div class="sf-line" data-anchor="w-spawn">        tasks.append((<span class="kw">yield</span> Spawn(silent(dice(seed)(player(turns()(battle())))))))</div>
           <div class="sf-line" data-anchor="w-gather">    results = <span class="kw">yield</span> Gather(*tasks)</div>
           <div class="sf-line" data-anchor="w-return">    <span class="kw">return</span> sum(r == <span class="st">"win"</span> <span class="kw">for</span> r, _ <span class="kw">in</span> results) / fights</div>
         </div>
         <div class="sf-box" data-anchor="t-box">
-          <div><span>task <span data-slot="tid"></span>: </span><span class="sf-box-stack" data-anchor="t-stack">silent · dice(<span data-slot="tseed"></span>) · <span data-slot="tplayer"></span></span><span> around battle()</span> → <span data-slot="tres"></span></div>
+          <div><span>task <span data-slot="tid"></span>: </span><span class="sf-box-stack" data-anchor="t-stack">silent · dice(<span data-slot="tseed"></span>) · <span data-slot="tplayer"></span> · turns()</span><span> around battle()</span> → <span data-slot="tres"></span></div>
           <div class="sf-box-room" data-anchor="t-room"></div>
         </div>
         {tasks((0, 1, 2, 3, 47, 92))}
@@ -435,6 +502,7 @@ HUNDRED_STAGE = f"""  <div class="sf-call">
   <div class="sf-token is-effect" data-token="played3">Played</div>"""
 
 REST_OF_WIN_RATE = {"w-for": "is-k", "w-spawn": "is-k", "w-gather": "is-k", "w-return": "is-k"}
+FIRST, SECOND, THIRD = HUNDRED.results[:3]
 GRID = {"tasks": "is-on"}
 TASK = {"t-box": "is-on"}
 RANDOM_CALL = "run(scheduled(quiet_stats(win_rate(random_bot, 100))))"
@@ -473,10 +541,10 @@ HUNDRED_STEPS = [
     ),
     step(
         "The fight's <code>Roll</code>, <code>Choose</code> and <code>Show</code> are answered by the task's own stack. No "
-        "effect of a fight reaches <code>scheduled</code>, so the task runs to its end: <code>('win', 4)</code>.",
+        f"effect of a fight reaches <code>scheduled</code>, so the task runs to its end: <code>{FIRST}</code>.",
         now=["t-stack"],
         marks={**GRID, **TASK, **REST_OF_WIN_RATE, "t0": "is-done"},
-        values={"tres": "('win', 4)"},
+        values={"tres": str(FIRST)},
         tokens={
             "k": end("n2"),
             "roll": {"from": "t-room", "at": "t-stack", "merge": True},
@@ -486,14 +554,14 @@ HUNDRED_STEPS = [
     ),
     step(
         "And then <code>win_rate</code> goes on from its <code>yield</code>. Seed 1 runs the same way to "
-        "<code>('win', 7)</code>, and seed 2 to <code>('win', 9)</code>.",
+        f"<code>{SECOND}</code>, and seed 2 to <code>{THIRD}</code>.",
         now=["w-spawn"],
         marks={**GRID, **TASK, "t0": "is-done", "t1": "is-done", "t2": "is-done"},
-        values={"seed": "2", "tasks": "[task 0, task 1, task 2]", "tid": "2", "tseed": "2", "tres": "('win', 9)"},
+        values={"seed": "2", "tasks": "[task 0, task 1, task 2]", "tid": "2", "tseed": "2", "tres": str(THIRD)},
         tokens={"k": {"from": end("n2"), **end("w-spawn"), "merge": True}},
     ),
     step(
-        "So it goes for all 100 seeds: 100 <code>Spawn</code> effects and 99 switches from one task to the next, all on one "
+        f"So it goes for all 100 seeds: {HUNDRED.spawns} <code>Spawn</code> effects and {HUNDRED.task_changes} switches from one task to the next, all on one "
         "thread.",
         now=["w-for", "w-spawn"],
         marks={"tasks": "is-on is-all-done"},
@@ -510,10 +578,10 @@ HUNDRED_STEPS = [
         },
     ),
     step(
-        "On the same hundred seeds, the random bot wins seventy-three fights.",
+        f"On the same hundred seeds, the random bot wins {WINS} fights.",
         now=["w-return"],
         marks={"tasks": "is-on is-scored"},
-        values={"result": "0.73"},
+        values={"result": str(HUNDRED.rate)},
     ),
     step(
         "Change one argument, the player, and the Monte Carlo bot wins all one hundred.",
@@ -521,17 +589,17 @@ HUNDRED_STEPS = [
         marks={"tasks": "is-on is-scored is-all-win"},
         values={
             "call": "run(scheduled(quiet_stats(win_rate(monte_carlo(PLAYOUTS), 100))))",
-            "core": "win_rate(monte_carlo(PLAYOUTS), 100)", "result": "1.0",
+            "core": "win_rate(monte_carlo(PLAYOUTS), 100)", "result": str(HUNDRED.monte_carlo_rate),
         },
     ),
     step(
         "A task's own handlers do not take <code>Played</code>, so it travels out past the <code>Spawn</code>, and one "
-        "handler hears all hundred fights: with <code>damage_stats</code> in that ring, 1,096 <code>Played</code> from the "
+        f"handler hears all hundred fights: with <code>damage_stats</code> in that ring, {HUNDRED.played:,} <code>Played</code> from the "
         "random bot's fights add up per card.",
         marks={"r1": "is-new", "tasks": "is-on is-scored"},
         values={
             "call": "run(scheduled(damage_stats(totals)(win_rate(random_bot, 100))))", "r1": "damage_stats(totals)",
-            "core": "win_rate(random_bot, 100)", "result": "Strike 3663 · Defend 0 · Bash 632",
+            "core": "win_rate(random_bot, 100)", "result": " · ".join(f"{card} {damage}" for card, damage in HUNDRED.damage.items()),
         },
         tokens={
             "played": {"from": "t3", **end("n1")},
@@ -543,25 +611,23 @@ HUNDRED_STEPS = [
 
 FIGURES_TO_WRITE = {
     "article-opening": figure(
-        "The opening of docs/articles/algebraic-effects-in-python.md (the video article-opening, one step per click): battle "
+        "The opening of docs/articles/algebraic-effects-in-python.md (one step per click): battle "
         "yields its effects, a handler gets each one with k, and the stacks around battle change while battle does not.\n"
-        "     Written by tools/docs_site/figures_measure/article_figures.py; the run lines and results are the article's.",
+        "     Written by tools/docs_site/figures_measure/article_figures.py; the code, run lines and results are the ones of examples/effects_tour/spire.py.",
         OPENING_STAGE,
         OPENING_STEPS,
     ),
     "monte-carlo": figure(
-        "Layer 4 of docs/articles/algebraic-effects-in-python.md (the video article-monte-carlo, one step per click): "
+        "Layer 4 of docs/articles/algebraic-effects-in-python.md (one step per click): "
         "monte_carlo answers the second Choose of seed 3.\n"
-        "     Written by tools/docs_site/figures_measure/article_figures.py from the run of "
-        "tools/docs-video/src/pages/article-monte-carlo/measure/monte.py.",
+        "     Written by tools/docs_site/figures_measure/article_figures.py from the runs of article_battle.py beside it.",
         MONTE_STAGE,
         MONTE_STEPS,
     ),
     "hundred-fights": figure(
-        "Layer 5 of docs/articles/algebraic-effects-in-python.md (the video article-hundred-fights, one step per click): "
+        "Layer 5 of docs/articles/algebraic-effects-in-python.md (one step per click): "
         "win_rate as a hundred tasks under scheduled.\n"
-        "     Written by tools/docs_site/figures_measure/article_figures.py from the run of "
-        "tools/docs-video/src/pages/article-hundred-fights/measure/hundred.py.",
+        "     Written by tools/docs_site/figures_measure/article_figures.py from the runs of article_battle.py beside it.",
         HUNDRED_STAGE,
         HUNDRED_STEPS,
     ),
