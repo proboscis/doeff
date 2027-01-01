@@ -85,9 +85,9 @@ struct Widen {
     slow_item: Duration,
     slow_in_row: usize,
     seen_in_row: AtomicUsize,
-    /// Number of pieces of work that read the disk (when `by_disk`).
+    /// Number of pieces of work that read the disk or slept (when `by_disk`).
     seen_reading: AtomicUsize,
-    /// Whether to judge by the thread's block-read count (if false, judge by the time of one item).
+    /// Whether to judge by the thread's block-read count or slept time (if false, judge by the time of one item).
     by_disk: bool,
     widened: AtomicBool,
 }
@@ -115,7 +115,7 @@ impl Widen {
         Began { at: Instant::now(), reads: if self.by_disk { thread_reads() } else { None } }
     }
 
-    /// The work started with `began` has finished. Whether that work was slow (read the disk, or took `slow_item` or more), and whether this is the first time, when growing.
+    /// Returns whether the work started with `began` was slow (it read the disk or slept; when judging by time, it took `slow_item` or more) and whether this is the first time to grow, recording it in the counters.
     fn end(&self, began: Began) -> Ended {
         match began.reads.zip(thread_reads()) {
             Some((before, after)) if self.by_disk => {
@@ -141,7 +141,7 @@ impl Widen {
         !self.widened.swap(true, Ordering::Relaxed)
     }
 
-    /// Whether one piece of work read the disk (`read`). true only the first time the pieces that read the disk (or slept) reach `slow_in_row`. Whether they continue does not matter: the read count
+    /// Counts one piece of work that read the disk or slept (`read`) and returns true only the first time such pieces reach `slow_in_row`. Whether they continue does not matter: the read count
     /// does not grow from waiting for a CPU turn, so there is no need to filter out a single delay (a stat after a cold dir does not read because of inode readahead, so counting consecutively would break even on a cold walk).
     fn observe_reading(&self, read: bool) -> bool {
         if !read || self.seen_reading.fetch_add(1, Ordering::Relaxed) + 1 < self.slow_in_row {

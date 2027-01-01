@@ -6370,7 +6370,6 @@ const JSON_VALUE_NAMES: &[&str] = &["JsonValue", "JSONValue", "JsonObject", "JSO
 /// Matched against the last segment of the module spelling (doeff's repo `packages/doeff-hy/src/doeff_hy/_wire.hy` = `packages.doeff-hy.src.doeff_hy._wire` also matches).
 const BUILTIN_WIRE_MODULES: &[&str] = &["doeff_hy._wire", "doeff_records._wire"];
 
-/// Dirs not descended into in the DOEFF120 population (hidden dirs starting with `.` are also not descended into — `.venv`, `.git`, `.worktrees` ...).
 /// The allowance verdict of DOEFF120 (a closed set).
 enum JsonValueAllowance {
     /// JsonValue may be used.
@@ -6431,7 +6430,8 @@ fn is_json_value_file(rel: &str) -> bool {
 fn collect_json_value_files(root: &Path, focus: Option<&[PathBuf]>) -> Vec<SourceFile> {
     let mut files: Vec<SourceFile> = named_walk::starts(root, focus, is_json_value_dir)
         .into_iter()
-        .flat_map(|start| source_files::outside_hidden_and_generated(&start))
+        // A named run starts a walk at a named file: it is its own listing.
+        .flat_map(|start| if start.is_file() { vec![start] } else { source_files::outside_hidden_and_generated(&start) })
         .filter_map(|path| {
             let rel = relative_path(root, &path)?;
             let language = language_of(&path)?;

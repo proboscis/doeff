@@ -36,20 +36,15 @@ pub(super) fn under(dir: &Path) -> Vec<PathBuf> {
 
 /// `under` with what `read` gives for each file, applied during the walk so that the waits of both overlap.
 pub(super) fn under_reading<R: Send>(dir: &Path, read: impl Fn(&Path) -> R + Sync) -> Vec<(PathBuf, R)> {
-    walked(dir, &EVERY_DIR, &read)
+    walk_reading_with(dir, &EVERY_DIR, &read).unwrap_or_else(|| {
+        let is_file = std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_file());
+        if is_file && language_of(dir).is_some() { vec![(dir.to_path_buf(), read(dir))] } else { Vec::new() }
+    })
 }
 
-/// The source files under `root` in path order, without those in hidden dirs or generated output (just the file if `root` is one, whatever its dirs).
+/// The source files under `root` in path order, without those in hidden dirs or generated output.
 pub(super) fn outside_hidden_and_generated(root: &Path) -> Vec<PathBuf> {
-    walked(root, &HIDDEN_AND_GENERATED_LEFT_OUT, &|_: &Path| ()).into_iter().map(|(path, ())| path).collect()
-}
-
-/// The walk of `start` under `rules` with what `read` gives for each file; a `start` that is a source file gives only itself (a named run starts a walk at a named file).
-fn walked<R: Send>(start: &Path, rules: &WalkRules, read: &(impl Fn(&Path) -> R + Sync)) -> Vec<(PathBuf, R)> {
-    if std::fs::symlink_metadata(start).is_ok_and(|meta| meta.is_file()) {
-        return if language_of(start).is_some() { vec![(start.to_path_buf(), read(start))] } else { Vec::new() };
-    }
-    walk_reading_with(start, rules, read).unwrap_or_default()
+    walk_reading_with(root, &HIDDEN_AND_GENERATED_LEFT_OUT, &|_: &Path| ()).unwrap_or_default().into_iter().map(|(path, ())| path).collect()
 }
 
 #[cfg(test)]
