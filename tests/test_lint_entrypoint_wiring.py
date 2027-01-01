@@ -247,7 +247,7 @@ def test_pre_commit_runs_matching_linter_on_only_the_changed_file(
 
 def test_python_change_with_a_linter_error_not_in_the_baseline_is_stopped(tmp_path: Path) -> None:
     # One error absent from the (empty) baseline is in the changed file -> stops (the failure case of #2848 -- passing when there are only pre-existing findings is checked in the script's test).
-    report: str = json.dumps([{"rule": "DOEFF016", "severity": "error", "violations": [{"file": "doeff/example.py"}]}])
+    report: str = json.dumps([{"rule": "DOEFF016", "severity": "error", "violations": [{"file": "doeff/example.py", "severity": "error"}]}])
     result = _pre_commit(tmp_path, "doeff/example.py", linter_report=report).result
     assert result.exit_code != 0, result.stdout + result.stderr
     assert "DOEFF016 doeff/example.py: baseline 0 → now 1" in result.stdout + result.stderr
@@ -521,7 +521,7 @@ def test_both_hooks_run_the_baseline_key_entry_on_every_commit() -> None:
 
 def test_plain_hook_stops_a_staged_python_file_with_a_linter_finding_not_in_the_baseline(tmp_path: Path) -> None:
     # One error absent from the (empty) baseline is in the staged file -> the plain hook stops (failure case -- it passes if the plain hook does not fire the linter entry).
-    report: str = json.dumps([{"rule": "DOEFF016", "severity": "error", "violations": [{"file": "doeff/example.py"}]}])
+    report: str = json.dumps([{"rule": "DOEFF016", "severity": "error", "violations": [{"file": "doeff/example.py", "severity": "error"}]}])
     result: ProcessOutcome = _plain_hook_with_a_linter(tmp_path, "doeff/example.py", report).result
     output: str = result.stdout + result.stderr
     assert result.exit_code != 0, f"the plain hook let through linter findings above the baseline:\n{output}"
