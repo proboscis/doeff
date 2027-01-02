@@ -296,7 +296,7 @@ if __name__ == "__main__":
     print("recorded and replayed:", recorded_and_replayed())
     print("\n".join(fight_lines(monte_carlo_fight())))
     hundred = hundred_fights()
-    print("random bot, hundred fights:", hundred.rate, "| first three:", hundred.results[:3], "| Played:", hundred.played)
+    print("random bot, hundred fights:", hundred.rate, "| wins:", count_wins(hundred.results), "| first three:", hundred.results[:3], "| Played:", hundred.played)
     print("  Spawn:", hundred.spawns, "| task changes:", hundred.task_changes, "| reached scheduled:", sorted(set(hundred.edge)))
     print("monte carlo, hundred fights:", monte_carlo_rate())
     print("damage by card:", damage_by_card())
