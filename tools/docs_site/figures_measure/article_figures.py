@@ -15,8 +15,10 @@ from pathlib import Path
 
 from article_battle import (
     SEED,
+    damage_by_card,
     hundred_fights,
     monte_carlo_fight,
+    monte_carlo_rate,
     random_result,
     recorded_and_replayed,
     scripted_result,
@@ -33,8 +35,9 @@ TAPE = RECORDING.answers
 assert RECORDING.first == RECORDING.again == RANDOM
 FIGHT = monte_carlo_fight()
 HUNDRED = hundred_fights()
+MONTE_CARLO_RATE = monte_carlo_rate()
 WINS = sum(outcome == "win" for outcome, _ in HUNDRED.results)
-assert len(HUNDRED.results) == HUNDRED.spawns == 100 and HUNDRED.rate == WINS / 100 and HUNDRED.monte_carlo_rate == 1.0
+assert len(HUNDRED.results) == HUNDRED.spawns == 100 and HUNDRED.rate == WINS / 100 and MONTE_CARLO_RATE == 1.0
 assert HUNDRED.at_scheduler == ("Gather", "Spawn")  # no effect of a fight reaches scheduled
 
 
@@ -592,7 +595,7 @@ HUNDRED_STEPS = [
         marks={"tasks": "is-on is-scored is-all-win"},
         values={
             "call": "run(scheduled(quiet_stats(win_rate(monte_carlo(PLAYOUTS), 100))))",
-            "core": "win_rate(monte_carlo(PLAYOUTS), 100)", "result": str(HUNDRED.monte_carlo_rate),
+            "core": "win_rate(monte_carlo(PLAYOUTS), 100)", "result": str(MONTE_CARLO_RATE),
         },
     ),
     step(
@@ -602,7 +605,7 @@ HUNDRED_STEPS = [
         marks={"r1": "is-new", "tasks": "is-on is-scored"},
         values={
             "call": "run(scheduled(damage_stats(totals)(win_rate(random_bot, 100))))", "r1": "damage_stats(totals)",
-            "core": "win_rate(random_bot, 100)", "result": " · ".join(f"{card} {damage}" for card, damage in HUNDRED.damage.items()),
+            "core": "win_rate(random_bot, 100)", "result": " · ".join(f"{card} {damage}" for card, damage in damage_by_card().items()),
         },
         tokens={
             "played": {"from": "t3", **end("n1")},

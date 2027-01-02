@@ -9,9 +9,14 @@ Usage (from the repository root): uv run --no-project --with doeff==0.8.0 python
 
 from __future__ import annotations
 
+import contextlib
+import io
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "effects_tour"))
 
@@ -39,16 +44,33 @@ from spire import (
     win_rate,
 )
 
-MOVES = [0, 0, 0, None] * 20
 SEED = 3
 FIGHTS = 100
 Result = tuple[str, int]
 
 
 # ---- Layers 1 to 3.
+class Scripted(Exception):
+    """Stops tour() at its scripted player, with the moves of that player."""
+
+
+def tour_moves() -> list[int | None]:
+    """Returns the moves that tour() of spire.py gives its scripted player."""
+
+    def stop(moves: list[int | None]):
+        raise Scripted(moves)
+
+    with mock.patch.object(spire, "scripted", stop), contextlib.redirect_stdout(io.StringIO()):
+        try:
+            spire.tour()
+        except Scripted as found:
+            return found.args[0]
+    raise AssertionError("tour() has no scripted player")
+
+
 def scripted_result() -> Result:
     """Returns the result of the scripted fight on seed 7."""
-    return run(quiet_stats(silent(dice(7)(scripted(MOVES)(turns()(battle()))))))
+    return run(quiet_stats(silent(dice(7)(scripted(tour_moves())(turns()(battle()))))))
 
 
 def random_result() -> Result:
@@ -108,28 +130,18 @@ class MonteCarlo:
     playouts_run: int  # the runs of battle the handler made; a move that already wins needs none
 
 
-def playout(s: Fight, n: int) -> str:
-    """Returns the outcome of one playout: the rest of the fight from the state s, on dice(n)."""
-    if s.enemy_hp <= 0:
-        return "win"
-    outcome, _ = run(quiet_stats(silent(dice(n)(random_bot(turns()(battle(s)))))))
-    return outcome
-
-
-def candidate(effect: Choose, i: int | None) -> Candidate:
-    """Returns move i of the Choose with its PLAYOUTS playouts, run the way monte_carlo runs them."""
+def candidate(effect: Choose, i: int | None, outcomes: Iterator[str]) -> Candidate:
+    """Returns move i of the Choose, with its PLAYOUTS playouts taken from the outcomes monte_carlo got."""
     s = effect.state if i is None else hit(effect.state, effect.hand[i]).state
     name = "end turn" if i is None else effect.hand[i]
-    return Candidate(i, name, s.enemy_hp, tuple(playout(s, n) for n in range(PLAYOUTS)))
+    won_at_once = s.enemy_hp <= 0  # monte_carlo counts these wins without a run
+    return Candidate(i, name, s.enemy_hp, ("win",) * PLAYOUTS if won_at_once else tuple(islice(outcomes, PLAYOUTS)))
 
 
 def monte_carlo_fight() -> MonteCarlo:
-    """Returns the fight of monte_carlo on SEED.
-
-    spire.run counts the playouts during the run. It is put back afterwards.
-    """
+    """Returns the fight of monte_carlo on SEED, with the outcomes of the playouts it ran."""
     seen: list[tuple[Choose, int | None]] = []
-    inner_runs = 0
+    outcomes: list[str] = []  # of every playout, in the order monte_carlo ran them
 
     @handler
     def watch(effect: Choose, k):  # between battle and monte_carlo: notes each answer
@@ -137,42 +149,48 @@ def monte_carlo_fight() -> MonteCarlo:
         seen.append((effect, answer))
         return (yield Resume(k, answer))
 
-    def counted_run(program):
-        nonlocal inner_runs
-        inner_runs += 1
-        return run(program)
+    def noted_run(program):
+        result = run(program)
+        outcomes.append(result[0])
+        return result
 
-    spire.run = counted_run  # every run(...) inside spire.py during this fight is a playout
-    try:
+    with mock.patch.object(spire, "run", noted_run):  # every run(...) inside spire.py during this fight is a playout
         result = run(quiet_stats(silent(dice(SEED)(monte_carlo(PLAYOUTS)(watch(turns()(battle())))))))
-    finally:
-        spire.run = run
+    left = iter(outcomes)
     answered = tuple(
-        Answered(e.state, e.hand, e.energy, tuple(candidate(e, i) for i in [*affordable(e), None]), answer)
+        Answered(e.state, e.hand, e.energy, tuple(candidate(e, i, left) for i in [*affordable(e), None]), answer)
         for e, answer in seen
     )
-    for one in answered:  # the loop above is monte_carlo's: the first move with the most wins
+    assert next(left, None) is None  # every playout belongs to a candidate
+    for one in answered:  # the answer is the first move with the most wins
         assert max(one.candidates, key=lambda c: c.wins).index == one.answer
-    return MonteCarlo(result, answered, inner_runs)
+    return MonteCarlo(result, answered, len(outcomes))
 
 
 # ---- Layers 5 and 6.
 @dataclass(frozen=True)
 class Hundred:
-    """The hundred fights of win_rate, one per seed."""
+    """The random bot's hundred fights, with the effects of that run that reached scheduled."""
 
-    results: tuple[Result, ...]  # of the random bot, by seed
+    results: tuple[Result, ...]  # by seed
     rate: float
-    monte_carlo_rate: float
-    spawns: int
     task_changes: int  # how often the next effect of a fight came from another task than the one before
-    at_scheduler: tuple[str, ...]  # the names of the effects that reached scheduled
     played: int
-    damage: dict[str, int]
+    edge: tuple[str, ...]  # the name of each effect that reached scheduled, in order
+
+    @property
+    def spawns(self) -> int:
+        """Returns how many tasks the run started."""
+        return self.edge.count(Spawn.__name__)
+
+    @property
+    def at_scheduler(self) -> tuple[str, ...]:
+        """Returns the names on the edge, each once."""
+        return tuple(sorted(set(self.edge)))
 
 
 def hundred_fights() -> Hundred:
-    """Returns what the runs of win_rate over FIGHTS seeds gave."""
+    """Returns the random bot's FIGHTS fights with the effects that reached scheduled in that run."""
     results: list[Result] = []
     edge: list[str] = []
     order: list[int] = []
@@ -207,25 +225,32 @@ def hundred_fights() -> Hundred:
         return (yield Pass(effect, k))
 
     rate = run(scheduled(at_edge(quiet_stats(count(win_rate(noted_random_bot, FIGHTS))))))
-    damage: dict[str, int] = {}
-    run(scheduled(damage_stats(damage)(win_rate(random_bot, FIGHTS))))
     return Hundred(
         results=tuple(results),
         rate=rate,
-        monte_carlo_rate=run(scheduled(quiet_stats(win_rate(monte_carlo(PLAYOUTS), FIGHTS)))),
-        spawns=edge.count(Spawn.__name__),
         task_changes=sum(a != b for a, b in zip(order, order[1:])),
-        at_scheduler=tuple(sorted(set(edge))),
         played=played,
-        damage=damage,
+        edge=tuple(edge),
     )
+
+
+def monte_carlo_rate() -> float:
+    """Returns the share of FIGHTS fights the Monte Carlo bot wins."""
+    return run(scheduled(quiet_stats(win_rate(monte_carlo(PLAYOUTS), FIGHTS))))
+
+
+def damage_by_card() -> dict[str, int]:
+    """Returns the damage of each card over the random bot's FIGHTS fights."""
+    damage: dict[str, int] = {}
+    run(scheduled(damage_stats(damage)(win_rate(random_bot, FIGHTS))))
+    return damage
 
 
 # ---- "Tests are one of the stacks": the Layer 1 stack with the handler for Played left out.
 def missing_handler() -> str:
     """Returns the message of the UnhandledEffect that stops the run, or raises AssertionError when the run does not stop."""
     try:
-        run(silent(dice(7)(scripted(MOVES)(turns()(battle())))))
+        run(silent(dice(7)(scripted(tour_moves())(turns()(battle())))))
     except UnhandledEffect as error:
         return str(error)
     raise AssertionError("the run answered Played")
@@ -243,5 +268,9 @@ if __name__ == "__main__":
         for c in one.candidates:
             print(f"    {c.index}: {c.name}, enemy after {c.enemy_after}, {c.playouts}")
         print("    resumed k with", one.answer)
-    print("hundred fights:", hundred_fights())
+    hundred = hundred_fights()
+    print("random bot, hundred fights:", hundred.rate, "| first three:", hundred.results[:3], "| Played:", hundred.played)
+    print("  Spawn:", hundred.spawns, "| task changes:", hundred.task_changes, "| reached scheduled:", hundred.at_scheduler)
+    print("monte carlo, hundred fights:", monte_carlo_rate())
+    print("damage by card:", damage_by_card())
     print("without quiet_stats:", missing_handler())
