@@ -283,14 +283,17 @@ assert TRIED[0].enemy_after == ASKED.state.enemy_hp == NEXT.state.enemy_hp
 
 
 def cards(hand: tuple[str, ...]) -> str:
+    """Returns the hand as the figure writes it."""
     return f"[{', '.join(hand)}]"
 
 
 def enemy_after(*rows: int) -> dict[str, str]:
+    """Returns the slots for the enemy's hit points after the moves of these rows."""
     return {f"e{i}": str(TRIED[i].enemy_after) for i in rows}
 
 
 def won(*rows: int) -> dict[str, str]:
+    """Returns the slots for the wins of the moves of these rows."""
     return {f"w{i}": f"{TRIED[i].wins} of 3" for i in rows}
 
 

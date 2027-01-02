@@ -1,7 +1,8 @@
-"""The runs of examples/effects_tour/spire.py behind the figures of docs/articles/algebraic-effects-in-python.md: the results of
-Layers 1 to 3, every Choose that monte_carlo answers on seed 3 with the wins of each candidate move (Layer 4), and the hundred
-fights with what reaches the scheduler and the damage by card (Layers 5 and 6). article_figures.py takes its numbers from here,
-and the numbers of six-stacks.html and missing-handler.html are the ones this file prints.
+"""Runs examples/effects_tour/spire.py for the numbers in the figures of docs/articles/algebraic-effects-in-python.md.
+
+Layers 1 to 3 give a result each. Layer 4 gives every Choose that monte_carlo answers on seed 3, with the wins of each candidate
+move. Layers 5 and 6 give the hundred fights: what reaches the scheduler, and the damage by card. article_figures.py takes its
+numbers from here. The numbers of six-stacks.html and missing-handler.html are the ones this file prints.
 
 Usage (from the repository root): uv run --no-project --with doeff==0.8.0 python tools/docs_site/figures_measure/article_battle.py
 """
@@ -46,21 +47,26 @@ Result = tuple[str, int]
 
 # ---- Layers 1 to 3.
 def scripted_result() -> Result:
+    """Returns the result of the scripted fight on seed 7."""
     return run(quiet_stats(silent(dice(7)(scripted(MOVES)(turns()(battle()))))))
 
 
 def random_result() -> Result:
+    """Returns the result of the random bot's fight on SEED."""
     return run(quiet_stats(silent(dice(SEED)(random_bot(turns()(battle()))))))
 
 
 @dataclass(frozen=True)
 class Recording:
+    """A recorded fight beside its replay."""
+
     first: Result
     again: Result  # the replay, with no dice and no player
     answers: int  # how many are on the tape
 
 
 def recorded_and_replayed() -> Recording:
+    """Returns the random bot's fight on SEED as recorded, with the replay of its tape."""
     tape: list = []
     first = run(quiet_stats(silent(dice(SEED)(random_bot(record(tape)(turns()(battle())))))))
     return Recording(first, run(quiet_stats(silent(replay(tape)(turns()(battle()))))), len(tape))
@@ -69,21 +75,22 @@ def recorded_and_replayed() -> Recording:
 # ---- Layer 4.
 @dataclass(frozen=True)
 class Candidate:
-    """A move monte_carlo tries: its place in the hand (None ends the turn), the enemy after it, and who won each playout."""
+    """A move monte_carlo tries, with the outcomes of its playouts."""
 
-    index: int | None
+    index: int | None  # its place in the hand; None ends the turn
     name: str
     enemy_after: int
     playouts: tuple[str, ...]
 
     @property
     def wins(self) -> int:
+        """Returns how many of the playouts ended in "win"."""
         return self.playouts.count("win")
 
 
 @dataclass(frozen=True)
 class Answered:
-    """A Choose of the fight, the moves monte_carlo tried for it and the one it resumed k with."""
+    """A Choose of the fight with the answer monte_carlo resumed k with."""
 
     state: Fight
     hand: tuple[str, ...]
@@ -94,13 +101,15 @@ class Answered:
 
 @dataclass(frozen=True)
 class MonteCarlo:
+    """The fight of the Monte Carlo bot on SEED, Choose by Choose."""
+
     result: Result
     answered: tuple[Answered, ...]
     playouts_run: int  # the runs of battle the handler made; a move that already wins needs none
 
 
 def playout(s: Fight, n: int) -> str:
-    """One turn of monte_carlo's inner loop: the outcome of the rest of the fight from the state s, on dice(n)."""
+    """Returns the outcome of one playout: the rest of the fight from the state s, on dice(n)."""
     if s.enemy_hp <= 0:
         return "win"
     outcome, _ = run(quiet_stats(silent(dice(n)(random_bot(turns()(battle(s)))))))
@@ -108,12 +117,14 @@ def playout(s: Fight, n: int) -> str:
 
 
 def candidate(effect: Choose, i: int | None) -> Candidate:
+    """Returns move i of the Choose with its PLAYOUTS playouts, run the way monte_carlo runs them."""
     s = effect.state if i is None else hit(effect.state, effect.hand[i]).state
     name = "end turn" if i is None else effect.hand[i]
     return Candidate(i, name, s.enemy_hp, tuple(playout(s, n) for n in range(PLAYOUTS)))
 
 
 def monte_carlo_fight() -> MonteCarlo:
+    """Returns the fight of monte_carlo on SEED; spire.run counts the playouts during the run and is put back after it."""
     seen: list[tuple[Choose, int | None]] = []
     inner_runs = 0
 
@@ -145,6 +156,8 @@ def monte_carlo_fight() -> MonteCarlo:
 # ---- Layers 5 and 6.
 @dataclass(frozen=True)
 class Hundred:
+    """The hundred fights of win_rate, one per seed."""
+
     results: tuple[Result, ...]  # of the random bot, by seed
     rate: float
     monte_carlo_rate: float
@@ -156,6 +169,7 @@ class Hundred:
 
 
 def hundred_fights() -> Hundred:
+    """Returns what the runs of win_rate over FIGHTS seeds gave."""
     results: list[Result] = []
     edge: list[str] = []
     order: list[int] = []
@@ -206,6 +220,7 @@ def hundred_fights() -> Hundred:
 
 # ---- "Tests are one of the stacks": the Layer 1 stack with the handler for Played left out.
 def missing_handler() -> str:
+    """Returns the message of the UnhandledEffect that stops the run; raises AssertionError when the run does not stop."""
     try:
         run(silent(dice(7)(scripted(MOVES)(turns()(battle())))))
     except UnhandledEffect as error:
