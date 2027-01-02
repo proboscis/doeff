@@ -177,9 +177,5 @@
       "packages/doeff-time/src/doeff_time/_internals/__init__.py": 1
     }
   },
-<<<<<<< HEAD
-  "version": "doeff-linter build inputs b4e7f8f675daa899eee217cc2d5131fa9667534c"
-=======
-  "version": "doeff-linter build inputs fe8ec5da586ccf4287b3a7b95db99b25ba1db5ab"
->>>>>>> e642820a4 (docs(doeff-linter): correct the declarations the design review found stale (ki-38c9ba612087))
+  "version": "doeff-linter build inputs b6712a6f926c12cf75623f46b35f34ba9bb4358f"
 }
