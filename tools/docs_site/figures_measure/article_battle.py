@@ -21,7 +21,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "effects_tour"))
 
 import spire
-from doeff import Gather, Pass, Resume, Spawn, UnhandledEffect, handler, run
+from doeff import Gather, Pass, Resume, Spawn, UnhandledEffect, do, handler, run
 from doeff_core_effects import scheduled
 from spire import (
     PLAYOUTS,
@@ -70,7 +70,8 @@ def tour_moves() -> list[int | None]:
 
 def scripted_result() -> Result:
     """Returns the result of the scripted fight on seed 7."""
-    return run(quiet_stats(silent(dice(7)(scripted(tour_moves())(turns()(battle()))))))
+    moves = tour_moves()
+    return run(quiet_stats(silent(dice(7)(scripted(moves)(turns()(battle()))))))
 
 
 def random_result() -> Result:
@@ -241,16 +242,21 @@ def monte_carlo_rate() -> float:
 
 def damage_by_card() -> dict[str, int]:
     """Returns the damage of each card over the random bot's FIGHTS fights."""
-    damage: dict[str, int] = {}
-    run(scheduled(damage_stats(damage)(win_rate(random_bot, FIGHTS))))
-    return damage
+
+    @do
+    def counted(damage: dict[str, int]):
+        yield damage_stats(damage)(win_rate(random_bot, FIGHTS))
+        return damage
+
+    return run(scheduled(counted({})))
 
 
 # ---- "Tests are one of the stacks": the Layer 1 stack with the handler for Played left out.
 def missing_handler() -> str:
     """Returns the message of the UnhandledEffect that stops the run, or raises AssertionError when the run does not stop."""
+    moves = tour_moves()
     try:
-        run(silent(dice(7)(scripted(tour_moves())(turns()(battle())))))
+        run(silent(dice(7)(scripted(moves)(turns()(battle())))))
     except UnhandledEffect as error:
         return str(error)
     raise AssertionError("the run answered Played")
