@@ -15,6 +15,7 @@ from pathlib import Path
 
 from article_battle import (
     SEED,
+    count_wins,
     damage_by_card,
     hundred_fights,
     monte_carlo_fight,
@@ -36,9 +37,9 @@ assert RECORDING.first == RECORDING.again == RANDOM
 FIGHT = monte_carlo_fight()
 HUNDRED = hundred_fights()
 MONTE_CARLO_RATE = monte_carlo_rate()
-WINS = sum(outcome == "win" for outcome, _ in HUNDRED.results)
+WINS = count_wins(HUNDRED.results)
 assert len(HUNDRED.results) == HUNDRED.spawns == 100 and HUNDRED.rate == WINS / 100 and MONTE_CARLO_RATE == 1.0
-assert HUNDRED.at_scheduler == ("Gather", "Spawn")  # no effect of a fight reaches scheduled
+assert set(HUNDRED.edge) == {"Gather", "Spawn"}  # no effect of a fight reaches scheduled
 
 
 def step(caption: str, **state: object) -> str:

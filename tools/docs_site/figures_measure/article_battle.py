@@ -2,7 +2,8 @@
 
 Layers 1 to 3 give a result each. Layer 4 gives every Choose that monte_carlo answers on seed 3, with the wins of each candidate
 move. Layers 5 and 6 give the hundred fights: what reaches the scheduler, and the damage by card. article_figures.py takes its
-numbers from here. The numbers of six-stacks.html and missing-handler.html are the ones this file prints.
+numbers from here, and so do the measure scripts of the videos article-monte-carlo and article-hundred-fights
+(tools/docs-video/src/pages). The numbers of six-stacks.html and missing-handler.html are the ones this file prints.
 
 Usage (from the repository root): uv run --no-project --with doeff==0.8.0 python tools/docs_site/figures_measure/article_battle.py
 """
@@ -12,9 +13,10 @@ from __future__ import annotations
 import contextlib
 import io
 import sys
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
-from itertools import islice
+from itertools import count, islice
 from pathlib import Path
 from unittest import mock
 
@@ -168,16 +170,47 @@ def monte_carlo_fight() -> MonteCarlo:
     return MonteCarlo(result, answered, len(outcomes))
 
 
+def fight_lines(fight: MonteCarlo) -> list[str]:
+    """Returns the fight, Choose by Choose, as lines of text."""
+    lines = [f"monte carlo on seed {SEED}: {fight.result} | Chooses: {len(fight.answered)} | playouts run: {fight.playouts_run}"]
+    for number, one in enumerate(fight.answered, 1):
+        s = one.state
+        lines.append(
+            f"  Choose {number}: turn {s.turn} hp {s.hp} block {s.block} enemy {s.enemy_hp} vulnerable {s.vulnerable} "
+            f"energy {one.energy} hand {one.hand}"
+        )
+        lines += [f"    {c.index}: {c.name}, enemy after {c.enemy_after}, {c.playouts}" for c in one.candidates]
+        lines.append(f"    resumed k with {one.answer}")
+    return lines
+
+
 # ---- Layers 5 and 6.
 @dataclass(frozen=True)
+class Noted:
+    """An effect of the hundred fights, where it was seen."""
+
+    seed: int | None  # of the fight whose task yielded it, just outside its turn clock; None for one that reached scheduled
+    name: str
+    thread: int
+
+
+@dataclass(frozen=True)
 class Hundred:
-    """The random bot's hundred fights, with the effects of that run that reached scheduled."""
+    """The random bot's hundred fights, with the effects of that run in the order they came."""
 
     results: tuple[Result, ...]  # by seed
     rate: float
-    task_changes: int  # how often the next effect of a fight came from another task than the one before
-    played: int
-    edge: tuple[str, ...]  # the name of each effect that reached scheduled, in order
+    noted: tuple[Noted, ...]
+
+    @property
+    def in_tasks(self) -> tuple[Noted, ...]:
+        """Returns the effects the fights yielded."""
+        return tuple(one for one in self.noted if one.seed is not None)
+
+    @property
+    def edge(self) -> tuple[str, ...]:
+        """Returns the name of each effect that reached scheduled."""
+        return tuple(one.name for one in self.noted if one.seed is None)
 
     @property
     def spawns(self) -> int:
@@ -185,54 +218,49 @@ class Hundred:
         return self.edge.count(Spawn.__name__)
 
     @property
-    def at_scheduler(self) -> tuple[str, ...]:
-        """Returns the names on the edge, each once."""
-        return tuple(sorted(set(self.edge)))
+    def played(self) -> int:
+        """Returns how many Played the fights yielded."""
+        return sum(one.name == Played.__name__ for one in self.in_tasks)
+
+    @property
+    def task_changes(self) -> int:
+        """Returns how often the next effect of a fight came from another task than the one before."""
+        seeds = [one.seed for one in self.in_tasks]
+        return sum(a != b for a, b in zip(seeds, seeds[1:]))
+
+
+def count_wins(results: tuple[Result, ...]) -> int:
+    """Returns how many of the results are a "win"."""
+    return sum(outcome == "win" for outcome, _ in results)
 
 
 def hundred_fights() -> Hundred:
-    """Returns the random bot's FIGHTS fights with the effects that reached scheduled in that run."""
+    """Returns the random bot's FIGHTS fights with the effects noted in that run."""
     results: list[Result] = []
-    edge: list[str] = []
-    order: list[int] = []
-    played = 0
-    started = 0
+    noted: list[Noted] = []
+    seeds = count()
 
     def noted_random_bot(program):
-        nonlocal started
-        seed = started
-        started += 1
+        seed = next(seeds)  # win_rate calls its player once per seed, in order
 
         @handler
-        def note(effect, k):  # just outside the turn clock of one task: notes whose effect this is
-            order.append(seed)
+        def note(effect, k):  # just outside the turn clock of one task
+            noted.append(Noted(seed, type(effect).__name__, threading.get_ident()))
             return (yield Pass(effect, k))
 
         return random_bot(note(program))
 
     @handler
     def at_edge(effect, k):  # just inside scheduled
-        edge.append(type(effect).__name__)
+        noted.append(Noted(None, type(effect).__name__, threading.get_ident()))
         if not isinstance(effect, Gather):
             return (yield Pass(effect, k))
         answer = yield effect
         results.extend(answer)
         return (yield Resume(k, answer))
 
-    @handler
-    def count(effect: Played, k):
-        nonlocal played
-        played += 1
-        return (yield Pass(effect, k))
-
-    rate = run(scheduled(at_edge(quiet_stats(count(win_rate(noted_random_bot, FIGHTS))))))
-    return Hundred(
-        results=tuple(results),
-        rate=rate,
-        task_changes=sum(a != b for a, b in zip(order, order[1:])),
-        played=played,
-        edge=tuple(edge),
-    )
+    rate = run(scheduled(at_edge(quiet_stats(win_rate(noted_random_bot, FIGHTS)))))
+    return Hundred(tuple(results), rate, tuple(noted))
 
 
 def monte_carlo_rate() -> float:
@@ -266,17 +294,10 @@ if __name__ == "__main__":
     print("scripted on seed 7, three runs:", [scripted_result() for _ in range(3)])
     print("random bot on seed 3:", random_result())
     print("recorded and replayed:", recorded_and_replayed())
-    fight = monte_carlo_fight()
-    print("monte carlo on seed 3:", fight.result, "| Chooses:", len(fight.answered), "| playouts run:", fight.playouts_run)
-    for number, one in enumerate(fight.answered, 1):
-        s = one.state
-        print(f"  Choose {number}: turn {s.turn} hp {s.hp} block {s.block} enemy {s.enemy_hp} vulnerable {s.vulnerable} energy {one.energy} hand {one.hand}")
-        for c in one.candidates:
-            print(f"    {c.index}: {c.name}, enemy after {c.enemy_after}, {c.playouts}")
-        print("    resumed k with", one.answer)
+    print("\n".join(fight_lines(monte_carlo_fight())))
     hundred = hundred_fights()
     print("random bot, hundred fights:", hundred.rate, "| first three:", hundred.results[:3], "| Played:", hundred.played)
-    print("  Spawn:", hundred.spawns, "| task changes:", hundred.task_changes, "| reached scheduled:", hundred.at_scheduler)
+    print("  Spawn:", hundred.spawns, "| task changes:", hundred.task_changes, "| reached scheduled:", sorted(set(hundred.edge)))
     print("monte carlo, hundred fights:", monte_carlo_rate())
     print("damage by card:", damage_by_card())
     print("without quiet_stats:", missing_handler())
