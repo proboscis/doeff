@@ -124,7 +124,10 @@ def candidate(effect: Choose, i: int | None) -> Candidate:
 
 
 def monte_carlo_fight() -> MonteCarlo:
-    """Returns the fight of monte_carlo on SEED; spire.run counts the playouts during the run and is put back after it."""
+    """Returns the fight of monte_carlo on SEED.
+
+    spire.run counts the playouts during the run. It is put back afterwards.
+    """
     seen: list[tuple[Choose, int | None]] = []
     inner_runs = 0
 
@@ -220,7 +223,7 @@ def hundred_fights() -> Hundred:
 
 # ---- "Tests are one of the stacks": the Layer 1 stack with the handler for Played left out.
 def missing_handler() -> str:
-    """Returns the message of the UnhandledEffect that stops the run; raises AssertionError when the run does not stop."""
+    """Returns the message of the UnhandledEffect that stops the run, or raises AssertionError when the run does not stop."""
     try:
         run(silent(dice(7)(scripted(MOVES)(turns()(battle())))))
     except UnhandledEffect as error:
